@@ -414,6 +414,31 @@ button.danger:hover:not(:disabled) { background: #a32d2d; }
 .cr-field { display: block; font-size: 12px; color: var(--text-2); margin: 9px 0; }
 .cr-field input, .cr-field select { display: block; width: 100%; margin-top: 4px; font-size: 12px; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius); background: #fff; color: var(--text); box-sizing: border-box; }
 
+/* 文件浏览页行内副本入口 + 文件详情页 */
+.copy-badge { margin-left: 6px; font-size: 11px; line-height: 1.4; padding: 1px 7px; color: #185fa5; background: #e8f2fb; border: 1px solid #c9dff2; border-radius: 99px; cursor: pointer; vertical-align: middle; }
+.copy-badge:hover { background: #dbeaf7; }
+.copy-badge-slot:empty { display: none; }
+.thumb-card .copy-badge-slot { position: absolute; left: 5px; bottom: 5px; z-index: 2; }
+.thumb-card .copy-badge { margin-left: 0; background: rgba(232, 242, 251, .95); }
+.copy-badge-static { font-size: 11px; font-weight: 500; color: #185fa5; background: #e8f2fb; border: 1px solid #c9dff2; border-radius: 99px; padding: 2px 8px; vertical-align: middle; }
+.file-detail { max-width: 960px; }
+.fd-card { border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-soft); padding: 14px 16px; margin: 10px 0 18px; }
+.fd-meta { display: grid; gap: 7px; font-size: 12px; }
+.fd-meta > div { display: grid; grid-template-columns: 76px minmax(0, 1fr); gap: 8px; align-items: baseline; }
+.fd-meta span { color: var(--text-3); }
+.fd-meta code { font-family: ui-monospace, Consolas, monospace; word-break: break-all; }
+.fd-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.fd-actions button { font-size: 12px; padding: 4px 11px; }
+.fd-section h3 { font-size: 14px; margin: 0 0 6px; }
+.fd-copy-list { border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-soft); overflow: hidden; }
+.fd-copy-row { display: grid; grid-template-columns: 22px 46px minmax(0, 1fr) auto; gap: 8px; align-items: start; padding: 9px 11px; border-bottom: 1px dashed var(--border); }
+.fd-copy-row:last-child { border-bottom: 0; }
+.fd-copy-index { font-size: 11px; color: var(--text-3); padding-top: 2px; }
+.fd-copy-main { min-width: 0; font-size: 12px; }
+.fd-copy-value { font-family: ui-monospace, Consolas, monospace; font-size: 10px; color: var(--text-3); word-break: break-all; margin-top: 2px; }
+.fd-copy-note { font-size: 11px; color: var(--text-2); margin-top: 3px; }
+.fd-copy-time { font-size: 10px; color: var(--text-3); white-space: nowrap; }
+
 /* 目录清单（struct）快捷按钮与「在资源管理器打开」 */
 .dl-add { margin-left: 6px; font-size: 11px; line-height: 1.4; padding: 1px 7px; color: #0f6e56; background: #e1f5ee; border: 1px solid #bfe6d8; border-radius: 99px; cursor: pointer; vertical-align: middle; }
 .dl-add:hover { background: #cdeee2; }
@@ -926,12 +951,22 @@ button.sel-pill:hover { filter: brightness(.92); }
 .ufs-filter-count { font-size: 11px; color: var(--text-3); }
 .ufs-filter-row { display: flex; align-items: center; gap: 7px; padding: 6px 4px; border-bottom: 1px solid var(--border); cursor: pointer; font-size: 12px; }
 .ufs-filter-row:hover { background: var(--bg-hover); }
+.ufs-filter-row.is-picked { background: rgba(37, 99, 235, .08); box-shadow: inset 2px 0 0 var(--accent); }
 .ufs-filter-row.is-dir .ufs-filter-path { color: #0b5c46; }
+.ufs-filter-open { flex: none; font-size: 10px; padding: 1px 6px; }
 .ufs-filter-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, Consolas, monospace; font-size: 11px; }
 .ufs-filter-meta { font-size: 10px; color: var(--text-3); white-space: nowrap; }
+.ufs-pick { width: 14px; height: 14px; margin: 0; flex: none; cursor: pointer; accent-color: var(--accent); }
+.ufs-batch-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 0 0 10px; padding: 7px 9px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-soft); }
+.ufs-batch-tag-input { flex: 1; min-width: 140px; max-width: 260px; font: inherit; font-size: 11px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; background: #fff; color: var(--text-1, #1f2937); }
+.ufs-batch-tag-input:focus { outline: none; border-color: var(--accent); }
 @media (max-width: 640px) {
   .ufs-filter-meta { display: none; }
+  .ufs-batch-tag-input { max-width: none; }
 }
+
+/* UFS 发布入口（首页 / 年份页 / 目录树页共用） */
+.ufs-publish-controls { margin: 4px 0 10px; }
 
 /* UFS 发布历史面板 */
 .publish-history { margin: 8px 0 14px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-soft); }

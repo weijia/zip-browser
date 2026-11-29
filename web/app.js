@@ -11,13 +11,14 @@ import { addTag, removeTag, rememberPath, listTags, keyForTarget } from './annot
 import { tagEntries, matchTagEntries, tagCounts, filterTagCounts, pickTagForQuery } from './tag-filter.js';
 import { initVault, openVault, openVaultForPassword, saveZipPassword, getVaultSessionId, getDefaultPassword, openDefaultPasswordModal } from './vault.js';
 import { initManifestSync, scheduleSync, fetchLocalHostInfo, getDataGroupFs, getConnectedFs, getActiveDataGroup, waitForDataGroupFs } from './manifest-sync.js';
-import { readUfsTags, setUfsNodeTags, readNetDriveTags } from './tags-sharded.js';
+import { readUfsTags, setUfsNodeTags, setUfsNodesTags, readNetDriveTags } from './tags-sharded.js';
 import { installPublisherCommand, runPublicPublish, readPublishHistory, setPublicTarget } from './ufs-public-publisher.js';
 import { initDriveCache } from './drive-cache.js';
 import { initManifestVolumeImport } from './manifest-volume-import.js';
 import { initHostDisksPanel, hostDisksCacheInfo, hostDisksCachedDoc, cacheHostDisksDoc, restoreHostDisksFromCache, writeHostDisksDoc, rememberManualSerial } from './host-disks-panel.js';
 import { loadHostDisksDoc, describeVirtual, describeTreePath, treePath, probeVolumeSources, readHideNoDisk, writeHideNoDisk, invalidateHostDisksDoc, volumeAliasesFor, setLocalVolumeAlias, applyManualDiskSerial, readPendingSerials, addPendingSerial, clearPendingSerial, applyDerivedSerials, attachVolumeAliases, partitionAliasesFor, setLocalPartitionAlias } from './host-disks-browser.js';
-import { createSelectionStore, isDirSelected, isFileSelected, addDirSelection, removeDirSelection, removeFileDirSelection, removePickedFile, selectionPathKey } from './manifest-selection.js';
+import { createSelectionStore, isDirSelected, isFileSelected, addDirSelection, removeDirSelection, removeFileDirSelection, removePickedFile, selectionPathKey, copyRefsFor } from './manifest-selection.js';
+import { copyBadgeHtml, copyBadgeSlotHtml, copyRefsHtml } from './file-copy-ui.js';
 import { loadVolumeTree, findTreeNode } from './volume-tree.js';
 import {
   makeEntry as makeUfsEntry,
@@ -826,12 +827,29 @@ function refreshManifestBadges() {
   }
 }
 
-// 「+ 副本」：给单个文件预留一个网络副本链接 / 远端路径（仅元数据，不上传内容）。
+// 文件行的网络副本入口：「副本 N」进详情页看已有链接；「+ 副本」登记新引用。
 function copyControls(item) {
   if (item.dir) return '';
-  return `<button type="button" class="cr-add-btn" data-action="cr-add"
+  const refs = copyRefsFor(selectionStore.get('copies'), item.path);
+  return `${copyBadgeSlotHtml(item, refs)}<button type="button" class="cr-add-btn" data-action="cr-add"
     data-path="${esc(item.path)}" data-name="${esc(item.name)}"
     title="给这个文件预留一个网络副本链接或远端路径">+ 副本</button>`;
+}
+
+// 数据组晚于首屏连上时，只替换行里的副本槽；不重列目录，避免清掉勾选和表单。
+function refreshCopyBadges() {
+  const copies = selectionStore.get('copies');
+  for (const slot of document.querySelectorAll('.copy-badge-slot[data-copy-badge-path]')) {
+    const item = {
+      path: slot.dataset.copyBadgePath,
+      name: slot.dataset.copyBadgeName,
+      dir: false,
+      size: Number(slot.dataset.copyBadgeSize) || 0,
+      mtime: Number(slot.dataset.copyBadgeMtime) || 0,
+    };
+    slot.innerHTML = copyBadgeHtml(item, copyRefsFor(copies, item.path));
+  }
+  if (current()?.kind === 'file-detail') render(current()).catch(() => {});
 }
 
 // 「+ 目录清单」：把目录加入 struct v2 目录清单，可选只加一层或整棵子树（含目录体积）。
@@ -1151,6 +1169,9 @@ function renderCrumbs(target) {
   } else if (target.kind === 'dir' || (target.kind === 'preview' && target.scope === 'local')) {
     appendPathCrumbs(parts, target.kind === 'dir' ? target.path : target.dir);
     if (target.kind === 'preview') parts.push({ label: target.label });
+  } else if (target.kind === 'file-detail') {
+    appendPathCrumbs(parts, target.dir || winDirname(target.path));
+    parts.push({ label: target.name || winBasename(target.path) });
   } else if (target.kind === 'zip') {
     appendPathCrumbs(parts, target.zipDir);
     parts.push({ label: target.zipName, target: { kind: 'dir', path: target.zipDir } });
@@ -1168,11 +1189,15 @@ function renderCrumbs(target) {
       : `<span class="crumb current">${label}</span>`;
     return `${index ? '<span class="crumb-sep">/</span>' : ''}${node}`;
   }).join('');
-  $('mode').textContent = target.kind === 'zip' ? '压缩包内'
-    : (target.kind === 'preview' ? '文件预览'
-      : (target.kind === 'hd' ? '数据组视图'
-        : (target.kind === 'tags' ? '标签视图'
-          : ((target.kind === 'ufs' || target.kind === 'ufs-tree') ? 'UFS 虚拟网盘' : (LABELS.mode || '本地磁盘')))));
+  const modeLabels = {
+    zip: '压缩包内',
+    preview: '文件预览',
+    'file-detail': '文件详情',
+    hd: '数据组视图',
+    tags: '标签视图',
+  };
+  $('mode').textContent = modeLabels[target.kind]
+    || ((target.kind === 'ufs' || target.kind === 'ufs-tree') ? 'UFS 虚拟网盘' : (LABELS.mode || '本地磁盘'));
   const label = parts[parts.length - 1].label;
   const siteTitle = HOST.siteTitle || '文件浏览器';
   document.title = label === rootLabel ? siteTitle : `${label} · ${siteTitle}`;
@@ -1670,8 +1695,7 @@ async function renderUfs(target) {
     </div>`);
     stage.innerHTML = `<h2 class="stage-title">UFS · 虚拟网盘</h2>
       <p class="stage-hint">每次加入生成一个自包含 bundle，放在加入年份目录下；不再按文件修改年拆分。进入目录后可直接查看完整目录树。</p>
-      <button type="button" data-action="ufs-publish" style="margin:4px 0 10px">发布 public 文件…</button>
-      <div id="ufsPublishHistory"></div>
+      ${ufsPublishControlsHtml()}
       ${rows.length ? rows.join('') : '<p class="stage-hint">还没有任何条目。在目录/文件行上点「+ufs」加入。</p>'}`;
     renderPublishHistoryPanel();
     return;
@@ -1689,8 +1713,7 @@ async function renderUfs(target) {
   const total = bundles.length + legacy.entries.length;
   stage.innerHTML = `<h2 class="stage-title">UFS · ${esc(year)}</h2>
     <p class="stage-hint">${bundles.length} 个 bundle${legacy.entries.length ? ` · ${legacy.entries.length} 条旧分片条目` : ''}${bundleInfo.broken ? ` · ${bundleInfo.broken} 份 bundle 读取失败` : ''}。bundle 点开是只读快照树；本机来源可用时可从树页打开实时位置。</p>
-    <button type="button" data-action="ufs-publish" style="margin:4px 0 10px">发布 public 文件…</button>
-    <div id="ufsPublishHistory"></div>
+    ${ufsPublishControlsHtml()}
     ${total ? `${bundles.map((bundle) => ufsBundleRowHtml(bundle, bundle.localState)).join('')}${legacy.entries.map((entry) => ufsRowHtml(entry)).join('')}` : '<p class="stage-hint">这一年还没有条目。</p>'}`;
   renderPublishHistoryPanel();
 }
@@ -1736,6 +1759,14 @@ function publishHistoryHtml() {
 function renderPublishHistoryPanel() {
   const host = $('ufsPublishHistory');
   if (host) host.innerHTML = publishHistoryHtml();
+}
+
+/** UFS 首页 / 年份页 / 目录树页共用的发布入口与历史挂载点。 */
+function ufsPublishControlsHtml() {
+  return `<div class="ufs-publish-controls">
+    <button type="button" data-action="ufs-publish">发布 public 文件…</button>
+    <div id="ufsPublishHistory"></div>
+  </div>`;
 }
 
 async function refreshPublishHistory() {
@@ -2213,13 +2244,109 @@ function ufsFilterRowHtml(view, node) {
   const isDir = node.type === 'dir';
   const hash = node.hash || '';
   const hashText = hash ? `${hash.slice(0, 19)}…` : (node.hashError ? 'hash 失败' : '—');
-  return `<div class="ufs-filter-row${isDir ? ' is-dir' : ''}" data-action="${isDir ? 'ufs-filter-goto' : 'ufs-node-open'}" data-id="${esc(node.id)}" title="${esc(node.rel || node.name)}">
+  const picked = view.selected?.has(node.id) ? ' checked' : '';
+  // 过滤结果是多选列表：点整行切换勾选，打开/定位走独立的「打开」按钮。
+  return `<div class="ufs-filter-row${picked ? ' is-picked' : ''}${isDir ? ' is-dir' : ''}" data-action="ufs-pick-row" data-id="${esc(node.id)}" title="${esc(node.rel || node.name)}">
+    <input type="checkbox" class="ufs-pick" data-pick="${esc(node.id)}" aria-label="选择 ${esc(node.name)}"${picked}>
     <span class="icon ${isDir ? 'icon-dir' : 'icon-file'}"></span>
     <span class="ufs-filter-path">${esc(node.rel || node.name)}</span>
     ${ufsTagsHtml(view, node.rel)}
     <span class="ufs-filter-meta">${isDir ? '目录' : formatSize(Number(node.size) || 0)} · ${esc(ufsFormatTime(node.mtime))}</span>
     ${isDir ? '' : `<button type="button" data-action="ufs-copy" data-text="${esc(hash || node.rel)}" title="${esc(hash || node.rel)}" style="font-size:10px;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(hashText)}</button>`}
+    <button type="button" class="ufs-filter-open" data-action="ufs-filter-open" data-id="${esc(node.id)}" title="${isDir ? '在目录树中定位这个目录' : '打开这个文件'}">打开</button>
   </div>`;
+}
+
+/** 当前过滤词下的已显示结果（与列表渲染同一上限），供「全选当前结果」使用。 */
+function ufsShownFilterRows() {
+  const view = ufsTreeView;
+  if (!view) return [];
+  const query = String(view.filter || '').trim();
+  return query ? ufsFilterMatches(view, query).slice(0, 500) : [];
+}
+
+function ufsSelectedNodes() {
+  const view = ufsTreeView;
+  if (!view) return [];
+  return [...(view.selected || [])].map((id) => view.byId.get(id)).filter(Boolean);
+}
+
+/** 勾选状态是唯一事实源；整行点击和复选框点击都走这里，再统一重绘结果列表。 */
+function ufsTogglePicked(id) {
+  const view = ufsTreeView;
+  if (!view || !id) return;
+  if (!view.selected) view.selected = new Set();
+  if (view.selected.has(id)) view.selected.delete(id);
+  else view.selected.add(id);
+  renderUfsTreeBody();
+}
+
+/** 过滤结果里的「打开」：目录展开到可见，文件沿用原来的打开逻辑。 */
+async function ufsOpenFilterNode(id) {
+  const view = ufsTreeView;
+  if (!view) return;
+  const node = view.byId.get(id);
+  if (!node) return;
+  if (node.type === 'dir') {
+    let cursor = node;
+    while (cursor) {
+      view.expanded.add(cursor.id);
+      if (!view.limits.has(cursor.id)) view.limits.set(cursor.id, 200);
+      cursor = cursor.parentId ? view.byId.get(cursor.parentId) : null;
+    }
+    const input = $('ufsTreeFilter');
+    if (input) input.value = '';
+    view.filter = '';
+    ufsFilterQuery = '';
+    renderUfsTreeBody();
+    const row = [...document.querySelectorAll('.ufs-tree-row')].find((item) => item.dataset.id === id);
+    row?.scrollIntoView({ block: 'center' });
+    return;
+  }
+  await ufsOpenFileNode(id);
+}
+
+function renderUfsSelectionCount() {
+  const count = $('ufsSelectionCount');
+  if (count) count.textContent = `已选 ${ufsSelectedNodes().length} 项`;
+}
+
+/** 勾选后批量写标签：一片事件写多个节点，标签大小写原样保留。 */
+async function applyUfsBatchTags(mode) {
+  const view = ufsTreeView;
+  if (!view) return;
+  const nodes = ufsSelectedNodes();
+  if (!nodes.length) {
+    status('请先在过滤结果里勾选节点', true);
+    return;
+  }
+  const input = $('ufsBatchTagInput');
+  const values = String(input?.value || '').split(/[,，、]+/).map((tag) => tag.trim()).filter(Boolean);
+  if (!values.length) {
+    status('请先输入标签名，多个用逗号或顿号分隔', true);
+    return;
+  }
+  const connected = getConnectedFs();
+  if (!connected?.fp) {
+    status('数据同步组还没就绪，标签未保存', true);
+    return;
+  }
+  const changes = nodes.map((node) => {
+    const rel = String(node.rel || '');
+    const base = view.tags?.get(rel) || [];
+    const tags = mode === 'remove'
+      ? base.filter((tag) => !values.includes(tag))
+      : [...new Set([...base, ...values])];
+    return { rel, tags };
+  });
+  await setUfsNodesTags(connected, view.meta.id, changes, {
+    host: String(HOST.host || 'zip-browser'),
+  });
+  if (!view.tags) view.tags = new Map();
+  for (const change of changes) view.tags.set(change.rel, change.tags);
+  if (input) input.value = '';
+  renderUfsTreeBody();
+  status(`已给 ${nodes.length} 个节点${mode === 'remove' ? '移除' : '添加'}标签：${values.join('、')}`);
 }
 
 function renderUfsTreeBody() {
@@ -2237,12 +2364,14 @@ function renderUfsTreeBody() {
     body.innerHTML = shown.length
       ? shown.map((node) => ufsFilterRowHtml(view, node)).join('')
       : `<p class="stage-hint">没有匹配「${esc(query)}」的节点。</p>`;
+    renderUfsSelectionCount();
     return;
   }
   if (count) count.textContent = '';
   body.innerHTML = view.root
     ? ufsTreeNodeRowHtml(view, view.root, 0)
     : '<p class="stage-hint">bundle 里没有可显示的节点。</p>';
+  renderUfsSelectionCount();
 }
 
 async function renderUfsTree(target) {
@@ -2270,18 +2399,30 @@ async function renderUfsTree(target) {
     expanded: new Set([tree.root.id]),
     limits: new Map([[tree.root.id, 200]]),
     tags,
+    selected: new Set(),
     filter: ufsFilterQuery,
     localState: { kind: 'checking', localPath: null },
   };
   stage.innerHTML = `<div id="ufsTreeHead">${ufsTreeHeaderHtml(ufsTreeView)}</div>
     ${bundle.broken ? `<p class="stage-hint" style="color:#c0392b">${bundle.broken} 行节点读取失败，已跳过。</p>` : ''}
+    ${ufsPublishControlsHtml()}
     <div class="ufs-filter-bar">
       <input id="ufsTreeFilter" class="ufs-filter-input" type="search" placeholder="过滤文件名或路径，例如 .APK" autocomplete="off" spellcheck="false" value="${esc(ufsFilterQuery)}">
       <span id="ufsFilterCount" class="ufs-filter-count"></span>
       <button type="button" data-action="ufs-filter-clear">清除</button>
     </div>
+    <div class="ufs-batch-bar">
+      <span class="ufs-filter-count">点结果行切换勾选；要查看文件点行尾「打开」</span>
+      <button type="button" data-action="ufs-select-all">全选当前结果</button>
+      <button type="button" data-action="ufs-selection-clear">清空选择</button>
+      <span id="ufsSelectionCount" class="ufs-filter-count"></span>
+      <input id="ufsBatchTagInput" class="ufs-batch-tag-input" type="text" maxlength="128" placeholder="标签名，多个用逗号分隔" autocomplete="off" spellcheck="false">
+      <button type="button" data-action="ufs-batch-tag-add" title="给勾选的节点追加标签（public 可用于发布）">加标签</button>
+      <button type="button" data-action="ufs-batch-tag-remove" title="从勾选的节点移除这些标签">移除标签</button>
+    </div>
     <div id="ufsTreeBody"></div>`;
   renderUfsTreeBody();
+  renderPublishHistoryPanel();
   const filterInput = $('ufsTreeFilter');
   if (filterInput) {
     filterInput.addEventListener('input', () => {
@@ -3192,6 +3333,40 @@ function renderPreview(target) {
     <div class="side-empty">${esc(target.label)}<br>相对引用按本地路径解析</div>`;
 }
 
+/** 文件详情页：本机文件信息 + 数据组里的网络副本引用（只读展示，编辑仍走原有副本弹窗）。 */
+function renderFileDetail(target) {
+  const refs = copyRefsFor(selectionStore.get('copies'), target.path);
+  const name = target.name || winBasename(target.path) || target.path;
+  const dir = target.dir || winDirname(target.path);
+  stage.classList.remove('list-mode');
+  stage.innerHTML = `<div class="file-detail">
+    <h2 class="stage-title">${esc(name)} <span class="copy-badge-static">副本 ${refs.length}</span></h2>
+    <div class="fd-card">
+      <div class="fd-meta">
+        <div><span>原文件</span><code>${esc(target.path)}</code></div>
+        <div><span>所在目录</span><code>${esc(dir)}</code></div>
+        <div><span>大小</span><strong>${formatSize(Number(target.size) || 0)}</strong></div>
+        <div><span>修改时间</span><strong>${formatTime(Number(target.mtime) || 0)}</strong></div>
+      </div>
+      <div class="fd-actions">
+        <button type="button" class="cr-add-btn" data-action="cr-add"
+          data-path="${esc(target.path)}" data-name="${esc(name)}">+ 副本</button>
+        <button type="button" class="ex-open" data-action="ex-open"
+          data-path="${esc(target.path)}" data-name="${esc(name)}">打开位置</button>
+        <button type="button" data-action="dir" data-path="${esc(dir)}">返回目录</button>
+      </div>
+    </div>
+    <section class="fd-section">
+      <h3>网络副本（${refs.length}）</h3>
+      <p class="builder-hint">副本引用保存在数据组 <code>/file-copy-refs</code>；点击链接只打开外部网盘，不会读取本机文件。</p>
+      ${copyRefsHtml(refs)}
+    </section>
+  </div>`;
+  sidebar.innerHTML = `<div class="side-title">文件详情</div>
+    <div class="side-item" data-action="dir" data-path="${esc(dir)}">↰ 返回目录</div>
+    <div class="side-empty">${esc(name)}<br>网络副本 ${refs.length} 个</div>`;
+}
+
 async function render(target) {
   // 导航 / 刷新 / 前进后退后自动收起手机端的菜单与抽屉。
   closeMobileChrome();
@@ -3205,6 +3380,7 @@ async function render(target) {
     else if (target.kind === 'dir') await renderDir(target.path);
     else if (target.kind === 'zip') renderZip(target);
     else if (target.kind === 'preview') renderPreview(target);
+    else if (target.kind === 'file-detail') renderFileDetail(target);
     renderCrumbs(target);
     onRender(target);
     status('就绪 · 只读浏览');
@@ -3395,6 +3571,14 @@ async function openZipBookmark({ zipPath, entry, label }) {
 }
 
 document.addEventListener('click', async (event) => {
+  // 过滤结果的勾选框优先处理，避免 closest 落到整行触发打开/导航。
+  const pick = event.target.closest?.('.ufs-pick');
+  if (pick && pick.dataset.pick) {
+    event.preventDefault();
+    event.stopPropagation();
+    ufsTogglePicked(pick.dataset.pick);
+    return;
+  }
   // 行内标签区（含就地输入框）没有要导航的动作，避免 closest 落到行上触发目录导航。
   const tagHost = event.target.closest?.('.row-tags');
   if (tagHost && !event.target.closest?.('[data-action="row-tag-add"], [data-action="row-tag-remove"], [data-action="ufs-tag-add"], [data-action="ufs-tag-remove"]')) return;
@@ -3519,6 +3703,32 @@ document.addEventListener('click', async (event) => {
     await ufsOpenLocalDirectory();
     return;
   }
+  if (action === 'ufs-select-all') {
+    event.preventDefault();
+    if (!ufsTreeView) return;
+    if (!ufsTreeView.selected) ufsTreeView.selected = new Set();
+    const rows = ufsShownFilterRows();
+    for (const node of rows) ufsTreeView.selected.add(node.id);
+    renderUfsTreeBody();
+    status(rows.length ? `已选中当前结果 ${rows.length} 项` : '当前没有可选择的过滤结果', rows.length ? undefined : true);
+    return;
+  }
+  if (action === 'ufs-selection-clear') {
+    event.preventDefault();
+    if (!ufsTreeView) return;
+    ufsTreeView.selected = new Set();
+    renderUfsTreeBody();
+    return;
+  }
+  if (action === 'ufs-batch-tag-add' || action === 'ufs-batch-tag-remove') {
+    event.preventDefault();
+    try {
+      await applyUfsBatchTags(action === 'ufs-batch-tag-add' ? 'add' : 'remove');
+    } catch (err) {
+      showError(err);
+    }
+    return;
+  }
   if (action === 'ufs-filter-clear') {
     event.preventDefault();
     const input = $('ufsTreeFilter');
@@ -3528,23 +3738,19 @@ document.addEventListener('click', async (event) => {
     renderUfsTreeBody();
     return;
   }
-  if (action === 'ufs-filter-goto') {
+  if (action === 'ufs-pick-row') {
     event.preventDefault();
-    if (!ufsTreeView) return;
-    const id = element.dataset.id || '';
-    let node = ufsTreeView.byId.get(id);
-    while (node) {
-      ufsTreeView.expanded.add(node.id);
-      if (!ufsTreeView.limits.has(node.id)) ufsTreeView.limits.set(node.id, 200);
-      node = node.parentId ? ufsTreeView.byId.get(node.parentId) : null;
+    ufsTogglePicked(element.dataset.id || '');
+    return;
+  }
+  if (action === 'ufs-filter-open' || action === 'ufs-filter-goto') {
+    event.preventDefault();
+    event.stopPropagation();
+    try {
+      await ufsOpenFilterNode(element.dataset.id || '');
+    } catch (err) {
+      showError(err);
     }
-    const input = $('ufsTreeFilter');
-    if (input) input.value = '';
-    ufsTreeView.filter = '';
-    ufsFilterQuery = '';
-    renderUfsTreeBody();
-    const row = [...document.querySelectorAll('.ufs-tree-row')].find((item) => item.dataset.id === id);
-    row?.scrollIntoView({ block: 'center' });
     return;
   }
   if (action === 'ufs-tree-toggle') {
@@ -3747,6 +3953,17 @@ document.addEventListener('click', async (event) => {
     openCopyRefForItem({ path: element.dataset.path, name: element.dataset.name });
     return;
   }
+  if (action === 'file-detail') {
+    navigate({
+      kind: 'file-detail',
+      path: element.dataset.path,
+      name: element.dataset.name || winBasename(element.dataset.path),
+      dir: element.dataset.dir || winDirname(element.dataset.path),
+      size: Number(element.dataset.size) || 0,
+      mtime: Number(element.dataset.mtime) || 0,
+    });
+    return;
+  }
   if (action === 'ex-open') {
     try {
       const result = await api('/api/explorer/open', {
@@ -3888,10 +4105,16 @@ const selectionStore = createSelectionStore({
     const group = await getActiveDataGroup();
     if (group && typeof group.flush === 'function') await group.flush();
   },
-  onChange: () => refreshManifestBadges(),
+  onChange: () => {
+    refreshManifestBadges();
+    refreshCopyBadges();
+  },
 });
 selectionStore.init()
-  .then(() => refreshManifestBadges())
+  .then(() => {
+    refreshManifestBadges();
+    refreshCopyBadges();
+  })
   .catch((err) => console.warn('selection store unavailable', err));
 
 initAnnotations({

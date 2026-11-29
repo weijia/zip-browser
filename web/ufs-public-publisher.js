@@ -24,6 +24,14 @@ const BASE = String(ZB_HOST.basePath || '').replace(/\/+$/, '');
 const AUTH_MODE = ZB_HOST.auth === 'bearer';
 const PUBLIC_TAG = 'public';
 const TARGET_TAG = 'public_target';
+// 服务端对授权和发布都有 500 条/次的限制；按批切分，避免大批次被 413/400 拒绝。
+const BATCH_CHUNK = 500;
+
+export function chunked(values) {
+  const out = [];
+  for (let i = 0; i < values.length; i += BATCH_CHUNK) out.push(values.slice(i, i + BATCH_CHUNK));
+  return out;
+}
 
 function apiUrl(url) {
   const value = String(url || '');
@@ -186,12 +194,12 @@ export async function executePublish(plan, options = {}) {
   // 点发布是用户显式授权：先把真实存在的源路径批量放行，不存在的逐条记失败。
   const unauthorized = new Map();
   const sourcePaths = [...new Set(files.map((file) => file.localPath).filter(Boolean))];
-  if (sourcePaths.length) {
+  for (const group of chunked(sourcePaths)) {
     const auth = await api('/api/fs/allow', {
       method: 'POST',
-      body: JSON.stringify({ paths: sourcePaths }),
+      body: JSON.stringify({ paths: group }),
     }).catch((err) => ({
-      results: sourcePaths.map((p) => ({ path: p, ok: false, reason: String(err?.message || err) })),
+      results: group.map((p) => ({ path: p, ok: false, reason: String(err?.message || err) })),
     }));
     for (const item of auth.results || []) {
       if (!item?.ok) unauthorized.set(String(item?.path || '').toLowerCase(), String(item?.reason || '授权失败'));
@@ -240,17 +248,18 @@ export async function executePublish(plan, options = {}) {
         skipIfUnchanged: true,
       });
     }
-    if (!payload.length) continue;
-    const data = await api('/api/ufs/publish', {
-      method: 'POST',
-      body: JSON.stringify({ target: target.dir, files: payload }),
-    }).catch((err) => ({ target: target.dir, results: payload.map((item) => ({
-      key: `${item.bundleId}|${item.rel}|${target.dir}`,
-      action: 'failed',
-      reason: String(err?.message || err),
-    })) }));
-    for (const item of data.results || []) {
-      results.push({ ...item, destRel: destByKey.get(item.key) || '' });
+    for (const group of chunked(payload)) {
+      const data = await api('/api/ufs/publish', {
+        method: 'POST',
+        body: JSON.stringify({ target: target.dir, files: group }),
+      }).catch((err) => ({ target: target.dir, results: group.map((item) => ({
+        key: `${item.bundleId}|${item.rel}|${target.dir}`,
+        action: 'failed',
+        reason: String(err?.message || err),
+      })) }));
+      for (const item of data.results || []) {
+        results.push({ ...item, destRel: destByKey.get(item.key) || '' });
+      }
     }
   }
 

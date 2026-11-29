@@ -26,3 +26,7 @@ desktop.ini
 
 # 本机截图与调试产物
 artifacts/
+
+# 蓝奏云上传进度与副本引用备份（事实源在数据组，不入库）
+.lanzou-progress.json
+.lanzou-file-copy-refs.json

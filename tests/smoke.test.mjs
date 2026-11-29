@@ -153,6 +153,9 @@ test('static location module is served and missing zip sessions are detectable',
   assert.equal(module.status, 200);
   assert.match(module.headers.get('content-type') || '', /javascript/);
   assert.match(await module.text(), /export function decodeLocation/);
+  const copyUi = await fetch(`${BASE}/file-copy-ui.js`);
+  assert.equal(copyUi.status, 200);
+  assert.match(await copyUi.text(), /export function copyBadgeHtml/);
   const missing = await fetch(`${BASE}/api/zip/tree?id=not-a-session`, { headers: { 'X-Local-Token': TEST_TOKEN } });
   assert.equal(missing.status, 404);
 });

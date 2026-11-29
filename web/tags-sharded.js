@@ -164,23 +164,37 @@ export async function readUfsTags(connected, bundleId) {
  * 标签变空时用 op:'remove'，与重放语义一致（不留下空数组键）。
  */
 export async function setUfsNodeTags(connected, bundleId, rel, tags, options = {}) {
-  const cleanTags = [];
-  const seen = new Set();
-  for (const tag of Array.isArray(tags) ? tags : []) {
-    const value = String(tag ?? '').trim();
-    if (!value || seen.has(value)) continue;
-    seen.add(value);
-    cleanTags.push(value);
+  return setUfsNodesTags(connected, bundleId, [{ rel, tags }], options);
+}
+
+/**
+ * 批量写节点标签：把多个 {rel, tags} 收进一片事件片。
+ * 用于过滤结果勾选后一次性打标签，避免选中 N 个节点就写 N 片。
+ * 同一 rel 出现多次时按传入顺序重放，最后一条生效；tags 为空写出 remove 事件。
+ */
+export async function setUfsNodesTags(connected, bundleId, changes, options = {}) {
+  const events = [];
+  for (const change of Array.isArray(changes) ? changes : []) {
+    const rel = String(change?.rel ?? '');
+    const cleanTags = [];
+    const seen = new Set();
+    for (const tag of Array.isArray(change?.tags) ? change.tags : []) {
+      const value = String(tag ?? '').trim();
+      if (!value || seen.has(value)) continue;
+      seen.add(value);
+      cleanTags.push(value);
+    }
+    events.push(cleanTags.length
+      ? { op: 'set', rel, tags: cleanTags }
+      : { op: 'remove', rel });
   }
-  const event = cleanTags.length
-    ? { op: 'set', rel: String(rel ?? ''), tags: cleanTags }
-    : { op: 'remove', rel: String(rel ?? '') };
+  if (!events.length) return null;
   return appendShard(connected, ufsTagsDir(bundleId), 'tags', {
     version: 1,
     at: options.at ?? Date.now(),
     host: options.host || 'zip-browser',
     bundleId,
-    events: [event],
+    events,
   }, options);
 }
 

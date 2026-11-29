@@ -13,12 +13,14 @@ import {
   ufsTagsDir,
   readUfsTags,
   setUfsNodeTags,
+  setUfsNodesTags,
 } from '../web/tags-sharded.js';
 import { validateDestRel, sameVolume } from '../server/ufs-publish.js';
 import { allowPaths, isPathAllowed } from '../server/fs-service.js';
+import { readJson } from '../server/util.js';
 import fs from 'node:fs/promises';
 import os from 'node:os';
-import { readPublishHistory } from '../web/ufs-public-publisher.js';
+import { readPublishHistory, chunked } from '../web/ufs-public-publisher.js';
 
 function memoryFs(seed = {}) {
   const files = new Map(Object.entries(seed));
@@ -148,6 +150,32 @@ test('setUfsNodeTags 严格保留标签大小写与顺序，去重', async () =>
   assert.deepEqual(tags.get('x'), ['Public', 'public', '精选']);
 });
 
+test('setUfsNodesTags 一片写入多个节点，空标签写 remove', async () => {
+  const fp = memoryFs({
+    [`ufs-tags/${ufsTagKey('b')}/2026/tags-20260101-000000-a.json`]: JSON.stringify({
+      events: [{ op: 'set', rel: 'c.jpg', tags: ['public'] }],
+    }),
+  });
+  const conn = connected(fp);
+  const opts = { at: new Date(2026, 0, 2, 12, 0, 0).getTime(), random: 0.5, host: 'pc' };
+  const written = await setUfsNodesTags(conn, 'b', [
+    { rel: 'a.jpg', tags: ['public', 'public', '精选'] },
+    { rel: 'b.jpg', tags: [] },
+  ], opts);
+  assert.match(written, /^ufs-tags\/[^/]+\/2026\/tags-20260102-120000-\w+\.json$/);
+  assert.equal(fp.files.size, 2, '多个节点只新增一片');
+  const doc = JSON.parse(fp.files.get(written));
+  assert.deepEqual(doc.events, [
+    { op: 'set', rel: 'a.jpg', tags: ['public', '精选'] },
+    { op: 'remove', rel: 'b.jpg' },
+  ]);
+  const tags = await readUfsTags(conn, 'b');
+  assert.deepEqual(tags.get('a.jpg'), ['public', '精选']);
+  assert.equal(tags.has('b.jpg'), false);
+  assert.deepEqual(tags.get('c.jpg'), ['public'], '旧片不受影响');
+  assert.equal(await setUfsNodesTags(conn, 'b', [], opts), null, '空变更不写片');
+});
+
 test('validateDestRel 校验年份、bundleKey 与相对路径', () => {
   const bundleId = 'vol:abc/Photos';
   const key = ufsTagKey(bundleId);
@@ -161,6 +189,28 @@ test('validateDestRel 校验年份、bundleKey 与相对路径', () => {
 test('sameVolume 按盘符根判断', () => {
   assert.equal(sameVolume('C:\\a\\b.txt', 'C:\\codes\\cached\\x\\data\\public\\b.txt'), true);
   assert.equal(sameVolume('D:\\a\\b.txt', 'C:\\codes\\cached\\x\\data\\public\\b.txt'), false);
+});
+
+test('chunked 按 500 切分大批次，不足一批不产生空组', () => {
+  assert.deepEqual(chunked([]), []);
+  assert.deepEqual(chunked([1, 2, 3]), [[1, 2, 3]]);
+  const values = Array.from({ length: 800 }, (_, i) => i);
+  const groups = chunked(values);
+  assert.deepEqual(groups.map((group) => group.length), [500, 300]);
+  assert.deepEqual(groups.flat(), values);
+});
+
+test('readJson 默认 64KiB 限制与批量入口自定义上限', async () => {
+  const body = JSON.stringify({
+    paths: Array.from({ length: 2000 }, (_, i) => `C:\\codes\\AllBackup\\dir\\file-${i}.jpg`),
+  });
+  assert.ok(Buffer.byteLength(body) > 64 * 1024, '构造的批次确实超过默认上限');
+  const req = () => ({
+    async *[Symbol.asyncIterator]() { yield Buffer.from(body); },
+  });
+  await assert.rejects(readJson(req()), (err) => err.status === 413 && err.message === 'body too large');
+  const parsed = await readJson(req(), 16 * 1024 * 1024);
+  assert.equal(parsed.paths.length, 2000);
 });
 
 test('allowPaths 放行真实路径的父目录，不存在的逐条记失败', async () => {

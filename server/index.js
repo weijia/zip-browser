@@ -57,6 +57,10 @@ const MAIN_CSP = [
   "object-src 'none'",
 ].join('; ');
 
+// UFS 批量发布一次可能带上千个文件的元数据（只有路径/hash，不含文件内容），
+// readJson 默认的 64 KiB 不够；只给这两个批量入口放宽，其他接口保持原限制。
+const BATCH_JSON_LIMIT = 16 * 1024 * 1024;
+
 // 第三方浏览器 bundle 走固定映射表，不接受任意路径，避免变成读文件的通道。
 const VENDOR_FILES = new Map([
   ['/vendor/zen-fs-config.js', path.join(ROOT_DIR, 'node_modules', 'zen-fs-config', 'dist', 'zen-fs-config.js')],
@@ -164,7 +168,7 @@ async function handleApi(req, res, url) {
 
   // 批量放行真实存在的本机路径：发布时用于恢复「本次会话已打开」授权。
   if (req.method === 'POST' && pathname === '/api/fs/allow') {
-    const body = await readJson(req);
+    const body = await readJson(req, BATCH_JSON_LIMIT);
     return json(res, 200, await allowPaths(body.paths));
   }
 
@@ -241,7 +245,7 @@ async function handleApi(req, res, url) {
   }
   // UFS public 发布：只写已登记网盘的缓存目录，逐文件返回结果。
   if (req.method === 'POST' && pathname === '/api/ufs/publish') {
-    const body = await readJson(req);
+    const body = await readJson(req, BATCH_JSON_LIMIT);
     return json(res, 200, await publishFiles(body));
   }
 
@@ -395,7 +399,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && pathname.startsWith('/vendor/')) {
       return await serveVendor(res, pathname);
     }
-    if (req.method === 'GET' && ['/host.js', '/app.js', '/vault.js', '/style.css', '/location.js', '/update-checker.js', '/annotations-store.js', '/annotations-ui.js', '/image-viewer.js', '/manifest-export.js', '/manifest-sync.js', '/manifest-selection.js', '/manifest-payload.js', '/manifest-builder.js', '/file-list-export.js', '/zip-writer.js', '/trash-ui.js', '/drive-backends.js', '/drive-cache-store.js', '/drive-cache.js', '/manifest-volume-import.js', '/config-repo.js', '/tag-filter.js', '/ufs-nodes-reader.js', '/host-disk-merge.js', '/host-disks-panel.js', '/host-disks-browser.js', '/volume-tree.js', '/data-group-fs.js', '/device-registry-store.js', '/text-selection-guard.js', '/ufs-store.js', '/tags-sharded.js', '/ufs-public-publisher.js'].includes(pathname)) {
+    if (req.method === 'GET' && ['/host.js', '/app.js', '/vault.js', '/style.css', '/location.js', '/update-checker.js', '/annotations-store.js', '/annotations-ui.js', '/image-viewer.js', '/manifest-export.js', '/manifest-sync.js', '/manifest-selection.js', '/manifest-payload.js', '/manifest-builder.js', '/file-list-export.js', '/zip-writer.js', '/trash-ui.js', '/drive-backends.js', '/drive-cache-store.js', '/drive-cache.js', '/manifest-volume-import.js', '/config-repo.js', '/tag-filter.js', '/ufs-nodes-reader.js', '/host-disk-merge.js', '/host-disks-panel.js', '/host-disks-browser.js', '/volume-tree.js', '/data-group-fs.js', '/device-registry-store.js', '/text-selection-guard.js', '/ufs-store.js', '/tags-sharded.js', '/ufs-public-publisher.js', '/file-copy-ui.js'].includes(pathname)) {
       return await serveStatic(res, pathname);
     }
     if (pathname.startsWith('/api/')) return await handleApi(req, res, url);
