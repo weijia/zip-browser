@@ -12,13 +12,15 @@ import { tagEntries, matchTagEntries, tagCounts, filterTagCounts, pickTagForQuer
 import { initVault, openVault, openVaultForPassword, saveZipPassword, getVaultSessionId, getDefaultPassword, openDefaultPasswordModal } from './vault.js';
 import { initManifestSync, scheduleSync, fetchLocalHostInfo, getDataGroupFs, getConnectedFs, getActiveDataGroup, waitForDataGroupFs } from './manifest-sync.js';
 import { readUfsTags, setUfsNodeTags, setUfsNodesTags, readNetDriveTags } from './tags-sharded.js';
-import { installPublisherCommand, runPublicPublish, readPublishHistory, setPublicTarget } from './ufs-public-publisher.js';
+import { installPublisherCommand, runPublicPublish, readPublishHistory, setPublicTarget, resolveSource as ufsResolveSource, volumeLetters as ufsVolumeLetters } from './ufs-public-publisher.js';
 import { initDriveCache } from './drive-cache.js';
 import { initManifestVolumeImport } from './manifest-volume-import.js';
 import { initHostDisksPanel, hostDisksCacheInfo, hostDisksCachedDoc, cacheHostDisksDoc, restoreHostDisksFromCache, writeHostDisksDoc, rememberManualSerial } from './host-disks-panel.js';
 import { loadHostDisksDoc, describeVirtual, describeTreePath, treePath, probeVolumeSources, readHideNoDisk, writeHideNoDisk, invalidateHostDisksDoc, volumeAliasesFor, setLocalVolumeAlias, applyManualDiskSerial, readPendingSerials, addPendingSerial, clearPendingSerial, applyDerivedSerials, attachVolumeAliases, partitionAliasesFor, setLocalPartitionAlias } from './host-disks-browser.js';
 import { createSelectionStore, isDirSelected, isFileSelected, addDirSelection, removeDirSelection, removeFileDirSelection, removePickedFile, selectionPathKey, copyRefsFor } from './manifest-selection.js';
-import { copyBadgeHtml, copyBadgeSlotHtml, copyRefsHtml } from './file-copy-ui.js';
+import { copyBadgeHtml, copyBadgeSlotHtml, copyRefsHtml, ufsCopyBadgeSlotHtml, mergeCopyRefs } from './file-copy-ui.js';
+import { getConfigRepo, onConfigRepo } from './config-repo.js';
+import { COPY_REFS_KEY } from './manifest-selection.js';
 import { loadVolumeTree, findTreeNode } from './volume-tree.js';
 import {
   makeEntry as makeUfsEntry,
@@ -834,6 +836,39 @@ function copyControls(item) {
   return `${copyBadgeSlotHtml(item, refs)}<button type="button" class="cr-add-btn" data-action="cr-add"
     data-path="${esc(item.path)}" data-name="${esc(item.name)}"
     title="给这个文件预留一个网络副本链接或远端路径">+ 副本</button>`;
+}
+
+// 早期版本把网络副本写在配置仓 /<appId>/file-copy-refs，而选择集现在走数据组
+// /selection.json。若配置仓还有这些引用，合并进选择集（按 id 去重），让所有页面
+// 都能看到副本。成功合并后写回数据组，之后以数据组为准，不会重复追加。
+let copyRefsMigrated = false;
+async function migrateLegacyCopyRefs() {
+  if (copyRefsMigrated) return;
+  const repo = getConfigRepo();
+  const fs = getDataGroupFs();
+  if (!repo || !fs) return;
+  const legacyFs = repo.fullFS || repo.cachedFS;
+  if (!legacyFs || typeof legacyFs.readFile !== 'function') return;
+  const legacyPath = `/${repo.appId || 'dir-struct-gen'}${COPY_REFS_KEY}`;
+  let legacy = null;
+  try {
+    const raw = await legacyFs.readFile(legacyPath);
+    const text = typeof raw === 'string' ? raw : new TextDecoder().decode(raw);
+    legacy = JSON.parse(text);
+  } catch {
+    copyRefsMigrated = true; // 没有旧文件，无需再试
+    return;
+  }
+  if (!legacy?.refs || !Object.keys(legacy.refs).length) {
+    copyRefsMigrated = true;
+    return;
+  }
+  const current = selectionStore.get('copies');
+  const { doc, added } = mergeCopyRefs(current, legacy);
+  copyRefsMigrated = true;
+  if (!added) return;
+  selectionStore.set('copies', doc);
+  status(`已从配置仓合并 ${added} 条网络副本`);
 }
 
 // 数据组晚于首屏连上时，只替换行里的副本槽；不重列目录，避免清掉勾选和表单。
@@ -2182,6 +2217,16 @@ function ufsTagsHtml(view, rel) {
   return `<span class="row-tags ufs-row-tags" data-ufs-rel="${esc(rel || '')}">${chips}<button type="button" class="tz-add" data-action="ufs-tag-add" data-rel="${esc(rel || '')}" title="给这个节点打标签">+标签</button></span>`;
 }
 
+/**
+ * UFS 文件节点的「副本 N」槽。副本引用以本机绝对路径为 key，
+ * 用与发布相同的 resolveSource 把 bundle 节点还原成该路径后再匹配。
+ * 目录 / zip 快照 / 取不到盘符映射的节点不显示。
+ */
+function ufsCopyBadgeHtml(view, node) {
+  const localPath = ufsResolveSource(view.meta?.source, node.rel, view.letters || new Map());
+  return ufsCopyBadgeSlotHtml(node, localPath, selectionStore.get('copies'));
+}
+
 function ufsTreeNodeRowHtml(view, node, depth) {
   const indent = Math.max(0, Number(depth) || 0) * 18;
   const tagSlot = ufsTagsHtml(view, node.rel);
@@ -2201,11 +2246,13 @@ function ufsTreeNodeRowHtml(view, node, depth) {
   }
   const hash = node.hash || '';
   const hashText = hash ? `${hash.slice(0, 19)}…` : (node.hashError ? 'hash 失败' : '—');
+  const copySlot = ufsCopyBadgeHtml(view, node);
   return `<div class="ufs-tree-row" data-action="ufs-node-open" data-id="${esc(node.id)}" style="display:flex;align-items:center;gap:7px;padding:5px 4px 5px ${indent + 4}px;border-bottom:1px solid var(--border);cursor:pointer">
     <span style="width:14px"></span>
     <span class="icon icon-file"></span>
     <span style="font-size:12px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(node.rel)}">${esc(node.name)}</span>
     ${tagSlot}
+    ${copySlot}
     <span style="flex:1;min-width:0;font-size:10px;color:var(--text-3);text-align:right">${formatSize(Number(node.size) || 0)} · ${esc(ufsFormatTime(node.mtime))}</span>
     <button type="button" data-action="ufs-copy" data-text="${esc(hash || node.rel)}" title="${esc(hash || node.rel)}" style="font-size:10px;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(hashText)}</button>
   </div>`;
@@ -2251,6 +2298,7 @@ function ufsFilterRowHtml(view, node) {
     <span class="icon ${isDir ? 'icon-dir' : 'icon-file'}"></span>
     <span class="ufs-filter-path">${esc(node.rel || node.name)}</span>
     ${ufsTagsHtml(view, node.rel)}
+    ${isDir ? '' : ufsCopyBadgeHtml(view, node)}
     <span class="ufs-filter-meta">${isDir ? '目录' : formatSize(Number(node.size) || 0)} · ${esc(ufsFormatTime(node.mtime))}</span>
     ${isDir ? '' : `<button type="button" data-action="ufs-copy" data-text="${esc(hash || node.rel)}" title="${esc(hash || node.rel)}" style="font-size:10px;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(hashText)}</button>`}
     <button type="button" class="ufs-filter-open" data-action="ufs-filter-open" data-id="${esc(node.id)}" title="${isDir ? '在目录树中定位这个目录' : '打开这个文件'}">打开</button>
@@ -2389,6 +2437,16 @@ async function renderUfsTree(target) {
   const tags = connected?.fp
     ? await readUfsTags(connected, bundle.meta.id).catch(() => new Map())
     : new Map();
+  // 把节点还原成本机绝对路径所需的盘符映射；副本引用以本机路径为 key。
+  // hostInfo 的卷身份由服务端异步探测，首帧可能缺盘符；缺关键卷时短暂重试。
+  let letters = await ufsVolumeLetters().catch(() => new Map());
+  const sourceVolume = String(bundle.meta?.source?.volumeId || '');
+  if (sourceVolume && bundle.meta?.source?.kind === 'volume' && !letters.has(sourceVolume)) {
+    for (let attempt = 0; attempt < 5 && !letters.has(sourceVolume); attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      letters = await ufsVolumeLetters().catch(() => letters);
+    }
+  }
   ufsTreeView = {
     target,
     meta: bundle.meta,
@@ -2399,6 +2457,7 @@ async function renderUfsTree(target) {
     expanded: new Set([tree.root.id]),
     limits: new Map([[tree.root.id, 200]]),
     tags,
+    letters,
     selected: new Set(),
     filter: ufsFilterQuery,
     localState: { kind: 'checking', localPath: null },
@@ -3337,7 +3396,7 @@ function renderPreview(target) {
 function renderFileDetail(target) {
   const refs = copyRefsFor(selectionStore.get('copies'), target.path);
   const name = target.name || winBasename(target.path) || target.path;
-  const dir = target.dir || winDirname(target.path);
+  const dir = /[:\\/]/.test(target.dir || '') ? target.dir : winDirname(target.path);
   stage.classList.remove('list-mode');
   stage.innerHTML = `<div class="file-detail">
     <h2 class="stage-title">${esc(name)} <span class="copy-badge-static">副本 ${refs.length}</span></h2>
@@ -3958,7 +4017,7 @@ document.addEventListener('click', async (event) => {
       kind: 'file-detail',
       path: element.dataset.path,
       name: element.dataset.name || winBasename(element.dataset.path),
-      dir: element.dataset.dir || winDirname(element.dataset.path),
+      dir: /[:\\/]/.test(element.dataset.dir || '') ? element.dataset.dir : winDirname(element.dataset.path),
       size: Number(element.dataset.size) || 0,
       mtime: Number(element.dataset.mtime) || 0,
     });
@@ -4114,8 +4173,12 @@ selectionStore.init()
   .then(() => {
     refreshManifestBadges();
     refreshCopyBadges();
+    void migrateLegacyCopyRefs();
   })
   .catch((err) => console.warn('selection store unavailable', err));
+
+// 配置仓比数据组晚就绪时，补一次副本合并。
+onConfigRepo(() => void migrateLegacyCopyRefs());
 
 initAnnotations({
   navigate, openZipBookmark, status,
@@ -4156,9 +4219,17 @@ window.addEventListener('zb:drive-cache-change', () => {
 // 主机磁盘面板写回后，此电脑的虚拟挂载点 / 当前虚拟视图立即刷新。
 window.addEventListener('zb:host-disks-change', () => {
   // 数据组连上/同步完成后，选择集与标签都从组内文件重读一次。
-  void selectionStore.reload();
+  void selectionStore.reload().then(() => migrateLegacyCopyRefs()).catch(() => {});
   const kind = current().kind;
   if (kind === 'drives' || kind === 'hd') render(current());
+  // hostInfo 是异步预热的：UFS 树首帧可能拿不到完整盘符映射，副本槽因此空缺。
+  // 就绪后只更新映射并重绘列表体，保留展开/过滤/勾选状态。
+  if (kind === 'ufs-tree' && ufsTreeView) {
+    void ufsVolumeLetters().then((letters) => {
+      ufsTreeView.letters = letters;
+      renderUfsTreeBody();
+    }).catch(() => {});
+  }
 });
 
 // 标签数据从数据组重读后，标签视图用新快照重画，不能停留在首帧的空状态。

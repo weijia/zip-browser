@@ -66,7 +66,7 @@ function winJoin(root, rel) {
 }
 
 /** 建立 volumeId → 本机盘符的反向映射；只依赖运行时 hostInfo。 */
-async function volumeLetters() {
+export async function volumeLetters() {
   const info = await fetchLocalHostInfo().catch(() => null);
   const map = new Map();
   for (const [letter, volumeId] of Object.entries(info?.volumes || {})) {
@@ -76,7 +76,7 @@ async function volumeLetters() {
 }
 
 /** UFS 节点 → 本机绝对路径；无法解析时返回 null（不猜盘符）。 */
-function resolveSource(source, nodeRel, letters) {
+export function resolveSource(source, nodeRel, letters) {
   const kind = String(source?.kind || '');
   if (kind === 'zip') return null;
   if (kind === 'volume') {

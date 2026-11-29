@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { copyBadgeHtml, copyBadgeSlotHtml, copyRefsHtml } from '../web/file-copy-ui.js';
+import { copyBadgeHtml, copyBadgeSlotHtml, copyRefsHtml, ufsCopyBadgeSlotHtml, mergeCopyRefs } from '../web/file-copy-ui.js';
+import { resolveSource } from '../web/ufs-public-publisher.js';
 import { compactTarget, localTargetFromCompact, encodeLocation, decodeLocation } from '../web/location.js';
 
 const item = {
@@ -55,6 +56,81 @@ test('detail page renders URL copies as links and path copies as text', () => {
   const unsafe = copyRefsHtml([{ ...ref, label: '<img src=x onerror=alert(1)>' }]);
   assert.ok(!unsafe.includes('<img src=x'));
   assert.ok(unsafe.includes('&lt;img src=x'));
+});
+
+test('legacy copy refs merge into selection store without duplicates', () => {
+  const base = {
+    v: 1, updatedAt: 1,
+    refs: { 'C:/a.jpg': [ref] },
+  };
+  const legacy = {
+    v: 1, updatedAt: 0,
+    refs: {
+      'C:/a.jpg': [ref, { ...ref, id: 'cp_new' }], // 同 id 去重，新 id 追加
+      'C:/b.jpg': [{ ...ref, id: 'cp_b' }],
+    },
+  };
+  const { doc, added } = mergeCopyRefs(base, legacy);
+  assert.equal(added, 2);
+  assert.equal(doc.refs['C:/a.jpg'].length, 2);
+  assert.deepEqual(doc.refs['C:/a.jpg'].map((r) => r.id).sort(), ['cp_lanzou_1', 'cp_new'].sort());
+  assert.equal(doc.refs['C:/b.jpg'].length, 1);
+  assert.ok(doc.updatedAt > 0);
+
+  // 完全重复时不再追加
+  const again = mergeCopyRefs(doc, legacy);
+  assert.equal(again.added, 0);
+});
+
+test('UFS node resolves to the local path used as copy-ref key', () => {
+  const letters = new Map([['vol-1', 'C']]);
+  // local 来源：source.path + rel
+  // winJoin 保留 source.path 原有斜杠，仅用 \ 拼接 rel；copyRefsFor 会归一化匹配。
+  assert.equal(
+    resolveSource({ kind: 'local', path: 'C:/codes/AllBackup/NewBackup' }, 'abc_com.demo.apk', letters),
+    'C:/codes/AllBackup/NewBackup\\abc_com.demo.apk',
+  );
+  // volume 来源：盘符 + source.rel + rel
+  assert.equal(
+    resolveSource({ kind: 'volume', volumeId: 'vol-1', rel: 'codes/AllBackup' }, 'NewBackup/abc.apk', letters),
+    'C:\\codes\\AllBackup\\NewBackup\\abc.apk',
+  );
+  // 无映射 / zip 快照不猜路径
+  assert.equal(resolveSource({ kind: 'volume', volumeId: 'unknown', rel: 'x' }, 'a.apk', letters), null);
+  assert.equal(resolveSource({ kind: 'zip', zipPath: 'a.zip' }, 'a.apk', letters), null);
+});
+
+test('UFS tree row shows copy badge when node resolves to a copy-ref key', () => {
+  const copies = {
+    v: 1,
+    refs: {
+      'C:/codes/AllBackup/NewBackup/abc.apk': [ref],
+    },
+  };
+  const node = {
+    type: 'file',
+    id: 'n1',
+    rel: 'NewBackup/abc.apk',
+    name: 'abc.apk',
+    size: 2048,
+    mtime: 999,
+  };
+  const localPath = 'C:\\codes\\AllBackup\\NewBackup\\abc.apk';
+
+  const slot = ufsCopyBadgeSlotHtml(node, localPath, copies);
+  assert.match(slot, /class="copy-badge-slot"/);
+  assert.match(slot, /副本 1/);
+  assert.match(slot, /data-action="file-detail"/);
+  assert.ok(slot.includes('data-copy-badge-path="C:\\codes\\AllBackup\\NewBackup\\abc.apk"'));
+  assert.ok(slot.includes('蓝奏云'));
+
+  // 目录、取不到本机路径时不渲染槽
+  assert.equal(ufsCopyBadgeSlotHtml({ ...node, type: 'dir' }, localPath, copies), '');
+  assert.equal(ufsCopyBadgeSlotHtml(node, '', copies), '');
+  // 有本机路径但没有副本引用时渲染空槽（数据晚到时 refreshCopyBadges 会填充），不显示「副本 N」
+  const emptySlot = ufsCopyBadgeSlotHtml(node, 'C:\\other\\abc.apk', copies);
+  assert.match(emptySlot, /class="copy-badge-slot"/);
+  assert.ok(!emptySlot.includes('副本'));
 });
 
 test('file detail target round-trips through the location hash', () => {
