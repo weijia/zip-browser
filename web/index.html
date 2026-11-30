@@ -138,6 +138,28 @@
         <label class="cr-field">剩余上行流量（可选）<input id="dcUpLeft" type="text" placeholder="如：300GB"></label>
         <label class="cr-field">剩余下行流量（可选）<input id="dcDownLeft" type="text" placeholder="如：1.5TB"></label>
       </div>
+      <fieldset class="dc-extra-fs">
+        <legend>连接信息（可选，供以后自动上传使用）</legend>
+        <p class="dc-extra-hint">这些字段对任何后端都可填。密码不写在这里：请在「密码库」里存好条目，再用「选择」按钮引用，登记只保存条目引用，用时才解锁读取。</p>
+        <div class="dc-grid">
+          <label class="cr-field">服务地址 URL<input id="dcUrl" type="text" placeholder="如：https://dav.example.com/remote.php/dav"></label>
+          <label class="cr-field">账号<input id="dcUsername" type="text" placeholder="登录用户名"></label>
+          <label class="cr-field">远端路径<input id="dcRemotePath" type="text" placeholder="如：/backup/zip"></label>
+        </div>
+        <div class="dc-keepass-row">
+          <label class="cr-field">密码库条目
+            <input id="dcKeepassLabel" type="text" readonly placeholder="未选择（不存明文密码）">
+            <input id="dcKeepassId" type="hidden">
+          </label>
+          <button id="dcKeepassPick" type="button" class="dc-mini" title="从密码库选择一个条目，只保存引用">选择…</button>
+          <button id="dcKeepassClear" type="button" class="dc-mini" title="清除密码库条目引用">清除</button>
+        </div>
+        <div class="dc-extra-head">
+          <span>其它附加信息（可选）</span>
+          <button id="dcExtraAdd" type="button" class="dc-mini" title="添加一行键值">+ 添加</button>
+        </div>
+        <div id="dcExtraRows" class="dc-extra-rows"></div>
+      </fieldset>
       <div id="dcError" class="modal-error"></div>
       <div class="modal-actions">
         <button id="dcReset" type="button">清空表单</button>

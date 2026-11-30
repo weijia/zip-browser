@@ -496,6 +496,8 @@ test('vault module and modal markup are served', async () => {
   const source = await module.text();
   assert.match(source, /export function openVault\b/);
   assert.match(source, /export function openVaultForPassword/);
+  assert.match(source, /export function openVaultForEntryId/, 'vault must support picking an entry id without revealing the password');
+  assert.match(source, /export function getVaultEntries/, 'vault must expose non-secret entry metadata for form prefill');
 
   const html = await (await fetch(BASE)).text();
   assert.match(html, /id="vaultModal"/);
@@ -1061,6 +1063,9 @@ test('hostinfo api and v2 sync assets are served', async () => {
   assert.match(dcSource, /data-copy/, 'drive list must ship the copy action');
   assert.match(dcSource, /data-edit/, 'drive list must ship the edit action');
   assert.match(dcSource, /edit:\s*\(dir\)/, 'drive-cache must expose edit(dir) for the disk list');
+  assert.match(dcSource, /openVaultForEntryId/, 'drive registration must pick a KeePass entry id, never a plaintext password');
+  assert.match(dcSource, /collectExtra/, 'drive registration must collect generic extra key/value pairs');
+  assert.match(dcSource, /remotePath/, 'drive registration must carry the remote path field');
   const appSource = await (await fetch(`${BASE}/app.js`)).text();
   assert.match(appSource, /net-drive-edit/, 'disk list must ship the network drive edit button');
   assert.match(appSource, /data-action="drive" data-path="\$\{esc\(item\.path\)\}"/, 'network drive card must be clickable into its cache dir');

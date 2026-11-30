@@ -279,6 +279,7 @@ test('makeCopyPayload：照搬字段并给副本改名', async () => {
     backend: 'WebDav', label: '我的网盘 副本',
     total: '2TB', free: '800GB', upQuota: '1TB', downQuota: '2TB',
     upRemaining: '300GB', downRemaining: '1TB',
+    url: null, username: null, remotePath: null, keepassId: null, extra: {},
   });
   const blank = storeMod.makeCopyPayload({ backend: 'S3', label: '', total: null });
   assert.equal(blank.label, 'S3 副本');
@@ -419,4 +420,106 @@ test('显示开关：清单条目 cleanEntry 缺省为 true，合并时按 dir �
   const byDir = Object.fromEntries(merged.map((entry) => [entry.dir, entry]));
   assert.equal(byDir['A-1'].visible, false, 'overlay 的隐藏状态生效');
   assert.equal(byDir['B-1'].visible, true, '缺省按显示处理');
+});
+
+// ===== 额外信息（连接参数 + 通用键值 + KeePass 引用） =====
+
+test('sanitizeExtra：清洗键值、限长限项、挡危险键', () => {
+  const dangerous = { evil: 'v' };
+  Object.defineProperty(dangerous, '__proto__', { value: 'evil', enumerable: true });
+  const extra = dc.sanitizeExtra({
+    uploadDir: '  /backup/zip  ',
+    note: 'X'.repeat(500),
+    '  spaced key  ': 'v',
+    ...dangerous,
+    constructor: 'evil',
+    prototype: 'evil',
+    empty: '',
+    nul: null,
+    num: 123,
+  });
+  assert.equal(extra.uploadDir, '/backup/zip');
+  assert.equal(extra.note.length, dc.MAX_FIELD_LENGTH);
+  assert.equal(extra['spaced key'], 'v');
+  assert.equal(Object.prototype.hasOwnProperty.call(extra, '__proto__'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(extra, 'constructor'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(extra, 'prototype'), false);
+  assert.equal('empty' in extra, false);
+  assert.equal('nul' in extra, false);
+  assert.equal(extra.num, '123');
+  assert.deepEqual(dc.sanitizeExtra(null), {});
+  assert.deepEqual(dc.sanitizeExtra(['x']), {});
+});
+
+test('sanitizeInfo：额外字段落进清洗结果，密码字段只有 KeePass 引用', () => {
+  const info = dc.sanitizeInfo({
+    backend: 'WebDav',
+    url: ' https://dav.example.com/dav ',
+    username: ' alice ',
+    remotePath: '/backup',
+    keepassId: 'entry-uuid-123',
+    extra: { region: 'cn' },
+  });
+  assert.equal(info.url, 'https://dav.example.com/dav');
+  assert.equal(info.username, 'alice');
+  assert.equal(info.remotePath, '/backup');
+  assert.equal(info.keepassId, 'entry-uuid-123');
+  assert.deepEqual(info.extra, { region: 'cn' });
+  assert.equal('password' in info, false, '明文密码字段永不进入清洗结果');
+});
+
+test('saveEntry / updateEntry / listEntries：额外字段随 info.json 落盘并可回读', async () => {
+  const root = await tempRoot();
+  try {
+    const saved = await dc.saveEntry(root, {
+      backend: 'WebDav',
+      url: 'https://dav.example.com',
+      username: 'alice',
+      remotePath: '/backup',
+      keepassId: 'entry-uuid-123',
+      extra: { timeout: '30s' },
+    });
+    const doc = JSON.parse(await fs.readFile(path.join(root, saved.dir, 'info.json'), 'utf8'));
+    assert.equal(doc.url, 'https://dav.example.com');
+    assert.equal(doc.username, 'alice');
+    assert.equal(doc.remotePath, '/backup');
+    assert.equal(doc.keepassId, 'entry-uuid-123');
+    assert.deepEqual(doc.extra, { timeout: '30s' });
+
+    // 部分更新：只改远端路径，其余额外字段保留。
+    const edited = await dc.updateEntry(root, saved.dir, { remotePath: '/new-backup' });
+    assert.equal(edited.url, 'https://dav.example.com');
+    assert.equal(edited.username, 'alice');
+    assert.equal(edited.remotePath, '/new-backup');
+    assert.equal(edited.keepassId, 'entry-uuid-123');
+    assert.deepEqual(edited.extra, { timeout: '30s' });
+
+    const listed = await dc.listEntries(root);
+    assert.equal(listed[0].url, 'https://dav.example.com');
+    assert.equal(listed[0].keepassId, 'entry-uuid-123');
+    assert.deepEqual(listed[0].extra, { timeout: '30s' });
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('前端 store cleanEntry / makeCopyPayload 保留额外字段', async () => {
+  const mod = await import('../web/drive-cache-store.js');
+  const raw = {
+    dir: 'WebDav-1', backend: 'WebDav', seq: 1,
+    url: 'https://dav.example.com', username: 'alice', remotePath: '/backup',
+    keepassId: 'entry-uuid-123', extra: { region: 'cn', bad: 42 },
+  };
+  const clean = mod.sanitizeData({ v: 1, updatedAt: 1, entries: [raw] }).entries[0];
+  assert.equal(clean.url, 'https://dav.example.com');
+  assert.equal(clean.username, 'alice');
+  assert.equal(clean.remotePath, '/backup');
+  assert.equal(clean.keepassId, 'entry-uuid-123');
+  assert.deepEqual(clean.extra, { region: 'cn' }, '非字符串 extra 值被丢弃');
+
+  const copy = mod.makeCopyPayload(clean);
+  assert.equal(copy.url, 'https://dav.example.com');
+  assert.equal(copy.username, 'alice');
+  assert.equal(copy.keepassId, 'entry-uuid-123');
+  assert.deepEqual(copy.extra, { region: 'cn' });
 });

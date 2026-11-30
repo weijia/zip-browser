@@ -31,6 +31,20 @@ export function emptyData() {
   return { v: 1, updatedAt: 0, entries: [] };
 }
 
+/** 附加通用键值：只保留字符串键/值，限长限项，避免脏数据进登记清单。 */
+function cleanExtra(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [key, value] of Object.entries(raw)) {
+    const k = String(key).trim().slice(0, 60);
+    if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    if (typeof value !== 'string') continue;
+    out[k] = value.slice(0, 200);
+    if (Object.keys(out).length >= 50) break;
+  }
+  return out;
+}
+
 function cleanEntry(raw) {
   if (!raw || typeof raw !== 'object' || typeof raw.dir !== 'string') return null;
   const text = (value) => (typeof value === 'string' ? value : null);
@@ -45,6 +59,12 @@ function cleanEntry(raw) {
     downQuota: text(raw.downQuota),
     upRemaining: text(raw.upRemaining),
     downRemaining: text(raw.downRemaining),
+    // 额外信息：自动上传连接参数；密码只存 KeePass 条目 id，不存明文。
+    url: text(raw.url),
+    username: text(raw.username),
+    remotePath: text(raw.remotePath),
+    keepassId: text(raw.keepassId),
+    extra: cleanExtra(raw.extra),
     volumeId: text(raw.volumeId),
     drive: text(raw.drive),
     sourceHost: text(raw.sourceHost),
@@ -96,6 +116,12 @@ export function makeCopyPayload(entry) {
     downQuota: raw.downQuota ?? null,
     upRemaining: raw.upRemaining ?? null,
     downRemaining: raw.downRemaining ?? null,
+    // 额外信息一并复制，省去重新填 URL/账号/KeePass 引用。
+    url: raw.url ?? null,
+    username: raw.username ?? null,
+    remotePath: raw.remotePath ?? null,
+    keepassId: raw.keepassId ?? null,
+    extra: cleanExtra(raw.extra),
   };
 }
 function isMissingError(err) {

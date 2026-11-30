@@ -26,6 +26,8 @@ export const CODES_DIRNAME = 'codes';
 export const INFO_FILE = 'info.json';
 export const DATA_DIRNAME = 'data';
 export const MAX_FIELD_LENGTH = 200;
+const EXTRA_KEY_LENGTH = 60;
+const EXTRA_MAX_KEYS = 50;
 const SEQ_RE = /^([A-Za-z0-9._-]+)-(\d+)$/;
 // volumeId（UUID / 盘符身份）允许字母数字、点、下划线与连字符；与 OpenList 后端名共用命名空间。
 const SAFE_BACKEND_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
@@ -74,6 +76,24 @@ export async function ensureCacheRoot(options = {}) {
   return { codesRoot, cacheRoot };
 }
 
+/**
+ * 附加的通用键值信息：只收字符串键/值，逐项截断，最多 EXTRA_MAX_KEYS 项。
+ * 用于 url/username/remotePath/keepassId 这些固定字段之外的自由扩展；
+ * 密码等凭据不落这里（只存 KeePass 条目的 id 引用）。
+ */
+export function sanitizeExtra(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [key, value] of Object.entries(raw)) {
+    const k = String(key).trim().slice(0, EXTRA_KEY_LENGTH);
+    if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    if (value === null || value === undefined || value === '') continue;
+    out[k] = String(value).trim().slice(0, MAX_FIELD_LENGTH);
+    if (Object.keys(out).length >= EXTRA_MAX_KEYS) break;
+  }
+  return out;
+}
+
 /** 字段清洗：容量等选填项允许缺省（null），非空一律转字符串并截断。 */
 export function sanitizeInfo(raw = {}) {
   const backend = String(raw.backend || '').trim();
@@ -93,6 +113,12 @@ export function sanitizeInfo(raw = {}) {
     downQuota: text(raw.downQuota),
     upRemaining: text(raw.upRemaining),
     downRemaining: text(raw.downRemaining),
+    // 额外信息（所有后端可填）：自动上传所需的连接参数。密码只存 KeePass 条目 id 引用。
+    url: text(raw.url),
+    username: text(raw.username),
+    remotePath: text(raw.remotePath),
+    keepassId: text(raw.keepassId),
+    extra: sanitizeExtra(raw.extra),
     // 清单导入的卷附带（手工登记不会填这些），原样透传用于展示与去重。
     volumeId: text(raw.volumeId),
     drive: text(raw.drive),
@@ -102,6 +128,34 @@ export function sanitizeInfo(raw = {}) {
     hasChildren: text(raw.hasChildren),
     // 是否显示在「此电脑」磁盘列表：缺省为 true；取消勾选只是隐藏入口，登记本身保留。
     visible: raw.visible !== false,
+  };
+}
+
+/** info.json 落盘字段（save/update 共用），确保额外信息随本机落地副本一起写。 */
+function infoDoc(info, updatedAt) {
+  return {
+    v: 1,
+    backend: info.backend,
+    label: info.label,
+    total: info.total,
+    free: info.free,
+    upQuota: info.upQuota,
+    downQuota: info.downQuota,
+    upRemaining: info.upRemaining,
+    downRemaining: info.downRemaining,
+    url: info.url,
+    username: info.username,
+    remotePath: info.remotePath,
+    keepassId: info.keepassId,
+    extra: info.extra,
+    volumeId: info.volumeId,
+    drive: info.drive,
+    sourceHost: info.sourceHost,
+    fileCount: info.fileCount,
+    totalSize: info.totalSize,
+    hasChildren: info.hasChildren,
+    visible: info.visible,
+    updatedAt,
   };
 }
 
@@ -163,6 +217,11 @@ export async function listEntries(cacheRoot) {
       downQuota: typeof info?.downQuota === 'string' ? info.downQuota : null,
       upRemaining: typeof info?.upRemaining === 'string' ? info.upRemaining : null,
       downRemaining: typeof info?.downRemaining === 'string' ? info.downRemaining : null,
+      url: typeof info?.url === 'string' ? info.url : null,
+      username: typeof info?.username === 'string' ? info.username : null,
+      remotePath: typeof info?.remotePath === 'string' ? info.remotePath : null,
+      keepassId: typeof info?.keepassId === 'string' ? info.keepassId : null,
+      extra: sanitizeExtra(info?.extra),
       volumeId: typeof info?.volumeId === 'string' ? info.volumeId : null,
       drive: typeof info?.drive === 'string' ? info.drive : null,
       sourceHost: typeof info?.sourceHost === 'string' ? info.sourceHost : null,
@@ -225,25 +284,7 @@ export async function saveEntry(cacheRoot, raw) {
   const target = path.join(cacheRoot, dir);
   await fs.mkdir(target, { recursive: true });
   await fs.mkdir(path.join(target, DATA_DIRNAME), { recursive: true });
-  const doc = {
-    v: 1,
-    backend: info.backend,
-    label: info.label,
-    total: info.total,
-    free: info.free,
-    upQuota: info.upQuota,
-    downQuota: info.downQuota,
-    upRemaining: info.upRemaining,
-    downRemaining: info.downRemaining,
-    volumeId: info.volumeId,
-    drive: info.drive,
-    sourceHost: info.sourceHost,
-    fileCount: info.fileCount,
-    totalSize: info.totalSize,
-    hasChildren: info.hasChildren,
-    visible: info.visible,
-    updatedAt: Date.now(),
-  };
+  const doc = infoDoc(info, Date.now());
   await writeInfoFile(target, doc);
   return { ...doc, dir, seq, hasInfo: true };
 }
@@ -267,25 +308,7 @@ export async function updateEntry(cacheRoot, dir, raw) {
     existing = null;
   }
   const info = sanitizeInfo({ ...(existing || {}), ...(raw || {}), backend: parsed.backend });
-  const doc = {
-    v: 1,
-    backend: parsed.backend,
-    label: info.label,
-    total: info.total,
-    free: info.free,
-    upQuota: info.upQuota,
-    downQuota: info.downQuota,
-    upRemaining: info.upRemaining,
-    downRemaining: info.downRemaining,
-    volumeId: info.volumeId,
-    drive: info.drive,
-    sourceHost: info.sourceHost,
-    fileCount: info.fileCount,
-    totalSize: info.totalSize,
-    hasChildren: info.hasChildren,
-    visible: info.visible,
-    updatedAt: Date.now(),
-  };
+  const doc = infoDoc(info, Date.now());
   await writeInfoFile(target, doc);
   return { ...doc, dir: String(dir), seq: parsed.seq, hasInfo: true };
 }
@@ -335,20 +358,7 @@ export async function importEntries(cacheRoot, rawEntries) {
       result.entries.push({ ...existing, dir, seq: parsed.seq, hasInfo: true, imported: false });
       continue;
     }
-    const doc = {
-      v: 1,
-      backend: parsed.backend,
-      label: info.label,
-      total: info.total,
-      free: info.free,
-      upQuota: info.upQuota,
-      downQuota: info.downQuota,
-      upRemaining: info.upRemaining,
-      downRemaining: info.downRemaining,
-      visible: info.visible,
-      // 沿用清单里的时间戳，便于两端对账；缺失时才用当前时间。
-      updatedAt: Number(raw?.updatedAt) || Date.now(),
-    };
+    const doc = infoDoc(info, Number(raw?.updatedAt) || Date.now());
     await fs.mkdir(path.join(target, DATA_DIRNAME), { recursive: true });
     await writeInfoFile(target, doc);
     result.imported += 1;

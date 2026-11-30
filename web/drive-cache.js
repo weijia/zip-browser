@@ -6,6 +6,7 @@
 import { OPENLIST_BACKENDS } from './drive-backends.js';
 import { createDriveRegistryStore, makeCopyPayload, mergeEntries, REGISTRY_PATH } from './drive-cache-store.js';
 import { getDataGroupFs, getActiveDataGroup } from './manifest-sync.js';
+import { openVaultForEntryId, getVaultEntries } from './vault.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -102,6 +103,10 @@ function renderList(info) {
       ['下行/月', item.downQuota],
       ['剩余上行', item.upRemaining],
       ['剩余下行', item.downRemaining],
+      ['URL', item.url],
+      ['账号', item.username],
+      ['远端路径', item.remotePath],
+      ['密码库', item.keepassId ? (getVaultEntries().find((e) => e.id === item.keepassId)?.title || item.keepassId) : null],
     ].filter(([, value]) => value);
     const meta = fields.length
       ? fields.map(([key, value]) => `<span class="dc-chip">${esc(key)}: ${esc(value)}</span>`).join('')
@@ -296,12 +301,57 @@ async function onImportRemote() {
   }
 }
 
+/** 渲染附加键值行；传入对象则按其键填初值。 */
+function renderExtraRows(extra) {
+  const box = $('dcExtraRows');
+  if (!box) return;
+  const pairs = extra && typeof extra === 'object' && !Array.isArray(extra)
+    ? Object.entries(extra)
+    : [];
+  box.innerHTML = pairs.length
+    ? pairs.map(([key, value]) => extraRowHtml(key, value)).join('')
+    : extraRowHtml('', '');
+}
+
+function extraRowHtml(key, value) {
+  return `<div class="dc-extra-row">
+    <input type="text" class="dc-extra-key" placeholder="键（如 uploadDir）" value="${esc(key || '')}">
+    <input type="text" class="dc-extra-val" placeholder="值" value="${esc(value || '')}">
+    <button type="button" class="dc-mini dc-extra-del" title="删除这一行">✕</button>
+  </div>`;
+}
+
+/** 从表单收集附加键值；忽略空键，重复键后者覆盖。 */
+function collectExtra() {
+  const out = {};
+  for (const row of document.querySelectorAll('#dcExtraRows .dc-extra-row')) {
+    const key = (row.querySelector('.dc-extra-key')?.value || '').trim().slice(0, 60);
+    const value = (row.querySelector('.dc-extra-val')?.value || '').trim().slice(0, 200);
+    if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+/** 用条目 id 反查标题显示；找不到时退回 id 本身或提示。 */
+function showKeepassRef(keepassId) {
+  const idEl = $('dcKeepassId');
+  const labelEl = $('dcKeepassLabel');
+  if (!idEl || !labelEl) return;
+  idEl.value = keepassId || '';
+  if (!keepassId) { labelEl.value = ''; return; }
+  const hit = getVaultEntries().find((e) => e.id === keepassId);
+  labelEl.value = hit ? `${hit.title || '(未命名)'}${hit.username ? ` · ${hit.username}` : ''}` : `条目 ${keepassId}（库未解锁或已删除）`;
+}
+
 function resetFields() {
   const form = $('dcForm');
   if (form) form.reset();
   setError('');
   const select = $('dcBackend');
   if (select) select.value = '';
+  showKeepassRef('');
+  renderExtraRows(null);
 }
 
 function resetForm() {
@@ -332,6 +382,11 @@ function enterEditMode(entry) {
   setVal('dcDown', entry.downQuota);
   setVal('dcUpLeft', entry.upRemaining);
   setVal('dcDownLeft', entry.downRemaining);
+  setVal('dcUrl', entry.url);
+  setVal('dcUsername', entry.username);
+  setVal('dcRemotePath', entry.remotePath);
+  showKeepassRef(entry.keepassId);
+  renderExtraRows(entry.extra);
   const hint = $('dcEditHint');
   if (hint) hint.classList.remove('hidden');
   const hintText = $('dcEditText');
@@ -361,6 +416,9 @@ function openModal(editDir = null) {
   const modal = $('driveCacheModal');
   if (modal) modal.classList.remove('hidden');
   if (!editDir) {
+    // 新增模式：确保附加信息区有一行空输入、KeePass 引用清空。
+    showKeepassRef('');
+    renderExtraRows(null);
     void loadList({ quiet: true });
     return;
   }
@@ -399,6 +457,12 @@ async function onSave(event) {
     downQuota: $('dcDown')?.value || '',
     upRemaining: $('dcUpLeft')?.value || '',
     downRemaining: $('dcDownLeft')?.value || '',
+    url: $('dcUrl')?.value || '',
+    username: $('dcUsername')?.value || '',
+    remotePath: $('dcRemotePath')?.value || '',
+    // 只存 KeePass 条目 id 引用；明文密码从不进入登记。
+    keepassId: $('dcKeepassId')?.value || '',
+    extra: collectExtra(),
   };
   const isEdit = Boolean(editingDir);
   const endpoint = isEdit ? '/api/drive-cache/update' : '/api/drive-cache/save';
@@ -584,6 +648,27 @@ export function initDriveCache({ api, status } = {}) {
   $('dcRefresh')?.addEventListener('click', () => void loadList());
   $('dcImport')?.addEventListener('click', () => void onImportRemote());
   $('dcForm')?.addEventListener('submit', (event) => { void onSave(event); });
+  $('dcKeepassPick')?.addEventListener('click', () => {
+    openVaultForEntryId((id) => showKeepassRef(id));
+  });
+  $('dcKeepassClear')?.addEventListener('click', () => showKeepassRef(''));
+  $('dcExtraAdd')?.addEventListener('click', () => {
+    const box = $('dcExtraRows');
+    if (!box) return;
+    box.insertAdjacentHTML('beforeend', extraRowHtml('', ''));
+  });
+  $('dcExtraRows')?.addEventListener('click', (event) => {
+    const del = event.target?.closest?.('.dc-extra-del');
+    if (!del) return;
+    const rows = $('dcExtraRows')?.querySelectorAll('.dc-extra-row') || [];
+    // 至少留一行空行，避免用户删光后没有输入入口。
+    if (rows.length <= 1) {
+      const row = del.closest('.dc-extra-row');
+      if (row) { row.querySelector('.dc-extra-key').value = ''; row.querySelector('.dc-extra-val').value = ''; }
+      return;
+    }
+    del.closest('.dc-extra-row')?.remove();
+  });
   $('dcList')?.addEventListener('click', (event) => { void onListClick(event); });
   $('dcList')?.addEventListener('change', (event) => {
     const box = event.target?.closest?.('[data-visible]');

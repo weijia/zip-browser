@@ -17,7 +17,8 @@ let db = null;               // browser 模式已解锁的 Kdbx 实例
 let entries = [];
 let autoLockTimer = null;
 let stateCb = null;
-let pickerResolve = null;    // openVaultForPassword 的回调
+let pickerResolve = null;    // openVaultForPassword / openVaultForEntryId 的回调
+let pickerKind = 'password'; // 'password' 返回密码字符串；'entry' 返回条目 id（不暴露密码）
 let defaultPassword = null;  // 缺省解压密码（明文，本地）
 
 function apiUrlOf(url) {
@@ -372,6 +373,15 @@ async function removeEntry(id) {
 // 打开密码库并让用户挑一个密码，挑选后调用 resolve(password)。
 export function openVaultForPassword(resolve) {
   pickerResolve = resolve;
+  pickerKind = 'password';
+  showVaultModal(true);
+}
+
+// 打开密码库并让用户挑一个条目，挑选后调用 resolve(entryId)。
+// 只返回条目 id 引用，不读取/暴露密码本身——用于网盘登记里记 KeePass 引用。
+export function openVaultForEntryId(resolve) {
+  pickerResolve = resolve;
+  pickerKind = 'entry';
   showVaultModal(true);
 }
 
@@ -383,6 +393,11 @@ export function openVault() {
 // 供缩略图封面等场景读取当前密码库会话 id（未解锁或浏览器模式返回 null）。
 export function getVaultSessionId() {
   return BROWSER_MODE ? null : sessionId;
+}
+
+// 供网盘登记编辑回填：按条目 id 反查标题（不含密码）。库未解锁时返回空数组。
+export function getVaultEntries() {
+  return entries.map((e) => ({ id: e.id, title: e.title, username: e.username, url: e.url }));
 }
 
 // ---- 缺省解压密码（独立于密码库） ----
@@ -558,9 +573,11 @@ function renderVault() {
     return;
   }
   // 已解锁：列出条目
-  titleEl.textContent = pickerMode ? '从密码库选择密码' : '密码库';
+  titleEl.textContent = pickerMode ? (pickerKind === 'entry' ? '从密码库选择条目' : '从密码库选择密码') : '密码库';
   hintEl.textContent = pickerMode
-    ? '点击「使用」把对应密码填入当前加密压缩包。'
+    ? (pickerKind === 'entry'
+      ? '点击「使用」把该条目的引用记入网盘登记（只存引用，不读取密码）。'
+      : '点击「使用」把对应密码填入当前加密压缩包。')
     : `已解锁 · 共 ${st.entries.length} 条记录（主密码不会保存，15 分钟或切到后台后自动锁定）。`;
   const rows = st.entries.length
     ? st.entries.map((e) => `
@@ -584,11 +601,13 @@ function renderVault() {
   bodyEl.querySelectorAll('.vault-use').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const id = btn.dataset.id;
+      const resolve = pickerResolve;
+      const kind = pickerKind;
       try {
-        const pw = await getPassword(id);
-        const resolve = pickerResolve;
+        // entry 模式只回传引用 id，绝不取密码；password 模式才解密具体密码。
+        const value = kind === 'entry' ? id : await getPassword(id);
         closeVaultModal();
-        if (resolve) resolve(pw);
+        if (resolve) resolve(value);
       } catch (e) { /* 忽略 */ }
     });
   });
