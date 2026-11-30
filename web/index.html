@@ -140,7 +140,7 @@
       </div>
       <fieldset class="dc-extra-fs">
         <legend>连接信息（可选，供以后自动上传使用）</legend>
-        <p class="dc-extra-hint">这些字段对任何后端都可填。密码不写在这里：请在「密码库」里存好条目，再用「选择」按钮引用，登记只保存条目引用，用时才解锁读取。</p>
+        <p class="dc-extra-hint">这些字段对任何后端都可填。密码不写在这里：点「选择…」从密码库挑条目，或点「＋ 新增」直接建账号条目（会自动带入上面的账号和 URL），登记只保存条目引用，用时才解锁读取。</p>
         <div class="dc-grid">
           <label class="cr-field">服务地址 URL<input id="dcUrl" type="text" placeholder="如：https://dav.example.com/remote.php/dav"></label>
           <label class="cr-field">账号<input id="dcUsername" type="text" placeholder="登录用户名"></label>
@@ -152,6 +152,7 @@
             <input id="dcKeepassId" type="hidden">
           </label>
           <button id="dcKeepassPick" type="button" class="dc-mini" title="从密码库选择一个条目，只保存引用">选择…</button>
+          <button id="dcKeepassAdd" type="button" class="dc-mini dc-add" title="在密码库里直接新增一个账号条目，并引用到当前登记">＋ 新增</button>
           <button id="dcKeepassClear" type="button" class="dc-mini" title="清除密码库条目引用">清除</button>
         </div>
         <div class="dc-extra-head">

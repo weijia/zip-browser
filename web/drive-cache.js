@@ -648,8 +648,18 @@ export function initDriveCache({ api, status } = {}) {
   $('dcRefresh')?.addEventListener('click', () => void loadList());
   $('dcImport')?.addEventListener('click', () => void onImportRemote());
   $('dcForm')?.addEventListener('submit', (event) => { void onSave(event); });
+  // 把网盘登记表单里已有的名称/账号/URL 带进密码库的「新增账号」表单，
+  // 这样登记时不用先去别处建条目再回来挑。
+  const keepassPrefill = () => ({
+    title: ($('dcLabel')?.value || '').trim() || ($('dcBackend')?.value || '').trim(),
+    username: ($('dcUsername')?.value || '').trim(),
+    url: ($('dcUrl')?.value || '').trim(),
+  });
   $('dcKeepassPick')?.addEventListener('click', () => {
-    openVaultForEntryId((id) => showKeepassRef(id));
+    openVaultForEntryId((id) => showKeepassRef(id), keepassPrefill());
+  });
+  $('dcKeepassAdd')?.addEventListener('click', () => {
+    openVaultForEntryId((id) => showKeepassRef(id), keepassPrefill(), true);
   });
   $('dcKeepassClear')?.addEventListener('click', () => showKeepassRef(''));
   $('dcExtraAdd')?.addEventListener('click', () => {

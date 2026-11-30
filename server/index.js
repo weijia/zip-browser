@@ -41,6 +41,7 @@ import {
   getEntries,
   getPassword,
   saveEntry,
+  addEntry,
   deleteEntry,
   lock,
 } from './vault-service.js';
@@ -358,6 +359,9 @@ async function handleVault(req, res, url) {
     }
     if (pathname === '/api/vault/save') {
       return json(res, 200, await saveEntry(body.sessionId, body.entry || {}));
+    }
+    if (pathname === '/api/vault/add') {
+      return json(res, 200, await addEntry(body.sessionId, body.entry || {}));
     }
     if (pathname === '/api/vault/delete') {
       return json(res, 200, await deleteEntry(body.sessionId, body.entryId));

@@ -136,18 +136,35 @@ export function getPassword(sessionId, entryId) {
   return { password: entry.fields.get('Password')?.getText?.() || '' };
 }
 
+function applyEntryFields(entry, info) {
+  entry.fields.set('Title', String(info.title || ''));
+  entry.fields.set('UserName', String(info.username || ''));
+  entry.fields.set('URL', String(info.url || ''));
+  entry.fields.set('Notes', String(info.notes || ''));
+  entry.fields.set('Password', kdbxweb.ProtectedValue.fromString(String(info.password || '')));
+}
+
+// 保存 zip 密码：按路径指纹（username）覆盖同名条目，供解密时自动查找。
 export async function saveEntry(sessionId, info) {
   const { db } = getSession(sessionId);
   const username = typeof info.username === 'string' ? info.username : '';
   let entry = username ? findEntryByUsername(db, username) : null;
   if (!entry) entry = db.createEntry(db.getDefaultGroup());
-  entry.fields.set('Title', String(info.title || ''));
-  entry.fields.set('UserName', username);
-  entry.fields.set('URL', String(info.url || ''));
-  entry.fields.set('Notes', String(info.notes || ''));
-  entry.fields.set('Password', kdbxweb.ProtectedValue.fromString(String(info.password || '')));
+  applyEntryFields(entry, { ...info, username });
   const saved = await db.save();
   return { data: toBase64(saved) };
+}
+
+// 手工新增账号条目：总是新建，绝不按账号/标题覆盖已有条目（同账号可有多份凭据）。
+export async function addEntry(sessionId, info) {
+  const { db } = getSession(sessionId);
+  const title = String(info?.title || '').trim();
+  const username = String(info?.username || '').trim();
+  if (!title && !username) throw new Error('至少填写标题或账号');
+  const entry = db.createEntry(db.getDefaultGroup());
+  applyEntryFields(entry, { ...(info || {}), title, username });
+  const saved = await db.save();
+  return { data: toBase64(saved), id: entryId(entry), entries: listEntries(db) };
 }
 
 export async function deleteEntry(sessionId, targetId) {

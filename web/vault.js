@@ -19,6 +19,9 @@ let autoLockTimer = null;
 let stateCb = null;
 let pickerResolve = null;    // openVaultForPassword / openVaultForEntryId 的回调
 let pickerKind = 'password'; // 'password' 返回密码字符串；'entry' 返回条目 id（不暴露密码）
+let pickerPrefill = null;    // 从网盘登记带过来的账号/URL，预填「新增账号」表单
+let pickerFocusAdd = false;  // 从「新增」入口进来时直接聚焦新增表单
+let vaultAddFlash = '';      // 新增成功后的提示（renderVault 重建 DOM 前写入）
 let defaultPassword = null;  // 缺省解压密码（明文，本地）
 
 function apiUrlOf(url) {
@@ -360,6 +363,40 @@ export async function getPassword(entryId) {
   return res.password;
 }
 
+// 手工新增账号条目。与 saveZipPassword（按 zip 路径指纹覆盖）不同，这里始终新建，
+// 因为同一账号可能有多个凭据。返回新条目 id，供网盘登记直接引用。
+export async function addVaultEntry(info) {
+  const unlocked = BROWSER_MODE ? db : sessionId;
+  if (!unlocked) throw new Error('密码库未解锁');
+  const entry = {
+    title: String(info?.title || '').trim(),
+    username: String(info?.username || '').trim(),
+    url: String(info?.url || '').trim(),
+    notes: String(info?.notes || '').trim(),
+    password: String(info?.password || ''),
+  };
+  if (!entry.title && !entry.username) throw new Error('至少填写标题或账号');
+  if (BROWSER_MODE) {
+    const lib = await ensureKdbx();
+    setupArgon2(lib);
+    const created = db.createEntry(db.groups[0]);
+    created.fields.set('Title', entry.title);
+    created.fields.set('UserName', entry.username);
+    created.fields.set('URL', entry.url);
+    created.fields.set('Notes', entry.notes);
+    created.fields.set('Password', lib.ProtectedValue.fromString(entry.password));
+    await saveDb();
+    collectEntries();
+    notify();
+    return entryId(created);
+  }
+  const res = await callApi('/api/vault/add', { sessionId, entry });
+  vaultData = res.data;
+  persist();
+  await refreshEntries();
+  return res.id;
+}
+
 async function removeEntry(id) {
   if (!BROWSER_MODE || !db) return;
   const index = db.groups[0].entries.findIndex((entry) => entryId(entry) === id);
@@ -379,10 +416,11 @@ export function openVaultForPassword(resolve) {
 
 // 打开密码库并让用户挑一个条目，挑选后调用 resolve(entryId)。
 // 只返回条目 id 引用，不读取/暴露密码本身——用于网盘登记里记 KeePass 引用。
-export function openVaultForEntryId(resolve) {
+// prefill 来自网盘登记表单，直接预填「新增账号」表单，省去来回切换。
+export function openVaultForEntryId(resolve, prefill = null, focusAdd = false) {
   pickerResolve = resolve;
   pickerKind = 'entry';
-  showVaultModal(true);
+  showVaultModal(true, prefill, focusAdd);
 }
 
 // 单纯打开密码库面板（非挑选模式），用于顶栏「密码库」按钮。
@@ -467,15 +505,21 @@ function ensureModal() {
   modalEl.addEventListener('click', (e) => { if (e.target === modalEl) closeVaultModal(); });
 }
 
-function showVaultModal(picker = false) {
+function showVaultModal(picker = false, prefill = null, focusAdd = false) {
   ensureModal();
   pickerMode = picker;
+  pickerPrefill = prefill;
+  pickerFocusAdd = focusAdd;
+  vaultAddFlash = '';
   modalEl.classList.remove('hidden');
   renderVault();
 }
 function closeVaultModal() {
   modalEl.classList.add('hidden');
   pickerMode = false;
+  pickerPrefill = null;
+  pickerFocusAdd = false;
+  vaultAddFlash = '';
   if (pickerResolve) { pickerResolve = null; }
 }
 
@@ -572,18 +616,18 @@ function renderVault() {
     inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') doUnlock(); });
     return;
   }
-  // 已解锁：列出条目
+  // 已解锁：列出条目，并允许直接新增账号（picker 模式下新增后自动回填引用）
   titleEl.textContent = pickerMode ? (pickerKind === 'entry' ? '从密码库选择条目' : '从密码库选择密码') : '密码库';
   hintEl.textContent = pickerMode
     ? (pickerKind === 'entry'
-      ? '点击「使用」把该条目的引用记入网盘登记（只存引用，不读取密码）。'
+      ? '点击「使用」把该条目的引用记入网盘登记（只存引用，不读取密码）；没有现成条目就在下方直接新增。'
       : '点击「使用」把对应密码填入当前加密压缩包。')
     : `已解锁 · 共 ${st.entries.length} 条记录（主密码不会保存，15 分钟或切到后台后自动锁定）。`;
   const rows = st.entries.length
     ? st.entries.map((e) => `
       <div class="vault-entry">
         <div class="vault-entry-main">
-          <span class="vault-entry-title">${esc(e.title || '(未命名)')}</span>
+          <span class="vault-entry-title">${esc(e.title || '(未命名)')}${e.username && !e.username.startsWith('fp:') ? ` · ${esc(e.username)}` : ''}</span>
           <span class="vault-entry-meta">${esc(e.url || '')}</span>
         </div>
         <div class="vault-entry-actions">
@@ -591,13 +635,64 @@ function renderVault() {
           <button type="button" class="vault-del" data-id="${esc(e.id)}" title="删除">✕</button>
         </div>
       </div>`).join('')
-    : '<div class="vault-empty">还没有任何记录。解密 zip 成功后会自动保存。</div>';
+    : '<div class="vault-empty">还没有任何记录。可在下方「新增账号」手工添加，解密 zip 成功后也会自动保存。</div>';
+  const pref = pickerPrefill || {};
+  const flash = vaultAddFlash;
+  vaultAddFlash = '';
   bodyEl.innerHTML = `
     <div class="vault-list">${rows}</div>
+    <details class="vault-add" open>
+      <summary>＋ 新增账号条目${pickerMode && pickerKind === 'entry' ? '（保存后自动引用）' : ''}</summary>
+      <div class="vault-add-grid">
+        <input id="vaultAddTitle" type="text" placeholder="标题（如：WebDav-2）" value="${esc(pref.title || '')}">
+        <input id="vaultAddUser" type="text" placeholder="账号" value="${esc(pref.username || '')}">
+        <input id="vaultAddUrl" type="text" placeholder="URL（可选）" value="${esc(pref.url || '')}">
+        <input id="vaultAddPassword" type="password" placeholder="密码" autocomplete="new-password">
+        <input id="vaultAddNotes" type="text" placeholder="备注（可选）">
+      </div>
+      <div id="vaultAddError" class="modal-error">${esc(flash)}</div>
+      <div class="modal-actions inline">
+        <button id="vaultAddSave" type="button" class="primary">保存到密码库</button>
+      </div>
+    </details>
     <div class="modal-actions inline">
       <button id="vaultLock" type="button">锁定</button>
     </div>`;
   document.getElementById('vaultLock').addEventListener('click', () => lock());
+  document.getElementById('vaultAddSave')?.addEventListener('click', async () => {
+    const err = document.getElementById('vaultAddError');
+    const value = (id) => document.getElementById(id)?.value || '';
+    const title = value('vaultAddTitle').trim();
+    const username = value('vaultAddUser').trim();
+    const password = value('vaultAddPassword');
+    if ((!title && !username) || !password) {
+      err.textContent = '请填写标题或账号，并填写密码';
+      return;
+    }
+    err.textContent = '正在保存…';
+    try {
+      const id = await addVaultEntry({
+        title,
+        username,
+        password,
+        url: value('vaultAddUrl'),
+        notes: value('vaultAddNotes'),
+      });
+      const resolve = pickerResolve;
+      const kind = pickerKind;
+      if (pickerMode) {
+        // 新增后立即引用刚建的条目；entry 模式只回传 id，password 模式才读密码。
+        const result = kind === 'entry' ? id : await getPassword(id);
+        closeVaultModal();
+        if (resolve) resolve(result);
+      } else {
+        vaultAddFlash = `已新增「${title || username}」`;
+        renderVault();
+      }
+    } catch (e) {
+      err.textContent = `保存失败：${e.message}`;
+    }
+  });
   bodyEl.querySelectorAll('.vault-use').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const id = btn.dataset.id;
@@ -625,4 +720,8 @@ function renderVault() {
       } catch (e) { /* 忽略 */ }
     });
   });
+  if (pickerFocusAdd) {
+    pickerFocusAdd = false;
+    document.getElementById('vaultAddTitle')?.focus();
+  }
 }
