@@ -4024,10 +4024,20 @@ document.addEventListener('click', async (event) => {
     return;
   }
   if (action === 'ex-open') {
+    const path = element.dataset.path;
     try {
+      // UFS 快照里的路径是持久化的，但服务端「本次会话已打开」白名单是内存态：
+      // 服务重启 / 从快照直达详情页时该路径没被授权。点「打开位置」是用户显式
+      // 意图，先按发布同样的口径放行真实存在的路径，再调资源管理器。
+      const auth = await api('/api/fs/allow', {
+        method: 'POST',
+        body: JSON.stringify({ paths: [path] }),
+      });
+      const denied = (auth.results || []).find((item) => !item?.ok);
+      if (denied) throw new Error(`源路径不可访问：${denied.reason || '不存在'}`);
       const result = await api('/api/explorer/open', {
         method: 'POST',
-        body: JSON.stringify({ path: element.dataset.path }),
+        body: JSON.stringify({ path }),
       });
       status(result.kind === 'dir'
         ? `已在资源管理器打开 ${result.path}`
