@@ -24,6 +24,7 @@ let sessionId = null;        // server 模式的会话
 let db = null;               // browser 模式已解锁的 Kdbx 实例
 let entries = [];
 let autoLockTimer = null;
+const unlockWaiters = new Set();
 let stateCb = null;
 let pickerResolve = null;    // openVaultForPassword / openVaultForEntryId 的回调
 let pickerKind = 'password'; // 'password' 返回密码字符串；'entry' 返回条目 id（不暴露密码）
@@ -238,23 +239,39 @@ function snapshot() {
     entries: entries.map((e) => ({ id: e.id, title: e.title, username: e.username, url: e.url })),
   };
 }
+function resolveUnlockWaiters() {
+  if (!(BROWSER_MODE ? db : sessionId)) return;
+  for (const waiter of [...unlockWaiters]) {
+    unlockWaiters.delete(waiter);
+    clearTimeout(waiter.timer);
+    waiter.resolve(getVaultSessionId());
+  }
+}
+function rejectUnlockWaiters(reason) {
+  for (const waiter of [...unlockWaiters]) {
+    unlockWaiters.delete(waiter);
+    clearTimeout(waiter.timer);
+    waiter.reject(new Error(reason));
+  }
+}
 function notify() {
   if (stateCb) stateCb(snapshot());
+  resolveUnlockWaiters();
   renderVault();
 }
 
+// 24 小时滑动锁：解锁和每次实际使用都会重置计时；切到后台不再提前锁定。
+export const AUTO_LOCK_MS = 24 * 60 * 60 * 1000;
 function startAutoLock() {
   stopAutoLock();
-  autoLockTimer = setTimeout(() => lock(), 15 * 60 * 1000);
+  autoLockTimer = setTimeout(() => lock(), AUTO_LOCK_MS);
 }
 function stopAutoLock() {
   if (autoLockTimer) { clearTimeout(autoLockTimer); autoLockTimer = null; }
 }
-function scheduleLockOnHide() {
-  const unlocked = BROWSER_MODE ? db : sessionId;
-  if (document.visibilityState === 'hidden' && unlocked) {
-    autoLockTimer = setTimeout(() => lock(), 60 * 1000);
-  }
+/** 使用密码库（读密码 / 增改删条目）后调用，重置 24 小时计时。 */
+export function touchVault() {
+  if (BROWSER_MODE ? db : sessionId) startAutoLock();
 }
 
 // ---- 对外状态操作 ----
@@ -300,7 +317,6 @@ export async function initVault(onState) {
   // 共享组可能晚于本模块 connect（见 config-repo.js 的时序说明）：订阅会立即回调一次，
   // 也会在后续 connect 时再次回调，因此这里不再自建 repo。
   onConfigRepo((next) => { void reconcileSharedRepo(next); });
-  document.addEventListener('visibilitychange', scheduleLockOnHide);
   window.addEventListener('beforeunload', () => {
     if (BROWSER_MODE ? db : sessionId) lock();
   });
@@ -367,6 +383,7 @@ export function lock() {
 }
 
 export async function refreshEntries() {
+  touchVault();
   if (BROWSER_MODE) {
     if (!db) return entries;
     collectEntries();
@@ -381,6 +398,7 @@ export async function refreshEntries() {
 }
 
 export async function saveZipPassword(abs, name, password) {
+  touchVault();
   if (BROWSER_MODE) {
     if (!db) return false;
     const lib = await ensureKdbx();
@@ -417,6 +435,7 @@ export function findPasswordByPath(abs) {
 }
 
 export async function getPassword(entryId) {
+  touchVault();
   if (BROWSER_MODE) {
     const hit = entries.find((entry) => entry.id === entryId);
     if (!hit || !hit.ref) throw new Error('条目不存在');
@@ -431,6 +450,7 @@ export async function getPassword(entryId) {
 export async function addVaultEntry(info) {
   const unlocked = BROWSER_MODE ? db : sessionId;
   if (!unlocked) throw new Error('密码库未解锁');
+  touchVault();
   const entry = {
     title: String(info?.title || '').trim(),
     username: String(info?.username || '').trim(),
@@ -462,6 +482,7 @@ export async function addVaultEntry(info) {
 
 async function removeEntry(id) {
   if (!BROWSER_MODE || !db) return;
+  touchVault();
   const index = db.groups[0].entries.findIndex((entry) => entryId(entry) === id);
   if (index < 0) return;
   db.groups[0].entries.splice(index, 1);
@@ -494,6 +515,24 @@ export function openVault() {
 // 供缩略图封面等场景读取当前密码库会话 id（未解锁或浏览器模式返回 null）。
 export function getVaultSessionId() {
   return BROWSER_MODE ? null : sessionId;
+}
+
+/**
+ * 供 WebDAV 上传等服务端任务使用：已解锁则直接复用会话并续期；
+ * 未解锁则弹出密码库面板等待用户解锁，取消返回错误。
+ */
+export function ensureVaultSession() {
+  if (BROWSER_MODE) return Promise.reject(new Error('浏览器模式下无法提供密码库会话，请使用本机服务模式上传'));
+  if (sessionId) { touchVault(); return Promise.resolve(sessionId); }
+  return new Promise((resolve, reject) => {
+    const waiter = { resolve, reject, timer: null };
+    waiter.timer = setTimeout(() => {
+      unlockWaiters.delete(waiter);
+      reject(new Error('等待密码库解锁超时'));
+    }, 5 * 60 * 1000);
+    unlockWaiters.add(waiter);
+    openVault();
+  });
 }
 
 // 供网盘登记编辑回填：按条目 id 反查标题（不含密码）。库未解锁时返回空数组。
@@ -585,6 +624,7 @@ function closeVaultModal() {
   pickerFocusAdd = false;
   vaultAddFlash = '';
   if (pickerResolve) { pickerResolve = null; }
+  rejectUnlockWaiters('已取消密码库解锁');
 }
 
 // ---- 缺省密码弹窗 ----
@@ -686,7 +726,7 @@ function renderVault() {
     ? (pickerKind === 'entry'
       ? '点击「使用」把该条目的引用记入网盘登记（只存引用，不读取密码）；没有现成条目就在下方直接新增。'
       : '点击「使用」把对应密码填入当前加密压缩包。')
-    : `已解锁 · 共 ${st.entries.length} 条记录（主密码不会保存，15 分钟或切到后台后自动锁定）。`;
+    : `已解锁 · 共 ${st.entries.length} 条记录（主密码不会保存；24 小时内用过就保持解锁，每次使用重新计时）。`;
   const rows = st.entries.length
     ? st.entries.map((e) => `
       <div class="vault-entry">
