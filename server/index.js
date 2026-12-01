@@ -35,6 +35,7 @@ import { scanPaths, listTreeLevel, readMtimes } from './manifest-scan.js';
 import { startScanJob, scanJobStatus, cancelScanJob, streamScanJob } from './scan-jobs.js';
 import { streamUfsScan, hashLocalFile } from './ufs-scan.js';
 import { publishFiles } from './ufs-publish.js';
+import { checkWebdavQuota, uploadWebdav } from './webdav-upload.js';
 import {
   createVault,
   unlockVault,
@@ -250,6 +251,16 @@ async function handleApi(req, res, url) {
     return json(res, 200, await publishFiles(body));
   }
 
+  // WebDAV 远端上传：预检额度与执行上传分开，前端确认框先显示预计流量。
+  if (req.method === 'POST' && pathname === '/api/drive/webdav/quota') {
+    const body = await readJson(req);
+    return json(res, 200, await checkWebdavQuota(body));
+  }
+  if (req.method === 'POST' && pathname === '/api/drive/webdav/upload') {
+    const body = await readJson(req, BATCH_JSON_LIMIT);
+    return json(res, 200, await uploadWebdav(body));
+  }
+
   // UFS 本地状态批量探测：只 stat 路径，不列目录；UFS 年份页一次请求拿全部标记。
   if (req.method === 'POST' && pathname === '/api/local/state') {
     const body = await readJson(req);
@@ -403,7 +414,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && pathname.startsWith('/vendor/')) {
       return await serveVendor(res, pathname);
     }
-    if (req.method === 'GET' && ['/host.js', '/app.js', '/vault.js', '/vault-sync.js', '/style.css', '/location.js', '/update-checker.js', '/annotations-store.js', '/annotations-ui.js', '/image-viewer.js', '/manifest-export.js', '/manifest-sync.js', '/manifest-selection.js', '/manifest-payload.js', '/manifest-builder.js', '/file-list-export.js', '/zip-writer.js', '/trash-ui.js', '/drive-backends.js', '/drive-cache-store.js', '/drive-cache.js', '/manifest-volume-import.js', '/config-repo.js', '/tag-filter.js', '/ufs-nodes-reader.js', '/host-disk-merge.js', '/host-disks-panel.js', '/host-disks-browser.js', '/volume-tree.js', '/data-group-fs.js', '/device-registry-store.js', '/text-selection-guard.js', '/ufs-store.js', '/tags-sharded.js', '/ufs-public-publisher.js', '/file-copy-ui.js'].includes(pathname)) {
+    if (req.method === 'GET' && ['/host.js', '/app.js', '/vault.js', '/vault-sync.js', '/drive-quota.js', '/style.css', '/location.js', '/update-checker.js', '/annotations-store.js', '/annotations-ui.js', '/image-viewer.js', '/manifest-export.js', '/manifest-sync.js', '/manifest-selection.js', '/manifest-payload.js', '/manifest-builder.js', '/file-list-export.js', '/zip-writer.js', '/trash-ui.js', '/drive-backends.js', '/drive-cache-store.js', '/drive-cache.js', '/manifest-volume-import.js', '/config-repo.js', '/tag-filter.js', '/ufs-nodes-reader.js', '/host-disk-merge.js', '/host-disks-panel.js', '/host-disks-browser.js', '/volume-tree.js', '/data-group-fs.js', '/device-registry-store.js', '/text-selection-guard.js', '/ufs-store.js', '/tags-sharded.js', '/ufs-public-publisher.js', '/file-copy-ui.js'].includes(pathname)) {
       return await serveStatic(res, pathname);
     }
     if (pathname.startsWith('/api/')) return await handleApi(req, res, url);

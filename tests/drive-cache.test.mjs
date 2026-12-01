@@ -28,6 +28,7 @@ test('sanitizeInfo：校验后端白名单，选填项缺省为 null，超长截
   const info = dc.sanitizeInfo({
     backend: 'BaiduNetdisk', label: '  备份盘  ', total: '2TB', free: '', upQuota: null,
     downQuota: 'X'.repeat(500), upRemaining: '  300GB  ', downRemaining: null,
+    quotaResetDay: '5',
   });
   assert.equal(info.backend, 'BaiduNetdisk');
   assert.equal(info.label, '备份盘');
@@ -36,6 +37,9 @@ test('sanitizeInfo：校验后端白名单，选填项缺省为 null，超长截
   assert.equal(info.upQuota, null);
   assert.equal(info.upRemaining, '300GB');
   assert.equal(info.downRemaining, null);
+  assert.equal(info.quotaResetDay, 5);
+  assert.equal(dc.sanitizeInfo({ backend: 'BaiduNetdisk', quotaResetDay: 32 }).quotaResetDay, null);
+  assert.equal(dc.sanitizeInfo({ backend: 'BaiduNetdisk' }).quotaResetDay, null);
   assert.equal(info.downQuota.length, dc.MAX_FIELD_LENGTH);
   assert.throws(() => dc.sanitizeInfo({ backend: 'evil/../x' }));
   assert.throws(() => dc.sanitizeInfo({ backend: 'bad@name' }));
@@ -278,7 +282,7 @@ test('makeCopyPayload：照搬字段并给副本改名', async () => {
   assert.deepEqual(payload, {
     backend: 'WebDav', label: '我的网盘 副本',
     total: '2TB', free: '800GB', upQuota: '1TB', downQuota: '2TB',
-    upRemaining: '300GB', downRemaining: '1TB',
+    upRemaining: '300GB', downRemaining: '1TB', quotaResetDay: null,
     url: null, username: null, remotePath: null, keepassId: null, extra: {},
   });
   const blank = storeMod.makeCopyPayload({ backend: 'S3', label: '', total: null });

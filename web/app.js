@@ -17,7 +17,7 @@ import { initDriveCache } from './drive-cache.js';
 import { initManifestVolumeImport } from './manifest-volume-import.js';
 import { initHostDisksPanel, hostDisksCacheInfo, hostDisksCachedDoc, cacheHostDisksDoc, restoreHostDisksFromCache, writeHostDisksDoc, rememberManualSerial } from './host-disks-panel.js';
 import { loadHostDisksDoc, describeVirtual, describeTreePath, treePath, probeVolumeSources, readHideNoDisk, writeHideNoDisk, invalidateHostDisksDoc, volumeAliasesFor, setLocalVolumeAlias, applyManualDiskSerial, readPendingSerials, addPendingSerial, clearPendingSerial, applyDerivedSerials, attachVolumeAliases, partitionAliasesFor, setLocalPartitionAlias } from './host-disks-browser.js';
-import { createSelectionStore, isDirSelected, isFileSelected, addDirSelection, removeDirSelection, removeFileDirSelection, removePickedFile, selectionPathKey, copyRefsFor } from './manifest-selection.js';
+import { createSelectionStore, isDirSelected, isFileSelected, addDirSelection, removeDirSelection, removeFileDirSelection, removePickedFile, selectionPathKey, copyRefsFor, addCopyRef } from './manifest-selection.js';
 import { copyBadgeHtml, copyBadgeSlotHtml, copyRefsHtml, ufsCopyBadgeSlotHtml, mergeCopyRefs } from './file-copy-ui.js';
 import { getConfigRepo, onConfigRepo } from './config-repo.js';
 import { COPY_REFS_KEY } from './manifest-selection.js';
@@ -1767,10 +1767,12 @@ function publishHistoryHtml() {
         ? `<div class="ph-preflight">预检失败：${esc(row.preflight.reason)}</div>` : '';
       const detailRows = expanded ? `<div class="ph-detail">${Object.entries(row.results).map(([name, item]) => {
         const action = String(item?.action || 'unknown');
-        const kind = ['linked', 'copied'].includes(action) ? 'ok' : action === 'skipped' ? 'skip' : 'bad';
+        // uploaded = 已 PUT 到远端 WebDAV，和本机中转一样算成功。
+        const kind = ['linked', 'copied', 'uploaded'].includes(action) ? 'ok' : action === 'skipped' ? 'skip' : 'bad';
+        const label = { linked: '链接', copied: '复制', uploaded: '上传', skipped: '跳过', failed: '失败' }[action] || action;
         const reason = item?.reason ? `<div class="ph-reason">原因：${esc(String(item.reason))}</div>` : '';
         return `<div class="ph-detail-row">
-          <span class="ph-act ph-act-${kind}">${esc(action)}</span>
+          <span class="ph-act ph-act-${kind}">${esc(label)}</span>
           <span class="ph-detail-name" title="${esc(name)}">${esc(name)}</span>
           <span class="ph-detail-meta">${esc(String(item?.destRel || item?.method || ''))}</span>
         </div>${reason}`;
@@ -1779,7 +1781,7 @@ function publishHistoryHtml() {
         <div class="ph-run-head" data-action="ufs-publish-history-toggle" data-shard="${esc(row.shard)}">
           <span class="ph-arrow">${expanded ? '▾' : '▸'}</span>
           <span class="ph-time">${esc(new Date(row.at).toLocaleString())}</span>
-          <span class="ph-counts">成功 ${counts.linked + counts.copied} · 跳过 ${counts.skipped} · 失败 ${counts.failed}</span>
+          <span class="ph-counts">成功 ${counts.linked + counts.copied + (counts.uploaded || 0)} · 上传 ${counts.uploaded || 0} · 跳过 ${counts.skipped} · 失败 ${counts.failed}</span>
           <span class="ph-meta">${esc(row.host || '未知主机')} · ${esc(row.targets.join('、') || '无目标')} · ${counts.total} 个文件</span>
         </div>${preflight}${detailRows}</div>`;
     }).join('');
@@ -4209,6 +4211,27 @@ initManifestSync({
 });
 
 installPublisherCommand();
+// WebDAV 上传成功后由发布器回填副本引用：事实源是数据组 /selection.json。
+if (window.ZB) {
+  window.ZB.recordCopyRefs = (records) => {
+    let state = selectionStore.get('copies');
+    for (const item of records || []) {
+      if (!item?.path || !item?.url) continue;
+      const seed = `${item.dir}|${item.destRel}`;
+      let hash = 2166136261;
+      for (let i = 0; i < seed.length; i += 1) hash = Math.imul(hash ^ seed.charCodeAt(i), 16777619);
+      state = addCopyRef(state, item.path, {
+        id: `webdav-${(hash >>> 0).toString(36)}`,
+        kind: 'url',
+        value: item.url,
+        label: `WebDAV · ${item.dir}`,
+        note: `发布上传到 ${item.destRel}`,
+        addedAt: Date.now(),
+      });
+    }
+    selectionStore.set('copies', state);
+  };
+}
 const driveCache = initDriveCache({ api, status });
 initManifestVolumeImport({ api, status });
 initHostDisksPanel({ status });

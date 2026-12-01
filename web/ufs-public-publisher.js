@@ -6,6 +6,7 @@ import {
   listBundles,
   readBundle,
 } from './ufs-store.js';
+import { formatBytes } from './drive-quota.js';
 import { getConnectedFs, fetchLocalHostInfo } from './manifest-sync.js';
 import {
   listShards,
@@ -28,10 +29,15 @@ const TARGET_TAG = 'public_target';
 const BATCH_CHUNK = 500;
 
 export function chunked(values) {
+  return chunkBy(values, BATCH_CHUNK);
+}
+export function chunkBy(values, size) {
+  const step = Math.max(1, Number(size) || BATCH_CHUNK);
   const out = [];
-  for (let i = 0; i < values.length; i += BATCH_CHUNK) out.push(values.slice(i, i + BATCH_CHUNK));
+  for (let i = 0; i < values.length; i += step) out.push(values.slice(i, i + step));
   return out;
 }
+const isWebDav = (target) => String(target?.backend || '') === 'WebDav';
 
 function apiUrl(url) {
   const value = String(url || '');
@@ -127,7 +133,7 @@ export async function preparePublish() {
     const dir = String(entry?.dir || '');
     if (!dir) continue;
     const tags = await readNetDriveTags(connected, dir);
-    if (tags.has(TARGET_TAG)) targets.push({ dir, name: entry.name || dir });
+    if (tags.has(TARGET_TAG)) targets.push({ dir, name: entry.name || dir, backend: String(entry.backend || '') });
   }
 
   const files = [];
@@ -223,16 +229,19 @@ export async function executePublish(plan, options = {}) {
   }
 
   const results = [];
+  const copies = [];
+  const webdavRuns = [];
+  const candidates = new Map();
+  const metaByKey = new Map();
   const now = Date.now();
   const host = String(window.ZB_HOST?.host || 'pc');
 
   for (const target of targets) {
     const payload = [];
-    const destByKey = new Map();
     for (const file of prepared) {
       const key = `${file.bundleId}|${file.rel}|${target.dir}`;
       const destRel = buildDestRel(file);
-      destByKey.set(key, destRel);
+      metaByKey.set(`${target.dir}|${key}`, { ...file, destRel });
       if (file.error) {
         results.push({ key, action: 'failed', reason: file.error });
         continue;
@@ -258,9 +267,48 @@ export async function executePublish(plan, options = {}) {
         reason: String(err?.message || err),
       })) }));
       for (const item of data.results || []) {
-        results.push({ ...item, destRel: destByKey.get(item.key) || '' });
+        results.push({ ...item, destRel: metaByKey.get(`${target.dir}|${item.key}`)?.destRel || '' });
+        if (isWebDav(target) && ['linked', 'copied', 'skipped'].includes(item.action)) {
+          const list = candidates.get(target.dir) || (candidates.set(target.dir, []).get(target.dir));
+          list.push({ ...metaByKey.get(`${target.dir}|${item.key}`), key: item.key });
+        }
       }
     }
+  }
+
+  // 本机中转完成后，把 WebDAV 目标真正 PUT 到远端；逐文件失败隔离。
+  for (const target of targets.filter(isWebDav)) {
+    const list = candidates.get(target.dir) || [];
+    for (const group of chunkBy(list, 100)) {
+      const uploaded = await api('/api/drive/webdav/upload', {
+        method: 'POST',
+        body: JSON.stringify({
+          target: target.dir,
+          files: group.map((item) => ({
+            key: item.key, bundleId: item.bundleId, year: item.year,
+            destRel: item.destRel, size: item.size,
+          })),
+          vaultSessionId: options.vaultSessionId || '',
+        }),
+      }).catch((err) => ({
+        target: target.dir,
+        results: group.map((item) => ({
+          key: `${item.key}|webdav`, action: 'failed', reason: String(err?.message || err),
+        })),
+      }));
+      for (const item of uploaded.results || []) {
+        results.push({ ...item, destRel: metaByKey.get(`${target.dir}|${String(item.key).replace(/\|webdav$/, '')}`)?.destRel || '' });
+        if (item.action === 'uploaded' && item.remoteUrl) {
+          const source = metaByKey.get(`${target.dir}|${String(item.key).replace(/\|webdav$/, '')}`);
+          copies.push({ path: source?.localPath || '', url: item.remoteUrl, dir: target.dir, destRel: item.destRel });
+        }
+      }
+      if (uploaded.quota) webdavRuns.push({ target: target.dir, quota: uploaded.quota, bytes: uploaded.bytes || 0 });
+    }
+  }
+
+  if (copies.length && typeof window !== 'undefined' && typeof window.ZB?.recordCopyRefs === 'function') {
+    try { window.ZB.recordCopyRefs(copies); } catch { /* 副本写入失败不影响上传结果 */ }
   }
 
   const runId = stamp(now);
@@ -270,9 +318,10 @@ export async function executePublish(plan, options = {}) {
     host,
     targets: targets.map((target) => target.dir),
     results: Object.fromEntries(results.map((item) => [item.key, item])),
+    webdav: webdavRuns,
   };
   await appendShard(connected, `ufs-public-state/${safeKey(runId)}`, 'publish', out, { at: now, host });
-  return { ok: true, runId, results, targets: targets.map((target) => target.dir) };
+  return { ok: true, runId, results, targets: targets.map((target) => target.dir), webdav: webdavRuns, copies: copies.length };
 }
 
 /** 命令入口：预检 → 确认 → 执行。UI 按钮也走这里，保证逻辑同源。 */
@@ -306,15 +355,52 @@ export async function runPublicPublish(options = {}) {
     }
     return { ok: false, reason, summary, runId };
   }
+  // WebDAV 目标：发布前先按「账期初剩余 - 本期已用」估算，避免白传后才发现超额。
+  const webdavTargets = plan.targets.filter(isWebDav);
+  const estimatedBytes = plan.files.reduce((sum, file) => sum + (Number(file.size) || 0), 0);
+  const quotaChecks = [];
+  for (const target of webdavTargets) {
+    try {
+      const check = await api('/api/drive/webdav/quota', {
+        method: 'POST',
+        body: JSON.stringify({ target: target.dir, estimatedBytes }),
+      });
+      quotaChecks.push({ target: target.dir, name: target.name, ...check });
+    } catch (err) {
+      quotaChecks.push({
+        target: target.dir, name: target.name, allowed: true, level: 'unknown',
+        reason: `流量预检失败：${String(err?.message || err)}`,
+      });
+    }
+  }
+  summary.webdav = quotaChecks;
+  const blocked = quotaChecks.filter((check) => check.allowed === false);
+  if (blocked.length) {
+    const reason = `WebDAV 流量不足：${blocked.map((check) => `${check.name} ${check.reason}`).join('；')}`;
+    try { await appendPreflightFailure(plan.connected, reason, summary); } catch { /* 历史失败不挡提示 */ }
+    return { ok: false, reason, summary };
+  }
+
   if (!options.autoConfirm) {
     const lines = [
       `将发布 ${plan.files.length} 个文件到 ${plan.targets.length} 个网盘：${plan.targets.map((t) => t.name).join('、')}。`,
       `跳过：zip 源 ${plan.skipped.zip} 个、旧分片 ${plan.skipped.legacy} 个、源不可用 ${plan.skipped.noSource} 个。`,
+      ...quotaChecks.map((check) => `WebDAV「${check.name}」：预计最多 ${formatBytes(estimatedBytes)}；账期 ${check.period || '未知'}，${check.reason}`),
       '确认继续？',
     ];
     if (typeof window !== 'undefined' && !window.confirm(lines.join('\n'))) return { ok: false, reason: 'cancelled', summary };
   }
-  const result = await executePublish(plan, options);
+
+  let executeOptions = options;
+  if (webdavTargets.length && !options.vaultSessionId) {
+    try {
+      const { ensureVaultSession } = await import('./vault.js');
+      executeOptions = { ...options, vaultSessionId: await ensureVaultSession() };
+    } catch (err) {
+      return { ok: false, reason: String(err?.message || err), summary };
+    }
+  }
+  const result = await executePublish(plan, executeOptions);
   return { ...result, summary };
 }
 
@@ -347,6 +433,7 @@ export async function readPublishHistory(connected = getConnectedFs()) {
         total: values.length,
         linked: count('linked'),
         copied: count('copied'),
+        uploaded: count('uploaded'),
         skipped: count('skipped'),
         failed: count('failed'),
       },

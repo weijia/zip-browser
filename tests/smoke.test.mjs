@@ -1048,7 +1048,7 @@ test('hostinfo api and v2 sync assets are served', async () => {
   for (const file of [
     '/manifest-export.js', '/manifest-sync.js',
     '/drive-backends.js', '/drive-cache-store.js', '/drive-cache.js', '/manifest-volume-import.js',
-    '/config-repo.js', '/vault-sync.js',
+    '/config-repo.js', '/vault-sync.js', '/drive-quota.js',
     '/ufs-nodes-reader.js', '/host-disk-merge.js', '/host-disks-panel.js', '/host-disks-browser.js', '/device-registry-store.js', '/text-selection-guard.js',
     '/vendor/zen-fs-config-ui.js',
     '/vendor/zen-rs-client.global.js',

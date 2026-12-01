@@ -102,6 +102,7 @@ function renderList(info) {
       ['上行/月', item.upQuota],
       ['下行/月', item.downQuota],
       ['剩余上行', item.upRemaining],
+      ['每月重置日', item.quotaResetDay ? `${item.quotaResetDay} 号` : null],
       ['剩余下行', item.downRemaining],
       ['URL', item.url],
       ['账号', item.username],
@@ -381,6 +382,7 @@ function enterEditMode(entry) {
   setVal('dcUp', entry.upQuota);
   setVal('dcDown', entry.downQuota);
   setVal('dcUpLeft', entry.upRemaining);
+  setVal('dcQuotaResetDay', entry.quotaResetDay);
   setVal('dcDownLeft', entry.downRemaining);
   setVal('dcUrl', entry.url);
   setVal('dcUsername', entry.username);
@@ -456,6 +458,7 @@ async function onSave(event) {
     upQuota: $('dcUp')?.value || '',
     downQuota: $('dcDown')?.value || '',
     upRemaining: $('dcUpLeft')?.value || '',
+    quotaResetDay: $('dcQuotaResetDay')?.value || '',
     downRemaining: $('dcDownLeft')?.value || '',
     url: $('dcUrl')?.value || '',
     username: $('dcUsername')?.value || '',

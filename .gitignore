@@ -10,6 +10,11 @@ version.json
 # 测试生成的样例（可用 npm run samples 重新生成，测试缺失时也会自动生成）
 samples/
 tests/.version-state*.json
+# 测试跑到一半失败时残留的临时目录（smoke 用例在工作区内建）
+tests/.trash-*/
+tests/mft-*/
+tests/explorer-*/
+tests/dl-*/
 
 # 本机配置 / 密码库 / 临时文件
 .env

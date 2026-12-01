@@ -45,6 +45,14 @@ function cleanExtra(raw) {
   return out;
 }
 
+/** 每月重置日：接受 1-31 的数字或数字字符串，其他一律视为未填。 */
+function normalResetDay(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const day = Number(value);
+  if (!Number.isInteger(day) || day < 1 || day > 31) return null;
+  return day;
+}
+
 function cleanEntry(raw) {
   if (!raw || typeof raw !== 'object' || typeof raw.dir !== 'string') return null;
   const text = (value) => (typeof value === 'string' ? value : null);
@@ -59,6 +67,8 @@ function cleanEntry(raw) {
     downQuota: text(raw.downQuota),
     upRemaining: text(raw.upRemaining),
     downRemaining: text(raw.downRemaining),
+    // 表单提交的是字符串，这里统一转成数字，避免「填了却没存下」。
+    quotaResetDay: normalResetDay(raw.quotaResetDay),
     // 额外信息：自动上传连接参数；密码只存 KeePass 条目 id，不存明文。
     url: text(raw.url),
     username: text(raw.username),
@@ -116,6 +126,7 @@ export function makeCopyPayload(entry) {
     downQuota: raw.downQuota ?? null,
     upRemaining: raw.upRemaining ?? null,
     downRemaining: raw.downRemaining ?? null,
+    quotaResetDay: normalResetDay(raw.quotaResetDay),
     // 额外信息一并复制，省去重新填 URL/账号/KeePass 引用。
     url: raw.url ?? null,
     username: raw.username ?? null,

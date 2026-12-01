@@ -94,6 +94,12 @@ export function sanitizeExtra(raw) {
   return out;
 }
 
+function resetDay(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const day = Number(value);
+  return Number.isInteger(day) && day >= 1 && day <= 31 ? day : null;
+}
+
 /** 字段清洗：容量等选填项允许缺省（null），非空一律转字符串并截断。 */
 export function sanitizeInfo(raw = {}) {
   const backend = String(raw.backend || '').trim();
@@ -113,6 +119,8 @@ export function sanitizeInfo(raw = {}) {
     downQuota: text(raw.downQuota),
     upRemaining: text(raw.upRemaining),
     downRemaining: text(raw.downRemaining),
+    // 上行流量账期：每月几号重置，1-31；空表示按自然月 1 号。
+    quotaResetDay: resetDay(raw.quotaResetDay),
     // 额外信息（所有后端可填）：自动上传所需的连接参数。密码只存 KeePass 条目 id 引用。
     url: text(raw.url),
     username: text(raw.username),
@@ -143,6 +151,7 @@ function infoDoc(info, updatedAt) {
     downQuota: info.downQuota,
     upRemaining: info.upRemaining,
     downRemaining: info.downRemaining,
+    quotaResetDay: info.quotaResetDay,
     url: info.url,
     username: info.username,
     remotePath: info.remotePath,
@@ -217,6 +226,7 @@ export async function listEntries(cacheRoot) {
       downQuota: typeof info?.downQuota === 'string' ? info.downQuota : null,
       upRemaining: typeof info?.upRemaining === 'string' ? info.upRemaining : null,
       downRemaining: typeof info?.downRemaining === 'string' ? info.downRemaining : null,
+      quotaResetDay: resetDay(info?.quotaResetDay),
       url: typeof info?.url === 'string' ? info.url : null,
       username: typeof info?.username === 'string' ? info.username : null,
       remotePath: typeof info?.remotePath === 'string' ? info.remotePath : null,
