@@ -1,16 +1,24 @@
 // 密码库（KeePass 格式）。
 // server 模式：KDBX 由本机 Node 服务解密（/api/vault/*），主密码只发给本机服务；
-// browser 模式：kdbxweb + hash-wasm 在浏览器内加解密，库文件只存本地/配置同步组。
+// browser 模式：kdbxweb + hash-wasm 在浏览器内加解密。
+// 库文件放在共享配置同步组（appId=dir-struct-gen）的 /vault，会随该组同步到远端；
+// 旧版本放在独立组（appId=zip-browser）的 /vault，启动时一次性迁移过来。
+import { onConfigRepo } from './config-repo.js';
+import { planVaultSync } from './vault-sync.js';
+
 const BROWSER_MODE = typeof window !== 'undefined' && window.ZB_HOST?.vaultMode === 'browser';
 const TOKEN = window.__LOCAL_TOKEN__;
-const APP_ID = 'zip-browser';
+const LEGACY_APP_ID = 'zip-browser';
 const VAULT_KEY = '/vault';
 const LOCAL_KEY = 'zip-browser:vault:v1';
-// 缺省解压密码：与密码库无关，独立存于同一本地仓库 + localStorage 兜底。明文保存，仅本机只读工具使用。
+const DIRTY_KEY = 'zip-browser:vault:dirty:v1';
+// 缺省解压密码：与密码库无关，明文保存，继续留在旧的独立组 + localStorage（不上云）。
 const DEF_KEY = '/defaultPassword';
 const DEF_LOCAL = 'zip-browser:defaultpw:v1';
 
-let repo = null;
+let repo = null;          // 共享同步组（manifest-sync 的 connect）
+let legacyRepo = null;    // 旧独立组：只用于迁移旧 /vault 和读写缺省密码
+let legacyPromise = null;
 let vaultData = null;        // base64 字符串，null 表示还没有库
 let sessionId = null;        // server 模式的会话
 let db = null;               // browser 模式已解锁的 Kdbx 实例
@@ -53,16 +61,50 @@ function writeLocal(value) {
     else localStorage.setItem(LOCAL_KEY, value);
   } catch { /* 隐私模式：仍有内存态 */ }
 }
+function readDirty() {
+  try { return localStorage.getItem(DIRTY_KEY) === '1'; } catch { return false; }
+}
+function writeDirty(value) {
+  try {
+    if (value) localStorage.setItem(DIRTY_KEY, '1');
+    else localStorage.removeItem(DIRTY_KEY);
+  } catch { /* 隐私模式：仍有内存态 */ }
+}
+function repoVault() {
+  try {
+    const value = repo?.getConfig?.(VAULT_KEY);
+    return typeof value === 'string' && value ? value : null;
+  } catch { return null; }
+}
+function legacyVault() {
+  try {
+    const value = legacyRepo?.getConfig?.(VAULT_KEY);
+    return typeof value === 'string' && value ? value : null;
+  } catch { return null; }
+}
+function ensureLegacyRepo() {
+  if (legacyRepo) return Promise.resolve(legacyRepo);
+  if (legacyPromise) return legacyPromise;
+  const lib = typeof window !== 'undefined' ? window.ZenFSConfig : null;
+  if (!lib || typeof lib.createConfigRepo !== 'function') return Promise.resolve(null);
+  legacyPromise = Promise.resolve()
+    .then(() => lib.createConfigRepo(LEGACY_APP_ID))
+    .then((created) => { legacyRepo = created || null; return legacyRepo; })
+    .catch(() => null);
+  return legacyPromise;
+}
 function writeRepo(value) {
-  if (!repo || typeof repo.setConfig !== 'function') return;
+  if (!repo || typeof repo.setConfig !== 'function') return false;
   try {
     if (value == null) repo.removeConfig?.(VAULT_KEY);
     else repo.setConfig(VAULT_KEY, value);
-  } catch { /* 降级 localStorage */ }
+    return true;
+  } catch { return false; }
 }
 function persist() {
   writeLocal(vaultData);
-  writeRepo(vaultData);
+  // 没连上共享组时先记脏，等 connect 后再补写，避免离线改动被远端旧副本盖掉。
+  writeDirty(!writeRepo(vaultData));
 }
 
 async function callApi(path, body) {
@@ -217,26 +259,47 @@ function scheduleLockOnHide() {
 
 // ---- 对外状态操作 ----
 
+// 共享组 arrive / 断开时重新对齐；断连期间保留内存态和 localStorage，不写任何后端。
+async function reconcileSharedRepo(next) {
+  repo = next || null;
+  if (!repo) return;
+  const target = repo;
+  await ensureLegacyRepo();
+  if (repo !== target) return; // 等待旧组时又断开了：放弃这次写入
+  const plan = planVaultSync({
+    shared: repoVault(),
+    local: vaultData,
+    legacy: legacyVault(),
+    dirty: readDirty(),
+  });
+  if (!plan.value) return;
+  if (plan.value !== vaultData) {
+    vaultData = plan.value;
+    writeLocal(vaultData);
+    if (sessionId || db) lock();
+    else notify();
+  }
+  if (plan.writeShared) writeRepo(plan.value);
+  if (plan.clearDirty) writeDirty(false);
+  if (plan.removeLegacy) {
+    try { legacyRepo?.removeConfig?.(VAULT_KEY); } catch { /* 旧组只读也无所谓 */ }
+  }
+}
+
 export async function initVault(onState) {
   stateCb = onState;
-  const lib = window.ZenFSConfig;
-  if (lib && typeof lib.createConfigRepo === 'function') {
-    try { repo = await lib.createConfigRepo(APP_ID); } catch { repo = null; }
-  }
   vaultData = readLocal();
-  if (repo && !vaultData) {
-    try {
-      const r = repo.getConfig(VAULT_KEY);
-      if (typeof r === 'string') { vaultData = r; writeLocal(vaultData); }
-    } catch { /* 没有就保持 null */ }
-  }
+  await ensureLegacyRepo();
   defaultPassword = readLocalDef();
-  if (repo && !defaultPassword) {
+  if (legacyRepo && !defaultPassword) {
     try {
-      const r = repo.getConfig(DEF_KEY);
+      const r = legacyRepo.getConfig(DEF_KEY);
       if (typeof r === 'string') { defaultPassword = r; writeLocalDef(defaultPassword); }
     } catch { /* 没有就保持 null */ }
   }
+  // 共享组可能晚于本模块 connect（见 config-repo.js 的时序说明）：订阅会立即回调一次，
+  // 也会在后续 connect 时再次回调，因此这里不再自建 repo。
+  onConfigRepo((next) => { void reconcileSharedRepo(next); });
   document.addEventListener('visibilitychange', scheduleLockOnHide);
   window.addEventListener('beforeunload', () => {
     if (BROWSER_MODE ? db : sessionId) lock();
@@ -450,10 +513,11 @@ function writeLocalDef(value) {
   } catch { /* 隐私模式 */ }
 }
 function writeRepoDef(value) {
-  if (!repo || typeof repo.setConfig !== 'function') return;
+  // 明文缺省密码不上云：继续只写旧独立组 + localStorage。
+  if (!legacyRepo || typeof legacyRepo.setConfig !== 'function') return;
   try {
-    if (value == null) repo.removeConfig?.(DEF_KEY);
-    else repo.setConfig(DEF_KEY, value);
+    if (value == null) legacyRepo.removeConfig?.(DEF_KEY);
+    else legacyRepo.setConfig(DEF_KEY, value);
   } catch { /* 降级 localStorage */ }
 }
 function persistDef() {
@@ -575,7 +639,7 @@ function renderVault() {
   const st = snapshot();
   if (!st.hasVault) {
     titleEl.textContent = '创建密码库';
-    hintEl.textContent = '设置一个主密码，以后所有 zip 密码都保存在这个 KeePass 格式的库里（存于 zen-fs-config，可随后端同步）。';
+    hintEl.textContent = '设置一个主密码，以后所有 zip 密码和网盘账号引用都保存在这个 KeePass 格式的库里（存于共享同步配置组，会随后端同步；主密码不上传）。';
     bodyEl.innerHTML = `
       <input id="vaultMaster" type="password" placeholder="设置主密码" autocomplete="new-password">
       <input id="vaultConfirm" type="password" placeholder="再次输入主密码" autocomplete="new-password">
