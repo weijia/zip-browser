@@ -4223,6 +4223,55 @@ initManifestSync({
   getCopyRefs: () => copyViewState(),
 });
 
+let confirmWaiter = null;
+
+function settleConfirm(value) {
+  const waiter = confirmWaiter;
+  confirmWaiter = null;
+  const modal = document.getElementById('confirmModal');
+  if (modal) modal.classList.add('hidden');
+  if (waiter) waiter(value);
+}
+
+/** 页面内确认框：内嵌预览里 window.confirm 不渲染会卡死，发布等操作统一走这里。 */
+function confirmDialog(message, options = {}) {
+  let modal = document.getElementById('confirmModal');
+  if (!modal) {
+    modal = document.createElement('div');
+    modal.id = 'confirmModal';
+    modal.className = 'modal hidden';
+    modal.innerHTML = `<div class="modal-card">
+      <div class="modal-head"><h2>${esc(options.title || '确认操作')}</h2>
+        <button type="button" class="modal-x" data-confirm="cancel" data-confirm-x="1" aria-label="取消">×</button></div>
+      <p data-confirm-message style="white-space:pre-wrap;max-height:50vh;overflow:auto"></p>
+      <div class="modal-actions">
+        <button type="button" data-confirm="cancel">取消</button>
+        <button type="button" class="primary" data-confirm="ok">确定</button>
+      </div>
+    </div>`;
+    document.body.appendChild(modal);
+    modal.addEventListener('click', (event) => {
+      const hit = event.target.closest('[data-confirm]');
+      if (hit) { settleConfirm(hit.dataset.confirm === 'ok'); return; }
+      if (event.target === modal) settleConfirm(false);
+    });
+    document.addEventListener('keydown', (event) => {
+      if (modal.classList.contains('hidden') || event.key !== 'Escape') return;
+      event.preventDefault();
+      settleConfirm(false);
+    });
+  }
+  modal.querySelector('[data-confirm-message]').textContent = String(message || '');
+  modal.querySelector('[data-confirm="ok"]').textContent = options.okText || '确定';
+  modal.querySelectorAll('[data-confirm="cancel"]').forEach((el) => {
+    if (el.tagName === 'BUTTON' && !el.hasAttribute('data-confirm-x')) el.textContent = options.cancelText || '取消';
+  });
+  modal.classList.remove('hidden');
+  return new Promise((resolve) => { confirmWaiter = resolve; });
+}
+
+if (window.ZB) window.ZB.confirmDialog = confirmDialog;
+
 installPublisherCommand();
 // 副本的唯一事实源是数据组 /copies：发布器写完直接派发事件，界面按记录重建徽标。
 initCopyView({

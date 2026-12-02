@@ -1,6 +1,9 @@
 // 网盘月流量口径：把登记里的自由文本解析为字节，并按「每月重置日」切账期。
 // 纯函数，前端展示预检和服务端上传记账共用。
 
+/** 每次发布给网盘账号留的保底上行，不参与本次挑选；避免把额度用满导致单个大文件传不完整。 */
+export const UPLOAD_RESERVE_BYTES = 300 * 1024 ** 2;
+
 const UNIT_BYTES = {
   B: 1,
   KB: 1024, K: 1024,
@@ -61,29 +64,59 @@ export function billingPeriod(resetDay, now = Date.now()) {
 
 /**
  * 流量预检。upRemaining 按「账期初剩余上行」解释，本期已用由上传台账累计。
- * 解析不出额度时不拦截，只给出 unknown 让用户自己判断。
+ * 没填剩余时回落到 upQuota（登记里的「上行额度」整期口径），两者都解析不出才算 unknown。
+ * spendableBytes = remainingBytes - 保底余量，是本次真正可用来挑整文件的预算。
  */
-export function planQuota({ upRemaining, resetDay = 1, usedBytes = 0, estimatedBytes = 0 } = {}) {
-  const budgetBytes = parseQuotaBytes(upRemaining);
+export function planQuota({
+  upRemaining, upQuota, resetDay = 1, usedBytes = 0, estimatedBytes = 0,
+  reserveBytes = UPLOAD_RESERVE_BYTES,
+} = {}) {
+  const budgetBytes = parseQuotaBytes(upRemaining) ?? parseQuotaBytes(upQuota);
   const used = Math.max(0, Number(usedBytes) || 0);
   const estimated = Math.max(0, Number(estimatedBytes) || 0);
+  const reserve = Math.max(0, Number(reserveBytes) || 0);
   if (budgetBytes === null) {
     return {
       known: false, budgetBytes: null, usedBytes: used, remainingBytes: null,
+      reserveBytes: reserve, spendableBytes: null,
       estimatedBytes: estimated, allowed: true, level: 'unknown',
       reason: '剩余上行无法解析（请填如 12 GB），本次不拦截，请自行核对流量',
     };
   }
   const remainingBytes = Math.max(0, budgetBytes - used);
-  const level = estimated > remainingBytes ? 'block'
-    : (remainingBytes > 0 && estimated > remainingBytes * 0.8 ? 'warn' : 'ok');
+  const spendableBytes = Math.max(0, remainingBytes - reserve);
+  const level = estimated > spendableBytes ? 'block'
+    : (spendableBytes > 0 && estimated > spendableBytes * 0.8 ? 'warn' : 'ok');
   const reason = level === 'block'
-    ? `预计上传 ${formatBytes(estimated)}，超过本期剩余 ${formatBytes(remainingBytes)}`
+    ? `预计上传 ${formatBytes(estimated)}，超过本期可用 ${formatBytes(spendableBytes)}（剩余 ${formatBytes(remainingBytes)}，预留 ${formatBytes(reserve)} 保底）`
     : level === 'warn'
-      ? `预计上传 ${formatBytes(estimated)}，接近本期剩余 ${formatBytes(remainingBytes)}`
-      : `本期剩余 ${formatBytes(remainingBytes)}，预计上传 ${formatBytes(estimated)}`;
+      ? `预计上传 ${formatBytes(estimated)}，接近本期可用 ${formatBytes(spendableBytes)}（含 ${formatBytes(reserve)} 保底）`
+      : `本期可用 ${formatBytes(spendableBytes)}（剩余 ${formatBytes(remainingBytes)}，预留 ${formatBytes(reserve)} 保底），预计上传 ${formatBytes(estimated)}`;
   return {
-    known: true, budgetBytes, usedBytes: used, remainingBytes, estimatedBytes: estimated,
-    allowed: level !== 'block', level, reason,
+    known: true, budgetBytes, usedBytes: used, remainingBytes, reserveBytes: reserve, spendableBytes,
+    estimatedBytes: estimated, allowed: level !== 'block', level, reason,
   };
+}
+
+/**
+ * 在可用额度内挑整文件：一个文件装不下就整个顺延，绝不切分，保证单个文件完整。
+ * 大文件装不下时继续试后面更小的，尽量把额度用满。limit 为 null/undefined 表示额度未知，全部放行。
+ */
+export function selectWithinBudget(files, limit) {
+  const list = Array.isArray(files) ? files : [];
+  const known = limit !== null && limit !== undefined && Number.isFinite(Number(limit));
+  const cap = known ? Math.max(0, Number(limit)) : null;
+  const selected = [];
+  const deferred = [];
+  let bytes = 0;
+  for (const file of list) {
+    const size = Math.max(0, Number(file?.size) || 0);
+    if (cap === null || bytes + size <= cap) {
+      selected.push(file);
+      bytes += size;
+    } else {
+      deferred.push(file);
+    }
+  }
+  return { selected, deferred, bytes, known };
 }

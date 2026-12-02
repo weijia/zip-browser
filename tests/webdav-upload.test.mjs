@@ -99,7 +99,7 @@ test('WebDAV 上传到中转站文件，HEAD 幂等跳过，配额记账与超�
     assert.equal(second.bytes, 0);
 
     upRemaining = '1 B';
-    await assert.rejects(() => uploadWebdav(request, options), /超过本期剩余/);
+    await assert.rejects(() => uploadWebdav(request, options), /超过本期可用/);
   } finally {
     dav.server.close();
     await fs.rm(root, { recursive: true, force: true });
@@ -149,6 +149,72 @@ test('同一远端路径只写一次：探测报存在，异内容拒绝覆盖',
     assert.equal(uploaded.results[0].action, 'conflict');
     assert.equal(uploaded.bytes, 0);
     assert.deepEqual(dav.files.get(`/dav/public/${destRel}`), remote, '远端内容必须原样保留');
+  } finally {
+    dav.server.close();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('部分上传：留 300MB 保底，装不下的整文件顺延，单文件不切分', async () => {
+  const dav = fakeDav();
+  await new Promise((resolve) => dav.server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${dav.server.address().port}`;
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'zb-webdav-'));
+  const key = ufsTagKey('bundle-1');
+  const stagedDir = path.join(root, 'WebDav-1', 'data', 'public', '2026', key);
+  await fs.mkdir(stagedDir, { recursive: true });
+  // 账期剩余刻意压到不足 300MB：保底后可用为 0，全部文件都应顺延。
+  const small = Buffer.from('small file');
+  await fs.writeFile(path.join(stagedDir, 'a.txt'), small);
+  await fs.writeFile(path.join(stagedDir, 'b.txt'), Buffer.from('another small file'));
+
+  const options = {
+    readCache: async () => ({
+      cacheRoot: root,
+      entries: [{
+        dir: 'WebDav-1', backend: 'WebDav', url: base, username: 'davuser',
+        keepassId: 'kp-1', remotePath: '/dav', upRemaining: '100 MB', quotaResetDay: 5,
+      }],
+    }),
+    getPassword: () => 'davpass',
+  };
+  const fileOf = (name) => ({
+    key: `bundle-1|dir/${name}|WebDav-1`, bundleId: 'bundle-1', year: '2026', destRel: `2026/${key}/${name}`,
+  });
+  const request = {
+    target: 'WebDav-1',
+    files: [fileOf('a.txt'), fileOf('b.txt')],
+    vaultSessionId: 'test-session', allowPartial: true,
+  };
+
+  try {
+    // 非 partial：超保底后整批拒绝（保持旧行为）。
+    await assert.rejects(() => uploadWebdav({ ...request, allowPartial: false }, options), /超过本期可用/);
+
+    // partial：全部顺延，远端一个字节都没写，账本也不记。
+    const deferred = await uploadWebdav(request, options);
+    assert.equal(deferred.deferredCount, 2);
+    assert.equal(deferred.bytes, 0);
+    assert.equal(deferred.quota.spendableBytes, 0);
+    assert.equal(deferred.quota.reserveBytes, 300 * 1024 ** 2);
+    assert.ok(deferred.results.every((row) => row.action === 'deferred'));
+    assert.equal(dav.files.size, 0, '顺延的文件不该出现在远端');
+
+    // 放宽额度到够用：整文件上传，单个文件完整性不受影响。
+    const roomy = {
+      ...options,
+      readCache: async () => ({
+        cacheRoot: root,
+        entries: [{
+          dir: 'WebDav-1', backend: 'WebDav', url: base, username: 'davuser',
+          keepassId: 'kp-1', remotePath: '/dav', upRemaining: '1 GB', quotaResetDay: 5,
+        }],
+      }),
+    };
+    const done = await uploadWebdav(request, roomy);
+    assert.equal(done.deferredCount, 0);
+    assert.ok(done.results.every((row) => row.action === 'uploaded'));
+    assert.deepEqual(dav.files.get(`/dav/public/2026/${key}/a.txt`), small);
   } finally {
     dav.server.close();
     await fs.rm(root, { recursive: true, force: true });

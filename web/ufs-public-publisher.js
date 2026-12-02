@@ -412,6 +412,7 @@ export async function executePublish(plan, options = {}) {
               destRel: file.destRel, size: file.size,
             })),
             vaultSessionId,
+            allowPartial: true,
           }),
         }).catch((err) => ({
           results: group.map((file) => ({ key: keyOf(file), action: 'failed', reason: String(err?.message || err) })),
@@ -419,6 +420,11 @@ export async function executePublish(plan, options = {}) {
         for (const result of data.results || []) {
           const file = group.find((item) => keyOf(item) === result.key);
           if (!file) continue;
+          // 顺延的文件远端还没写，绝不能记 active 副本；否则下次会因「记录已存在」跳过。
+          if (result.action === 'deferred') {
+            emit(file, { action: 'deferred', stage: 'upload', reason: result.reason || '顺延到下个账期' });
+            continue;
+          }
           if (result.action === 'uploaded' || result.action === 'skipped') {
             remember(file, 'active');
             copies += 1;
@@ -432,7 +438,10 @@ export async function executePublish(plan, options = {}) {
           }
           emit(file, { action: result.action, stage: 'upload', reason: result.reason || '上传失败' });
         }
-        if (data.quota) webdavRuns.push({ target: targetId, quota: data.quota, bytes: data.bytes || 0 });
+        if (data.quota) webdavRuns.push({
+          target: targetId, quota: data.quota, bytes: data.bytes || 0,
+          deferredBytes: data.deferredBytes || 0, deferredCount: data.deferredCount || 0,
+        });
       }
     }
 
@@ -523,21 +532,32 @@ export async function runPublicPublish(options = {}) {
     }
   }
   summary.webdav = quotaChecks;
-  const blocked = quotaChecks.filter((check) => check.allowed === false);
-  if (blocked.length) {
-    const reason = `WebDAV 流量不足：${blocked.map((check) => `${check.name} ${check.reason}`).join('；')}`;
-    try { await appendPreflightFailure(plan.connected, reason, summary); } catch { /* 历史失败不挡提示 */ }
-    return { ok: false, reason, summary };
-  }
+  // 额度不够不再整体拦掉：服务端 HEAD 后只传装得下的整文件（含 300 MB 保底），其余顺延到下个账期。
+  // 只有「目标一个文件都装不下」才在确认框里明确提示，让用户自己决定。
 
   if (!options.autoConfirm) {
     const lines = [
       `将发布 ${plan.files.length} 个文件到 ${plan.targets.length} 个网盘：${plan.targets.map((t) => t.name).join('、')}。`,
       `跳过：zip 源 ${plan.skipped.zip} 个、旧分片 ${plan.skipped.legacy} 个、源不可用 ${plan.skipped.noSource} 个。`,
-      ...quotaChecks.map((check) => `WebDAV「${check.name}」：预计最多 ${formatBytes(estimatedBytes)}；账期 ${check.period || '未知'}，${check.reason}`),
+      ...quotaChecks.map((check) => {
+        if (check.known !== true) return `WebDAV「${check.name}」：${check.reason}（额度未知，不按额度切批）`;
+        const cap = `WebDAV「${check.name}」：本期剩余 ${formatBytes(check.remainingBytes)}（账期 ${check.period || '未知'}），预留 ${formatBytes(check.reserveBytes)} 保底后可传 ${formatBytes(check.spendableBytes)}。`;
+        return check.allowed === false
+          ? `${cap}预计 ${formatBytes(estimatedBytes)}，本次只传装得下的整文件，其余顺延到下个账期。`
+          : `${cap}预计 ${formatBytes(estimatedBytes)}，可全部上传。`;
+      }),
       '确认继续？',
     ];
-    if (typeof window !== 'undefined' && !window.confirm(lines.join('\n'))) return { ok: false, reason: 'cancelled', summary };
+    if (typeof window !== 'undefined') {
+      // 内嵌预览里 window.confirm 不渲染，优先用页面内确认框（由 app.js 注册）。
+      const ask = typeof options.confirm === 'function'
+        ? options.confirm
+        : typeof window.ZB?.confirmDialog === 'function' ? window.ZB.confirmDialog : null;
+      const approved = ask
+        ? await ask(lines.join('\n'), { title: '发布 public 文件' })
+        : window.confirm(lines.join('\n'));
+      if (!approved) return { ok: false, reason: 'cancelled', summary };
+    }
   }
 
   let executeOptions = options;

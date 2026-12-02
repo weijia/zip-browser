@@ -8,7 +8,9 @@ import { HttpError } from './util.js';
 import { readCache, DATA_DIRNAME } from './drive-cache.js';
 import { getPassword } from './vault-service.js';
 import { validateDestRel } from './ufs-publish.js';
-import { billingPeriod, planQuota } from '../web/drive-quota.js';
+import {
+  billingPeriod, planQuota, selectWithinBudget, formatBytes,
+} from '../web/drive-quota.js';
 
 const LEDGER_FILE = 'upload-ledger.json';
 const BACKEND = 'WebDav';
@@ -201,6 +203,7 @@ export async function checkWebdavQuota(body, options = {}) {
   const usedBytes = await readLedger(dataDir, period.key);
   const plan = planQuota({
     upRemaining: entry.upRemaining,
+    upQuota: entry.upQuota,
     resetDay: entry.quotaResetDay,
     usedBytes,
     estimatedBytes,
@@ -244,6 +247,7 @@ export async function probeWebdav(body, options = {}) {
 /**
  * 执行上传：文件必须已经 Publish 到本机中转站，逐文件结果隔离。
  * 远端路径只写一次：已存在就绝不 PUT——同大小记 skipped，不同大小记 conflict。
+ * allowPartial=true 时只上传装得下的整文件，装不下的记 deferred 顺延；绝不切分单个文件。
  */
 export async function uploadWebdav(body, options = {}) {
   const target = String(body?.target || '').trim();
@@ -252,6 +256,7 @@ export async function uploadWebdav(body, options = {}) {
   if (files.length > MAX_FILES) throw new HttpError(400, `单次最多上传 ${MAX_FILES} 个文件`);
   const sessionId = String(body?.vaultSessionId || '');
   if (!sessionId) throw new HttpError(401, '请先解锁密码库再上传');
+  const allowPartial = body?.allowPartial === true;
 
   const { entry, dataDir } = await getTarget(target, options);
   const prepared = prepareItems(files, entry, dataDir, target);
@@ -261,55 +266,111 @@ export async function uploadWebdav(body, options = {}) {
   }));
   const estimatedBytes = estimates.reduce((sum, size) => sum + size, 0);
   const quota = await checkWebdavQuota({ target, estimatedBytes }, options);
-  if (!quota.allowed) throw new HttpError(409, quota.reason);
+  // 非 partial 保持原行为：超额度整批拒绝。partial 交给下面的挑文件逻辑。
+  if (!quota.allowed && !allowPartial) throw new HttpError(409, quota.reason);
 
   const headers = { Authorization: basicAuth(sessionId, entry, options) };
-  const root = remoteRoot(entry);
-  const prefix = trimSlash(new URL(root).pathname).endsWith('/public') ? '' : 'public/';
-  const dirs = prepared.flatMap((item) => {
-    const chain = item.destRel.split('/').filter(Boolean).slice(0, -1);
-    return chain.map((_, index) => `${prefix}${chain.slice(0, index + 1).join('/')}`);
-  });
-  await ensureDirs(root, dirs, headers);
 
-  const uploaded = await mapLimit(prepared, CONCURRENCY, async (item) => {
+  // 1) 先探测三态（不写任何东西）：远端已存在的不占额度，冲突的也不写。
+  const probed = await mapLimit(prepared, CONCURRENCY, async (item, index) => {
+    const size = estimates[index] || 0;
     try {
-      const stat = await fs.stat(item.localPath);
-      const existing = await remoteStat(item.remoteUrl, headers);
-      // 远端已有东西：内容无法在 WebDAV 侧验哈希，只按大小判断。
-      // 大小相同 → 视为同内容（不写）；大小不同 → 冲突，绝不覆盖。
-      if (existing.exists) {
-        if (existing.size === stat.size) {
-          return { key: item.key, action: 'skipped', bytes: 0, remoteUrl: item.remoteUrl, reason: '远端已存在同大小文件' };
-        }
-        return {
-          key: item.key,
-          action: 'conflict',
-          bytes: 0,
-          remoteUrl: item.remoteUrl,
-          reason: `远端已有不同大小的文件（远端 ${existing.size ?? '未知'} / 本地 ${stat.size}），拒绝覆盖`,
-        };
+      const stat = await remoteStat(item.remoteUrl, headers);
+      if (stat.error && /^HTTP (401|403)$/.test(stat.error)) {
+        throw new HttpError(401, 'WebDAV 认证失败，请检查网盘登记的应用密码');
       }
-      // If-None-Match: * 让服务端兜底：探测与 PUT 之间被别处写入时返回 412，不会覆盖。
-      const put = await dav(item.remoteUrl, 'PUT', {
-        ...headers,
-        'Content-Type': 'application/octet-stream',
-        'Content-Length': String(stat.size),
-        'If-None-Match': '*',
-      }, () => createReadStream(item.localPath));
-      if (put.status === 412) {
-        return { key: item.key, action: 'conflict', bytes: 0, remoteUrl: item.remoteUrl, reason: '远端路径在写入前已被占用，拒绝覆盖' };
+      if (!stat.exists) return { item, size, need: true };
+      if (stat.size === size) {
+        return { item, size, action: 'skipped', result: { key: item.key, action: 'skipped', bytes: 0, remoteUrl: item.remoteUrl, reason: '远端已存在同大小文件' } };
       }
-      if (!put.ok) throw new Error(`HTTP ${put.status}`);
-      await put.arrayBuffer().catch(() => {});
-      return { key: item.key, action: 'uploaded', bytes: stat.size, remoteUrl: item.remoteUrl };
+      return {
+        item, size,
+        action: 'conflict',
+        result: {
+          key: item.key, action: 'conflict', bytes: 0, remoteUrl: item.remoteUrl,
+          reason: `远端已有不同大小的文件（远端 ${stat.size ?? '未知'} / 本地 ${size}），拒绝覆盖`,
+        },
+      };
     } catch (err) {
-      return { key: item.key, action: 'failed', bytes: 0, remoteUrl: item.remoteUrl, reason: String(err?.message || err) };
+      if (err instanceof HttpError) throw err;
+      return { item, size, need: true, probeError: String(err?.message || err) };
     }
   });
 
-  const bytes = uploaded.reduce((sum, item) => sum + (item.action === 'uploaded' ? item.bytes : 0), 0);
-  await addLedger(dataDir, quota.period, bytes);
-  return { target, results: uploaded, quota, bytes, period: quota.period };
+  // 用本地实测字节数填 size，不信任请求里可能缺/虚报的 size。
+  const need = probed.filter((row) => row.need).map((row) => ({ ...row.item, size: row.size }));
+  const needBytes = need.reduce((sum, item) => sum + (Number(item.size) || 0), 0);
+  // 额度以真正需要上传的字节数重算：已 skipped 的不该吃掉保底余额。
+  const spendQuota = allowPartial
+    ? await checkWebdavQuota({ target, estimatedBytes: needBytes }, options)
+    : quota;
+  const pick = allowPartial
+    ? selectWithinBudget(need, spendQuota.known ? spendQuota.spendableBytes : null)
+    : { selected: need, deferred: [], bytes: needBytes, known: spendQuota.known };
+  const accepted = new Set(pick.selected.map((item) => item.key));
+  const deferredRows = pick.deferred.map((item) => ({
+    item,
+    result: {
+      key: item.key,
+      action: 'deferred',
+      bytes: 0,
+      remoteUrl: item.remoteUrl,
+      reason: spendQuota.known
+        ? `本期可用只剩 ${formatBytes(spendQuota.spendableBytes)}（含 ${formatBytes(spendQuota.reserveBytes)} 保底），顺延到下个账期`
+        : '本期上行额度未知，顺延到下个账期',
+    },
+  }));
+
+  // 2) 只为真正要写的文件建目录链（含 public 自身）。
+  const acceptedItems = probed
+    .filter((row) => row.need && accepted.has(row.item.key))
+    .map((row) => row.item);
+  const root = remoteRoot(entry);
+  const prefix = trimSlash(new URL(root).pathname).endsWith('/public') ? '' : 'public/';
+  const baseChain = prefix ? prefix.split('/').filter(Boolean) : [];
+  const dirs = acceptedItems.flatMap((item) => {
+    const chain = [...baseChain, ...item.destRel.split('/').filter(Boolean).slice(0, -1)];
+    return chain.map((_, index) => chain.slice(0, index + 1).join('/'));
+  });
+  if (acceptedItems.length) await ensureDirs(root, dirs, headers);
+
+  // 3) PUT 整文件；If-None-Match: * 兜底探测与写入之间的竞态。
+  const uploadedRows = acceptedItems.length
+    ? await mapLimit(acceptedItems, CONCURRENCY, async (item) => {
+      try {
+        const stat = await fs.stat(item.localPath);
+        const put = await dav(item.remoteUrl, 'PUT', {
+          ...headers,
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': String(stat.size),
+          'If-None-Match': '*',
+        }, () => createReadStream(item.localPath));
+        if (put.status === 412) {
+          return { item, result: { key: item.key, action: 'conflict', bytes: 0, remoteUrl: item.remoteUrl, reason: '远端路径在写入前已被占用，拒绝覆盖' } };
+        }
+        if (!put.ok) throw new Error(`HTTP ${put.status}`);
+        await put.arrayBuffer().catch(() => {});
+        return { item, result: { key: item.key, action: 'uploaded', bytes: stat.size, remoteUrl: item.remoteUrl } };
+      } catch (err) {
+        return { item, result: { key: item.key, action: 'failed', bytes: 0, remoteUrl: item.remoteUrl, reason: String(err?.message || err) } };
+      }
+    })
+    : [];
+
+  // 4) 按原始请求顺序拼回，调用方不必自己对齐。
+  const byKey = new Map();
+  for (const row of probed) if (row.result) byKey.set(row.item.key, row.result);
+  for (const row of deferredRows) byKey.set(row.item.key, row.result);
+  for (const row of uploadedRows) byKey.set(row.item.key, row.result);
+  const results = prepared.map((item) => byKey.get(item.key)).filter(Boolean);
+
+  const bytes = uploadedRows.reduce((sum, row) => sum + (row.result.action === 'uploaded' ? row.result.bytes : 0), 0);
+  await addLedger(dataDir, spendQuota.period, bytes);
+  return {
+    target, results, quota: spendQuota, bytes, period: spendQuota.period,
+    skippedCount: probed.filter((row) => row.action === 'skipped').length,
+    deferredCount: deferredRows.length,
+    deferredBytes: pick.deferred.reduce((sum, item) => sum + (Number(item.size) || 0), 0),
+  };
 }
 
