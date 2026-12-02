@@ -142,10 +142,18 @@ const IMAGE_EXT = new Set([
 
 let viewMode = 'list';
 // 文件列表排序：none（保持服务端默认：目录在前、名称升序）/ desc / asc。
-// 目录始终排在文件前，大小排序只作用于文件。
+// 目录始终排在文件前；大小与修改时间两种排序互斥，同一时刻只生效一种。
 let sizeSort = (() => {
   try {
     const saved = localStorage.getItem('zb-size-sort');
+    return saved === 'asc' || saved === 'desc' ? saved : 'none';
+  } catch {
+    return 'none';
+  }
+})();
+let mtimeSort = (() => {
+  try {
+    const saved = localStorage.getItem('zb-mtime-sort');
     return saved === 'asc' || saved === 'desc' ? saved : 'none';
   } catch {
     return 'none';
@@ -3152,37 +3160,42 @@ function parentOf(abs) {
 }
 
 // 目录始终在前；有已缓存体积的目录按真实体积排序，未知体积的目录保持原顺序并排在后面。
-// 文件按 size 升/降序，大小相同则保持原顺序（JS sort 稳定）。
-// sizeSort 为 none 时原样返回，保持服务端既有的目录/名称顺序。
-function sortableDirSize(item) {
-  if (!item?.dir) return null;
-  const cached = cachedDirSize(item.path);
-  if (cached && typeof cached === 'object') return Number(cached.totalSize) || 0;
-  const raw = Number(item.size);
-  return Number.isFinite(raw) && raw > 0 ? raw : null;
-}
-
+// 文件按 size / mtime 升或降序，取值相同则保持原顺序（JS sort 稳定）。
+// 两种排序都为 none 时原样返回，保持服务端既有的目录/名称顺序。
 function sortedDirItems(items) {
-  if (sizeSort === 'none') return items;
-  const sign = sizeSort === 'asc' ? 1 : -1;
+  if (sizeSort === 'none' && mtimeSort === 'none') return items;
+  const byMtime = mtimeSort !== 'none';
+  const mode = byMtime ? mtimeSort : sizeSort;
+  const sign = mode === 'asc' ? 1 : -1;
+  const valueOf = (item) => {
+    if (byMtime) {
+      const raw = Number(item.mtime);
+      return Number.isFinite(raw) && raw > 0 ? raw : null;
+    }
+    if (item.dir) {
+      const cached = cachedDirSize(item.path);
+      if (cached && typeof cached === 'object') return Number(cached.totalSize) || 0;
+      const raw = Number(item.size);
+      return Number.isFinite(raw) && raw > 0 ? raw : null;
+    }
+    return Number(item.size) || 0;
+  };
   return items
     .map((item, index) => ({ item, index }))
     .sort((a, b) => {
+      // 目录永远在前；两边都是目录时才参与同列比较
       if (a.item.dir || b.item.dir) {
-        if (a.item.dir && b.item.dir) {
-          const aSize = sortableDirSize(a.item);
-          const bSize = sortableDirSize(b.item);
-          if (aSize === null || bSize === null) {
-            if (aSize !== null) return -1;
-            if (bSize !== null) return 1;
-            return a.index - b.index;
-          }
-          const diff = aSize - bSize;
-          return diff ? diff * sign : a.index - b.index;
-        }
-        return a.item.dir ? -1 : 1;
+        if (!(a.item.dir && b.item.dir)) return a.item.dir ? -1 : 1;
       }
-      const diff = (Number(a.item.size) || 0) - (Number(b.item.size) || 0);
+      const aValue = valueOf(a.item);
+      const bValue = valueOf(b.item);
+      // 取不到值（目录无缓存体积 / 无 mtime）：沉到最后，保持原顺序
+      if (aValue === null || bValue === null) {
+        if (aValue !== null) return -1;
+        if (bValue !== null) return 1;
+        return a.index - b.index;
+      }
+      const diff = aValue - bValue;
       return diff ? diff * sign : a.index - b.index;
     })
     .map((entry) => entry.item);
@@ -3194,13 +3207,32 @@ function sizeSortLabel() {
   return '按大小';
 }
 
-async function cycleSizeSort() {
-  sizeSort = sizeSort === 'none' ? 'desc' : (sizeSort === 'desc' ? 'asc' : 'none');
+function mtimeSortLabel() {
+  if (mtimeSort === 'desc') return '修改时间 ↓';
+  if (mtimeSort === 'asc') return '修改时间 ↑';
+  return '修改时间';
+}
+
+function persistSorts() {
   try {
     localStorage.setItem('zb-size-sort', sizeSort);
+    localStorage.setItem('zb-mtime-sort', mtimeSort);
   } catch {
     // 隐私模式/存储被禁用时只影响记忆，不影响本次排序
   }
+}
+
+async function cycleSizeSort() {
+  sizeSort = sizeSort === 'none' ? 'desc' : (sizeSort === 'desc' ? 'asc' : 'none');
+  if (sizeSort !== 'none') mtimeSort = 'none';
+  persistSorts();
+  await render(current());
+}
+
+async function cycleMtimeSort() {
+  mtimeSort = mtimeSort === 'none' ? 'desc' : (mtimeSort === 'desc' ? 'asc' : 'none');
+  if (mtimeSort !== 'none') sizeSort = 'none';
+  persistSorts();
   await render(current());
 }
 
@@ -3222,6 +3254,7 @@ async function renderDir(abs) {
     <button type="button" data-action="view" data-view="list" class="${viewMode === 'list' ? 'active' : ''}">列表</button>
     <button type="button" data-action="view" data-view="thumbs" class="${viewMode === 'thumbs' ? 'active' : ''}">缩略图${thumbsCount ? ` (${thumbsCount})` : ''}</button>
     <button type="button" data-action="sort-size" class="sort-toggle${sizeSort === 'none' ? '' : ' active'}" title="按文件大小排序：第一次从大到小，再点从小到大，再点恢复默认">${sizeSortLabel()}</button>
+    <button type="button" data-action="sort-mtime" class="sort-toggle${mtimeSort === 'none' ? '' : ' active'}" title="按修改时间排序：第一次从新到旧，再点从旧到新，再点恢复默认">${mtimeSortLabel()}</button>
   </div>`;
   let body;
   if (viewMode === 'thumbs') {
@@ -3270,7 +3303,7 @@ async function renderDir(abs) {
         ${trashRowEnd(item)}
       </tr>`;
     }).join('');
-    body = `<table class="file-table"><thead><tr>${trashHeadStart()}<th>名称</th><th style="width:110px"><button type="button" class="sort-th" data-action="sort-size" title="按文件大小排序：第一次从大到小，再点从小到大，再点恢复默认">大小${sizeSort === 'none' ? '' : (sizeSort === 'desc' ? ' ↓' : ' ↑')}</button></th><th style="width:150px">修改时间</th>${trashHeadEnd()}</tr></thead>
+    body = `<table class="file-table"><thead><tr>${trashHeadStart()}<th>名称</th><th style="width:110px"><button type="button" class="sort-th" data-action="sort-size" title="按文件大小排序：第一次从大到小，再点从小到大，再点恢复默认">大小${sizeSort === 'none' ? '' : (sizeSort === 'desc' ? ' ↓' : ' ↑')}</button></th><th style="width:170px"><button type="button" class="sort-th" data-action="sort-mtime" title="按修改时间排序：第一次从新到旧，再点从旧到新，再点恢复默认">修改时间${mtimeSort === 'none' ? '' : (mtimeSort === 'desc' ? ' ↓' : ' ↑')}</button></th>${trashHeadEnd()}</tr></thead>
       <tbody>${rows || '<tr><td colspan="5" class="empty">此目录为空</td></tr>'}</tbody></table>`;
   }
   // 当前路径只由顶部面包屑显示；这里不再重复一条完整路径标题。
@@ -4002,6 +4035,10 @@ document.addEventListener('click', async (event) => {
   }
   if (action === 'sort-size') {
     await cycleSizeSort();
+    return;
+  }
+  if (action === 'sort-mtime') {
+    await cycleMtimeSort();
     return;
   }
   if (action === 'fl-add') {
