@@ -59,6 +59,14 @@
 
 **验收**：输入一个已知 hash，返回所有匹配的目标路径；输入一个目录链，返回该链各节点的 hash 列表。
 
+**数据依据**：两个方向读的文件不同，完整例子见 `data-model.md` §12.1。
+
+- hash → 副本位置：扫 `/copies/<targetKey>/<年>/copies-*.json`，按 `records[].contentHash` 匹配，直接得到 `targetId` + `remotePath`。只读副本文件，不去网盘检查。
+- hash → 本机文件/目录链：扫 `/ufs/<年>/ufs-*.jsonl`，按节点 `hash` 匹配，`rel` 给出目录链；`fileKey` 由 meta.source + rel 现场计算，不落盘。
+- 两处 hash 格式不同（UFS 带 `sha256:` 前缀、副本是裸 hex），比较前统一走 `normalizeHash()`。
+
+**现状**：数据齐备、读时现算，但没有落盘 hash 索引，也没有专门的查询界面。
+
 > 待确认："目录链链接对应的某一个哈希"是否指目录本身也要算一个 hash（而非目录下文件的 hash）。若指目录，需要定义目录 hash 的算法（子项集合 hash / 路径 hash），当前代码没有这个字段。
 
 ### FR-05 两个前端显示同一套数据（P0）

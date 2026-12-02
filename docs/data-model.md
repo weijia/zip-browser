@@ -291,6 +291,72 @@ LWW 小文档，`{ v, updatedAt, targets[] }`。每个目标：`targetId`（不�
 - 一致性由两侧测试锁住：`onenav/src/components/apps/filebrowser/copies.test.ts` 的期望值由 zip-browser `web/copy-store.js` 算出，算法一改就红。
 - oneNAV 的 struct 视图（`/struct` 目录树）暂不显示副本：那份投影没有 `contentHash`，只能靠 `fileKey` 猜，等 struct 携带 hash 再接。
 
+### 12.1 例子：从哈希找到副本，依据的是哪些文件
+
+需求 FR-04 的"给一个 hash，反查它在哪些目标、哪些路径"。下面用一个具体文件走完全程，说明每一步读哪个文件、字段从哪来。
+
+**已知**：内容 hash `9f2c…`（`sha256:` 前缀已在写入副本时由 `normalizeHash()` 去掉，库里存的是裸小写十六进制）。
+
+**第 1 步：直接扫 `/copies/`，就能回答"在哪些网盘、哪些路径"**
+
+枚举所有 `copies/<targetKey>/<年>/copies-*.json`，片名升序，读每片的 `records[]`，挑出 `contentHash === 9f2c…` 的记录。不需要任何额外索引——每条副本记录自带 `contentHash`。
+
+```
+copies/WebDav-2/2026/copies-20261202-212038-a1b2c3.json
+  records[] 里命中一条：
+  {
+    "id": "cp_9f2c1d7a3b5e6f80",
+    "fileKey": "vol:vol-1/Photos/a.jpg",
+    "contentHash": "9f2c…",              ← 匹配就靠这个字段
+    "targetId": "WebDav-2",
+    "targetKind": "WebDav",
+    "remotePath": "2026/bundle-a1b2/Photos/a.jpg",
+    "status": "active",
+    "publishedAt": 1796214500000
+  }
+
+copies/Lanzou-1/2026/copies-20261202-212500-d4e5f6.json
+  records[] 里命中另一条：
+  { "fileKey": "vol:vol-1/Photos/a.jpg", "contentHash": "9f2c…",
+    "targetId": "Lanzou-1", "targetKind": "Lanzou",
+    "remotePath": "2026/bundle-a1b2/Photos/a.jpg", "status": "active" }
+```
+
+得到的答案：`WebDav-2` 和 `Lanzou-1` 各有一份，远端路径都是 `2026/bundle-a1b2/Photos/a.jpg`。**这一步只读 `/copies/`，不碰 UFS，也不去网盘上检查。**
+
+**第 2 步：要回答"这是本机哪个文件"，才需要 `/ufs/`**
+
+`/copies/` 记录里只有 `fileKey`（`vol:vol-1/Photos/a.jpg`），要还原成可读的本机路径，读 UFS bundle：
+
+```
+ufs/2026/ufs-20261202-100000-1a2b3c.jsonl
+  首行 meta：{ "kind":"ufs-bundle", "id":"vol:vol-1/Photos",
+               "source":{ "kind":"volume", "volumeId":"vol-1", "rel":"Photos" } }
+  其中一行节点：{ "type":"file", "rel":"a.jpg", "size":12345,
+                  "hash":"sha256:9f2c…" }
+```
+
+匹配规则：节点的 `hash`（去掉 `sha256:` 前缀）等于目标 hash。然后：
+
+- `fileKey` **不是**存在节点里的，是现场算的：`volumeFileKey(meta.source, node.rel)` → `vol:vol-1/…/a.jpg`。
+- 本机路径再用 `hostPathForFileKey(fileKey, 卷盘符表)` 还原 → `D:\Photos\a.jpg`。
+- 目录链就是 bundle 内由 `rel` 的层级拼出的树（`Photos` → `a.jpg`），读取时按 `rel` 现建，不落盘。
+
+**反向查询（给路径找 hash）**走同一条 UFS 数据：按 `meta.source + rel` 算出 fileKey，定位到节点，读它的 `hash`。
+
+**依据的文件汇总**
+
+| 问题 | 依据文件 | 关键字段 |
+|---|---|---|
+| 这个 hash 在哪些网盘、哪些路径 | `copies/<targetKey>/<年>/copies-*.json` | `records[].contentHash` → `targetId` + `remotePath` |
+| 这个 hash 是本机哪个文件、哪条目录链 | `ufs/<年>/ufs-*.jsonl` | 节点 `hash` + `rel`，meta `source`（fileKey 现场算） |
+| 把副本显示成可点开的链接 | 网盘登记（`/api/drives`） | `url` + `remotePath`，`remoteUrlFor()` 现拼；不写进记录 |
+
+**两个注意点**：
+
+1. hash 有两处，格式不同：UFS 节点存 `sha256:9f2c…`（带前缀），副本记录存 `9f2c…`（裸 hex）。比较前必须统一走 `normalizeHash()`，直接字符串比会漏。
+2. FR-04 的"hash 反查"目前是**读时现算**，没有落盘索引（见 §13.7）。数据量小时扫全部副本片即可；将来慢了，加内存索引而不是往数据组写 `/index/`。
+
 ***
 
 ## 13. 不变量
