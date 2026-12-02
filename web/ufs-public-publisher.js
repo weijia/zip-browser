@@ -14,10 +14,19 @@ import {
   readUfsTags,
   readNetDriveTags,
   setNetDriveTag,
-  ufsTagKey,
   safeKey,
   stamp,
 } from './tags-sharded.js';
+import {
+  appendCopyRecords,
+  buildCopyIndex,
+  bundleKeyFor,
+  makeCopyRecord,
+  normalizeHash,
+  readCopyRecords,
+  verdictAtRemote,
+  volumeFileKey,
+} from './copy-store.js';
 
 // 模块可能被 Node 测试直接导入，顶层不假设 window 存在。
 const ZB_HOST = (typeof window !== 'undefined' && window.ZB_HOST) || {};
@@ -118,6 +127,7 @@ export async function preparePublish() {
   const fs = connected.fp;
   const years = await listBundleYears(fs);
   const letters = await volumeLetters();
+  const hostId = String(ZB_HOST.host || 'pc');
 
   // 目标：所有打 public_target 的网盘登记（大小写敏感）。
   // 读取失败必须留痕，不能静默变成「没有目标网盘」。
@@ -147,6 +157,9 @@ export async function preparePublish() {
       const tagged = [...tags.entries()].filter(([, list]) => list.includes(PUBLIC_TAG)).map(([rel]) => rel);
       if (!tagged.length) continue;
       const { nodes } = await readBundle(fs, bundle.bundlePath);
+      // bundleKey = 标签 key + 内容指纹：内容变了就是新 bundleKey → 新远端路径，
+      // 旧路径不再被写入，历史副本原样保留。
+      const bundleKey = bundleKeyFor(bundleId, nodes);
       for (const node of nodes) {
         if (node.type !== 'file') continue;
         if (String(bundle.source?.kind || '') === 'zip') { skipped.zip += 1; continue; }
@@ -157,7 +170,8 @@ export async function preparePublish() {
           bundleId,
           year: String(row.year),
           rel: node.rel,
-          bundleKey: ufsTagKey(bundleId),
+          bundleKey,
+          fileKey: volumeFileKey(bundle.source, node.rel, hostId),
           localPath,
           size: Number(node.size) || 0,
           mtime: Number(node.mtime) || 0,
@@ -190,7 +204,11 @@ async function appendPreflightFailure(connected, reason, summary) {
   return runId;
 }
 
-/** 执行：逐目标 × 逐文件，失败隔离；追加一片发布状态。 */
+/**
+ * 执行：逐目标「探测 → 判定 → 写」，失败隔离。
+ * 远端路径只写一次：已存在且内容相同记 skipped，内容不同记 conflict 并拒绝覆盖。
+ * 一次运行追加一片状态；每个目标追加一片副本记录。
+ */
 export async function executePublish(plan, options = {}) {
   const { connected, targets, files } = plan;
   if (!connected?.fp) throw new Error('数据同步组尚未就绪');
@@ -213,115 +231,246 @@ export async function executePublish(plan, options = {}) {
   }
 
   // 先补齐 hash（没 hash 的节点发布前算一次），失败的文件单独记失败。
+  // 没有 hash 就无法做「只写一次」判定，只能拒绝，不能退回覆盖。
   const prepared = [];
   for (const file of files) {
+    const destRel = buildDestRel(file);
     const denied = unauthorized.get(String(file.localPath || '').toLowerCase());
     if (denied) {
-      prepared.push({ ...file, hash: null, error: `源路径不可访问：${denied}` });
+      prepared.push({ ...file, destRel, remotePath: destRel, hash: null, error: `源路径不可访问：${denied}` });
       continue;
     }
     try {
       const hash = await hashIfNeeded(file, file.localPath);
-      prepared.push({ ...file, hash });
+      prepared.push({ ...file, destRel, remotePath: destRel, hash });
     } catch (err) {
-      prepared.push({ ...file, hash: null, error: String(err?.message || err) });
+      prepared.push({ ...file, destRel, remotePath: destRel, hash: null, error: String(err?.message || err) });
     }
   }
 
-  const results = [];
-  const copies = [];
-  const webdavRuns = [];
-  const candidates = new Map();
-  const metaByKey = new Map();
   const now = Date.now();
-  const host = String(window.ZB_HOST?.host || 'pc');
+  const runId = stamp(now);
+  const host = String(ZB_HOST.host || 'pc');
+  const vaultSessionId = options.vaultSessionId || '';
+  const items = [];
+  const webdavRuns = [];
+  let copies = 0;
+  let recordError = '';
 
   for (const target of targets) {
-    const payload = [];
+    const targetId = target.dir;
+    const keyOf = (file) => `${file.bundleId}|${file.rel}|${targetId}`;
+    const index = buildCopyIndex(await readCopyRecords(connected, targetId).catch(() => []));
+    const records = [];
+    // stage 说明这条结论产生在哪一步：probe（远端探测/判定）、stage（本机中转）、upload（PUT 远端）。
+    const emit = (file, extra) => items.push({
+      fileKey: file.fileKey,
+      contentHash: normalizeHash(file.hash),
+      size: Number(file.size) || 0,
+      targetId,
+      remotePath: file.remotePath,
+      stage: 'probe',
+      ...extra,
+    });
+    const remember = (file, status) => {
+      const record = makeCopyRecord({
+        fileKey: file.fileKey,
+        contentHash: file.hash,
+        size: file.size,
+        targetId,
+        targetKind: target.backend,
+        remotePath: file.remotePath,
+        runId,
+        publishedAt: now,
+        verifiedAt: now,
+        status,
+      });
+      if (record) records.push(record);
+      return record;
+    };
+
+    // 1) 判定：哪能写、哪跳过、哪冲突。远端探测只读。
+    const staged = [];
+    const upload = [];
+    let probe = new Map();
+    if (isWebDav(target)) {
+      for (const group of chunkBy(prepared, 100)) {
+        const data = await api('/api/drive/webdav/probe', {
+          method: 'POST',
+          body: JSON.stringify({
+            target: targetId,
+            files: group.map((file) => ({
+              key: keyOf(file), bundleId: file.bundleId, year: file.year, destRel: file.destRel,
+            })),
+            vaultSessionId,
+          }),
+        }).catch((err) => ({
+          results: group.map((file) => ({ key: keyOf(file), exists: null, reason: String(err?.message || err) })),
+        }));
+        for (const item of data.results || []) probe.set(item.key, item);
+      }
+    }
+
     for (const file of prepared) {
-      const key = `${file.bundleId}|${file.rel}|${target.dir}`;
-      const destRel = buildDestRel(file);
-      metaByKey.set(`${target.dir}|${key}`, { ...file, destRel });
-      if (file.error) {
-        results.push({ key, action: 'failed', reason: file.error });
+      if (file.error) { emit(file, { action: 'failed', reason: file.error }); continue; }
+      if (!file.fileKey) { emit(file, { action: 'failed', reason: '解析不出文件身份（fileKey）' }); continue; }
+      if (!file.hash) { emit(file, { action: 'failed', reason: '缺少内容哈希，无法判定是否可写' }); continue; }
+      if (!isWebDav(target)) { staged.push(file); continue; }
+
+      const hit = probe.get(keyOf(file));
+      if (!hit) { emit(file, { action: 'failed', reason: '远端探测未返回结果' }); continue; }
+      if (hit.exists === null) { emit(file, { action: 'failed', reason: `远端探测失败：${hit.reason || '未知原因'}` }); continue; }
+      if (!hit.exists) { staged.push(file); upload.push(file); continue; }
+
+      const { verdict, record } = verdictAtRemote(index, {
+        targetId, remotePath: file.remotePath, contentHash: file.hash,
+      });
+      if (verdict === 'same') {
+        if (!record) remember(file, 'skipped');
+        emit(file, { action: 'skipped', reason: '远端已是同一内容' });
         continue;
       }
-      // 幂等完全交给服务端：状态片只作审计，不能凭它跳过——目标文件可能已被删/覆盖。
-      payload.push({
-        source: file.localPath,
-        bundleId: file.bundleId,
-        year: file.year,
-        rel: file.rel,
-        destRel,
-        hash: file.hash,
-        skipIfUnchanged: true,
+      if (verdict === 'write') {
+        // 远端有东西、我们没记录：只能按大小判断。同大小按同内容补记，否则冲突。
+        if (hit.remoteSize !== null && hit.remoteSize === Number(file.size)) {
+          remember(file, 'skipped');
+          emit(file, { action: 'skipped', reason: '远端已有同大小文件，补记副本' });
+        } else {
+          emit(file, {
+            action: 'conflict',
+            reason: `远端路径已被占用（远端 ${hit.remoteSize ?? '未知'} / 本地 ${file.size}），拒绝覆盖`,
+          });
+        }
+        continue;
+      }
+      emit(file, {
+        action: 'conflict',
+        reason: `同一远端路径已有内容 ${String(record?.contentHash || '').slice(0, 12)}，拒绝覆盖`,
       });
     }
-    for (const group of chunked(payload)) {
+
+    // 2) 本机中转站：staged 才写；中转站自己也是只写一次。
+    const stageResults = new Map();
+    for (const group of chunked(staged)) {
       const data = await api('/api/ufs/publish', {
         method: 'POST',
-        body: JSON.stringify({ target: target.dir, files: group }),
-      }).catch((err) => ({ target: target.dir, results: group.map((item) => ({
-        key: `${item.bundleId}|${item.rel}|${target.dir}`,
-        action: 'failed',
-        reason: String(err?.message || err),
-      })) }));
-      for (const item of data.results || []) {
-        results.push({ ...item, destRel: metaByKey.get(`${target.dir}|${item.key}`)?.destRel || '' });
-        if (isWebDav(target) && ['linked', 'copied', 'skipped'].includes(item.action)) {
-          const list = candidates.get(target.dir) || (candidates.set(target.dir, []).get(target.dir));
-          list.push({ ...metaByKey.get(`${target.dir}|${item.key}`), key: item.key });
-        }
-      }
-    }
-  }
-
-  // 本机中转完成后，把 WebDAV 目标真正 PUT 到远端；逐文件失败隔离。
-  for (const target of targets.filter(isWebDav)) {
-    const list = candidates.get(target.dir) || [];
-    for (const group of chunkBy(list, 100)) {
-      const uploaded = await api('/api/drive/webdav/upload', {
-        method: 'POST',
         body: JSON.stringify({
-          target: target.dir,
-          files: group.map((item) => ({
-            key: item.key, bundleId: item.bundleId, year: item.year,
-            destRel: item.destRel, size: item.size,
+          target: targetId,
+          files: group.map((file) => ({
+            source: file.localPath,
+            bundleId: file.bundleId,
+            year: file.year,
+            rel: file.rel,
+            destRel: file.destRel,
+            hash: file.hash,
           })),
-          vaultSessionId: options.vaultSessionId || '',
         }),
       }).catch((err) => ({
-        target: target.dir,
-        results: group.map((item) => ({
-          key: `${item.key}|webdav`, action: 'failed', reason: String(err?.message || err),
+        results: group.map((file) => ({
+          key: keyOf(file), action: 'failed', reason: String(err?.message || err),
         })),
       }));
-      for (const item of uploaded.results || []) {
-        results.push({ ...item, destRel: metaByKey.get(`${target.dir}|${String(item.key).replace(/\|webdav$/, '')}`)?.destRel || '' });
-        if (item.action === 'uploaded' && item.remoteUrl) {
-          const source = metaByKey.get(`${target.dir}|${String(item.key).replace(/\|webdav$/, '')}`);
-          copies.push({ path: source?.localPath || '', url: item.remoteUrl, dir: target.dir, destRel: item.destRel });
-        }
+      for (const item of data.results || []) stageResults.set(item.key, item);
+    }
+
+    if (!isWebDav(target)) {
+      for (const file of staged) {
+        const result = stageResults.get(keyOf(file));
+        if (!result) { emit(file, { action: 'failed', reason: '中转站未返回结果' }); continue; }
+        if (result.action === 'conflict') { emit(file, { action: 'conflict', stage: 'stage', reason: result.reason || '拒绝覆盖' }); continue; }
+        if (result.action === 'failed') { emit(file, { action: 'failed', stage: 'stage', reason: result.reason || '中转失败' }); continue; }
+        // 中转站说「已存在同内容」时，若记录里已有这条事实就不重复追加同一行。
+        const known = result.action === 'skipped'
+          && verdictAtRemote(index, { targetId, remotePath: file.remotePath, contentHash: file.hash }).verdict === 'same';
+        if (!known) remember(file, result.action === 'skipped' ? 'skipped' : 'active');
+        if (result.action !== 'skipped') copies += 1;
+        emit(file, {
+          action: result.action,
+          stage: 'stage',
+          bytes: result.action === 'skipped' ? 0 : Number(result.size) || 0,
+        });
       }
-      if (uploaded.quota) webdavRuns.push({ target: target.dir, quota: uploaded.quota, bytes: uploaded.bytes || 0 });
+    } else {
+      // 3) WebDAV：中转站落好才 PUT 远端；逐文件失败隔离。
+      const ready = [];
+      for (const file of upload) {
+        const result = stageResults.get(keyOf(file));
+        if (!result) { emit(file, { action: 'failed', reason: '中转站未返回结果' }); continue; }
+        if (result.action === 'conflict' || result.action === 'failed') {
+          emit(file, { action: result.action, stage: 'stage', reason: result.reason || '中转失败' });
+          continue;
+        }
+        ready.push(file);
+      }
+      for (const group of chunkBy(ready, 100)) {
+        const data = await api('/api/drive/webdav/upload', {
+          method: 'POST',
+          body: JSON.stringify({
+            target: targetId,
+            files: group.map((file) => ({
+              key: keyOf(file), bundleId: file.bundleId, year: file.year,
+              destRel: file.destRel, size: file.size,
+            })),
+            vaultSessionId,
+          }),
+        }).catch((err) => ({
+          results: group.map((file) => ({ key: keyOf(file), action: 'failed', reason: String(err?.message || err) })),
+        }));
+        for (const result of data.results || []) {
+          const file = group.find((item) => keyOf(item) === result.key);
+          if (!file) continue;
+          if (result.action === 'uploaded' || result.action === 'skipped') {
+            remember(file, 'active');
+            copies += 1;
+            emit(file, {
+              action: result.action,
+              stage: 'upload',
+              bytes: Number(result.bytes) || 0,
+              reason: result.reason || '',
+            });
+            continue;
+          }
+          emit(file, { action: result.action, stage: 'upload', reason: result.reason || '上传失败' });
+        }
+        if (data.quota) webdavRuns.push({ target: targetId, quota: data.quota, bytes: data.bytes || 0 });
+      }
+    }
+
+    if (records.length) {
+      try {
+        await appendCopyRecords(connected, { targetId, records, runId, at: now, host });
+      } catch (err) {
+        recordError = recordError || String(err?.message || err);
+      }
     }
   }
 
-  if (copies.length && typeof window !== 'undefined' && typeof window.ZB?.recordCopyRefs === 'function') {
-    try { window.ZB.recordCopyRefs(copies); } catch { /* 副本写入失败不影响上传结果 */ }
-  }
-
-  const runId = stamp(now);
   const out = {
-    version: 1,
+    version: 2,
+    runId,
     at: now,
     host,
     targets: targets.map((target) => target.dir),
-    results: Object.fromEntries(results.map((item) => [item.key, item])),
-    webdav: webdavRuns,
+    items,
+    recordError,
   };
   await appendShard(connected, `ufs-public-state/${safeKey(runId)}`, 'publish', out, { at: now, host });
-  return { ok: true, runId, results, targets: targets.map((target) => target.dir), webdav: webdavRuns, copies: copies.length };
+  // 副本记录已落盘：通知界面从 /copies 重建徽标（不在这里回写选择集）。
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    try {
+      window.dispatchEvent(new CustomEvent('zb:copies-change', { detail: { runId } }));
+    } catch { /* 无 DOM 环境忽略 */ }
+  }
+  return {
+    ok: true,
+    runId,
+    results: items,
+    items,
+    targets: targets.map((target) => target.dir),
+    webdav: webdavRuns,
+    copies,
+    recordError,
+  };
 }
 
 /** 命令入口：预检 → 确认 → 执行。UI 按钮也走这里，保证逻辑同源。 */
@@ -420,8 +569,10 @@ export async function readPublishHistory(connected = getConnectedFs()) {
   }
   shards.sort((a, b) => a.path.localeCompare(b.path) || a.run.localeCompare(b.run));
   return shards.map(({ run, path, doc }) => {
-    const source = doc?.results && typeof doc.results === 'object' ? doc.results : {};
-    const values = Object.values(source);
+    // v2 是 items[]（一条一行），v1 是 results 对象；两种都按动作计数。
+    const values = Array.isArray(doc?.items)
+      ? doc.items
+      : Object.values(doc?.results && typeof doc.results === 'object' ? doc.results : {});
     const count = (action) => values.filter((item) => item?.action === action).length;
     return {
       run,
@@ -435,9 +586,12 @@ export async function readPublishHistory(connected = getConnectedFs()) {
         copied: count('copied'),
         uploaded: count('uploaded'),
         skipped: count('skipped'),
+        conflict: count('conflict'),
         failed: count('failed'),
       },
-      results: source,
+      items: Array.isArray(doc?.items) ? doc.items : [],
+      results: Array.isArray(doc?.items) ? {} : (doc?.results || {}),
+      recordError: typeof doc?.recordError === 'string' ? doc.recordError : '',
       preflight: doc?.preflight && typeof doc.preflight === 'object'
         ? { reason: String(doc.preflight.reason || ''), summary: doc.preflight.summary || null }
         : null,

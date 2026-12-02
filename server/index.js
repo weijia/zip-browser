@@ -35,7 +35,7 @@ import { scanPaths, listTreeLevel, readMtimes } from './manifest-scan.js';
 import { startScanJob, scanJobStatus, cancelScanJob, streamScanJob } from './scan-jobs.js';
 import { streamUfsScan, hashLocalFile } from './ufs-scan.js';
 import { publishFiles } from './ufs-publish.js';
-import { checkWebdavQuota, uploadWebdav } from './webdav-upload.js';
+import { checkWebdavQuota, probeWebdav, uploadWebdav } from './webdav-upload.js';
 import {
   createVault,
   unlockVault,
@@ -255,6 +255,10 @@ async function handleApi(req, res, url) {
   if (req.method === 'POST' && pathname === '/api/drive/webdav/quota') {
     const body = await readJson(req);
     return json(res, 200, await checkWebdavQuota(body));
+  }
+  if (req.method === 'POST' && pathname === '/api/drive/webdav/probe') {
+    const body = await readJson(req, BATCH_JSON_LIMIT);
+    return json(res, 200, await probeWebdav(body));
   }
   if (req.method === 'POST' && pathname === '/api/drive/webdav/upload') {
     const body = await readJson(req, BATCH_JSON_LIMIT);

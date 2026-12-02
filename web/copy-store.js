@@ -1,0 +1,303 @@
+// 副本事实源：`/copies/<targetKey>/<年>/copies-<stamp>.json`。
+//
+// 一条 CopyRecord 只描述「某个文件内容，被写到某个目标的某个远端路径」这一事实。
+// 远端路径只写一次：内容变了就是新的 bundle → 新的 remotePath，旧记录保留。
+// 一批发布写一片，只新建不改写；读取时跨年枚举、按片名升序重放。
+//
+// 这里只放纯数据逻辑与自己算出来的派生值（url、本机可读路径），不碰 DOM。
+
+import { appendShard, listShards, safeKey, stamp, ufsTagKey } from './tags-sharded.js';
+
+export const COPIES_ROOT = 'copies';
+
+/** content hash 统一成裸小写十六进制；`sha256:` 前缀只是运算来源标记，不入库。 */
+export function normalizeHash(value) {
+  return String(value ?? '').trim().replace(/^sha256:/i, '').toLowerCase();
+}
+
+/** 相对路径规范化：NFC、`/` 分隔、去掉首尾与重复分隔符、拒绝 . 与 ..。 */
+export function normalizeRel(value) {
+  const parts = String(value ?? '')
+    .normalize('NFC')
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter((part) => part && part !== '.');
+  if (parts.some((part) => part === '..')) return '';
+  return parts.join('/');
+}
+
+/**
+ * UFS bundle 源 + 节点 rel → fileKey。
+ * 卷：`vol:<volumeId>/<source.rel>/<node.rel>`；本机目录：`local:<hostId>:<abs>`。
+ * zip 源不参与发布，返回空串。
+ */
+export function volumeFileKey(source, nodeRel, hostId = 'pc') {
+  const kind = String(source?.kind || '');
+  const rel = normalizeRel(nodeRel);
+  if (kind === 'volume') {
+    const volumeId = String(source?.volumeId || '');
+    if (!volumeId) return '';
+    const base = normalizeRel(source?.rel);
+    return `vol:${volumeId}/${base ? `${base}/` : ''}${rel}`.replace(/\/+$/, '');
+  }
+  if (kind === 'local' && source?.path) {
+    const base = String(source.path).replace(/[\\/]+$/, '');
+    return `local:${hostId}:${base}${rel ? `/${rel}` : ''}`;
+  }
+  return '';
+}
+
+/** 远端路径：`<年>/<bundleKey>/<rel>`，由三元组唯一决定，写一次后不再变。 */
+export function remotePathFor(year, bundleKey, rel) {
+  const clean = normalizeRel(rel);
+  return `${String(year)}/${String(bundleKey)}/${clean}`;
+}
+
+/**
+ * bundle 内容指纹：按 rel 排序后对 `rel\0size\0mtime` 求 SHA-1。
+ * 只描述「这次扫到的是什么」，不含扫描时刻，因此同一份内容重扫得到同一个值。
+ */
+export function manifestDigest(nodes = []) {
+  const rows = (Array.isArray(nodes) ? nodes : [])
+    .filter((node) => node && node.type === 'file')
+    .map((node) => `${normalizeRel(node.rel)}\u0000${Number(node.size) || 0}\u0000${Number(node.mtime) || 0}`)
+    .sort();
+  return sha1Hex(rows.join('\n'));
+}
+
+/**
+ * 发布用的 bundleKey：标签 key + 内容指纹前 8 位。
+ * 内容一变指纹就变 → 新 bundleKey → 新 remotePath，旧路径原样留着；
+ * 内容没变重扫得到同一个 key，重复发布落到同一路径，探测后记 skipped。
+ * 标签仍按 bundleId（ufsTagKey 前缀）寻址，不受指纹影响。
+ */
+export function bundleKeyFor(bundleId, nodes) {
+  return `${ufsTagKey(bundleId)}-${manifestDigest(nodes).slice(0, 8)}`;
+}
+
+export function copiesDir(targetId) {
+  return `${COPIES_ROOT}/${safeKey(targetId)}`;
+}
+
+/** 紧凑 SHA-1（无依赖，浏览器与 node 同结果），用于稳定 id。 */
+export function sha1Hex(value) {
+  const bytes = new TextEncoder().encode(String(value ?? ''));
+  const total = (((bytes.length + 8) >> 6) + 1) * 64;
+  const buffer = new Uint8Array(total);
+  buffer.set(bytes);
+  buffer[bytes.length] = 0x80;
+  const view = new DataView(buffer.buffer);
+  const bits = bytes.length * 8;
+  view.setUint32(total - 8, Math.floor(bits / 0x100000000));
+  view.setUint32(total - 4, bits >>> 0);
+
+  let h0 = 0x67452301;
+  let h1 = 0xefcdab89;
+  let h2 = 0x98badcfe;
+  let h3 = 0x10325476;
+  let h4 = 0xc3d2e1f0;
+  const rotl = (x, n) => ((x << n) | (x >>> (32 - n))) >>> 0;
+  const w = new Uint32Array(80);
+
+  for (let offset = 0; offset < total; offset += 64) {
+    for (let i = 0; i < 16; i += 1) w[i] = view.getUint32(offset + i * 4);
+    for (let i = 16; i < 80; i += 1) w[i] = rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    for (let i = 0; i < 80; i += 1) {
+      let f;
+      let k;
+      if (i < 20) { f = (b & c) | (~b & d); k = 0x5a827999; }
+      else if (i < 40) { f = b ^ c ^ d; k = 0x6ed9eba1; }
+      else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc; }
+      else { f = b ^ c ^ d; k = 0xca62c1d6; }
+      const next = (rotl(a, 5) + f + e + k + w[i]) >>> 0;
+      e = d;
+      d = c;
+      c = rotl(b, 30);
+      b = a;
+      a = next;
+    }
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4].map((value) => value.toString(16).padStart(8, '0')).join('');
+}
+
+/** 记录 id 只由 (fileKey, contentHash, targetId) 决定：同事实重复写入是同一行。 */
+export function copyIdFor(fileKey, contentHash, targetId) {
+  return `cp_${sha1Hex(`${fileKey}\u0000${normalizeHash(contentHash)}\u0000${targetId}`).slice(0, 20)}`;
+}
+
+export const COPY_STATUS = new Set(['active', 'skipped', 'conflict', 'missing', 'deleted', 'failed']);
+
+/** 组装一条记录：缺 fileKey / hash / targetId 视为无效，返回 null。 */
+export function makeCopyRecord(input = {}) {
+  const fileKey = String(input.fileKey || '');
+  const contentHash = normalizeHash(input.contentHash);
+  const targetId = String(input.targetId || '');
+  const remotePath = normalizeRel(input.remotePath);
+  if (!fileKey || !contentHash || !targetId || !remotePath) return null;
+  const status = COPY_STATUS.has(input.status) ? input.status : 'active';
+  return {
+    v: 1,
+    kind: 'copy',
+    id: copyIdFor(fileKey, contentHash, targetId),
+    fileKey,
+    contentHash,
+    size: Number(input.size) || 0,
+    targetId,
+    targetKind: String(input.targetKind || ''),
+    remoteDir: remotePath.split('/').slice(0, -1).join('/'),
+    remoteName: remotePath.split('/').pop() || '',
+    remotePath,
+    runId: String(input.runId || ''),
+    publishedAt: Number(input.publishedAt) || Date.now(),
+    status,
+    verifiedAt: Number(input.verifiedAt) || 0,
+  };
+}
+
+export async function appendCopyRecords(connected, { targetId, records, runId = '', at = Date.now(), host = 'pc' }) {
+  const list = (Array.isArray(records) ? records : []).filter(Boolean);
+  if (!list.length) return null;
+  if (!connected?.fp) throw new Error('数据同步组尚未就绪');
+  return appendShard(connected, copiesDir(targetId), 'copies', {
+    v: 1,
+    kind: 'copy-batch',
+    at,
+    runId,
+    host,
+    targetId,
+    records: list,
+  }, { at, host });
+}
+
+export async function listCopyTargets(connected) {
+  if (!connected?.fp) return [];
+  const names = await connected.fp.readdir(connected.pathFor(COPIES_ROOT)).catch(() => []);
+  return names.map(String).filter((name) => !name.startsWith('.'));
+}
+
+export async function readCopyRecords(connected, targetId) {
+  if (!connected?.fp) return [];
+  const shards = await listShards(connected, copiesDir(targetId));
+  const out = [];
+  for (const shard of shards) {
+    for (const record of Array.isArray(shard.doc?.records) ? shard.doc.records : []) {
+      if (record && record.fileKey && record.remotePath) out.push(record);
+    }
+  }
+  return out;
+}
+
+/** 读所有目标的副本记录，按目标分组。 */
+export async function readAllCopyRecords(connected) {
+  const map = new Map();
+  for (const target of await listCopyTargets(connected)) {
+    map.set(target, await readCopyRecords(connected, target));
+  }
+  return map;
+}
+
+/**
+ * 索引：id 去重（后片覆盖前片）、fileKey 归集、remotePath 唯一。
+ * byRemote 的 key 用 `targetId\0remotePath`，避免同名目录误判。
+ */
+export function buildCopyIndex(records = []) {
+  const byId = new Map();
+  const byFileKey = new Map();
+  const byRemote = new Map();
+  for (const record of records) {
+    if (!record?.id) continue;
+    const previous = byId.get(record.id);
+    // 同一事实多片：publishedAt 大的算新；同刻按读入顺序后者为准。
+    if (previous && Number(previous.publishedAt) > Number(record.publishedAt)) continue;
+    byId.set(record.id, record);
+  }
+  for (const record of byId.values()) {
+    const list = byFileKey.get(record.fileKey) || [];
+    list.push(record);
+    byFileKey.set(record.fileKey, list);
+    byRemote.set(`${record.targetId}\u0000${record.remotePath}`, record);
+  }
+  return { byId, byFileKey, byRemote };
+}
+
+/** 同一目标同一远端路径上，我们记录的既有事实。 */
+export function recordAtRemote(index, targetId, remotePath) {
+  return index?.byRemote?.get(`${targetId}\u0000${normalizeRel(remotePath)}`) || null;
+}
+
+/**
+ * 三态判定：这条内容能不能写到这个远端路径。
+ * `write` 只在没有记录时给出；有记录且 hash 相同才是 `same`；
+ * 记录本身是 conflict 时永远 conflict（不因为 hash 相同就放行）。
+ */
+export function verdictAtRemote(index, { targetId, remotePath, contentHash }) {
+  const record = recordAtRemote(index, targetId, remotePath);
+  if (!record) return { verdict: 'write', record: null };
+  if (record.status === 'conflict') return { verdict: 'conflict', record };
+  if (record.status === 'deleted' || record.status === 'missing') return { verdict: 'write', record };
+  if (normalizeHash(record.contentHash) === normalizeHash(contentHash)) return { verdict: 'same', record };
+  return { verdict: 'conflict', record };
+}
+
+/**
+ * 派生远端 URL：与 server/webdav-upload.js 的 remoteFileUrl 同规则。
+ * 只用于显示/点开，不写进记录。
+ */
+export function remoteUrlFor(entry, remotePath) {
+  const base = String(entry?.url || '').replace(/[\\/]+$/, '');
+  if (!base) return '';
+  const clean = normalizeRel(remotePath);
+  if (!clean) return '';
+  let root = base;
+  try {
+    const parsed = new URL(base);
+    const basePath = parsed.pathname.replace(/\/+$/, '');
+    const remote = String(entry?.remotePath || '').trim().replace(/\\/g, '/').replace(/^\/?/, '/').replace(/\/+$/, '');
+    if (remote && !(basePath === remote || basePath.endsWith(remote))) root = `${base}${remote}`;
+  } catch {
+    return '';
+  }
+  let prefix = '';
+  try {
+    const pathname = new URL(root).pathname.replace(/\/+$/, '');
+    prefix = pathname.endsWith('/public') ? '' : '/public';
+  } catch {
+    return '';
+  }
+  const encoded = clean.split('/').map((part) => encodeURIComponent(part)).join('/');
+  return `${root}${prefix}/${encoded}`;
+}
+
+/**
+ * fileKey → 本机可读路径（`D:\Photos\a.jpg`）。拿不到卷映射时返回空串。
+ * 只用于把副本记录贴回文件行，不参与持久化。
+ */
+export function hostPathForFileKey(fileKey, letters) {
+  const text = String(fileKey || '');
+  if (text.startsWith('local:')) {
+    const rest = text.slice('local:'.length);
+    const cut = rest.indexOf(':');
+    return cut >= 0 ? rest.slice(cut + 1) : '';
+  }
+  if (!text.startsWith('vol:')) return '';
+  const rest = text.slice('vol:'.length);
+  const slash = rest.indexOf('/');
+  if (slash < 0) return '';
+  const volumeId = rest.slice(0, slash);
+  const rel = rest.slice(slash + 1);
+  const letter = letters?.get?.(volumeId);
+  if (!letter) return '';
+  return `${letter}:\\${rel.split('/').join('\\')}`;
+}
+
+export { stamp };

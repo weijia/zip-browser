@@ -105,22 +105,51 @@ async function ensureDirs(root, dirs, headers) {
   }
 }
 
-async function remoteSize(url, headers, localSize) {
+
+/**
+ * 远端单文件状态：存在性 + 长度 + ETag。HEAD 不被支持时退到 PROPFIND Depth:0。
+ * 只用探测，不写任何东西。
+ */
+export async function remoteStat(url, headers) {
   let response = await dav(url, 'HEAD', headers);
-  if (response.status === 405) {
+  if (response.status === 404) return { exists: false, size: null, etag: '' };
+  if (response.status === 405 || response.status === 501) {
     response = await dav(url, 'PROPFIND', { ...headers, Depth: '0' }, () =>
-      '<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:getcontentlength/></d:prop></d:propfind>');
-  }
-  if (response.status === 404) return null;
-  if (!response.ok) return null;
-  const length = Number(response.headers.get('content-length'));
-  if (Number.isFinite(length) && length === localSize) return localSize;
-  if (response.status === 207) {
+      '<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop>'
+      + '<d:getcontentlength/><d:getetag/></d:prop></d:propfind>');
+    if (response.status === 404) return { exists: false, size: null, etag: '' };
+    if (!response.ok) return { exists: false, size: null, etag: '', error: `HTTP ${response.status}` };
     const xml = await response.text();
-    const match = /<d:getcontentlength>\s*(\d+)\s*<\/d:getcontentlength>/i.exec(xml);
-    if (match && Number(match[1]) === localSize) return localSize;
+    const length = /<d:getcontentlength>\s*(\d+)\s*<\/d:getcontentlength>/i.exec(xml);
+    const etag = /<d:getetag>\s*([^<]*)\s*<\/d:getetag>/i.exec(xml);
+    return { exists: true, size: length ? Number(length[1]) : null, etag: etag ? etag[1].trim() : '' };
   }
-  return null;
+  if (!response.ok) return { exists: false, size: null, etag: '', error: `HTTP ${response.status}` };
+  const length = Number(response.headers.get('content-length'));
+  return {
+    exists: true,
+    size: Number.isFinite(length) ? length : null,
+    etag: String(response.headers.get('etag') || ''),
+  };
+}
+
+/** 把请求里的文件列表整理成带本地路径与远端 URL 的条目；形状不合法整批拒绝。 */
+function prepareItems(files, entry, dataDir, target) {
+  return files.map((item) => {
+    const bundleId = String(item?.bundleId || '');
+    const year = String(item?.year || '');
+    const destRel = String(item?.destRel || '');
+    const rel = validateDestRel(destRel, bundleId, year);
+    const parts = destRel.split('/').filter(Boolean);
+    return {
+      key: String(item?.key || `${bundleId}|${rel.join('/')}|${target}`),
+      destRel,
+      rel,
+      localPath: path.join(dataDir, 'public', parts[0], parts[1], ...rel),
+      remoteUrl: remoteFileUrl(entry, destRel),
+      size: Number(item?.size) || 0,
+    };
+  });
 }
 
 async function mapLimit(items, limit, worker) {
@@ -179,7 +208,43 @@ export async function checkWebdavQuota(body, options = {}) {
   return { target: entry.dir, period: period.key, ...plan };
 }
 
-/** 执行上传：文件必须已经 Publish 到本机中转站，逐文件结果隔离。 */
+/**
+ * 远端三态预检：只探测，不上传。
+ * 发布器拿它和本地副本记录比对，决定「写 / 跳过 / 冲突」。
+ */
+export async function probeWebdav(body, options = {}) {
+  const target = String(body?.target || '').trim();
+  const files = Array.isArray(body?.files) ? body.files : [];
+  if (!files.length) throw new HttpError(400, '没有待探测文件');
+  if (files.length > MAX_FILES) throw new HttpError(400, `单次最多探测 ${MAX_FILES} 个文件`);
+  const sessionId = String(body?.vaultSessionId || '');
+  if (!sessionId) throw new HttpError(401, '请先解锁密码库再探测远端');
+
+  const { entry, dataDir } = await getTarget(target, options);
+  const prepared = prepareItems(files, entry, dataDir, target);
+  const headers = { Authorization: basicAuth(sessionId, entry, options) };
+  const results = await mapLimit(prepared, CONCURRENCY, async (item) => {
+    try {
+      const stat = await remoteStat(item.remoteUrl, headers);
+      return {
+        key: item.key,
+        destRel: item.destRel,
+        exists: Boolean(stat.exists),
+        remoteSize: Number.isFinite(stat.size) ? stat.size : null,
+        etag: stat.etag || '',
+        reason: stat.error || '',
+      };
+    } catch (err) {
+      return { key: item.key, destRel: item.destRel, exists: null, remoteSize: null, etag: '', reason: String(err?.message || err) };
+    }
+  });
+  return { target, results };
+}
+
+/**
+ * 执行上传：文件必须已经 Publish 到本机中转站，逐文件结果隔离。
+ * 远端路径只写一次：已存在就绝不 PUT——同大小记 skipped，不同大小记 conflict。
+ */
 export async function uploadWebdav(body, options = {}) {
   const target = String(body?.target || '').trim();
   const files = Array.isArray(body?.files) ? body.files : [];
@@ -189,21 +254,7 @@ export async function uploadWebdav(body, options = {}) {
   if (!sessionId) throw new HttpError(401, '请先解锁密码库再上传');
 
   const { entry, dataDir } = await getTarget(target, options);
-  const prepared = files.map((item) => {
-    const bundleId = String(item?.bundleId || '');
-    const year = String(item?.year || '');
-    const destRel = String(item?.destRel || '');
-    const rel = validateDestRel(destRel, bundleId, year);
-    const parts = destRel.split('/').filter(Boolean);
-    return {
-      key: String(item?.key || `${bundleId}|${rel.join('/')}|${target}`),
-      destRel,
-      rel,
-      localPath: path.join(dataDir, 'public', parts[0], parts[1], ...rel),
-      remoteUrl: remoteFileUrl(entry, destRel),
-      size: Number(item?.size) || 0,
-    };
-  });
+  const prepared = prepareItems(files, entry, dataDir, target);
 
   const estimates = await Promise.all(prepared.map(async (item) => {
     try { return (await fs.stat(item.localPath)).size; } catch { return 0; }
@@ -224,15 +275,31 @@ export async function uploadWebdav(body, options = {}) {
   const uploaded = await mapLimit(prepared, CONCURRENCY, async (item) => {
     try {
       const stat = await fs.stat(item.localPath);
-      const existing = await remoteSize(item.remoteUrl, headers, stat.size);
-      if (existing === stat.size) {
-        return { key: item.key, action: 'skipped', bytes: 0, remoteUrl: item.remoteUrl, reason: '远端已存在同大小文件' };
+      const existing = await remoteStat(item.remoteUrl, headers);
+      // 远端已有东西：内容无法在 WebDAV 侧验哈希，只按大小判断。
+      // 大小相同 → 视为同内容（不写）；大小不同 → 冲突，绝不覆盖。
+      if (existing.exists) {
+        if (existing.size === stat.size) {
+          return { key: item.key, action: 'skipped', bytes: 0, remoteUrl: item.remoteUrl, reason: '远端已存在同大小文件' };
+        }
+        return {
+          key: item.key,
+          action: 'conflict',
+          bytes: 0,
+          remoteUrl: item.remoteUrl,
+          reason: `远端已有不同大小的文件（远端 ${existing.size ?? '未知'} / 本地 ${stat.size}），拒绝覆盖`,
+        };
       }
+      // If-None-Match: * 让服务端兜底：探测与 PUT 之间被别处写入时返回 412，不会覆盖。
       const put = await dav(item.remoteUrl, 'PUT', {
         ...headers,
         'Content-Type': 'application/octet-stream',
         'Content-Length': String(stat.size),
+        'If-None-Match': '*',
       }, () => createReadStream(item.localPath));
+      if (put.status === 412) {
+        return { key: item.key, action: 'conflict', bytes: 0, remoteUrl: item.remoteUrl, reason: '远端路径在写入前已被占用，拒绝覆盖' };
+      }
       if (!put.ok) throw new Error(`HTTP ${put.status}`);
       await put.arrayBuffer().catch(() => {});
       return { key: item.key, action: 'uploaded', bytes: stat.size, remoteUrl: item.remoteUrl };
@@ -245,3 +312,4 @@ export async function uploadWebdav(body, options = {}) {
   await addLedger(dataDir, quota.period, bytes);
   return { target, results: uploaded, quota, bytes, period: quota.period };
 }
+

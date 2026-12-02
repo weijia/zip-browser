@@ -17,7 +17,8 @@ import { initDriveCache } from './drive-cache.js';
 import { initManifestVolumeImport } from './manifest-volume-import.js';
 import { initHostDisksPanel, hostDisksCacheInfo, hostDisksCachedDoc, cacheHostDisksDoc, restoreHostDisksFromCache, writeHostDisksDoc, rememberManualSerial } from './host-disks-panel.js';
 import { loadHostDisksDoc, describeVirtual, describeTreePath, treePath, probeVolumeSources, readHideNoDisk, writeHideNoDisk, invalidateHostDisksDoc, volumeAliasesFor, setLocalVolumeAlias, applyManualDiskSerial, readPendingSerials, addPendingSerial, clearPendingSerial, applyDerivedSerials, attachVolumeAliases, partitionAliasesFor, setLocalPartitionAlias } from './host-disks-browser.js';
-import { createSelectionStore, isDirSelected, isFileSelected, addDirSelection, removeDirSelection, removeFileDirSelection, removePickedFile, selectionPathKey, copyRefsFor, addCopyRef } from './manifest-selection.js';
+import { createSelectionStore, isDirSelected, isFileSelected, addDirSelection, removeDirSelection, removeFileDirSelection, removePickedFile, selectionPathKey, copyRefsFor } from './manifest-selection.js';
+import { copyViewState, initCopyView, refreshCopyView, setLegacyCopyRefs } from './copy-view.js';
 import { copyBadgeHtml, copyBadgeSlotHtml, copyRefsHtml, ufsCopyBadgeSlotHtml, mergeCopyRefs } from './file-copy-ui.js';
 import { getConfigRepo, onConfigRepo } from './config-repo.js';
 import { COPY_REFS_KEY } from './manifest-selection.js';
@@ -832,7 +833,7 @@ function refreshManifestBadges() {
 // 文件行的网络副本入口：「副本 N」进详情页看已有链接；「+ 副本」登记新引用。
 function copyControls(item) {
   if (item.dir) return '';
-  const refs = copyRefsFor(selectionStore.get('copies'), item.path);
+  const refs = copyRefsFor(copyViewState(), item.path);
   return `${copyBadgeSlotHtml(item, refs)}<button type="button" class="cr-add-btn" data-action="cr-add"
     data-path="${esc(item.path)}" data-name="${esc(item.name)}"
     title="给这个文件预留一个网络副本链接或远端路径">+ 副本</button>`;
@@ -867,13 +868,14 @@ async function migrateLegacyCopyRefs() {
   const { doc, added } = mergeCopyRefs(current, legacy);
   copyRefsMigrated = true;
   if (!added) return;
-  selectionStore.set('copies', doc);
-  status(`已从配置仓合并 ${added} 条网络副本`);
+  // 旧引用没有 fileKey / 内容哈希，升级不成 /copies 记录，只留在视图里显示。
+  setLegacyCopyRefs(doc);
+  status(`已合并 ${added} 条旧网络副本（只读，未写入 /copies）`);
 }
 
 // 数据组晚于首屏连上时，只替换行里的副本槽；不重列目录，避免清掉勾选和表单。
 function refreshCopyBadges() {
-  const copies = selectionStore.get('copies');
+  const copies = copyViewState();
   for (const slot of document.querySelectorAll('.copy-badge-slot[data-copy-badge-path]')) {
     const item = {
       path: slot.dataset.copyBadgePath,
@@ -1765,23 +1767,31 @@ function publishHistoryHtml() {
       const expanded = state.expanded.has(row.shard);
       const preflight = row.preflight?.reason
         ? `<div class="ph-preflight">预检失败：${esc(row.preflight.reason)}</div>` : '';
-      const detailRows = expanded ? `<div class="ph-detail">${Object.entries(row.results).map(([name, item]) => {
+      // v2 每次运行一行一条 items[]；v1 是 results 对象，两种都渲染。
+      const entries = Array.isArray(row.items) && row.items.length
+        ? row.items.map((item, index) => [item.remotePath || item.destRel || `${row.run}-${index}`, item])
+        : Object.entries(row.results || {});
+      const detailRows = expanded ? `<div class="ph-detail">${entries.map(([name, item]) => {
         const action = String(item?.action || 'unknown');
         // uploaded = 已 PUT 到远端 WebDAV，和本机中转一样算成功。
-        const kind = ['linked', 'copied', 'uploaded'].includes(action) ? 'ok' : action === 'skipped' ? 'skip' : 'bad';
-        const label = { linked: '链接', copied: '复制', uploaded: '上传', skipped: '跳过', failed: '失败' }[action] || action;
+        const kind = ['linked', 'copied', 'uploaded'].includes(action) ? 'ok'
+          : action === 'skipped' ? 'skip' : 'bad';
+        const label = {
+          linked: '链接', copied: '复制', uploaded: '上传', skipped: '跳过', conflict: '冲突', failed: '失败',
+        }[action] || action;
         const reason = item?.reason ? `<div class="ph-reason">原因：${esc(String(item.reason))}</div>` : '';
         return `<div class="ph-detail-row">
           <span class="ph-act ph-act-${kind}">${esc(label)}</span>
           <span class="ph-detail-name" title="${esc(name)}">${esc(name)}</span>
-          <span class="ph-detail-meta">${esc(String(item?.destRel || item?.method || ''))}</span>
+          <span class="ph-detail-meta">${esc(String(item?.remotePath || item?.destRel || item?.method || ''))}</span>
         </div>${reason}`;
       }).join('') || '<div class="ph-detail-row">这条记录没有逐条结果</div>'}</div>` : '';
+      const conflicts = counts.conflict ? ` · 冲突 ${counts.conflict}` : '';
       return `<div class="ph-run">
         <div class="ph-run-head" data-action="ufs-publish-history-toggle" data-shard="${esc(row.shard)}">
           <span class="ph-arrow">${expanded ? '▾' : '▸'}</span>
           <span class="ph-time">${esc(new Date(row.at).toLocaleString())}</span>
-          <span class="ph-counts">成功 ${counts.linked + counts.copied + (counts.uploaded || 0)} · 上传 ${counts.uploaded || 0} · 跳过 ${counts.skipped} · 失败 ${counts.failed}</span>
+          <span class="ph-counts">成功 ${counts.linked + counts.copied + (counts.uploaded || 0)} · 上传 ${counts.uploaded || 0} · 跳过 ${counts.skipped}${conflicts} · 失败 ${counts.failed}</span>
           <span class="ph-meta">${esc(row.host || '未知主机')} · ${esc(row.targets.join('、') || '无目标')} · ${counts.total} 个文件</span>
         </div>${preflight}${detailRows}</div>`;
     }).join('');
@@ -2226,7 +2236,7 @@ function ufsTagsHtml(view, rel) {
  */
 function ufsCopyBadgeHtml(view, node) {
   const localPath = ufsResolveSource(view.meta?.source, node.rel, view.letters || new Map());
-  return ufsCopyBadgeSlotHtml(node, localPath, selectionStore.get('copies'));
+  return ufsCopyBadgeSlotHtml(node, localPath, copyViewState());
 }
 
 function ufsTreeNodeRowHtml(view, node, depth) {
@@ -3396,7 +3406,7 @@ function renderPreview(target) {
 
 /** 文件详情页：本机文件信息 + 数据组里的网络副本引用（只读展示，编辑仍走原有副本弹窗）。 */
 function renderFileDetail(target) {
-  const refs = copyRefsFor(selectionStore.get('copies'), target.path);
+  const refs = copyRefsFor(copyViewState(), target.path);
   const name = target.name || winBasename(target.path) || target.path;
   const dir = /[:\\/]/.test(target.dir || '') ? target.dir : winDirname(target.path);
   stage.classList.remove('list-mode');
@@ -4169,7 +4179,7 @@ window.addEventListener('hashchange', () => {
   restore().catch(showError);
 });
 
-// 选择集也只走数据同步组的 /selection.json，不再读写配置同步组或 localStorage 镜像。
+// 选择集只走数据同步组的 /selection.json；副本记录已独立到 /copies，这里只读旧字段做兼容。
 const selectionStore = createSelectionStore({
   readFs: () => getDataGroupFs(),
   flush: async () => {
@@ -4183,8 +4193,11 @@ const selectionStore = createSelectionStore({
 });
 selectionStore.init()
   .then(() => {
+    // /selection.json 里的旧副本引用只显示，不再写入。
+    setLegacyCopyRefs(selectionStore.get('copies'));
     refreshManifestBadges();
     refreshCopyBadges();
+    void refreshCopyView();
     void migrateLegacyCopyRefs();
   })
   .catch((err) => console.warn('selection store unavailable', err));
@@ -4207,31 +4220,20 @@ initAnnotations({
 initManifestSync({
   getSnapshot: () => getAnnotationStore()?.snapshot() || null,
   getFileSelection: () => selectionStore.get('files'),
-  getCopyRefs: () => selectionStore.get('copies'),
+  getCopyRefs: () => copyViewState(),
 });
 
 installPublisherCommand();
-// WebDAV 上传成功后由发布器回填副本引用：事实源是数据组 /selection.json。
-if (window.ZB) {
-  window.ZB.recordCopyRefs = (records) => {
-    let state = selectionStore.get('copies');
-    for (const item of records || []) {
-      if (!item?.path || !item?.url) continue;
-      const seed = `${item.dir}|${item.destRel}`;
-      let hash = 2166136261;
-      for (let i = 0; i < seed.length; i += 1) hash = Math.imul(hash ^ seed.charCodeAt(i), 16777619);
-      state = addCopyRef(state, item.path, {
-        id: `webdav-${(hash >>> 0).toString(36)}`,
-        kind: 'url',
-        value: item.url,
-        label: `WebDAV · ${item.dir}`,
-        note: `发布上传到 ${item.destRel}`,
-        addedAt: Date.now(),
-      });
-    }
-    selectionStore.set('copies', state);
-  };
-}
+// 副本的唯一事实源是数据组 /copies：发布器写完直接派发事件，界面按记录重建徽标。
+initCopyView({
+  api,
+  onChange: () => {
+    refreshCopyBadges();
+  },
+});
+window.addEventListener('zb:copies-change', () => {
+  void refreshCopyView();
+});
 const driveCache = initDriveCache({ api, status });
 initManifestVolumeImport({ api, status });
 initHostDisksPanel({ status });
@@ -4251,8 +4253,12 @@ window.addEventListener('zb:drive-cache-change', () => {
 
 // 主机磁盘面板写回后，此电脑的虚拟挂载点 / 当前虚拟视图立即刷新。
 window.addEventListener('zb:host-disks-change', () => {
-  // 数据组连上/同步完成后，选择集与标签都从组内文件重读一次。
-  void selectionStore.reload().then(() => migrateLegacyCopyRefs()).catch(() => {});
+  // 数据组连上/同步完成后，选择集、副本记录与标签都从组内文件重读一次。
+  void selectionStore.reload().then(() => {
+    setLegacyCopyRefs(selectionStore.get('copies'));
+    return migrateLegacyCopyRefs();
+  }).catch(() => {});
+  void refreshCopyView();
   const kind = current().kind;
   if (kind === 'drives' || kind === 'hd') render(current());
   // hostInfo 是异步预热的：UFS 树首帧可能拿不到完整盘符映射，副本槽因此空缺。

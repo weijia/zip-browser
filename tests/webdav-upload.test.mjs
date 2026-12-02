@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { ufsTagKey } from '../web/tags-sharded.js';
-import { checkWebdavQuota, uploadWebdav, remoteRoot, remoteFileUrl } from '../server/webdav-upload.js';
+import { checkWebdavQuota, probeWebdav, uploadWebdav, remoteRoot, remoteFileUrl } from '../server/webdav-upload.js';
 
 function fakeDav() {
   const files = new Map();
@@ -29,6 +29,11 @@ function fakeDav() {
       return;
     }
     if (req.method === 'PUT') {
+      // 真实 WebDAV 对 If-None-Match: * 在目标已存在时返回 412。
+      if (req.headers['if-none-match'] === '*' && files.has(url)) {
+        res.writeHead(412).end();
+        return;
+      }
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       files.set(url, Buffer.concat(chunks));
@@ -95,6 +100,55 @@ test('WebDAV 上传到中转站文件，HEAD 幂等跳过，配额记账与超�
 
     upRemaining = '1 B';
     await assert.rejects(() => uploadWebdav(request, options), /超过本期剩余/);
+  } finally {
+    dav.server.close();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('同一远端路径只写一次：探测报存在，异内容拒绝覆盖', async () => {
+  const dav = fakeDav();
+  await new Promise((resolve) => dav.server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${dav.server.address().port}`;
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'zb-webdav-'));
+  const key = ufsTagKey('bundle-1');
+  const destRel = `2026/${key}/dir/file.txt`;
+  const stagedDir = path.join(root, 'WebDav-1', 'data', 'public', '2026', key, 'dir');
+  await fs.mkdir(stagedDir, { recursive: true });
+  await fs.writeFile(path.join(stagedDir, 'file.txt'), Buffer.from('local content'));
+
+  const options = {
+    readCache: async () => ({
+      cacheRoot: root,
+      entries: [{
+        dir: 'WebDav-1', backend: 'WebDav', url: base, username: 'davuser',
+        keepassId: 'kp-1', remotePath: '/dav', upRemaining: '1 GB', quotaResetDay: 5,
+      }],
+    }),
+    getPassword: () => 'davpass',
+  };
+  const request = {
+    target: 'WebDav-1',
+    files: [{ key: 'bundle-1|dir/file.txt|WebDav-1', bundleId: 'bundle-1', year: '2026', destRel }],
+    vaultSessionId: 'test-session',
+  };
+
+  try {
+    const absent = await probeWebdav(request, options);
+    assert.equal(absent.results[0].exists, false);
+
+    // 远端已被别的内容占住（大小不同）
+    const remote = Buffer.from('someone else wrote a much longer body here');
+    dav.files.set(`/dav/public/${destRel}`, remote);
+
+    const present = await probeWebdav(request, options);
+    assert.equal(present.results[0].exists, true);
+    assert.equal(present.results[0].remoteSize, remote.length);
+
+    const uploaded = await uploadWebdav(request, options);
+    assert.equal(uploaded.results[0].action, 'conflict');
+    assert.equal(uploaded.bytes, 0);
+    assert.deepEqual(dav.files.get(`/dav/public/${destRel}`), remote, '远端内容必须原样保留');
   } finally {
     dav.server.close();
     await fs.rm(root, { recursive: true, force: true });

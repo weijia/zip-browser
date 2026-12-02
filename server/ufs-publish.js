@@ -11,7 +11,27 @@ import { ensureCacheRoot, listEntries, DATA_DIRNAME, parseDirName } from './driv
 import { ufsTagKey } from '../web/tags-sharded.js';
 
 const YEAR_RE = /^\d{4}$/;
+const DIGEST_RE = /^[0-9a-f]{8}$/;
 const MAX_FILES = 500;
+
+/**
+ * 纯函数：destRel 里的 bundleKey 是否属于这个 bundle。
+ * 允许两种形状：`<ufsTagKey(bundleId)>`（旧路径）与 `<ufsTagKey(bundleId)>-<8位内容指纹>`。
+ * 指纹只接受小写十六进制，防止客户端借 bundleKey 跳到别人的目录。
+ */
+export function matchesBundleKey(segment, bundleId) {
+  const base = ufsTagKey(bundleId);
+  const value = String(segment || '');
+  if (value === base) return true;
+  if (!value.startsWith(`${base}-`)) return false;
+  return DIGEST_RE.test(value.slice(base.length + 1));
+}
+
+/** destRel 里的 bundleKey 段（`<年>/<bundleKey>/<rel>` 的第二段）。 */
+export function bundleKeyOf(destRel) {
+  const raw = String(destRel || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  return raw.split('/')[1] || '';
+}
 
 /** 纯函数：校验 destRel 形状 <年>/<bundleKey>/<rel>，只返回规范化 rel 分段；年份与 bundleKey 由调用方拼进目标路径。 */
 export function validateDestRel(destRel, bundleId, year) {
@@ -20,7 +40,7 @@ export function validateDestRel(destRel, bundleId, year) {
   if (!YEAR_RE.test(String(year))) throw new HttpError(400, '无效的 bundle 年份');
   if (parts.length < 3) throw new HttpError(400, 'destRel 必须包含年、bundleKey 和相对路径');
   if (parts[0] !== String(year)) throw new HttpError(400, 'destRel 年份与 bundle 不一致');
-  if (parts[1] !== ufsTagKey(bundleId)) throw new HttpError(400, 'destRel 的 bundleKey 与 bundleId 不一致');
+  if (!matchesBundleKey(parts[1], bundleId)) throw new HttpError(400, 'destRel 的 bundleKey 与 bundleId 不一致');
   const rel = parts.slice(2);
   if (rel.some((seg) => !seg || seg === '.' || seg === '..' || /[<>:"|?*\x00-\x1f]/.test(seg)
     || /[.: ]$/.test(seg) || /^[A-Za-z]:$/.test(seg))) {
@@ -41,17 +61,23 @@ async function sha256File(file) {
 
 async function writeOne(source, destAbs, preferLink) {
   await fs.mkdir(path.dirname(destAbs), { recursive: true });
-  await fs.rm(destAbs, { force: true }).catch(() => {});
+  // 中转站路径只写一次：先试硬链接（目标已存在会 EEXIST），再试独占复制。
   if (preferLink) {
     try {
       await fs.link(source, destAbs);
       return 'link';
     } catch (err) {
       const code = String(err?.code || '');
-      if (!['EXDEV', 'EPERM', 'EMLINK', 'ENOSYS', 'EOPNOTSUPP', 'EEXIST'].includes(code)) throw err;
+      if (code === 'EEXIST') return 'exists';
+      if (!['EXDEV', 'EPERM', 'EMLINK', 'ENOSYS', 'EOPNOTSUPP'].includes(code)) throw err;
     }
   }
-  await fs.copyFile(source, destAbs);
+  try {
+    await fs.copyFile(source, destAbs, fs.constants?.COPYFILE_EXCL || 1);
+  } catch (err) {
+    if (String(err?.code || '') === 'EEXIST') return 'exists';
+    throw err;
+  }
   return 'copy';
 }
 
@@ -79,23 +105,36 @@ export async function publishFiles(body) {
       const relParts = validateDestRel(file.destRel, file.bundleId, file.year);
       // destRel 是 <年>/<bundleKey>/<rel>：年份与 bundleKey 必须落成真实目录，
       // 否则不同 bundle 的同名 rel 会写进同一个扁平路径、互相覆盖（设计 §2 P0-4）。
-      const destAbs = path.join(publicRoot, String(file.year), ufsTagKey(file.bundleId), ...relParts);
+      // bundleKey 里带内容指纹：内容变的 bundle 走新目录，不会撞上旧路径。
+      const destAbs = path.join(publicRoot, String(file.year), bundleKeyOf(file.destRel), ...relParts);
       const inside = path.relative(publicRoot, destAbs);
       if (inside.startsWith('..') || path.isAbsolute(inside)) throw new HttpError(400, '目标路径越界');
-      if (file.skipIfUnchanged) {
-        const destStat = await fs.stat(destAbs).catch(() => null);
-        if (destStat?.isFile()) {
-          const expected = String(file.hash || '').replace(/^sha256:/i, '').toLowerCase();
-          const actual = expected ? await sha256File(destAbs).catch(() => null) : null;
-          if (!expected || actual === expected) {
-            results.push({ key, action: 'skipped', method: null, size: destStat.size, hash: file.hash || null });
-            continue;
-          }
+      // 远端路径只写一次：已存在就不再写。
+      // 内容一样 → skipped（重复发布同一批不重复搬字节）；内容不同 → conflict（绝不覆盖）。
+      const destStat = await fs.stat(destAbs).catch(() => null);
+      if (destStat?.isFile()) {
+        const expected = String(file.hash || '').replace(/^sha256:/i, '').toLowerCase();
+        const actual = expected ? await sha256File(destAbs).catch(() => null) : null;
+        if (!expected || actual === expected) {
+          results.push({ key, action: 'skipped', method: null, size: destStat.size, hash: file.hash || null });
+        } else {
+          results.push({
+            key, action: 'conflict', method: null, size: destStat.size, hash: file.hash || null,
+            reason: '目标路径已有不同内容的文件，拒绝覆盖',
+          });
         }
+        continue;
       }
       const method = await writeOne(source, destAbs, sameVolume(source, destAbs));
-      const destStat = await fs.stat(destAbs);
-      results.push({ key, action: method === 'link' ? 'linked' : 'copied', method, size: destStat.size, hash: file.hash || null });
+      if (method === 'exists') {
+        results.push({
+          key, action: 'conflict', method: null, size: 0, hash: file.hash || null,
+          reason: '目标路径在写入前已被占用，拒绝覆盖',
+        });
+        continue;
+      }
+      const destStatAfter = await fs.stat(destAbs);
+      results.push({ key, action: method === 'link' ? 'linked' : 'copied', method, size: destStatAfter.size, hash: file.hash || null });
     } catch (err) {
       results.push({
         key,

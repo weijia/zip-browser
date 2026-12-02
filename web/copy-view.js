@@ -1,0 +1,97 @@
+// 文件行「副本」徽标的唯一数据来源：数据组里的 /copies 记录。
+//
+// 记录只写事实（哪个文件内容 → 哪个远端路径），URL 是显示时用网盘登记现算的，
+// 所以换了域名/前缀不用改历史记录。/selection.json 里的旧副本引用只读保留，
+// 不再写回——副本从此只有 /copies 一个入口。
+
+import { hostRelativePath } from './manifest-export.js';
+import { emptyCopyRefs, sanitizeCopyRefs } from './manifest-selection.js';
+import { buildCopyIndex, hostPathForFileKey, readAllCopyRecords, remoteUrlFor } from './copy-store.js';
+import { getConnectedFs } from './manifest-sync.js';
+import { volumeLetters } from './ufs-public-publisher.js';
+
+let options = {};
+let state = emptyCopyRefs();
+let index = buildCopyIndex([]);
+let legacy = emptyCopyRefs();
+let derived = {};
+let loading = null;
+
+export function copyViewState() {
+  return state;
+}
+
+export function copyViewIndex() {
+  return index;
+}
+
+export function initCopyView(opts = {}) {
+  options = opts;
+}
+
+/** 旧 /selection.json 里的副本引用：只显示，不参与写入，也不再回写。 */
+export function setLegacyCopyRefs(refs) {
+  legacy = sanitizeCopyRefs(refs);
+  rebuild();
+}
+
+function buildDerived(records, letters, entries) {
+  const out = {};
+  for (const record of records) {
+    if (record.status !== 'active' && record.status !== 'skipped') continue;
+    const hostPath = hostPathForFileKey(record.fileKey, letters);
+    const rel = hostPath ? hostRelativePath(hostPath) : null;
+    if (!rel) continue;
+    const entry = entries.find((item) => item?.dir === record.targetId);
+    const url = entry ? remoteUrlFor(entry, record.remotePath) : '';
+    if (!url) continue;
+    const key = Object.keys(out).find((item) => item.toLowerCase() === rel.toLowerCase()) || rel;
+    const list = out[key] || (out[key] = []);
+    if (list.some((ref) => ref.id === record.id)) continue;
+    list.push({
+      id: record.id,
+      kind: 'url',
+      value: url,
+      label: `${record.targetKind || '副本'} · ${entry?.name || record.targetId}`,
+      note: `${record.status === 'active' ? '已上传' : '远端已存在'} ${record.remotePath}`,
+      addedAt: Number(record.publishedAt) || 0,
+    });
+  }
+  return out;
+}
+
+function rebuild() {
+  const refs = {};
+  for (const [key, list] of Object.entries(legacy?.refs || {})) refs[key] = list.map((ref) => ({ ...ref }));
+  for (const [key, list] of Object.entries(derived)) {
+    const target = Object.keys(refs).find((item) => item.toLowerCase() === key.toLowerCase()) || key;
+    refs[target] = [...(refs[target] || []), ...list];
+  }
+  state = sanitizeCopyRefs({ v: 1, updatedAt: Date.now(), refs });
+  if (typeof options.onChange === 'function') options.onChange(state);
+}
+
+/** 重读全部副本记录并重建徽标视图；并发调用合并成一次。 */
+export async function refreshCopyView() {
+  if (loading) return loading;
+  loading = (async () => {
+    const connected = getConnectedFs();
+    if (!connected?.fp) return;
+    const letters = await volumeLetters().catch(() => new Map());
+    let entries = [];
+    try {
+      const data = await options.api?.('/api/drives');
+      entries = Array.isArray(data?.networkDrives) ? data.networkDrives : [];
+    } catch { /* 登记读不到时只保留无链接的旧引用 */ }
+    const grouped = await readAllCopyRecords(connected).catch(() => new Map());
+    const records = [...grouped.values()].flat().sort((a, b) => (a.publishedAt || 0) - (b.publishedAt || 0));
+    index = buildCopyIndex(records);
+    derived = buildDerived(records, letters, entries);
+    rebuild();
+  })().catch((err) => {
+    console.warn('copy view refresh failed', err);
+  }).finally(() => {
+    loading = null;
+  });
+  return loading;
+}

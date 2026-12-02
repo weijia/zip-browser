@@ -15,7 +15,7 @@ import {
   setUfsNodeTags,
   setUfsNodesTags,
 } from '../web/tags-sharded.js';
-import { validateDestRel, sameVolume } from '../server/ufs-publish.js';
+import { validateDestRel, sameVolume, matchesBundleKey, bundleKeyOf } from '../server/ufs-publish.js';
 import { allowPaths, isPathAllowed } from '../server/fs-service.js';
 import { readJson } from '../server/util.js';
 import fs from 'node:fs/promises';
@@ -186,6 +186,19 @@ test('validateDestRel 校验年份、bundleKey 与相对路径', () => {
   assert.throws(() => validateDestRel(`2024/${key}/C:/a.jpg`, bundleId, 2024));
 });
 
+test('bundleKey 允许带 8 位内容指纹，但不能借它跳到别的 bundle 目录', () => {
+  const bundleId = 'vol:abc/Photos';
+  const base = ufsTagKey(bundleId);
+  assert.deepEqual(validateDestRel(`2024/${base}-1a2b3c4d/a.jpg`, bundleId, 2024), ['a.jpg']);
+  assert.equal(matchesBundleKey(`${base}-1a2b3c4d`, bundleId), true);
+  assert.equal(bundleKeyOf(`2024/${base}-1a2b3c4d/a.jpg`), `${base}-1a2b3c4d`);
+  // 长度不对、非十六进制、换 base、多一段，都不认
+  assert.throws(() => validateDestRel(`2024/${base}-1a2b3c4/a.jpg`, bundleId, 2024));
+  assert.throws(() => validateDestRel(`2024/${base}-1A2B3C4D/a.jpg`, bundleId, 2024));
+  assert.throws(() => validateDestRel(`2024/${base}-1a2b3c4d-x/a.jpg`, bundleId, 2024));
+  assert.throws(() => validateDestRel(`2024/other-1a2b3c4d/a.jpg`, bundleId, 2024));
+});
+
 test('sameVolume 按盘符根判断', () => {
   assert.equal(sameVolume('C:\\a\\b.txt', 'C:\\codes\\cached\\x\\data\\public\\b.txt'), true);
   assert.equal(sameVolume('D:\\a\\b.txt', 'C:\\codes\\cached\\x\\data\\public\\b.txt'), false);
@@ -252,8 +265,8 @@ test('readPublishHistory 跨 runId 与年目录枚举，按片名升序并统计
   });
   const rows = await readPublishHistory(connected(fp));
   assert.deepEqual(rows.map((row) => row.run), [runA, runB]);
-  assert.deepEqual(rows[0].counts, { total: 2, linked: 1, copied: 0, uploaded: 0, skipped: 1, failed: 0 });
-  assert.deepEqual(rows[1].counts, { total: 2, linked: 0, copied: 1, uploaded: 0, skipped: 0, failed: 1 });
+  assert.deepEqual(rows[0].counts, { total: 2, linked: 1, copied: 0, uploaded: 0, skipped: 1, conflict: 0, failed: 0 });
+  assert.deepEqual(rows[1].counts, { total: 2, linked: 0, copied: 1, uploaded: 0, skipped: 0, conflict: 0, failed: 1 });
   assert.deepEqual(rows[1].targets, ['Lanzou-1', 'WebDav-1']);
   assert.equal(rows[1].results['vol:x/b.jpg|Lanzou-1'].reason, '源文件未在本次会话中打开');
 });
@@ -283,6 +296,6 @@ test('readPublishHistory 忽略损坏片，缺 results 的记录计数全零', a
   });
   const rows = await readPublishHistory(connected(fp));
   assert.equal(rows.length, 1);
-  assert.deepEqual(rows[0].counts, { total: 0, linked: 0, copied: 0, uploaded: 0, skipped: 0, failed: 0 });
+  assert.deepEqual(rows[0].counts, { total: 0, linked: 0, copied: 0, uploaded: 0, skipped: 0, conflict: 0, failed: 0 });
   assert.deepEqual(rows[0].results, {});
 });
