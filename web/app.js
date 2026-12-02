@@ -2121,8 +2121,9 @@ function ufsTreeHeaderHtml(view) {
     ? `<button type="button" data-action="ufs-open-local" style="margin-left:8px">${isFile ? '打开本地文件' : '打开本地目录'}</button>`
     : '';
   const partial = summary.partial ? `<span style="color:#c0392b;margin-left:8px">部分不可读</span>` : '';
-  const hashFailed = Number(summary.hashFailed) > 0
-    ? `<span style="color:#c0392b;margin-left:8px">${Number(summary.hashFailed)} 个文件 hash 失败</span>`
+  const hashFailedCount = Number(summary.hashFailed) || 0;
+  const hashFailed = hashFailedCount > 0
+    ? `<button type="button" data-action="ufs-hash-failed" title="查看是哪几个文件失败、失败原因" style="margin-left:8px;padding:0;border:0;background:none;color:#c0392b;text-decoration:underline;cursor:pointer;font:inherit">${hashFailedCount} 个文件 hash 失败</button>`
     : '';
   const hint = isFile
     ? '这是 UFS 快照；本机来源文件可用时可打开实时文件。'
@@ -2134,6 +2135,61 @@ function ufsTreeHeaderHtml(view) {
     <p class="stage-hint" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">${badge}${localButton}
       <span style="color:var(--text-3)">${hint}</span>
     </p>`;
+}
+
+/** 快照里 hash 读取失败的节点：扫描时把 node.hashError 写进了 bundle，这里直接取出来展示。 */
+function ufsHashFailedNodes(view) {
+  const rows = [];
+  for (const node of view?.byId?.values() || []) {
+    if (node && node.hashError) rows.push(node);
+  }
+  return rows.sort((a, b) => String(a.rel || '').localeCompare(String(b.rel || ''), 'zh-CN', { numeric: true }));
+}
+
+function openUfsHashFailedDialog() {
+  const view = ufsTreeView;
+  if (!view) return;
+  const rows = ufsHashFailedNodes(view);
+  let modal = document.getElementById('ufsHashFailedModal');
+  if (!modal) {
+    modal = document.createElement('div');
+    modal.id = 'ufsHashFailedModal';
+    modal.className = 'modal hidden';
+    modal.innerHTML = `<div class="modal-card">
+      <div class="modal-head"><h2>hash 失败的文件</h2>
+        <button type="button" class="modal-x" data-hf-close="1" aria-label="关闭">×</button></div>
+      <p class="stage-hint" data-hf-summary></p>
+      <div data-hf-body style="max-height:50vh;overflow:auto;font-size:12px"></div>
+      <p class="stage-hint" style="margin-top:8px">这些文件在快照里仍然有效（有大小和时间），只是没有 hash，发布时会被判为内容不可比对。</p>
+      <div class="modal-actions">
+        <button type="button" data-hf-copy="1">复制清单</button>
+        <button type="button" class="primary" data-hf-close="1">关闭</button>
+      </div>
+    </div>`;
+    document.body.appendChild(modal);
+    modal.addEventListener('click', async (event) => {
+      if (event.target === modal || event.target.closest('[data-hf-close]')) {
+        modal.classList.add('hidden');
+        return;
+      }
+      if (event.target.closest('[data-hf-copy]')) {
+        const list = ufsHashFailedNodes(ufsTreeView);
+        const text = list.map((node) => `${node.rel || node.name}\t${node.hashError}`).join('\n');
+        await copyUfsText(text);
+        return;
+      }
+    });
+  }
+  modal.querySelector('[data-hf-summary]').textContent = rows.length
+    ? `${rows.length} 个文件读取失败，原因即扫描时的报错原文（来自 bundle 里的 hashError 字段）。`
+    : '这份快照没有 hash 失败的记录。';
+  modal.querySelector('[data-hf-body]').innerHTML = rows.length
+    ? rows.map((node) => `<div style="padding:7px 0;border-bottom:1px solid var(--border)">
+        <div style="word-break:break-all">${esc(node.rel || node.name)}</div>
+        <div style="color:#c0392b;word-break:break-all;margin-top:2px">${esc(node.hashError)}</div>
+      </div>`).join('')
+    : '<div style="color:var(--text-3)">无</div>';
+  modal.classList.remove('hidden');
 }
 
 function ufsTagChip(tag, rel) {
@@ -2265,7 +2321,10 @@ function ufsTreeNodeRowHtml(view, node, depth) {
     </div>${expanded ? ufsTreeChildrenHtml(view, node, depth + 1) : ''}`;
   }
   const hash = node.hash || '';
-  const hashText = hash ? `${hash.slice(0, 19)}…` : (node.hashError ? 'hash 失败' : '—');
+  // 已 esc 的 HTML：hash 正常显示前缀；失败标红，鼠标悬停可看报错原文
+  const hashHtml = hash
+    ? esc(`${hash.slice(0, 19)}…`)
+    : (node.hashError ? '<span style="color:#c0392b">hash 失败</span>' : '—');
   const copySlot = ufsCopyBadgeHtml(view, node);
   return `<div class="ufs-tree-row" data-action="ufs-node-open" data-id="${esc(node.id)}" style="display:flex;align-items:center;gap:7px;padding:5px 4px 5px ${indent + 4}px;border-bottom:1px solid var(--border);cursor:pointer">
     <span style="width:14px"></span>
@@ -2274,7 +2333,7 @@ function ufsTreeNodeRowHtml(view, node, depth) {
     ${tagSlot}
     ${copySlot}
     <span style="flex:1;min-width:0;font-size:10px;color:var(--text-3);text-align:right">${formatSize(Number(node.size) || 0)} · ${esc(ufsFormatTime(node.mtime))}</span>
-    <button type="button" data-action="ufs-copy" data-text="${esc(hash || node.rel)}" title="${esc(hash || node.rel)}" style="font-size:10px;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(hashText)}</button>
+    <button type="button" data-action="ufs-copy" data-text="${esc(hash || node.rel)}" title="${esc(node.hashError || hash || node.rel)}" style="font-size:10px;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${hashHtml}</button>
   </div>`;
 }
 
@@ -2310,7 +2369,10 @@ function ufsFilterMatches(view, query) {
 function ufsFilterRowHtml(view, node) {
   const isDir = node.type === 'dir';
   const hash = node.hash || '';
-  const hashText = hash ? `${hash.slice(0, 19)}…` : (node.hashError ? 'hash 失败' : '—');
+  // 已 esc 的 HTML：hash 正常显示前缀；失败标红，鼠标悬停可看报错原文
+  const hashHtml = hash
+    ? esc(`${hash.slice(0, 19)}…`)
+    : (node.hashError ? '<span style="color:#c0392b">hash 失败</span>' : '—');
   const picked = view.selected?.has(node.id) ? ' checked' : '';
   // 过滤结果是多选列表：点整行切换勾选，打开/定位走独立的「打开」按钮。
   return `<div class="ufs-filter-row${picked ? ' is-picked' : ''}${isDir ? ' is-dir' : ''}" data-action="ufs-pick-row" data-id="${esc(node.id)}" title="${esc(node.rel || node.name)}">
@@ -2320,7 +2382,7 @@ function ufsFilterRowHtml(view, node) {
     ${ufsTagsHtml(view, node.rel)}
     ${isDir ? '' : ufsCopyBadgeHtml(view, node)}
     <span class="ufs-filter-meta">${isDir ? '目录' : formatSize(Number(node.size) || 0)} · ${esc(ufsFormatTime(node.mtime))}</span>
-    ${isDir ? '' : `<button type="button" data-action="ufs-copy" data-text="${esc(hash || node.rel)}" title="${esc(hash || node.rel)}" style="font-size:10px;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(hashText)}</button>`}
+    ${isDir ? '' : `<button type="button" data-action="ufs-copy" data-text="${esc(hash || node.rel)}" title="${esc(node.hashError || hash || node.rel)}" style="font-size:10px;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${hashHtml}</button>`}
     <button type="button" class="ufs-filter-open" data-action="ufs-filter-open" data-id="${esc(node.id)}" title="${isDir ? '在目录树中定位这个目录' : '打开这个文件'}">打开</button>
   </div>`;
 }
@@ -3887,6 +3949,12 @@ document.addEventListener('click', async (event) => {
     event.preventDefault();
     event.stopPropagation();
     await copyUfsText(element.dataset.text || '');
+    return;
+  }
+  if (action === 'ufs-hash-failed') {
+    event.preventDefault();
+    event.stopPropagation();
+    openUfsHashFailedDialog();
     return;
   }
   if (action === 'ufs-remove') {
