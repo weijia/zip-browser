@@ -45,8 +45,10 @@
 - 同一个文件允许多个副本、多个版本；版本以内容 hash 区分，hash 不同视为不同副本。
 - 查询入口同时覆盖数据组分片和已导出的 file-list 片。
 - 副本引用写入失败要在界面可见，但不能影响上传结果。
+- 同一远端路径只写一次：内容变化不覆盖原文件，而是发到新的 bundle 路径。
+- 显示层（zip-browser 与 oneNAV）读同一套 `/copies` 记录、同一套字段：文件行显示副本徽标（目标数 / 状态），点开看「远端目录树 + 每条记录的 remotePath / 状态 / 发布时刻 / 现拼 URL」。
 
-**验收**：`copyRefsFor(path)` 返回该路径全部副本；同一路径改了内容重新发布后，旧版本副本仍可查到，新版本副本单独成条，两者 URL 不同。
+**验收**：`copyRefsFor(path)` 返回该路径全部副本；同一文件改了内容重新发布后，旧 bundle 的副本记录保留且 URL 不变，新内容作为新 bundle 单独成条，两者 URL 不同；oneNAV 的 UFS 文件行能看到同样的副本徽标与远端目录。
 
 ### FR-04 哈希与目录链的定位关系（P1）
 
@@ -59,6 +61,17 @@
 
 > 待确认："目录链链接对应的某一个哈希"是否指目录本身也要算一个 hash（而非目录下文件的 hash）。若指目录，需要定义目录 hash 的算法（子项集合 hash / 路径 hash），当前代码没有这个字段。
 
+### FR-05 两个前端显示同一套数据（P0）
+
+zip-browser 与 oneNAV 的文件视图用同一套读取接口，不各自造格式：
+
+- 字段口径：`fileKey` 拼接公式、`remotePath` 结构、状态枚举、URL 现拼规则，两边完全一致。
+- oneNAV 只读 `/copies`：文件行按 `fileKey` join 副本，显示徽标；快照级按钮打开远端目录树。
+- 远端目录不落盘：读时按 `remotePath` 聚合，空目录不出现。
+- oneNAV 不写副本，也不因为显示失败阻断浏览。
+
+**验收**：同一条发布记录，两边看到的目标、`remotePath`、状态、URL 一致；oneNAV 在 `/copies` 缺失或损坏时只少徽标，不报错、不白屏。
+
 ## 4. 非功能需求
 
 - **幂等**：相同内容 hash + 相同目标 + 相同远端路径，不重复上传、不重复记账。
@@ -69,9 +82,9 @@
 
 ## 5. 约束与依赖
 
-- 数据后端：ZFS Config 的 `dir-struct-gen` 同步组，配置组与数据组 fs 并存。
+- 数据后端：ZFS Config 的 `dir-struct-gen` 数据同步组；配置同步组只保存数据组的同步后端/身份描述，不承载业务文件。
 - 本机依赖：`codes/cached/` 目录，服务端 `server/drive-cache.js`、`server/webdav-upload.js`。
-- 凭据来源：密码库 KDBX（共享配置组 `/vault`），server 内存会话 24h 滑动续期。
+- 凭据来源：密码库 KDBX（appId 数据组 `/vault`），server 内存会话 24h 滑动续期。
 - 不改动 iot 或其他项目的存储结构。
 
 ## 6. 现状差距
@@ -80,11 +93,13 @@
 |---|---|
 | FR-01 | 已实现：UFS bundle、struct、file-list、selection 均在数据组 |
 | FR-02 | 缓存与上传已完成；**上传后删除本地中转副本尚未实现** |
-| FR-03 | 按路径查询已有（`copyRefsFor`）；副本 id 不含内容 hash，版本区分不可靠 |
-| FR-04 | 内容 hash 已在 UFS 节点中，但未透传到副本引用；hash 反查与目录链 hash 未实现 |
+| FR-03 | 已实现：副本事实源 `/copies`（`copyId` 由 fileKey + contentHash + targetId 派生），旧 bundle 记录保留、新内容成新条 |
+| FR-04 | 内容 hash 已在 UFS 节点与副本记录中；hash 反查与目录链 hash 未实现 |
+| FR-05 | 已实现：zip-browser `web/copy-view.js`、oneNAV `filebrowser/copies.ts` + `CopyModal.tsx` 读同一套字段 |
 
 ## 7. 数据来源
 
-- 代码事实：`web/manifest-selection.js`、`web/manifest-sync.js`、`web/ufs-store.js`、`web/ufs-public-publisher.js`、`server/webdav-upload.js`、`server/drive-cache.js`。
-- 背景文档：`docs/file-info-storage.md`（2026-12-02）。
+- 代码事实：`web/manifest-selection.js`、`web/manifest-sync.js`、`web/ufs-store.js`、`web/ufs-public-publisher.js`、`web/copy-store.js`、`server/ufs-publish.js`、`server/webdav-upload.js`、`server/drive-cache.js`；oneNAV 侧 `src/components/apps/filebrowser/{copies,ufs,ufsTree}.ts`、`UfsView.tsx`、`CopyModal.tsx`。
+- 结构权威：`docs/data-model.md`（as-built）；设计与取舍：`docs/data-model-v2.md`。
+- 历史设计说明：`docs/file-info-storage.md`（已被 `data-model.md` 取代）。
 - 无外部政策、行情或市场数据引用。

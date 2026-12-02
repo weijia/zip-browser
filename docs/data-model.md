@@ -1,0 +1,322 @@
+# zip-browser 数据结构（当前实现 / 正式稿）
+
+> 本文件是**当前代码真实落盘结构**的权威说明，写给需要读这些数据的程序与人：zip-browser 自身、oneNAV 的文件浏览器、以及后续接入方。
+> 设计动机与取舍过程见 `data-model-v2.md`（提案/决策记录），需求见 `system-requirements.md`。
+> 口径：以 `main` 分支代码为准。文档与代码冲突时以代码为准，并回来改这份文档。
+
+***
+
+## 1. 四个存储层
+
+| 层 | 位置 | 谁写 | 特点 |
+|---|---|---|---|
+| L1 本机浏览器存储 | `localStorage` / IndexedDB | 各 store | 单机、可丢；只放偏好、缓存、未冻结的草稿 |
+| L3 数据同步组 | zen-fs `fs`（`getConnectedFs().fp`），根为 `pathFor(rel)` | zip-browser | 业务事实与投影的主场 |
+| L3' 配置同步组 | `/<appId>/...` | zip-browser / other tools | 只存后端描述符与工具配置，不存业务事实 |
+| L4 server 本机磁盘 | `/codes/cached/<backend>-<seq>/` | server | 网盘落地目录、上传中转、流量账本 |
+
+数据组里的路径**不带** `/public`、`/data` 这类前缀；中转与账本才有（L4）。
+
+***
+
+## 2. 路径总览
+
+```
+<数据组根>
+  device-registry.json                  # 设备与卷身份（外部 v1 兼容）
+  drive-registry.json                   # 网盘目标配置（纯配置）
+  annotations.json                      # 标签 + 路径描述符 + 书签（v1，待收口）
+  selection.json                        # 选择草稿；copies 段只读兼容
+  copies/
+    <targetKey>/<年>/copies-<stamp>.json    # 副本事实（追加）
+  ufs/
+    <年>/ufs-<stamp>-<6hex>.jsonl            # 快照 bundle：首行 meta，后续每行一个节点
+    <年>/ufs-<stamp>-<6hex>.json             # 旧格式分片（只读兼容，不再新写）
+  ufs-tags/<ufsTagKey(bundleId)>/<年>/tags-<stamp>.json
+  net-drive-tags/<safeKey(dir)>/<年>/tags-<stamp>.json
+  file-tags/<safeKey(volumeKey)>/<年>/tags-<stamp>.json
+  ufs-public-state/<safeKey(runId)>/<年>/publish-<stamp>.json
+  struct/<prefix>.<host>.json           # 主机索引（外部投影）
+  struct/<分片基名>.json                 # 卷分片
+  file-list/<volumeKey>/<dirKey>.json    # 文件清单（外部投影）
+  file-list/<volumeKey>/_picked.json     # 手选散文件
+  host-disks/host-disks.v2.json          # 主机磁盘投影（v3 尚未落地）
+  host-disks/host-disks.mirror.json      # 主文件缺失时的兜底副本
+  vault                                  # 数据组内的小对象（KDBX base64）
+  defaultPassword                        # 同上，缺省密码
+
+# ---- 以下在 server 本机磁盘，不在数据组 ----
+  /codes/cached/<backend>-<seq>/info.json         # 网盘配置缓存 + 运行时容量
+  /codes/cached/<backend>-<seq>/.meta             # 缓存元信息
+  /codes/cached/<dir>/data/upload-ledger.json     # 账期已上传字节
+  /codes/cached/<dir>/data/public/<年>/<bundleKey>/<rel>   # 上传中转文件
+```
+
+命名规则：片名 `<类别>-<YYYYMMDD-HHMMSS>-<6hex>.json`，排序不依赖 mtime、只依赖片名。读取一律「跨年枚举 → 片名升序 → 重放」，新片只追加。
+
+***
+
+## 3. 统一规则
+
+### 3.1 文件身份 `fileKey`
+
+```
+vol:<volumeId>/<rel>              # 已登记卷内的文件/目录
+zip:<volumeId>/<zipRel>#<entry>   # zip 包内条目
+local:<hostId>:<abs>              # 不属于任何已登记卷的本机路径
+```
+
+- `rel`：UTF-8 NFC、`/` 分隔、无前导 `/`、无 `.`/`..`，大小写保留。
+- `volumeId` 必须稳定（`.dir-struct-id` 优先，其次卷序列号）；**盘符不能当 ID**。
+- 所有结构引用 `fileKey`，不反向定义它。标签仍按 `bundleId` 寻址，是历史约定。
+
+### 3.2 时间
+
+- 内部事实与日志：整数毫秒（`at` / `publishedAt` / `verifiedAt` / `mtime`）。
+- 外部合同（`device-registry`、`struct`、`file-list`）：ISO8601 字符串，不改。
+
+### 3.3 写模式
+
+| 模式 | 用在哪 | 规则 |
+|---|---|---|
+| 追加分片 | 副本、发布运行、三类标签、UFS | 只新建片，不改旧片；读取按片名升序重放 |
+| 不可变快照 | 导出作业 | 创建后不改 |
+| LWW 小文档 | `device-registry`、`drive-registry`、`annotations` | 整份覆盖，靠 `updatedAt` 决胜 |
+| 可重建投影 | `struct`、`file-list`、`host-disks` | 允许覆盖；禁止被当作事实源反写 |
+
+### 3.4 schema 版本
+
+统一用 `v`。`contentHash` 表示内容版本，投影用 `revision`。
+
+***
+
+## 4. 副本：唯一事实源 `copies/`
+
+### 4.1 落点
+
+`copies/<targetKey>/<年>/copies-<stamp>.json`，`targetKey = safeKey(targetId)`，`targetId` 就是网盘登记里的 `dir`。
+
+一片一批：
+
+```
+{ "v":1, "kind":"copy-batch", "at":1764669600000, "runId":"20261202-100000-abcdef",
+  "host":"pc", "targetId":"D:\\Dav\\public", "records":[ CopyRecord, ... ] }
+```
+
+### 4.2 `CopyRecord`
+
+```
+{
+  "v": 1,
+  "kind": "copy",
+  "id": "cp_9f2c1d7a3b5e6f80",
+  "fileKey": "vol:vol-1/Photos/a.jpg",
+  "contentHash": "9f2c...",          // 裸小写十六进制，不带 sha256: 前缀
+  "size": 12345,
+  "targetId": "D:\\Dav\\public",
+  "targetKind": "WebDav",
+  "remoteDir": "2026/ufs-...-1abc2-9f3c1d7a/Photos",
+  "remoteName": "a.jpg",
+  "remotePath": "2026/ufs-...-1abc2-9f3c1d7a/Photos/a.jpg",
+  "runId": "20261202-100000-abcdef",
+  "publishedAt": 1764669600000,
+  "status": "active",
+  "verifiedAt": 1764669600000
+}
+```
+
+- `id = cp_ + sha1(fileKey + "\0" + contentHash + "\0" + targetId)[0..20]`，**不含路径**。
+- `remoteDir` / `remoteName` 由 `remotePath` 派生，冗余存一份便于按目录聚合。
+- **没有 `url`**：URL 由「网盘登记的 endpoint + remotePath」在显示时现拼（`remoteUrlFor()`），换域名不会让历史记录指向错地址。
+- `status`：`active` / `skipped` / `conflict` / `missing` / `deleted` / `failed`。
+- 没有内容 hash 的记录不允许写成 `active`。
+
+### 4.3 远端路径与「只写一次」
+
+```
+remotePath = <年>/<bundleKey>/<rel>
+bundleKey  = ufsTagKey(bundleId) + "-" + sha1(按 rel 排序的 "rel\0size\0mtime" 清单)[0..8]
+```
+
+- `bundleId` 是源路径身份，重扫不变；`bundleKey` 里的内容指纹让「内容变了」变成「另一个 bundle」。
+- 同一 `remotePath` 只允许写一次。发布前三态探测：
+
+| 远端现状 | 处理 | 记录状态 |
+|---|---|---|
+| 不存在 | 写入 | `active` |
+| 存在，hash 相同 | 跳过，不搬字节 | `skipped`（无记录时补记） |
+| 存在，hash 不同 | **拒绝**，不覆盖 | `conflict` |
+
+- 内容变化的正路：重扫 → 新指纹 → 新 `bundleKey` → 新路径；旧路径与旧记录原样保留，两者并列。
+- 服务端只放行 `bundleKey` 等于 `ufsTagKey(bundleId)` 或它加 `-<8 位小写十六进制>`，防止借这一段跳到别人的目录。
+
+### 4.4 读取
+
+没有落盘索引。读某目标：枚举 `copies/<targetKey>/*/` 下全部片 → 片名升序 → 用 `buildCopyIndex()` 建内存表：
+
+- `byId`：同 `id` 取 `publishedAt` 最新的一行；
+- `byFileKey`：一个文件在该目标下的全部副本（可能来自不同 bundle，并列）；
+- `byRemote`：`targetId + remotePath` → 记录，用于三态判定。
+
+会把内存索引缓存到本机，进程重启后重建。**不要**把索引写回数据组。
+
+***
+
+## 5. 发布运行 `ufs-public-state/`
+
+`ufs-public-state/<safeKey(runId)>/<年>/publish-<stamp>.json`，每行一条结论：
+
+```
+{ "v":2, "kind":"publish-run", "runId":"20261202-100000-abcdef", "at":1764669600000,
+  "host":"pc", "targets":["D:\\Dav\\public"],
+  "items":[
+    { "fileKey":"vol:vol-1/Photos/a.jpg", "contentHash":"9f2c...", "size":12345,
+      "targetId":"D:\\Dav\\public", "remotePath":"2026/<bundleKey>/Photos/a.jpg",
+      "stage":"probe|stage|upload", "action":"uploaded|skipped|conflict|failed|linked|copied",
+      "bytes":12345, "reason":null }
+  ],
+  "recordError":"" }
+```
+
+- 只记本次发生了什么，不记配额汇总（用量以 `upload-ledger.json` 为准）。
+- 预检失败也写一片（`preflight.reason`），保证失败可查。
+- 历史读取兼容 v1 的 `results` 对象。
+
+***
+
+## 6. 内容事实 `ufs/`
+
+- 新格式：`ufs/<年>/ufs-<stamp>-<6hex>.jsonl`，**一次「加入 ufs」写一份自包含 bundle**：首行 meta（`{ v, kind:'ufs-bundle', bundleId, hostId, scanId, addedAt, root }`），后续每行一个节点。
+- 旧格式：`ufs/<年>/ufs-*.json` 只读兼容（只有 `entries[]`，没有节点树），不再新写。
+- 节点字段：`rel`、`type`、`size`、`mtime`、`hash`（可选）、`crc32`（zip）、`tags`（自动标签）。
+- 节点身份 `id = nodeId(type, rel)`；文件另有 `key`（`fileKey`），用于跨 bundle 去重。
+- bundle 身份 `bundleId = vol:<volumeId>/<rootRel>`（源路径身份，重扫不变）；`ufsTagKey(bundleId)` 是它在路径里的安全形式。
+- 读取：`parseBundleText()` 逐行解析；跨 bundle 对比按 `rel` 对齐，同 `rel` 以新 bundle 为准。
+
+***
+
+## 7. 三类标签
+
+都按「年 + 事件片」追加，读侧重放。**命名空间不同，不可合并**。
+
+| 结构 | 路径 | 事实 |
+|---|---|---|
+| UFS 节点标签 | `ufs-tags/<ufsTagKey(bundleId)>/<年>/tags-*.json` | 某 bundle 里某 `rel` 打了什么标签（`public` 就在这里） |
+| 网盘策略标签 | `net-drive-tags/<safeKey(dir)>/<年>/tags-*.json` | 某网盘登记是否有 `public_target` |
+| 文件标签 | `file-tags/<safeKey(volumeKey)>/<年>/tags-*.json` | 用户给磁盘目录/zip 条目打的自定义标签 |
+
+片内是事件：`{ op:'set'|'remove', rel, tags:[...] }`，重放得到 `rel → tags[]`。
+
+***
+
+## 8. 身份与配置
+
+### 8.1 `device-registry.json`
+
+LWW 小文档，`{ v, updatedAt, devices[], volumes[] }`。`volumes[]` 含 `volumeId`、序列号、容量、以及 `aliases[]`（kind `volumeLabel`）。这是卷身份的**唯一所有者**；`host-disks`、`struct`、`file-list` 只引用。
+
+### 8.2 `drive-registry.json`
+
+LWW 小文档，`{ v, updatedAt, targets[] }`。每个目标：`targetId`（不可变 `dir`）、`name`、`backend`、`url`、`remotePath`、`keepassId` 等**纯配置**。
+
+不含 `free` / `upRemaining` / `fileCount` / `totalSize` 这类运行时或统计值——它们随时会变，写进 registry 就是第二事实源。
+
+### 8.3 server 侧缓存 `/codes/cached/<backend>-<seq>/`
+
+- `info.json`：server 需要的落地配置 + 运行时容量；与 registry 通过 `configHash` 比对发现漂移。
+- `.meta`：缓存元信息。
+- `data/upload-ledger.json`：按账期累加已上传字节，唯一用于限额判断的计数。
+
+***
+
+## 9. 草稿与选择 `selection.json`
+
+`{ v, updatedAt, dirs:{...}, files:{...}, copies:{...} }`。
+
+- `dirs` / `files`：勾选草稿，LWW，**只在本机有意义**；不参与副本与发布的事实。
+- `copies`：历史包袱，只读兼容。新副本一律在 `copies/`；本字段不再写入，读到只用于展示旧引用。
+- 页面上的「副本」徽标来自 `copies/`，不是这个文件。
+
+***
+
+## 10. 标签页与注释 `annotations.json`
+
+`{ v, updatedAt, tags:{...}, paths:{...}, bookmarks:[...] }`。
+
+- `tags`：给某个 key 打的自定义标签（key 为旧式路径键）。
+- `paths`：`{ kind:'dir'|'zip', path, zipPath, entry, label }`，为历史标签保留的路径描述符。
+- `bookmarks`：书签列表。
+
+当前实现仍用「路径键」而不是纯 `fileKey`，这是**已知待收口项**（见 §13）。
+
+***
+
+## 11. 投影
+
+| 结构 | 路径 | 生成者 | 说明 |
+|---|---|---|---|
+| `struct` 主机索引 | `struct/<prefix>.<host>.json` | `manifest-export.js` | `mounts[]`，指向卷分片 |
+| `struct` 卷分片 | `struct/<分片基名>.json` | 同上 | 目录树 + 自动标签 |
+| `file-list` | `file-list/<volumeKey>/<dirKey>.json` | `file-list-export.js` | 文件清单；`files[].copies` 是副本投影 |
+| `file-list` 手选 | `file-list/<volumeKey>/_picked.json` | 同上 | 用户手选的散文件 |
+| `host-disks` | `host-disks/host-disks.v2.json`（+ `.mirror.json`） | `host-disks-browser.js` | 卷/分区快照与别名，纯投影 |
+
+投影的共同规则：
+
+- 允许整份覆盖；必须带 `revision` / `generatedAt`。
+- **禁止反写**：任何「从投影里读到的东西」都不能当事实再写回别处。
+- 删掉投影后必须能从 `ufs` + `copies` + `tags` 重建。
+
+***
+
+## 12. 读接口：zip-browser 与 oneNAV 共用
+
+两边读同一批路径、同一套字段，不做各自的私有格式：
+
+| 要显示什么 | 读哪里 | 怎么聚合 |
+|---|---|---|
+| 文件清单 | `ufs/<年>/*` + `file-list/*` | 片名升序重放，`rel` 合并 |
+| 用户标签 | `file-tags/*`、`annotations.json` | 重放事件片；无片时退回 `annotations.tags` |
+| UFS 标签（含 public） | `ufs-tags/*` | 重放 |
+| 有没有副本、副本在哪 | `copies/<targetKey>/*` | 按 `fileKey` 归集；按 `remotePath` 前缀建目录树 |
+| 副本 URL | 不存 | `remoteUrlFor(登记, remotePath)` 现拼 |
+| 发布历史 | `ufs-public-state/*` | 按 `runId` 分组，看 `items[]` |
+
+**副本的远端目录结构**不单独落盘：把该目标全部 `remotePath` 按 `/` 切开，读时在内存里聚合即可。空目录不存在（发布器只建文件所需目录），所以不需要目录记录，也不需要 `copies/tree`。
+
+实现位置：
+
+- zip-browser：`web/copy-store.js`（读事实 + 现拼 URL）、`web/copy-view.js`（文件行徽标的唯一来源）。
+- oneNAV：`src/components/apps/filebrowser/copies.ts`（同一套 `volumeFileKey` / `manifestDigest` / `bundleKeyFor` / 建索引 / 远端树 / URL）、`CopyModal.tsx`（远端目录面板）、`UfsView.tsx`（UFS 文件行徽标 + 快照级「副本」按钮）。
+- 一致性由两侧测试锁住：`onenav/src/components/apps/filebrowser/copies.test.ts` 的期望值由 zip-browser `web/copy-store.js` 算出，算法一改就红。
+- oneNAV 的 struct 视图（`/struct` 目录树）暂不显示副本：那份投影没有 `contentHash`，只能靠 `fileKey` 猜，等 struct 携带 hash 再接。
+
+***
+
+## 13. 不变量
+
+1. 同一 `remotePath` 只写一次；内容不同即冲突，绝不覆盖。
+2. 同 `(fileKey, contentHash, targetId)` 只有一个 `copyId`；重复发布幂等。
+3. 每个 `active` 副本都有非空 `fileKey`、`contentHash`、`targetId`、`remotePath`。
+4. 副本片、发布片、标签片只追加；读取只依赖片名排序。
+5. 投影可重建、可覆盖、禁止反写。
+6. 删除用墓碑（`deleted` / `missing`），不做物理删。
+7. 不落盘索引；需要索引时读时现建，缓存在本机。
+8. 时间：内部毫秒整数，外部合同 ISO8601。
+9. 换域名不改历史记录——URL 一律现拼。
+
+***
+
+## 14. 与设计稿的已知差距
+
+诚实记录尚未落地的部分，避免下一个人把设计当现状：
+
+| 项 | 现状 | 目标 |
+|---|---|---|
+| `host-disks` | 仍是 `host-disks.v2.json` + `.mirror.json` 兜底 | 单文件 `host-disks.v3.json`，去掉 mirror |
+| `annotations.entries` | 仍是 `tags` + `paths`（路径键，含 `kind/path/zipPath/entry`） | `entries[fileKey] = { label }`，路径描述符丢弃 |
+| `copies/tree` | 未落盘（设计里是投影） | 读时聚合即可，倾向不做 |
+| `ExportJob` | 未实现；草稿仍在本机 | `/export/jobs/<jobId>.json`，只存选择意图 |
+| `file-tags` 分片 | 代码已有分片路径 | 与 oneNAV 同步发版后成为唯一写入口 |
+| `selection.json` | 仍写 `dirs/files`，`copies` 只读 | 草稿完全本机化后下线该文件 |
+| oneNAV struct 视图副本 | 未显示（投影无 hash） | struct 带上 `contentHash` 后再接徽标 |
