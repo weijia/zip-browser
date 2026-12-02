@@ -19,6 +19,9 @@ import { initHostDisksPanel, hostDisksCacheInfo, hostDisksCachedDoc, cacheHostDi
 import { loadHostDisksDoc, describeVirtual, describeTreePath, treePath, probeVolumeSources, readHideNoDisk, writeHideNoDisk, invalidateHostDisksDoc, volumeAliasesFor, setLocalVolumeAlias, applyManualDiskSerial, readPendingSerials, addPendingSerial, clearPendingSerial, applyDerivedSerials, attachVolumeAliases, partitionAliasesFor, setLocalPartitionAlias } from './host-disks-browser.js';
 import { createSelectionStore, isDirSelected, isFileSelected, addDirSelection, removeDirSelection, removeFileDirSelection, removePickedFile, selectionPathKey, copyRefsFor } from './manifest-selection.js';
 import { copyViewState, initCopyView, refreshCopyView, setLegacyCopyRefs } from './copy-view.js';
+import { readAllCopyRecords, appendCopyRecords } from './copy-store.js';
+import { sanitizeCopyRefs } from './manifest-selection.js';
+import { configureBackfillIO, runBackfill, showBackfillReport } from './copies-backfill.js';
 import { copyBadgeHtml, copyBadgeSlotHtml, copyRefsHtml, ufsCopyBadgeSlotHtml, mergeCopyRefs } from './file-copy-ui.js';
 import { getConfigRepo, onConfigRepo } from './config-repo.js';
 import { COPY_REFS_KEY } from './manifest-selection.js';
@@ -4388,6 +4391,45 @@ initCopyView({
 window.addEventListener('zb:copies-change', () => {
   void refreshCopyView();
 });
+
+// 历史副本回填（一次性工具）：注入 IO 依赖 + 暴露手动入口 + URL 参数自动跑。
+// ?backfill=dry  只读生成报告；?backfill=write 真写 /copies。用后请去掉 URL 参数。
+configureBackfillIO({
+  getConnectedFs,
+  getConfigRepo,
+  readPublishHistory,
+  readAllCopyRecords,
+  appendCopyRecords,
+  volumeLetters: ufsVolumeLetters,
+  sanitizeCopyRefs,
+  COPY_REFS_KEY,
+  api,
+});
+async function backfillCopies(dryRun = true) {
+  try { document.title = 'BACKFILL: running'; } catch { /* ignore */ }
+  const plan = await runBackfill({ dryRun });
+  showBackfillReport(plan, dryRun);
+  if (!dryRun && plan.written > 0) {
+    window.dispatchEvent(new CustomEvent('zb:copies-change', { detail: { backfill: true } }));
+  }
+  return plan;
+}
+if (window.ZB) window.ZB.backfillCopies = backfillCopies;
+try {
+  const backfillMode = new URLSearchParams(location.search).get('backfill');
+  if (backfillMode === 'dry' || backfillMode === 'write') {
+    document.title = 'BACKFILL: starting';
+    const run = () => backfillCopies(backfillMode === 'dry')
+      .catch((err) => showBackfillReport({ records: [], skipped: [], duplicates: [], written: 0, writeErrors: [], error: String(err?.message || err) }, false));
+    const fs = waitForDataGroupFs(30000);
+    if (typeof fs?.then === 'function') void fs.then(run, run);
+    else void Promise.resolve(fs).then(run);
+  }
+} catch (err) {
+  console.warn('backfill trigger failed', err);
+  showBackfillReport({ records: [], skipped: [], duplicates: [], written: 0, writeErrors: [], error: `trigger: ${err?.message || err}` }, false);
+}
+
 const driveCache = initDriveCache({ api, status });
 initManifestVolumeImport({ api, status });
 initHostDisksPanel({ status });

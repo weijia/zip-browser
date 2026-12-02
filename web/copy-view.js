@@ -43,17 +43,21 @@ function buildDerived(records, letters, entries) {
     const rel = hostPath ? hostRelativePath(hostPath) : null;
     if (!rel) continue;
     const entry = entries.find((item) => item?.dir === record.targetId);
-    const url = entry ? remoteUrlFor(entry, record.remotePath) : '';
+    // share 型（蓝奏云）直接读分享短链 + 提取码，不靠登记.url + remotePath 拼。
+    const isShare = record.locator === 'share' && /^https?:\/\//i.test(record.share?.url || '');
+    const url = isShare ? record.share.url : (entry ? remoteUrlFor(entry, record.remotePath) : '');
     if (!url) continue;
     const key = Object.keys(out).find((item) => item.toLowerCase() === rel.toLowerCase()) || rel;
     const list = out[key] || (out[key] = []);
     if (list.some((ref) => ref.id === record.id)) continue;
+    const code = isShare && record.share.code ? ` 提取码 ${record.share.code}` : '';
+    const where = isShare ? (record.remotePath || '分享链接') : record.remotePath;
     list.push({
       id: record.id,
       kind: 'url',
       value: url,
       label: `${record.targetKind || '副本'} · ${entry?.name || record.targetId}`,
-      note: `${record.status === 'active' ? '已上传' : '远端已存在'} ${record.remotePath}`,
+      note: `${record.status === 'active' ? '已上传' : '远端已存在'}${code} ${where}`,
       addedAt: Number(record.publishedAt) || 0,
     });
   }

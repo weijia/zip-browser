@@ -137,7 +137,19 @@ export function copyIdFor(fileKey, contentHash, targetId) {
 
 export const COPY_STATUS = new Set(['active', 'skipped', 'conflict', 'missing', 'deleted', 'failed']);
 
-/** 组装一条记录：缺 fileKey / hash / targetId 视为无效，返回 null。 */
+/**
+ * 定位方式：缺省 path（登记.url + remotePath 派生 URL，WebDAV 用）；
+ * share 型（蓝奏云）存分享短链 + 提取码，URL 不参与拼接。
+ * 判断只看 locator==='share'，老记录没有该字段时按 path 处理，天然兼容。
+ */
+export function normalizeLocator(value) {
+  return value === 'share' ? 'share' : 'path';
+}
+
+/**
+ * 组装一条记录：缺 fileKey / hash / targetId 视为无效，返回 null。
+ * locator/share 只对分享型目标写入；path 型不落 locator，保持老数据形状不变。
+ */
 export function makeCopyRecord(input = {}) {
   const fileKey = String(input.fileKey || '');
   const contentHash = normalizeHash(input.contentHash);
@@ -145,7 +157,7 @@ export function makeCopyRecord(input = {}) {
   const remotePath = normalizeRel(input.remotePath);
   if (!fileKey || !contentHash || !targetId || !remotePath) return null;
   const status = COPY_STATUS.has(input.status) ? input.status : 'active';
-  return {
+  const record = {
     v: 1,
     kind: 'copy',
     id: copyIdFor(fileKey, contentHash, targetId),
@@ -162,6 +174,16 @@ export function makeCopyRecord(input = {}) {
     status,
     verifiedAt: Number(input.verifiedAt) || 0,
   };
+  if (normalizeLocator(input.locator) === 'share') {
+    const shareUrl = String(input.share?.url || '').trim();
+    const code = String(input.share?.code || '').trim();
+    if (/^https?:\/\//i.test(shareUrl)) {
+      record.locator = 'share';
+      record.share = { url: shareUrl };
+      if (code) record.share.code = code;
+    }
+  }
+  return record;
 }
 
 export async function appendCopyRecords(connected, { targetId, records, runId = '', at = Date.now(), host = 'pc' }) {
