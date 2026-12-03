@@ -14014,13 +14014,13 @@ var ZenFSConfigUI = (() => {
       draining = true;
       try {
         while (!inFlight && queue.length) {
-          const req = queue.shift();
-          if (req.type === "next")
-            processNext(req.resolve, req.reject);
-          else if (req.type === "return")
-            processReturn(req.value, req.resolve);
+          const req2 = queue.shift();
+          if (req2.type === "next")
+            processNext(req2.resolve, req2.reject);
+          else if (req2.type === "return")
+            processReturn(req2.value, req2.resolve);
           else
-            processThrow(req.value, req.reject);
+            processThrow(req2.value, req2.reject);
         }
       } finally {
         draining = false;
@@ -17760,7 +17760,7 @@ var ZenFSConfigUI = (() => {
     return { response, data: raw ? new Uint8Array(raw) : void 0 };
   }
   async function get2(url, options, init2 = {}) {
-    const req = new Request(url, init2);
+    const req2 = new Request(url, init2);
     if (typeof options.start != "number" || typeof options.end != "number") {
       const { data } = await _fetch(url, init2);
       new Resource(url, data.byteLength, options, resourcesCache).add(data, 0);
@@ -17768,7 +17768,7 @@ var ZenFSConfigUI = (() => {
     }
     if (typeof options.size != "number") {
       options.warn?.(url + ": Size not provided, an additional HEAD request is being made");
-      const { headers } = await fetch(req, { method: "HEAD" });
+      const { headers } = await fetch(req2, { method: "HEAD" });
       const size2 = parseInt(headers.get("Content-Length") ?? "");
       if (typeof size2 != "number")
         throw {
@@ -17779,9 +17779,9 @@ var ZenFSConfigUI = (() => {
     }
     const { size, start, end } = options;
     const resource = resourcesCache.get(url) ?? new Resource(url, size, options, resourcesCache);
-    req.headers.set("If-Range", (/* @__PURE__ */ new Date()).toUTCString());
+    req2.headers.set("If-Range", (/* @__PURE__ */ new Date()).toUTCString());
     for (const { start: from3, end: to } of resource.missing(start, end)) {
-      const { data, response } = await _fetch(req, { headers: { Range: `bytes=${from3}-${to}` } });
+      const { data, response } = await _fetch(req2, { headers: { Range: `bytes=${from3}-${to}` } });
       if (response.status == 206) {
         resource.add(data, from3);
         continue;
@@ -22853,29 +22853,29 @@ var ZenFSConfigUI = (() => {
     });
   }
   async function createDB(name, indexedDB2 = globalThis.indexedDB) {
-    const req = indexedDB2.open(name);
-    req.onupgradeneeded = () => {
-      const db = req.result;
+    const req2 = indexedDB2.open(name);
+    req2.onupgradeneeded = () => {
+      const db = req2.result;
       if (db.objectStoreNames.contains(name)) {
         log_exports.warn("Found unexpected object store: " + name);
         db.deleteObjectStore(name);
       }
       db.createObjectStore(name);
     };
-    return await wrap2(req);
+    return await wrap2(req2);
   }
-  async function testAvailability(idbFactory) {
-    if (!(idbFactory instanceof IDBFactory))
+  async function testAvailability(idbFactory2) {
+    if (!(idbFactory2 instanceof IDBFactory))
       return false;
     try {
-      const req = idbFactory.open("__zenfs_test");
-      const db = await wrap2(req);
+      const req2 = idbFactory2.open("__zenfs_test");
+      const db = await wrap2(req2);
       db.close();
       return true;
     } catch {
       return false;
     } finally {
-      idbFactory?.deleteDatabase("__zenfs_test");
+      idbFactory2?.deleteDatabase("__zenfs_test");
     }
   }
   var IndexedDBTransaction, IndexedDBStore, idbTests, _IndexedDB, IndexedDB;
@@ -22983,11 +22983,11 @@ var ZenFSConfigUI = (() => {
           storeName: { type: "string", required: false },
           idbFactory: { type: "object", required: false }
         },
-        async isAvailable({ idbFactory = globalThis.indexedDB }) {
-          if (idbTests.has(idbFactory))
-            return idbTests.get(idbFactory);
-          const result = testAvailability(idbFactory);
-          idbTests.set(idbFactory, result);
+        async isAvailable({ idbFactory: idbFactory2 = globalThis.indexedDB }) {
+          if (idbTests.has(idbFactory2))
+            return idbTests.get(idbFactory2);
+          const result = testAvailability(idbFactory2);
+          idbTests.set(idbFactory2, result);
           return result;
         },
         async create(options) {
@@ -23297,7 +23297,7 @@ var ZenFSConfigUI = (() => {
     }
   });
 
-  // node_modules/zen-fs-config/dist/chunk-J6QHNG4F.mjs
+  // node_modules/zen-fs-config/dist/chunk-VUFW6U3A.mjs
   function idb() {
     return globalThis.indexedDB;
   }
@@ -23314,22 +23314,22 @@ var ZenFSConfigUI = (() => {
     const factory = idb();
     if (!factory) return Promise.resolve(null);
     return new Promise((resolve4) => {
-      let req;
+      let req2;
       try {
-        req = factory.open(name);
+        req2 = factory.open(name);
       } catch {
         resolve4(null);
         return;
       }
-      req.onupgradeneeded = () => {
+      req2.onupgradeneeded = () => {
         try {
-          req.transaction?.abort();
+          req2.transaction?.abort();
         } catch {
         }
       };
-      req.onsuccess = () => resolve4(req.result);
-      req.onerror = () => resolve4(null);
-      req.onblocked = () => resolve4(null);
+      req2.onsuccess = () => resolve4(req2.result);
+      req2.onerror = () => resolve4(null);
+      req2.onblocked = () => resolve4(null);
     });
   }
   function isDecodableListing(bytes) {
@@ -23435,6 +23435,191 @@ var ZenFSConfigUI = (() => {
     }
     return result;
   }
+  function idbFactory() {
+    return globalThis.indexedDB ?? null;
+  }
+  function req(request22) {
+    return new Promise((resolve4, reject) => {
+      request22.onsuccess = () => resolve4(request22.result);
+      request22.onerror = () => reject(request22.error);
+    });
+  }
+  function txDone(tx) {
+    return new Promise((resolve4, reject) => {
+      tx.oncomplete = () => resolve4();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+  }
+  function openStoreDb(name) {
+    const factory = idbFactory();
+    if (!factory) return Promise.reject(new Error("IndexedDB is not available"));
+    return new Promise((resolve4, reject) => {
+      const request22 = factory.open(name);
+      request22.onupgradeneeded = () => {
+        const db = request22.result;
+        if (db.objectStoreNames.contains(name)) db.deleteObjectStore(name);
+        db.createObjectStore(name);
+      };
+      request22.onsuccess = () => resolve4(request22.result);
+      request22.onerror = () => reject(request22.error);
+    });
+  }
+  function openMetaDb(name) {
+    const factory = idbFactory();
+    if (!factory) return Promise.reject(new Error("IndexedDB is not available"));
+    return new Promise((resolve4, reject) => {
+      const request22 = factory.open(name, 1);
+      request22.onupgradeneeded = () => {
+        const db = request22.result;
+        if (!db.objectStoreNames.contains(META_STORE)) db.createObjectStore(META_STORE);
+      };
+      request22.onsuccess = () => resolve4(request22.result);
+      request22.onerror = () => reject(request22.error);
+    });
+  }
+  async function attachAllocId(store, storeName, db) {
+    const keys = await req(
+      db.transaction(storeName, "readonly").objectStore(storeName).getAllKeys()
+    );
+    let diskMax = 0;
+    for (const raw of keys) {
+      const n = Number(raw);
+      if (Number.isFinite(n) && n > diskMax) diskMax = n;
+    }
+    const metaDb = await openMetaDb(storeName + META_DB_SUFFIX);
+    let base;
+    let end;
+    try {
+      const tx = metaDb.transaction(META_STORE, "readwrite");
+      const meta = tx.objectStore(META_STORE);
+      const persisted = Number(await req(meta.get(HWM_KEY))) || 0;
+      base = Math.max(persisted, diskMax);
+      if (base % 2 !== 0) base += 1;
+      end = base + INO_BLOCK;
+      meta.put(end, HWM_KEY);
+      await txDone(tx);
+    } finally {
+      try {
+        metaDb.close?.();
+      } catch {
+      }
+    }
+    let next = base + 2;
+    store.allocId = () => {
+      if (next >= end) {
+        throw new Error(
+          `[zen-fs-config] ${storeName}: inode \u53F7\u6BB5\u5DF2\u7528\u5C3D\uFF08${base}~${end}\uFF09\uFF0C\u8BF7\u91CD\u65B0\u6253\u5F00\u8BE5\u5E93`
+        );
+      }
+      const id = next;
+      next += 2;
+      return [id, id + 1];
+    };
+  }
+  function withAllocId(base) {
+    return {
+      name: base?.name ?? "IndexedDB",
+      options: base?.options ?? {},
+      isAvailable: base?.isAvailable?.bind?.(base) ?? (() => !!idbFactory()),
+      async create(options) {
+        const storeName = String(options?.storeName ?? "zen-fs-config");
+        await repairIndexedDBStore(storeName);
+        const db = await openStoreDb(storeName);
+        db.onversionchange = () => {
+          try {
+            db.close();
+          } catch {
+          }
+        };
+        const { IndexedDBStore: IndexedDBStore2 } = await Promise.resolve().then(() => (init_dist5(), dist_exports2));
+        const store = new IndexedDBStore2(db);
+        await attachAllocId(store, storeName, db);
+        const zenfs = await Promise.resolve().then(() => (init_dist4(), dist_exports));
+        const fs = new zenfs.StoreFS(store);
+        if (!options?.disableAsyncCache) {
+          await store.transaction().preload();
+        }
+        return fs;
+      }
+    };
+  }
+  function readLocalStorage(key) {
+    try {
+      const ls = globalThis?.localStorage;
+      if (ls && typeof ls.getItem === "function") return ls.getItem(key);
+    } catch {
+    }
+    return null;
+  }
+  function readEnv() {
+    try {
+      const env = globalThis?.process?.env;
+      if (env && typeof env[WTRACE_ENV] === "string") return env[WTRACE_ENV];
+    } catch {
+    }
+    return null;
+  }
+  function watchPatterns() {
+    const raw = readLocalStorage(WTRACE_KEY) ?? readEnv();
+    if (!raw) return [];
+    const value = String(raw).trim();
+    if (!value || value === "0") return [];
+    if (value === "1" || value === "*" || value.toLowerCase() === "all") return ["*"];
+    return value.split(",").map((s) => s.trim()).filter(Boolean);
+  }
+  function getWriteTraceTag() {
+    const configured = (readLocalStorage(WTRACE_TAG_KEY) ?? "").trim();
+    if (configured) return configured;
+    if (cachedTag === null) cachedTag = Math.random().toString(36).slice(2, 6);
+    return cachedTag;
+  }
+  function fnv1a(bytes) {
+    let hash = 2166136261;
+    for (let i = 0; i < bytes.length; i++) {
+      hash ^= bytes[i];
+      hash = Math.imul(hash, 16777619) >>> 0;
+    }
+    return hash.toString(16).padStart(8, "0");
+  }
+  function toBytes(data) {
+    if (data instanceof Uint8Array) return data;
+    if (data instanceof ArrayBuffer) return new Uint8Array(data);
+    if (typeof data === "string") return new TextEncoder().encode(data);
+    try {
+      return new Uint8Array(data);
+    } catch {
+      return new Uint8Array(0);
+    }
+  }
+  function fmtTime(ms) {
+    if (ms === void 0 || !Number.isFinite(ms)) {
+      const now = Date.now();
+      return `none->now(${now}@${new Date(now).toISOString()})`;
+    }
+    return `${ms}@${new Date(ms).toISOString()}`;
+  }
+  function callerFrames() {
+    try {
+      const stack = new Error().stack;
+      if (!stack) return "";
+      return stack.split("\n").slice(2, 5).map((line) => line.trim().replace(/^at\s+/, "")).filter(Boolean).join(" <- ").slice(0, 240);
+    } catch {
+      return "";
+    }
+  }
+  function traceWrite(backend, op, path, data, mtime) {
+    const patterns = watchPatterns();
+    if (patterns.length === 0) return;
+    if (!patterns.some((p) => p === "*" || path.includes(p))) return;
+    const bytes = toBytes(data);
+    const frames = callerFrames();
+    const line = `tag=${getWriteTraceTag()} backend=${backend} op=${op} path=${path} bytes=${bytes.byteLength} fnv=${fnv1a(bytes)} mtime=${fmtTime(mtime)}` + (frames ? ` at=${frames}` : "");
+    try {
+      console.log(`[wtrace] ${line}`);
+    } catch {
+    }
+  }
   function registerBackend(type, factory, metadata) {
     registry.set(type, factory);
     if (metadata) {
@@ -23478,6 +23663,10 @@ var ZenFSConfigUI = (() => {
   function getBackendMetadata(type) {
     return metadataRegistry.get(type);
   }
+  function backendSupportsAccessMode(type, mode) {
+    if (mode === "rw") return true;
+    return metadataRegistry.get(type)?.accessModes?.includes("ro") ?? false;
+  }
   function listBackendMetadata() {
     return Array.from(metadataRegistry.values());
   }
@@ -23495,9 +23684,36 @@ var ZenFSConfigUI = (() => {
     }
     return merged;
   }
-  async function wrapZenFSFileSystem(config) {
+  function stripAccountFields(type, options) {
+    const source = options ?? {};
+    const accountFields = getAccountFields(type);
+    if (accountFields.length === 0) return source;
+    let stripped = null;
+    for (const field2 of accountFields) {
+      if (source[field2] !== void 0) {
+        stripped ?? (stripped = { ...source });
+        delete stripped[field2];
+      }
+    }
+    return stripped ?? source;
+  }
+  async function wrapZenFSFileSystem(config, label) {
     const zenfs = await Promise.resolve().then(() => (init_dist4(), dist_exports));
     const isolatedFS = await zenfs.resolveMountConfig(config);
+    const backendLabel = (() => {
+      if (label) return label;
+      const c = config ?? {};
+      const hints = [
+        c.owner && c.repo ? `${c.owner}/${c.repo}` : null,
+        c.storeName,
+        c.label,
+        c.name
+      ];
+      for (const hint of hints) {
+        if (typeof hint === "string" && hint.trim()) return hint.trim();
+      }
+      return "backend";
+    })();
     let changeCallback = null;
     const notifyChange = () => {
       if (changeCallback) changeCallback();
@@ -23528,6 +23744,7 @@ var ZenFSConfigUI = (() => {
       async writeFile(path, data, _options) {
         const source = data instanceof ArrayBuffer ? new Uint8Array(data) : data instanceof Uint8Array ? data : new TextEncoder().encode(data);
         const bytes = new Uint8Array(source);
+        traceWrite(backendLabel, "writeFile", path, bytes, _options?.mtime);
         await runExclusive(path, async () => {
           const parts = path.split("/").filter(Boolean);
           parts.pop();
@@ -23586,7 +23803,10 @@ var ZenFSConfigUI = (() => {
       backend.createSnapshot = (root, filter2) => isolatedFS.createSnapshot(root, filter2);
     }
     if (typeof isolatedFS.writeFileWithMtime === "function") {
-      backend.writeFileWithMtime = (path, data, mtimeMs) => isolatedFS.writeFileWithMtime(path, data, mtimeMs);
+      backend.writeFileWithMtime = (path, data, mtimeMs) => {
+        traceWrite(backendLabel, "writeFileWithMtime", path, data, mtimeMs);
+        return isolatedFS.writeFileWithMtime(path, data, mtimeMs);
+      };
     }
     if (typeof isolatedFS.shouldSync === "function") {
       backend.shouldSync = (...args) => isolatedFS.shouldSync(...args);
@@ -23629,14 +23849,96 @@ var ZenFSConfigUI = (() => {
         if (g) return g;
       }
       return mod;
-    } catch {
+    } catch (err2) {
       const g = fromGlobal();
       if (g) return g;
-      const globalHint = candidates?.length ? `, or load its UMD bundle via <script src=".../${pkg}.js"> (exposes global "${candidates[0]}")` : "";
-      throw new Error(
-        `Backend package "${pkg}" is not available. In a bundler/import-map environment run: npm install ${pkg}${globalHint}.`
-      );
+      throw backendUnavailableError(pkg, err2);
     }
+  }
+  function backendUnavailableError(pkg, err2) {
+    if (err2 instanceof Error && err2.message.startsWith(`Backend package "${pkg}" is not available`)) {
+      return err2;
+    }
+    const globalName = OPTIONAL_BACKEND_GLOBALS[pkg]?.[0];
+    const entry = OPTIONAL_BACKEND_SUBPATHS[pkg];
+    const hints = [
+      entry ? `bundler/import-map host: import "${entry}" once before the first createBackend() so the package is statically resolvable, or load its UMD bundle (global "${globalName}")` : `bundler/import-map host: register this backend yourself, or load its UMD bundle`,
+      `package genuinely missing: npm install ${pkg}`
+    ];
+    const detail = err2 instanceof Error ? err2.message : String(err2);
+    return new Error(
+      `Backend package "${pkg}" is not available. Hints \u2014 ${hints.join("; ")}. Underlying error: ${detail}`,
+      { cause: err2 }
+    );
+  }
+  async function loadOptionalModule(pkg, getModule) {
+    try {
+      return await getModule();
+    } catch (err2) {
+      throw backendUnavailableError(pkg, err2);
+    }
+  }
+  function registerGithubBackend(getModule = () => importOptionalBackend("zen-fs-github")) {
+    registerBackend("GitHub", async (options) => {
+      const _gh = await loadOptionalModule("zen-fs-github", getModule);
+      const Github = _gh?.Github ?? _gh?.default;
+      if (typeof Github !== "function") {
+        throw new Error(
+          `Backend package "zen-fs-github" loaded, but its Github export is not a constructor (typeof=${typeof Github}). Load its UMD bundle so it exposes the global "ZenFSGitHub".`
+        );
+      }
+      const backend = await wrapZenFSFileSystem({
+        backend: Github,
+        token: options.token,
+        owner: options.owner,
+        repo: options.repo,
+        branch: options.branch,
+        baseUrl: options.baseUrl || void 0
+      });
+      const { owner, repo, branch = "main", token, baseUrl = "https://api.github.com" } = options;
+      const cacheKey = `zen-fs-github-sync:${owner}/${repo}/${branch}`;
+      backend.shouldSync = async () => {
+        try {
+          const headers = { Accept: "application/vnd.github.v3+json" };
+          if (token) headers["Authorization"] = `Bearer ${token}`;
+          const base = String(baseUrl).replace(/\/$/, "");
+          const branchRes = await globalThis.fetch(`${base}/repos/${owner}/${repo}/branches/${branch}`, { headers });
+          if (!branchRes.ok) return true;
+          const commitSha = (await branchRes.json())?.commit?.sha;
+          if (!commitSha) return true;
+          const commitRes = await globalThis.fetch(`${base}/repos/${owner}/${repo}/git/commits/${commitSha}`, { headers });
+          if (!commitRes.ok) return true;
+          const treeSha = (await commitRes.json())?.tree?.sha;
+          if (!treeSha) return true;
+          const cached = _cacheGet(cacheKey);
+          if (cached === treeSha) return false;
+          _cacheSet(cacheKey, treeSha);
+          return true;
+        } catch {
+          return true;
+        }
+      };
+      return backend;
+    }, GITHUB_BACKEND_METADATA);
+  }
+  function registerGiteeBackend(getModule = () => importOptionalBackend("zen-fs-gitee")) {
+    registerBackend("Gitee", async (options) => {
+      const _gt = await loadOptionalModule("zen-fs-gitee", getModule);
+      const Gitee = _gt?.Gitee ?? _gt?.default;
+      if (!Gitee || typeof Gitee !== "function" && typeof Gitee.create !== "function") {
+        throw new Error(
+          `Backend package "zen-fs-gitee" loaded, but its Gitee export is not a usable backend (typeof=${typeof Gitee}). Load its UMD bundle so it exposes the global "ZenFSGitee".`
+        );
+      }
+      return wrapZenFSFileSystem({
+        backend: Gitee,
+        token: options.token,
+        owner: options.owner,
+        repo: options.repo,
+        branch: options.branch,
+        baseUrl: options.baseUrl || void 0
+      });
+    }, GITEE_BACKEND_METADATA);
   }
   async function resolveRemoteStorageHref(href) {
     const raw = String(href ?? "").trim();
@@ -23671,20 +23973,87 @@ var ZenFSConfigUI = (() => {
     if (!link5) throw new Error(`WebFinger response has no RemoteStorage link: ${webfingerUrl}`);
     return String(link5.href).replace(/\/+$/, "");
   }
-  var INODE_SIZE, S_IFMT2, S_IFDIR2, LEGACY_LISTING_MAGIC, request2, registry, metadataRegistry, inMemoryCounter, _memCache, OPTIONAL_BACKEND_GLOBALS;
-  var init_chunk_J6QHNG4F = __esm({
-    "node_modules/zen-fs-config/dist/chunk-J6QHNG4F.mjs"() {
+  function registerRemoteStorageBackend(getModule = () => importOptionalBackend("zen-fs-remotestoragejs")) {
+    registerBackend("RemoteStorage", async (options) => {
+      const _rs = await loadOptionalModule("zen-fs-remotestoragejs", getModule);
+      const RemoteStorageFileSystem = _rs?.RemoteStorageFileSystem ?? _rs?.default ?? (typeof _rs === "function" ? _rs : void 0);
+      if (typeof RemoteStorageFileSystem !== "function") {
+        throw new Error(
+          `Backend package "zen-fs-remotestoragejs" loaded, but its RemoteStorageFileSystem export is not a constructor (typeof=${typeof RemoteStorageFileSystem}). Load its UMD bundle via <script src=".../zen-fs-remotestoragejs.global.js"> so it exposes the global "ZenFSRemoteStorage".`
+        );
+      }
+      return new RemoteStorageFileSystem({
+        href: await resolveRemoteStorageHref(options.href),
+        token: options.token,
+        basePath: options.basePath || void 0,
+        preciseMtime: true,
+        persistCache: true
+      });
+    }, REMOTESTORAGE_BACKEND_METADATA);
+  }
+  function registerWebdavBackend(getModule = () => importOptionalBackend("zen-fs-webdav")) {
+    registerBackend("WebDAV", async (options) => {
+      const _dav = await loadOptionalModule("zen-fs-webdav", getModule);
+      const SyncableWebDAVFS = _dav?.SyncableWebDAVFS ?? _dav?.default?.SyncableWebDAVFS ?? globalThis.ZenFSWebDAV?.SyncableWebDAVFS;
+      if (typeof SyncableWebDAVFS !== "function") {
+        throw new Error(
+          `Backend package "zen-fs-webdav" loaded, but its SyncableWebDAVFS export is not a constructor (typeof=${typeof SyncableWebDAVFS}). Run: npm install zen-fs-webdav, or load its UMD bundle via <script src=".../zen-fs-webdav.global.js"> so it exposes the global "ZenFSWebDAV".`
+        );
+      }
+      const instance = new SyncableWebDAVFS({
+        baseUrl: options.baseUrl,
+        username: options.username,
+        password: options.password,
+        token: options.token,
+        headers: options.headers,
+        timeout: options.timeout,
+        preciseMtime: true
+      });
+      if (options.purgeLegacyMtime === true) {
+        try {
+          await instance.purgeLegacyMtimeSidecars({ root: options.basePath ?? "/" });
+        } catch {
+        }
+      }
+      return instance;
+    }, WEBDAV_BACKEND_METADATA);
+  }
+  var INODE_SIZE, S_IFMT2, S_IFDIR2, LEGACY_LISTING_MAGIC, request2, INO_BLOCK, META_DB_SUFFIX, META_STORE, HWM_KEY, WTRACE_KEY, WTRACE_TAG_KEY, WTRACE_ENV, cachedTag, registry, metadataRegistry, REGISTRY_TOKEN, REGISTRY_GLOBAL_KEY, inMemoryCounter, _memCache, OPTIONAL_BACKEND_GLOBALS, OPTIONAL_BACKEND_SUBPATHS, GITHUB_BACKEND_METADATA, GITEE_BACKEND_METADATA, REMOTESTORAGE_BACKEND_METADATA, WEBDAV_BACKEND_METADATA;
+  var init_chunk_VUFW6U3A = __esm({
+    "node_modules/zen-fs-config/dist/chunk-VUFW6U3A.mjs"() {
       "use strict";
       INODE_SIZE = 4096;
       S_IFMT2 = 61440;
       S_IFDIR2 = 16384;
       LEGACY_LISTING_MAGIC = 123;
-      request2 = (req) => new Promise((resolve4, reject) => {
-        req.onsuccess = () => resolve4(req.result);
-        req.onerror = () => reject(req.error);
+      request2 = (req2) => new Promise((resolve4, reject) => {
+        req2.onsuccess = () => resolve4(req2.result);
+        req2.onerror = () => reject(req2.error);
       });
+      INO_BLOCK = 32768;
+      META_DB_SUFFIX = "__ino";
+      META_STORE = "meta";
+      HWM_KEY = "inoHwm";
+      WTRACE_KEY = "debug:wtrace";
+      WTRACE_TAG_KEY = "debug:wtrace:tag";
+      WTRACE_ENV = "DEBUG_WTRACE";
+      cachedTag = null;
       registry = /* @__PURE__ */ new Map();
       metadataRegistry = /* @__PURE__ */ new Map();
+      REGISTRY_TOKEN = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      REGISTRY_GLOBAL_KEY = "__zenfsConfigRegistryToken";
+      try {
+        const g = globalThis;
+        const previous = g[REGISTRY_GLOBAL_KEY];
+        if (previous && previous !== REGISTRY_TOKEN) {
+          console.warn(
+            `[zen-fs-config] \u68C0\u6D4B\u5230\u591A\u4EFD\u5B9E\u4F8B\uFF08registry token ${previous} \u2260 ${REGISTRY_TOKEN}\uFF09\uFF1AregisterBackend() \u4E0E createBackend() \u53EF\u80FD\u843D\u5728\u4E0D\u540C registry \u4E0A\uFF0C\u540E\u7AEF\u4F1A"\u6CE8\u518C\u4E86\u5374\u7528\u4E0D\u4E0A"\u3002\u8BF7\u786E\u4FDD\u5BBF\u4E3B\u53EA\u52A0\u8F7D\u4E00\u4EFD zen-fs-config\uFF08\u68C0\u67E5\u91CD\u590D\u4F9D\u8D56 / \u6253\u5305 external \u914D\u7F6E\uFF09\u3002`
+          );
+        } else {
+          g[REGISTRY_GLOBAL_KEY] = REGISTRY_TOKEN;
+        }
+      } catch {
+      }
       inMemoryCounter = 0;
       registerBackend("InMemory", async (options) => {
         const { InMemory: InMemory2 } = await Promise.resolve().then(() => (init_dist4(), dist_exports));
@@ -23707,13 +24076,7 @@ var ZenFSConfigUI = (() => {
         const { IndexedDB: IndexedDB2 } = await Promise.resolve().then(() => (init_dist5(), dist_exports2));
         const storeName = options.storeName ?? "zen-fs-config";
         const label = options.label ?? storeName;
-        const repaired = await repairIndexedDBStore(storeName);
-        if (repaired?.repaired) {
-          console.warn(
-            `[Backend:IndexedDB] ${storeName}: reset ${repaired.repaired} corrupted directory listing(s): ` + repaired.details.map((d) => `ino ${d.key}\u2192slot ${d.data} (${d.reason})`).join(", ")
-          );
-        }
-        return wrapZenFSFileSystem({ backend: IndexedDB2, storeName, label });
+        return wrapZenFSFileSystem({ backend: withAllocId(IndexedDB2), storeName, label });
       }, {
         type: "IndexedDB",
         label: "IndexedDB",
@@ -23736,47 +24099,13 @@ var ZenFSConfigUI = (() => {
         "zen-fs-remotestoragejs": ["ZenFSRemoteStorage", "RemoteStorageFileSystem"],
         "zen-fs-webdav": ["ZenFSWebDAV"]
       };
-      registerBackend("GitHub", async (options) => {
-        const _gh = await importOptionalBackend("zen-fs-github");
-        const Github = _gh?.Github ?? _gh?.default;
-        if (typeof Github !== "function") {
-          throw new Error(
-            `Backend package "zen-fs-github" loaded, but its Github export is not a constructor (typeof=${typeof Github}). Load its UMD bundle so it exposes the global "ZenFSGitHub".`
-          );
-        }
-        const backend = await wrapZenFSFileSystem({
-          backend: Github,
-          token: options.token,
-          owner: options.owner,
-          repo: options.repo,
-          branch: options.branch,
-          baseUrl: options.baseUrl || void 0
-        });
-        const { owner, repo, branch = "main", token, baseUrl = "https://api.github.com" } = options;
-        const cacheKey = `zen-fs-github-sync:${owner}/${repo}/${branch}`;
-        backend.shouldSync = async () => {
-          try {
-            const headers = { Accept: "application/vnd.github.v3+json" };
-            if (token) headers["Authorization"] = `Bearer ${token}`;
-            const base = String(baseUrl).replace(/\/$/, "");
-            const branchRes = await globalThis.fetch(`${base}/repos/${owner}/${repo}/branches/${branch}`, { headers });
-            if (!branchRes.ok) return true;
-            const commitSha = (await branchRes.json())?.commit?.sha;
-            if (!commitSha) return true;
-            const commitRes = await globalThis.fetch(`${base}/repos/${owner}/${repo}/git/commits/${commitSha}`, { headers });
-            if (!commitRes.ok) return true;
-            const treeSha = (await commitRes.json())?.tree?.sha;
-            if (!treeSha) return true;
-            const cached = _cacheGet(cacheKey);
-            if (cached === treeSha) return false;
-            _cacheSet(cacheKey, treeSha);
-            return true;
-          } catch {
-            return true;
-          }
-        };
-        return backend;
-      }, {
+      OPTIONAL_BACKEND_SUBPATHS = {
+        "zen-fs-github": "zen-fs-config/backends/github",
+        "zen-fs-gitee": "zen-fs-config/backends/gitee",
+        "zen-fs-remotestoragejs": "zen-fs-config/backends/remotestorage",
+        "zen-fs-webdav": "zen-fs-config/backends/webdav"
+      };
+      GITHUB_BACKEND_METADATA = {
         type: "GitHub",
         label: "GitHub",
         icon: "\u{1F419}",
@@ -23792,24 +24121,9 @@ var ZenFSConfigUI = (() => {
         // identity = the Git repo location (token is auth, but included so that
         // same-repo different-credential backends are still treated as distinct)
         identityFields: ["owner", "repo", "branch", "baseUrl"]
-      });
-      registerBackend("Gitee", async (options) => {
-        const _gt = await importOptionalBackend("zen-fs-gitee");
-        const Gitee = _gt?.Gitee ?? _gt?.default;
-        if (!Gitee || typeof Gitee !== "function" && typeof Gitee.create !== "function") {
-          throw new Error(
-            `Backend package "zen-fs-gitee" loaded, but its Gitee export is not a usable backend (typeof=${typeof Gitee}). Load its UMD bundle so it exposes the global "ZenFSGitee".`
-          );
-        }
-        return wrapZenFSFileSystem({
-          backend: Gitee,
-          token: options.token,
-          owner: options.owner,
-          repo: options.repo,
-          branch: options.branch,
-          baseUrl: options.baseUrl || void 0
-        });
-      }, {
+      };
+      registerGithubBackend();
+      GITEE_BACKEND_METADATA = {
         type: "Gitee",
         label: "Gitee",
         icon: "\u{1F98A}",
@@ -23824,23 +24138,9 @@ var ZenFSConfigUI = (() => {
         accountFields: ["token", "owner", "baseUrl"],
         // identity = the Git repo location
         identityFields: ["owner", "repo", "branch", "baseUrl"]
-      });
-      registerBackend("RemoteStorage", async (options) => {
-        const _rs = await importOptionalBackend("zen-fs-remotestoragejs");
-        const RemoteStorageFileSystem = _rs?.RemoteStorageFileSystem ?? _rs?.default ?? (typeof _rs === "function" ? _rs : void 0);
-        if (typeof RemoteStorageFileSystem !== "function") {
-          throw new Error(
-            `Backend package "zen-fs-remotestoragejs" loaded, but its RemoteStorageFileSystem export is not a constructor (typeof=${typeof RemoteStorageFileSystem}). Load its UMD bundle via <script src=".../zen-fs-remotestoragejs.global.js"> so it exposes the global "ZenFSRemoteStorage".`
-          );
-        }
-        return new RemoteStorageFileSystem({
-          href: await resolveRemoteStorageHref(options.href),
-          token: options.token,
-          basePath: options.basePath || void 0,
-          preciseMtime: true,
-          persistCache: true
-        });
-      }, {
+      };
+      registerGiteeBackend();
+      REMOTESTORAGE_BACKEND_METADATA = {
         type: "RemoteStorage",
         label: "RemoteStorage",
         icon: "\u{1F4E1}",
@@ -23854,33 +24154,13 @@ var ZenFSConfigUI = (() => {
         // identity = the RemoteStorage account + subtree. Client tuning (persistCache,
         // cacheFile, preciseMtime, headers, timeout) is intentionally excluded so two
         // connections to the same endpoint with different tuning are deduplicated.
-        identityFields: ["href", "token", "basePath"]
-      });
-      registerBackend("WebDAV", async (options) => {
-        const _dav = await importOptionalBackend("zen-fs-webdav");
-        const SyncableWebDAVFS = _dav?.SyncableWebDAVFS ?? _dav?.default?.SyncableWebDAVFS ?? globalThis.ZenFSWebDAV?.SyncableWebDAVFS;
-        if (typeof SyncableWebDAVFS !== "function") {
-          throw new Error(
-            `Backend package "zen-fs-webdav" loaded, but its SyncableWebDAVFS export is not a constructor (typeof=${typeof SyncableWebDAVFS}). Run: npm install zen-fs-webdav, or load its UMD bundle via <script src=".../zen-fs-webdav.global.js"> so it exposes the global "ZenFSWebDAV".`
-          );
-        }
-        const instance = new SyncableWebDAVFS({
-          baseUrl: options.baseUrl,
-          username: options.username,
-          password: options.password,
-          token: options.token,
-          headers: options.headers,
-          timeout: options.timeout,
-          preciseMtime: true
-        });
-        if (options.purgeLegacyMtime === true) {
-          try {
-            await instance.purgeLegacyMtimeSidecars({ root: options.basePath ?? "/" });
-          } catch {
-          }
-        }
-        return instance;
-      }, {
+        identityFields: ["href", "token", "basePath"],
+        // RemoteStorage scope tokens can be `r` (e.g. `/app_data/:r`), which makes
+        // pull-only mirroring safe: the token physically cannot write.
+        accessModes: ["rw", "ro"]
+      };
+      registerRemoteStorageBackend();
+      WEBDAV_BACKEND_METADATA = {
         type: "WebDAV",
         label: "WebDAV",
         icon: "\u2601\uFE0F",
@@ -23902,7 +24182,8 @@ var ZenFSConfigUI = (() => {
         // identity = the WebDAV endpoint. Credentials are auth, not location, so two
         // connections to the same URL are deduplicated as one replica.
         identityFields: ["baseUrl"]
-      });
+      };
+      registerWebdavBackend();
     }
   });
 
@@ -23936,9 +24217,14 @@ var ZenFSConfigUI = (() => {
     }
   });
 
-  // node_modules/zen-fs-config/dist/backend-registry-CUMSOE2S.mjs
-  var backend_registry_CUMSOE2S_exports = {};
-  __export(backend_registry_CUMSOE2S_exports, {
+  // node_modules/zen-fs-config/dist/backend-registry-F7RJCILX.mjs
+  var backend_registry_F7RJCILX_exports = {};
+  __export(backend_registry_F7RJCILX_exports, {
+    GITEE_BACKEND_METADATA: () => GITEE_BACKEND_METADATA,
+    GITHUB_BACKEND_METADATA: () => GITHUB_BACKEND_METADATA,
+    REMOTESTORAGE_BACKEND_METADATA: () => REMOTESTORAGE_BACKEND_METADATA,
+    WEBDAV_BACKEND_METADATA: () => WEBDAV_BACKEND_METADATA,
+    backendSupportsAccessMode: () => backendSupportsAccessMode,
     createBackend: () => createBackend,
     getAccountFields: () => getAccountFields,
     getBackendMetadata: () => getBackendMetadata,
@@ -23947,13 +24233,18 @@ var ZenFSConfigUI = (() => {
     listBackends: () => listBackends,
     mergeAccountFields: () => mergeAccountFields,
     registerBackend: () => registerBackend,
+    registerGiteeBackend: () => registerGiteeBackend,
+    registerGithubBackend: () => registerGithubBackend,
+    registerRemoteStorageBackend: () => registerRemoteStorageBackend,
+    registerWebdavBackend: () => registerWebdavBackend,
+    stripAccountFields: () => stripAccountFields,
     unregisterBackend: () => unregisterBackend,
     wrapZenFSFileSystem: () => wrapZenFSFileSystem
   });
-  var init_backend_registry_CUMSOE2S = __esm({
-    "node_modules/zen-fs-config/dist/backend-registry-CUMSOE2S.mjs"() {
+  var init_backend_registry_F7RJCILX = __esm({
+    "node_modules/zen-fs-config/dist/backend-registry-F7RJCILX.mjs"() {
       "use strict";
-      init_chunk_J6QHNG4F();
+      init_chunk_VUFW6U3A();
     }
   });
 
@@ -24319,15 +24610,15 @@ var ZenFSConfigUI = (() => {
             return Promise.reject(new Error("IndexedDB unavailable"));
           }
           this.dbPromise = new Promise((resolve4, reject) => {
-            const req = indexedDB.open(this.dbName, 1);
-            req.onupgradeneeded = () => {
-              const db = req.result;
+            const req2 = indexedDB.open(this.dbName, 1);
+            req2.onupgradeneeded = () => {
+              const db = req2.result;
               if (!db.objectStoreNames.contains(this.storeName)) {
                 db.createObjectStore(this.storeName);
               }
             };
-            req.onsuccess = () => resolve4(req.result);
-            req.onerror = () => reject(req.error);
+            req2.onsuccess = () => resolve4(req2.result);
+            req2.onerror = () => reject(req2.error);
           });
           return this.dbPromise;
         }
@@ -24339,9 +24630,9 @@ var ZenFSConfigUI = (() => {
             const db = await this.open();
             return await new Promise((resolve4, reject) => {
               const tx = db.transaction(this.storeName, "readonly");
-              const req = tx.objectStore(this.storeName).get(this.key(key));
-              req.onsuccess = () => resolve4(req.result ?? void 0);
-              req.onerror = () => reject(req.error);
+              const req2 = tx.objectStore(this.storeName).get(this.key(key));
+              req2.onsuccess = () => resolve4(req2.result ?? void 0);
+              req2.onerror = () => reject(req2.error);
             });
           } catch {
             return void 0;
@@ -24389,16 +24680,16 @@ var ZenFSConfigUI = (() => {
             await new Promise((resolve4, reject) => {
               const tx = db.transaction(this.storeName, "readwrite");
               const store = tx.objectStore(this.storeName);
-              const req = store.getAllKeys();
-              req.onsuccess = () => {
-                const keys = req.result ?? [];
+              const req2 = store.getAllKeys();
+              req2.onsuccess = () => {
+                const keys = req2.result ?? [];
                 for (const raw of keys) {
                   const path = raw.startsWith(this.prefix) ? raw.slice(this.prefix.length) : raw;
                   const base = path === "/" ? "" : path.split("/").pop() ?? "";
                   if (base === ".keep") store.delete(raw);
                 }
               };
-              req.onerror = () => reject(req.error);
+              req2.onerror = () => reject(req2.error);
               tx.oncomplete = () => resolve4();
               tx.onerror = () => reject(tx.error);
             });
@@ -24470,6 +24761,7 @@ var ZenFSConfigUI = (() => {
   // node_modules/zen-fs-config/dist/index.mjs
   var dist_exports3 = {};
   __export(dist_exports3, {
+    ALIASES_DIR: () => ALIASES_DIR,
     BackendAlreadyExistsError: () => BackendAlreadyExistsError,
     BackendEndpointConflictError: () => BackendEndpointConflictError,
     BackendIdentityError: () => BackendIdentityError,
@@ -24487,7 +24779,10 @@ var ZenFSConfigUI = (() => {
     DataGroupNotFoundError: () => DataGroupNotFoundError,
     DataGroupOperationError: () => DataGroupOperationError,
     FolderStore: () => FolderStore,
+    GITEE_BACKEND_METADATA: () => GITEE_BACKEND_METADATA,
+    GITHUB_BACKEND_METADATA: () => GITHUB_BACKEND_METADATA,
     GROUP_DESCRIPTOR_FILE: () => GROUP_DESCRIPTOR_FILE2,
+    INO_BLOCK: () => INO_BLOCK,
     InvalidBackendError: () => InvalidBackendError,
     LEGACY_CONFLICTS_DIR: () => LEGACY_CONFLICTS_DIR,
     LEGACY_TOMBSTONES_DIR: () => LEGACY_TOMBSTONES_DIR,
@@ -24496,11 +24791,15 @@ var ZenFSConfigUI = (() => {
     LocalStorageUnavailableError: () => LocalStorageUnavailableError,
     META_DIR: () => META_DIR,
     NeedsInitError: () => NeedsInitError,
+    REMOTESTORAGE_BACKEND_METADATA: () => REMOTESTORAGE_BACKEND_METADATA,
     RemoteUnreachableError: () => RemoteUnreachableError,
     TOMBSTONES_DIR: () => TOMBSTONES_DIR,
     TombstoneStore: () => TombstoneStore,
     VERSIONS_DIR: () => VERSIONS_DIR,
     VersionStore: () => VersionStore,
+    WEBDAV_BACKEND_METADATA: () => WEBDAV_BACKEND_METADATA,
+    attachAllocId: () => attachAllocId,
+    backendSupportsAccessMode: () => backendSupportsAccessMode,
     bindRemoteGroupIdentity: () => bindRemoteGroupIdentity,
     bindRemoteGroupIdentityDetailed: () => bindRemoteGroupIdentityDetailed,
     collectDataGroupCandidates: () => collectDataGroupCandidates,
@@ -24514,6 +24813,7 @@ var ZenFSConfigUI = (() => {
     dataGroupLocalStoreName: () => dataGroupLocalStoreName,
     deleteDataGroupLocalStore: () => deleteDataGroupLocalStore,
     deleteIndexedDbStore: () => deleteIndexedDbStore,
+    deriveGroupInstanceId: () => deriveGroupInstanceId,
     encodeMetaPath: () => encodeMetaPath,
     ensureDataGroup: () => ensureDataGroup,
     getAccountFields: () => getAccountFields,
@@ -24521,6 +24821,7 @@ var ZenFSConfigUI = (() => {
     getExtension: () => getExtension,
     getPreferredDataGroupId: () => getPreferredDataGroupId,
     getUiConnection: () => getUiConnection,
+    groupAliasFilePath: () => groupAliasFilePath,
     groupHasPath: () => groupHasPath,
     hasBackend: () => hasBackend,
     incrementVersion: () => incrementVersion,
@@ -24539,29 +24840,39 @@ var ZenFSConfigUI = (() => {
     mergeAccountFields: () => mergeAccountFields,
     migrateVersionSidecars: () => migrateVersionSidecars,
     newGroupInstanceId: () => newGroupInstanceId,
+    openStoreDb: () => openStoreDb,
     probeGroupTypeDetailed: () => probeGroupTypeDetailed,
     purgeKeepFiles: () => purgeKeepFiles,
     purgeLocalSyncConfig: () => purgeLocalSyncConfig,
     purgeMtimeSidecars: () => purgeMtimeSidecars,
+    readGroupAlias: () => readGroupAlias,
+    readGroupAliases: () => readGroupAliases,
     readGroupDescriptor: () => readGroupDescriptor,
     readVersion: () => readVersion,
     registerBackend: () => registerBackend,
     registerFolderBackend: () => registerFolderBackend,
+    registerGiteeBackend: () => registerGiteeBackend,
+    registerGithubBackend: () => registerGithubBackend,
+    registerRemoteStorageBackend: () => registerRemoteStorageBackend,
+    registerWebdavBackend: () => registerWebdavBackend,
     resolveDataGroup: () => resolveDataGroup,
     resolveLocalPrimary: () => resolveLocalPrimary,
     resolveRemoteIdentity: () => resolveRemoteIdentity,
     setPreferredDataGroupId: () => setPreferredDataGroupId,
     sha256: () => sha256,
     shortInstanceId: () => shortInstanceId,
+    stripAccountFields: () => stripAccountFields,
     summarizeIdentity: () => summarizeIdentity,
     unregisterBackend: () => unregisterBackend,
     verifyOrRepairVersion: () => verifyOrRepairVersion,
     versionPathFor: () => versionPathFor,
+    withAllocId: () => withAllocId,
     wrapZenFSFileSystem: () => wrapZenFSFileSystem,
+    writeGroupAlias: () => writeGroupAlias,
     writeGroupDescriptor: () => writeGroupDescriptor,
     writeVersion: () => writeVersion
   });
-  init_chunk_J6QHNG4F();
+  init_chunk_VUFW6U3A();
 
   // node_modules/@richard432/localstorage-logger/dist/index.mjs
   var PREFIX = "debug:";
@@ -24903,6 +25214,10 @@ var ZenFSConfigUI = (() => {
     }
   };
   var log3 = createLogger2("sync");
+  var logMtime = createLogger2("mtime");
+  function fmtMtime(ms) {
+    return Number.isFinite(ms) ? `${ms}@${new Date(ms).toISOString()}` : String(ms);
+  }
   var SyncPair = class {
     constructor(source, target, options = {}, syncRoot = "/") {
       __publicField(this, "syncRoot");
@@ -24999,7 +25314,11 @@ var ZenFSConfigUI = (() => {
         result.durationMs = Date.now() - startTime;
         this.lastResult = result;
         if (result.errors && result.errors.length > 0) {
-          this.lastError = { message: result.errors[0].message, timestamp: result.timestamp };
+          const first = result.errors[0];
+          const where = first.path ? `${first.path}: ` : "";
+          this.lastError = { message: where + first.message, timestamp: result.timestamp };
+        } else if (this.lastError) {
+          this.lastError = void 0;
         }
         this.totalSyncs++;
         this.state = this.pollTimers.length > 0 ? "watching" : "idle";
@@ -25315,6 +25634,8 @@ var ZenFSConfigUI = (() => {
       let filesUpdated = 0;
       let filesDeleted = 0;
       let filesSkipped = 0;
+      let comparedSame = 0;
+      let comparedDiff = 0;
       const conflicts = [];
       const changes = [];
       const errors = [];
@@ -25384,8 +25705,11 @@ var ZenFSConfigUI = (() => {
           }
         } else if (srcEntry && tgtEntry) {
           if (srcEntry.mtimeMs === tgtEntry.mtimeMs && srcEntry.size === tgtEntry.size) {
+            comparedSame++;
             continue;
           }
+          comparedDiff++;
+          logMtime(`[compare] ${path} src=${fmtMtime(srcEntry.mtimeMs)} tgt=${fmtMtime(tgtEntry.mtimeMs)} dMtime=${srcEntry.mtimeMs - tgtEntry.mtimeMs}ms srcSize=${srcEntry.size} tgtSize=${tgtEntry.size} sameMtime=${srcEntry.mtimeMs === tgtEntry.mtimeMs} sameSize=${srcEntry.size === tgtEntry.size}`);
           if (srcEntry.mtimeMs !== tgtEntry.mtimeMs) {
             const fullPath = resolvePath(this.root, path);
             let srcContent;
@@ -25402,6 +25726,7 @@ var ZenFSConfigUI = (() => {
             if (srcContent === tgtContent) {
               const oldestMtime = Math.min(srcEntry.mtimeMs, tgtEntry.mtimeMs);
               const keptOn = srcEntry.mtimeMs <= tgtEntry.mtimeMs ? "src" : "tgt";
+              logMtime(`[decision] NORMALIZE ${path} sameContent=true src=${fmtMtime(srcEntry.mtimeMs)} tgt=${fmtMtime(tgtEntry.mtimeMs)} \u2192 ${fmtMtime(oldestMtime)} kept=${keptOn} bytes=${srcContent.length}`);
               await this.normalizeMtimeBoth(path, srcContent, oldestMtime);
               filesSkipped++;
               log3(`[zen-fs-sync] MTIME NORMALIZE ${path} \u2192 mtime=${oldestMtime} (content identical; src=${srcEntry.mtimeMs} tgt=${tgtEntry.mtimeMs}; kept=oldest(${keptOn}); real mtime stored in sidecar .${path}.mtime)`);
@@ -25410,6 +25735,7 @@ var ZenFSConfigUI = (() => {
               const fromFs = newerIsSource ? this.source : this.target;
               const toFs = newerIsSource ? this.target : this.source;
               const fromLabel = newerIsSource ? "source\u2192target" : "target\u2192source";
+              logMtime(`[decision] NEWER_WINS ${path} winner=${newerIsSource ? "src" : "tgt"} src=${fmtMtime(srcEntry.mtimeMs)} tgt=${fmtMtime(tgtEntry.mtimeMs)} dMtime=${srcEntry.mtimeMs - tgtEntry.mtimeMs}ms srcSize=${srcEntry.size} tgtSize=${tgtEntry.size}`);
               try {
                 const wrote = await this.copyFile(fromFs, toFs, path);
                 if (wrote) {
@@ -25453,6 +25779,7 @@ var ZenFSConfigUI = (() => {
       }
       const durationMs = Date.now() - startTime;
       log3(`[zen-fs-sync] syncBidirectional END pairId=${this.pairId} +${filesCreated}/~${filesUpdated}/-${filesDeleted} ${durationMs}ms`);
+      logMtime(`[cycle] END pairId=${this.pairId} compared=${comparedSame + comparedDiff} identical=${comparedSame} differing=${comparedDiff} created=${filesCreated} updated=${filesUpdated} deleted=${filesDeleted} skipped=${filesSkipped} ${durationMs}ms`);
       return {
         pairId: this.pairId,
         direction: "bi-directional",
@@ -25499,10 +25826,13 @@ var ZenFSConfigUI = (() => {
     }
     async copyFile(from3, to, relPath) {
       const fullPath = resolvePath(this.root, relPath);
+      const dirLabel = to === this.target ? "source\u2192target" : "target\u2192source";
+      const fromLabel = from3 === this.source ? "source" : "target";
       const srcContent = await from3.readFile(fullPath, "utf-8");
       try {
         const tgtContent = await to.readFile(fullPath, "utf-8");
         if (srcContent === tgtContent) {
+          logMtime(`[write] SKIP content-identical ${dirLabel} ${relPath} bytes=${srcContent.length}`);
           return false;
         }
       } catch {
@@ -25510,13 +25840,17 @@ var ZenFSConfigUI = (() => {
       await ensureDir(to, fullPath.substring(0, fullPath.lastIndexOf("/")));
       if (to.writeFileWithMtime) {
         let srcMtimeMs = Date.now();
+        let mtimeOrigin = "now(stat-failed)";
         try {
           const srcStat = await from3.stat(fullPath);
           srcMtimeMs = srcStat.mtimeMs;
+          mtimeOrigin = `${fromLabel}.stat`;
         } catch {
         }
+        logMtime(`[write] ${dirLabel} ${relPath} bytes=${srcContent.length} mtime=${fmtMtime(srcMtimeMs)} origin=${mtimeOrigin}`);
         await to.writeFileWithMtime(fullPath, srcContent, srcMtimeMs);
       } else {
+        logMtime(`[write] ${dirLabel} ${relPath} bytes=${srcContent.length} mtime=implicit(Date.now) via=writeFile`);
         await to.writeFile(fullPath, srcContent);
       }
       return true;
@@ -25551,12 +25885,20 @@ var ZenFSConfigUI = (() => {
      */
     async normalizeMtimeBoth(relPath, content, mtimeMs) {
       const fullPath = resolvePath(this.root, relPath);
+      const sides = [];
       if (this.source.writeFileWithMtime) {
         await this.source.writeFileWithMtime(fullPath, content, mtimeMs);
+        sides.push("source");
+      } else {
+        sides.push("source:skip(no writeFileWithMtime)");
       }
       if (this.target.writeFileWithMtime) {
         await this.target.writeFileWithMtime(fullPath, content, mtimeMs);
+        sides.push("target");
+      } else {
+        sides.push("target:skip(no writeFileWithMtime)");
       }
+      logMtime(`[write] NORMALIZE ${relPath} mtime=${fmtMtime(mtimeMs)} bytes=${content.length} wrote=${sides.join("+")}`);
     }
     /**
      * 本地变更回调（由实现了 onChange 的后端在 writeFile/unlink 后触发）。
@@ -26262,7 +26604,7 @@ var ZenFSConfigUI = (() => {
         const pathMod = await Promise.resolve().then(() => (init_stub_path(), stub_path_exports));
         const dir = options.path;
         const store = new FolderStore({ path: dir, label: options.label, fs, pathMod });
-        return (await Promise.resolve().then(() => (init_backend_registry_CUMSOE2S(), backend_registry_CUMSOE2S_exports))).wrapZenFSFileSystem({ backend: FolderBackend, path: dir, label: options.label });
+        return (await Promise.resolve().then(() => (init_backend_registry_F7RJCILX(), backend_registry_F7RJCILX_exports))).wrapZenFSFileSystem({ backend: FolderBackend, path: dir, label: options.label });
       },
       {
         type: "Folder",
@@ -26661,9 +27003,10 @@ var ZenFSConfigUI = (() => {
     }
   }
   var FEATURE_ORDER = ["tombstones", "versions", "conflicts", "configHost", "appData"];
-  var GROUP_DESCRIPTOR_ORDER = ["schemaVersion", "kind", "id", "instanceId", "name", "features"];
-  var APP_DATA_GROUP_ORDER = ["id", "groupType", "instanceId", "name", "features", "backends"];
-  var BACKEND_ORDER = ["id", "type", "options", "accountBackendId", "description", "createdAt"];
+  var GROUP_DESCRIPTOR_ORDER = ["schemaVersion", "kind", "id", "instanceId", "profile", "name", "features"];
+  var GROUP_ALIAS_ORDER = ["schemaVersion", "kind", "id", "instanceId", "appId"];
+  var APP_DATA_GROUP_ORDER = ["id", "groupType", "instanceId", "name", "features"];
+  var BACKEND_ORDER = ["id", "groupId", "type", "options", "accountBackendId", "credentialMode", "accessMode", "description", "createdAt"];
   function compareKeys(a, b) {
     return a < b ? -1 : a > b ? 1 : 0;
   }
@@ -26703,11 +27046,15 @@ var ZenFSConfigUI = (() => {
     const { updatedAt: _ignored, ...rest } = descriptor;
     return stringify(canonicalObject(rest, GROUP_DESCRIPTOR_ORDER));
   }
+  function serializeGroupAlias(alias) {
+    return stringify(canonicalObject(alias, GROUP_ALIAS_ORDER));
+  }
   function serializeBackendDescriptor(descriptor) {
     return stringify(canonicalObject(descriptor, BACKEND_ORDER));
   }
   function serializeAppDataGroupDescriptor(descriptor) {
-    return stringify(canonicalObject(descriptor, APP_DATA_GROUP_ORDER));
+    const { backends: _backends, ...meta } = descriptor;
+    return stringify(canonicalObject(meta, APP_DATA_GROUP_ORDER));
   }
   function stripBackendCreatedAt(descriptor) {
     const { createdAt: _ignored, ...rest } = descriptor;
@@ -26735,8 +27082,9 @@ var ZenFSConfigUI = (() => {
   var GROUP_DESCRIPTOR_FILE2 = `${META_DIR}/group.json`;
   var META_BACKENDS_DIR = `${META_DIR}/backends`;
   var TOMBSTONES_DIR = `${META_DIR}/tombstones`;
+  var ALIASES_DIR = `${META_DIR}/aliases`;
   var RECREATE_AFTER_DELETE_SKEW_MS = 3e3;
-  var TOMBSTONE_RETENTION_MS = 24 * 60 * 60 * 1e3;
+  var TOMBSTONE_RETENTION_MS = 7 * 24 * 60 * 60 * 1e3;
   var TOMBSTONE_PLACEHOLDER_RETENTION_MS = 10 * 60 * 1e3;
   function tombstoneRetentionMs(tombstonePath) {
     if (tombstonePath.endsWith(".mtime") || tombstonePath === "/.keep" || tombstonePath.endsWith("/.keep")) {
@@ -26832,14 +27180,14 @@ var ZenFSConfigUI = (() => {
     configHost: false,
     appData: true
   };
-  function toBytes(raw) {
+  function toBytes2(raw) {
     if (raw instanceof Uint8Array) return raw;
     if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
     if (typeof raw === "string") return new TextEncoder().encode(raw);
     return new Uint8Array(raw);
   }
   async function writeFileOverwrite(fs, path, data, options = {}) {
-    const bytes = toBytes(data);
+    const bytes = toBytes2(data);
     try {
       await fs.writeFile(path, bytes);
       return;
@@ -26889,7 +27237,7 @@ var ZenFSConfigUI = (() => {
   }
   async function readText(fs, path) {
     try {
-      return new TextDecoder().decode(toBytes(await fs.readFile(path)));
+      return new TextDecoder().decode(toBytes2(await fs.readFile(path)));
     } catch {
       return null;
     }
@@ -27043,7 +27391,7 @@ var ZenFSConfigUI = (() => {
         const filePath = `${dir}/${entry}`;
         let raw;
         try {
-          raw = new TextDecoder().decode(toBytes(await fs.readFile(filePath)));
+          raw = new TextDecoder().decode(toBytes2(await fs.readFile(filePath)));
         } catch (err2) {
           warn2(
             `[Tombstones] unreadable tombstone ${filePath}: ${err2 instanceof Error ? err2.message : String(err2)} \u2014 skipped`
@@ -27075,7 +27423,7 @@ var ZenFSConfigUI = (() => {
   async function readGroupDescriptorStrict(fs) {
     let raw;
     try {
-      raw = new TextDecoder().decode(toBytes(await fs.readFile(GROUP_DESCRIPTOR_FILE2)));
+      raw = new TextDecoder().decode(toBytes2(await fs.readFile(GROUP_DESCRIPTOR_FILE2)));
     } catch (err2) {
       if (isNotFoundError(err2)) return null;
       throw err2;
@@ -27093,6 +27441,77 @@ var ZenFSConfigUI = (() => {
     if (await readText(fs, GROUP_DESCRIPTOR_FILE2) === bytes) return;
     await ensureParentDir2(fs, GROUP_DESCRIPTOR_FILE2);
     await fs.writeFile(GROUP_DESCRIPTOR_FILE2, new TextEncoder().encode(bytes));
+  }
+  var ALIAS_INSTANCE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  function groupAliasFilePath(instanceId) {
+    if (!ALIAS_INSTANCE_RE.test(instanceId)) {
+      throw new Error(`Invalid group alias instanceId "${instanceId}": must be a UUID`);
+    }
+    return `${ALIASES_DIR}/${instanceId.toLowerCase()}.json`;
+  }
+  function normalizeGroupAlias(value, expectedInstanceId) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    const record = value;
+    if (record.kind !== "data") return null;
+    if (typeof record.id !== "string" || record.id.trim() === "") return null;
+    if (typeof record.instanceId !== "string" || !ALIAS_INSTANCE_RE.test(record.instanceId)) return null;
+    if (expectedInstanceId && record.instanceId.toLowerCase() !== expectedInstanceId.toLowerCase()) return null;
+    return {
+      schemaVersion: 2,
+      kind: "data",
+      id: record.id,
+      instanceId: record.instanceId.toLowerCase(),
+      ...typeof record.appId === "string" && record.appId.trim() ? { appId: record.appId } : {}
+    };
+  }
+  async function readGroupAlias(fs, instanceId) {
+    if (!ALIAS_INSTANCE_RE.test(instanceId)) return null;
+    const parsed = await readJson(fs, groupAliasFilePath(instanceId));
+    return normalizeGroupAlias(parsed, instanceId);
+  }
+  async function readGroupAliases(fs) {
+    let entries2;
+    try {
+      entries2 = await fs.readdir(ALIASES_DIR);
+    } catch {
+      return [];
+    }
+    const out = [];
+    for (const entry of entries2) {
+      if (!entry.endsWith(".json")) continue;
+      const instanceId = entry.slice(0, -".json".length);
+      if (!ALIAS_INSTANCE_RE.test(instanceId)) continue;
+      try {
+        const alias = await readGroupAlias(fs, instanceId);
+        if (alias) out.push(alias);
+      } catch {
+      }
+    }
+    return out.sort((a, b) => a.instanceId < b.instanceId ? -1 : a.instanceId > b.instanceId ? 1 : 0);
+  }
+  async function writeGroupAlias(fs, alias) {
+    const normalized = normalizeGroupAlias(alias);
+    if (!normalized) throw new Error("Invalid group alias descriptor");
+    const path = groupAliasFilePath(normalized.instanceId);
+    const raw = await readText(fs, path);
+    if (raw !== null) {
+      let existing = null;
+      try {
+        existing = normalizeGroupAlias(JSON.parse(raw), normalized.instanceId);
+      } catch {
+        existing = null;
+      }
+      if (existing && existing.id !== normalized.id) {
+        throw new Error(
+          `Alias ${normalized.instanceId} already belongs to data group "${existing.id}", cannot overwrite it with "${normalized.id}"`
+        );
+      }
+    }
+    const bytes = serializeGroupAlias(normalized);
+    if (raw === bytes) return false;
+    await ensureParentDir2(fs, path);
+    await writeFileOverwrite(fs, path, new TextEncoder().encode(bytes));
+    return true;
   }
   function assertValidBackendId(id) {
     if (typeof id !== "string" || id.trim() === "") {
@@ -27265,9 +27684,39 @@ var ZenFSConfigUI = (() => {
      * 本来就旧，用副本判定既不可靠又会掩盖真正的删除传播。
      */
     async wasRecreatedAfterDeletion(tombstone) {
+      if (isDirectoryTombstone(tombstone)) {
+        return this.dirHasEntryNewerThan(this.fs, tombstone.path, tombstone.deletedAt);
+      }
       const mtimeMs = await this.mtimeOf(this.fs, tombstone.path);
       if (mtimeMs === null) return false;
       return mtimeMs > tombstone.deletedAt + RECREATE_AFTER_DELETE_SKEW_MS;
+    }
+    async dirHasEntryNewerThan(fs, dirPath, deletedAt, depth = 0) {
+      let names;
+      try {
+        names = await fs.readdir(dirPath);
+      } catch {
+        return false;
+      }
+      for (const name of names) {
+        const childPath = `${dirPath}/${name}`;
+        if (isHiddenPlaceholderPath(childPath) || childPath.endsWith(".version")) continue;
+        let inode;
+        try {
+          inode = await fs.stat(childPath);
+        } catch {
+          continue;
+        }
+        const isChildDir = typeof inode?.isDirectory === "function" ? inode.isDirectory() : !!(inode && ((inode.mode ?? 0) & 61440) === 16384);
+        if (isChildDir) {
+          if (depth < 4 && await this.dirHasEntryNewerThan(fs, childPath, deletedAt, depth + 1)) {
+            return true;
+          }
+          continue;
+        }
+        if (Number(inode?.mtimeMs ?? 0) > deletedAt + RECREATE_AFTER_DELETE_SKEW_MS) return true;
+      }
+      return false;
     }
     async mtimeOf(fs, filePath) {
       try {
@@ -27458,7 +27907,7 @@ var ZenFSConfigUI = (() => {
       for (const dir of this.candidatesFor(conflictId)) {
         const p = `${dir}/${fileType}`;
         try {
-          return new TextDecoder().decode(toBytes(await this.fs.readFile(p)));
+          return new TextDecoder().decode(toBytes2(await this.fs.readFile(p)));
         } catch {
         }
       }
@@ -27500,6 +27949,96 @@ var ZenFSConfigUI = (() => {
   }
   function isValidGroupInstanceId(value) {
     return typeof value === "string" && INSTANCE_ID_RE.test(value.trim());
+  }
+  var IDENTITY_NAMESPACE = "5f6a2f0c-9a4e-4b6e-8c3f-2c1d9b7a0e11";
+  function uuidToBytes(uuid) {
+    const hex2 = uuid.replace(/-/g, "");
+    const bytes = new Uint8Array(16);
+    for (let i = 0; i < 16; i += 1) bytes[i] = parseInt(hex2.slice(i * 2, i * 2 + 2), 16);
+    return bytes;
+  }
+  function utf8Bytes(text) {
+    return new TextEncoder().encode(text);
+  }
+  function sha1(bytes) {
+    const ml = bytes.length;
+    const withPad = ml + 9 + 63 >> 6 << 6;
+    const block = new Uint8Array(withPad);
+    block.set(bytes);
+    block[ml] = 128;
+    const view2 = new DataView(block.buffer);
+    view2.setUint32(withPad - 4, ml * 8, false);
+    let h0 = 1732584193;
+    let h1 = 4023233417;
+    let h2 = 2562383102;
+    let h3 = 271733878;
+    let h4 = 3285377520;
+    const w = new Uint32Array(80);
+    for (let off = 0; off < withPad; off += 64) {
+      for (let i = 0; i < 16; i += 1) w[i] = view2.getUint32(off + i * 4, false);
+      for (let i = 16; i < 80; i += 1) {
+        const x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
+        w[i] = (x << 1 | x >>> 31) >>> 0;
+      }
+      let a = h0;
+      let b = h1;
+      let c = h2;
+      let d = h3;
+      let e = h4;
+      for (let i = 0; i < 80; i += 1) {
+        let f;
+        let k;
+        if (i < 20) {
+          f = b & c | ~b & d;
+          k = 1518500249;
+        } else if (i < 40) {
+          f = b ^ c ^ d;
+          k = 1859775393;
+        } else if (i < 60) {
+          f = b & c | b & d | c & d;
+          k = 2400959708;
+        } else {
+          f = b ^ c ^ d;
+          k = 3395469782;
+        }
+        const t = (a << 5 | a >>> 27) + f + e + k + w[i] >>> 0;
+        e = d;
+        d = c;
+        c = (b << 30 | b >>> 2) >>> 0;
+        b = a;
+        a = t;
+      }
+      h0 = h0 + a >>> 0;
+      h1 = h1 + b >>> 0;
+      h2 = h2 + c >>> 0;
+      h3 = h3 + d >>> 0;
+      h4 = h4 + e >>> 0;
+    }
+    const out = new Uint8Array(20);
+    const outView = new DataView(out.buffer);
+    outView.setUint32(0, h0, false);
+    outView.setUint32(4, h1, false);
+    outView.setUint32(8, h2, false);
+    outView.setUint32(12, h3, false);
+    outView.setUint32(16, h4, false);
+    return out;
+  }
+  function deriveGroupInstanceId(kind, input = {}) {
+    const name = kind === "config" ? `zen-fs-config:v1:config:${(input.profile ?? "config").trim() || "config"}` : `zen-fs-config:v1:data:${(input.appId ?? "").trim()}:${(input.groupId ?? "").trim()}`;
+    const ns = uuidToBytes(IDENTITY_NAMESPACE);
+    const msg = new Uint8Array(ns.length + 1);
+    msg.set(ns);
+    msg[ns.length] = 0;
+    const nameBytes = utf8Bytes(name);
+    const all = new Uint8Array(msg.length + nameBytes.length);
+    all.set(msg);
+    all.set(nameBytes, msg.length);
+    const digest = sha1(all);
+    const bytes = digest.slice(0, 16);
+    bytes[6] = bytes[6] & 15 | 80;
+    bytes[8] = bytes[8] & 63 | 128;
+    const hex2 = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    return `${hex2.slice(0, 8)}-${hex2.slice(8, 12)}-${hex2.slice(12, 16)}-${hex2.slice(16, 20)}-${hex2.slice(20)}`;
   }
   async function bindRemoteGroupIdentity(remoteFS, identity) {
     const result = await bindRemoteGroupIdentityDetailed(remoteFS, identity);
@@ -27559,13 +28098,26 @@ var ZenFSConfigUI = (() => {
     const localInstanceId = identity.instanceId;
     if (isValidGroupInstanceId(current)) {
       if (current === localInstanceId) {
-        return { state: "match", remote: snapshot, local: identity };
+        return { state: "match", remote: snapshot, local: identity, matchedVia: "canonical" };
+      }
+      const alias = await readGroupAlias(remoteFS, localInstanceId);
+      if (alias && snapshot?.kind === "data" && alias.kind === identity.kind && alias.id === identity.id) {
+        log42.log(
+          `[GroupIdentity] joined shared root as alias (remote ${summarizeIdentity(snapshot)}, alias ${identity.id}/${localInstanceId})`
+        );
+        return { state: "match", remote: snapshot, local: identity, matchedVia: "alias" };
       }
       const reason = snapshot?.id && snapshot.id !== identity.id ? "id-mismatch" : "instance-mismatch";
       log42.warn(
         `[GroupIdentity] backend belongs to another sync group (remote ${summarizeIdentity(snapshot)}, this group ${summarizeIdentity(identity)}) \u2014 sync pair NOT created`
       );
       return { state: "conflict", remote: snapshot, local: identity, conflict: reason };
+    }
+    if ((await readGroupAliases(remoteFS)).length > 0) {
+      log42.warn(
+        `[GroupIdentity] remote root has aliases but no canonical instanceId \u2014 refusing to claim it (this group ${summarizeIdentity(identity)})`
+      );
+      return { state: "conflict", remote: snapshot, local: identity, conflict: "instance-mismatch" };
     }
     const next = {
       schemaVersion: 2,
@@ -27600,6 +28152,39 @@ var ZenFSConfigUI = (() => {
       return { mode, ok: false, reason: `\u8FDC\u7AEF\u63CF\u8FF0\u7B26\u8BFB\u4E0D\u5230\uFF1A${err2?.message ?? String(err2)}` };
     }
     const snapshot = snapshotOf(remote);
+    if (mode === "join-shared-root") {
+      if (identity.kind !== "data" || snapshot?.kind !== "data") {
+        return {
+          mode,
+          ok: false,
+          reason: `\u53EA\u6709 data \u7EC4\u53EF\u4EE5\u52A0\u5165\u5171\u4EAB\u6839\uFF08\u8FDC\u7AEF kind=${snapshot?.kind ?? "?"}\uFF0C\u672C\u7EC4 kind=${identity.kind}\uFF09`,
+          remote: snapshot
+        };
+      }
+      const remoteInstanceId = snapshot.instanceId;
+      if (!isValidGroupInstanceId(remoteInstanceId)) {
+        return { mode, ok: false, reason: "\u8FDC\u7AEF\u6CA1\u6709 canonical \u5B9E\u4F8B\u8EAB\u4EFD\uFF0C\u4E0D\u80FD\u4F5C\u4E3A\u5171\u4EAB\u6839\u52A0\u5165", remote: snapshot };
+      }
+      if (!isValidGroupInstanceId(identity.instanceId)) {
+        return { mode, ok: false, reason: "\u672C\u7EC4 instanceId \u65E0\u6548\uFF0C\u4E0D\u80FD\u5199 alias", remote: snapshot };
+      }
+      const alias = {
+        schemaVersion: 2,
+        kind: "data",
+        id: identity.id,
+        instanceId: identity.instanceId,
+        ...identity.appId ? { appId: identity.appId } : {}
+      };
+      try {
+        await writeGroupAlias(remoteFS, alias);
+      } catch (err2) {
+        return { mode, ok: false, reason: `\u5199 alias \u5931\u8D25\uFF1A${err2?.message ?? String(err2)}`, remote: snapshot };
+      }
+      log42.log(
+        `[GroupIdentity] joined shared root as alias ${identity.id}/${identity.instanceId} (canonical ${summarizeIdentity(snapshot)})`
+      );
+      return { mode, ok: true, aliasInstanceId: identity.instanceId, remote: snapshot };
+    }
     if (mode === "adopt-remote-instance") {
       const remoteInstanceId = snapshot?.instanceId;
       if (!isValidGroupInstanceId(remoteInstanceId)) {
@@ -27985,6 +28570,7 @@ var ZenFSConfigUI = (() => {
   var CONFIG_ONLY_PREFIXES = [CONFIG_DIR, NODES_DIR, SHARED_DIR];
   var LOCAL_IDB_BACKEND_ID = "local-idb";
   var TOMBSTONE_RECREATE_SKEW_MS = 3e3;
+  var TOMBSTONE_PREFETCH_INTERVAL_MS = 60 * 1e3;
   function tombstoneFileName(filePath) {
     return `${encodeMetaPath(filePath)}.json`;
   }
@@ -28020,7 +28606,8 @@ var ZenFSConfigUI = (() => {
     return subset;
   }
   function backendDedupKey(desc) {
-    return `${desc.type}:${stableOptionsKey(identityOptions(desc.type, desc.options))}`;
+    const accountPart = desc.credentialMode === "config" && desc.accountBackendId ? `ref(${desc.accountBackendId}):` : "";
+    return `${desc.type}:${accountPart}${stableOptionsKey(identityOptions(desc.type, desc.options))}`;
   }
   function prefetchedDescriptorFor(desc, prefetched) {
     if (!prefetched) return void 0;
@@ -28041,7 +28628,13 @@ var ZenFSConfigUI = (() => {
     const byKey = /* @__PURE__ */ new Map();
     const removed = [];
     for (const b of backends) {
-      const key = backendDedupKey({ id: b.id, type: b.type, options: b.options });
+      const key = backendDedupKey({
+        id: b.id,
+        type: b.type,
+        options: b.options,
+        accountBackendId: b.accountBackendId,
+        credentialMode: b.credentialMode
+      });
       const existing = byKey.get(key);
       if (!existing) {
         byKey.set(key, b);
@@ -28058,7 +28651,7 @@ var ZenFSConfigUI = (() => {
   }
   var _a9;
   var ConfigRepo = (_a9 = class {
-    constructor(appId, nodeId, primaryBackendId, cachedFS, serializer, onConflict, pollIntervalMs, cacheOptions) {
+    constructor(appId, nodeId, primaryBackendId, cachedFS, serializer, onConflict, pollIntervalMs, cacheOptions, profile) {
       __publicField(this, "appId");
       __publicField(this, "nodeId");
       /** Fixed id for the unified sync-group model. */
@@ -28114,6 +28707,12 @@ var ZenFSConfigUI = (() => {
        * unlink() 是否成功来判定。
        */
       __publicField(this, "tombstoneConfirmations", /* @__PURE__ */ new Map());
+      /**
+       * 上次从副本预取墓碑的时间戳（毫秒）。
+       * 节流用：preSyncHook 每轮都会调用 {@link prefetchReplicaTombstones}，
+       * 但远端墓碑不会秒级变化，一分钟一次足够。
+       */
+      __publicField(this, "lastTombstonePrefetchAt", 0);
       /** Per-backend sync state (successful pairs + connect failures). */
       __publicField(this, "backendStates", /* @__PURE__ */ new Map());
       /**
@@ -28123,6 +28722,13 @@ var ZenFSConfigUI = (() => {
        * `instanceId`，不一致就不建同步对 —— 两个不同的同步组永不互相同步。
        */
       __publicField(this, "instanceId");
+      /**
+       * 配置组的 profile 名（缺省 `config`）。身份按它确定性派生；
+       * 一个远端根只承载一个 profile，因此不改变任何目录结构。
+       */
+      __publicField(this, "profile");
+      /** 调用方是否显式传了 profile（否则沿用描述符里的值）。 */
+      __publicField(this, "profileExplicit", false);
       /** 配置组身份的候选（本地 + 每个后端根），供界面展示。 */
       __publicField(this, "identityCandidates", []);
       /** 候选互相矛盾：需要用户裁决，绝不由库层自动择一。 */
@@ -28141,6 +28747,12 @@ var ZenFSConfigUI = (() => {
        * 见 `healEmptyBootstrapDescriptors()`。
        */
       __publicField(this, "explicitEmptyDescriptors", /* @__PURE__ */ new Set());
+      /**
+       * 描述符文件路径 → 已确认在远端不存在。目录清单按 ETag 复用，删除不会
+       * 改变 ETag，所以清单会长期保留已删除的文件名；这里记住 404 结果，
+       * 避免每次 `listAppDataGroups()` 都为同一批死文件再发一次 GET。
+       */
+      __publicField(this, "missingDescriptorFiles", /* @__PURE__ */ new Set());
       /**
        * Tracks the background initial sync started by createConfigRepo().
        * `flush()` and `dispose()` will await this if it hasn't completed yet,
@@ -28162,6 +28774,8 @@ var ZenFSConfigUI = (() => {
       this.primaryBackendId = primaryBackendId;
       this.cachedFS = cachedFS;
       this.serializer = serializer;
+      this.profile = (profile ?? "config").trim() || "config";
+      this.profileExplicit = typeof profile === "string" && profile.trim() !== "";
       this.syncEngine = new ZenFSSync();
       this.replicaBackends = /* @__PURE__ */ new Map();
       this.onConflictCallback = onConflict;
@@ -28328,6 +28942,11 @@ var ZenFSConfigUI = (() => {
         await this.initialSyncPromise;
         this.initialSyncPromise = null;
       }
+      try {
+        await this.prefetchReplicaTombstones();
+      } catch (err2) {
+        log5.warn("[ConfigRepo] flush tombstone prefetch failed:", err2);
+      }
       await this.processTombstones();
       await this.healEmptyBootstrapDescriptors();
       const resultsMap = await this.syncEngine.syncAll();
@@ -28449,6 +29068,89 @@ var ZenFSConfigUI = (() => {
       this.tombstoneCache = null;
     }
     /**
+     * 把各副本上的墓碑合并进本地，必须早于本轮的快照比对。
+     *
+     * 为什么需要它：墓碑文件本身也是被同步的文件，一个节点在「拿到墓碑」之前
+     * 就已经跑完了 preSyncHook —— 这时它本地没有该路径的墓碑，同步就会把自己
+     * 那份陈旧副本当成「本地新增」推回远端（BiDirectional + source-wins），
+     * 删除被复活。只靠墓碑文件被同步拉下来，永远慢半拍。
+     *
+     * 所以在每轮同步之前先只读地把副本上的 `.meta/tombstones/` 合并到本地：
+     * 合并完成后排除表立刻生效，随后的 processTombstones() 会把本地陈旧副本
+     * 一并清掉，同步再不会把它推上去。
+     *
+     * @param minIntervalMs 节流间隔（0 = 立即执行）。preSyncHook 传 60s。
+     */
+    async prefetchReplicaTombstones(minIntervalMs = 0) {
+      if (this.disposed || this.replicaBackends.size === 0) return;
+      const now = Date.now();
+      if (minIntervalMs > 0 && now - this.lastTombstonePrefetchAt < minIntervalMs) return;
+      this.lastTombstonePrefetchAt = now;
+      let local;
+      try {
+        local = await this.readTombstones();
+      } catch {
+        return;
+      }
+      const byPath = new Map(local.map((t) => [t.path, t]));
+      let changed = false;
+      for (const [replicaId, replica] of this.replicaBackends) {
+        let remote;
+        try {
+          remote = await readTombstonesFromFs(replica.instance, (message) => log5.warn(`[ConfigRepo] prefetch tombstones (${replicaId}): ${message}`));
+        } catch (err2) {
+          log5.warn(`[ConfigRepo] prefetch tombstones from ${replicaId} failed:`, err2);
+          continue;
+        }
+        for (const tombstone of remote) {
+          if (!tombstone.path) continue;
+          const tombstonePath = tombstonePathFor(tombstone.path, TOMBSTONES_DIR);
+          const prev = byPath.get(tombstone.path);
+          if (!prev) {
+            byPath.set(tombstone.path, tombstone);
+            try {
+              await this.ensureDir(tombstonePath);
+              await writeFileOverwrite(
+                this.cachedFS,
+                tombstonePath,
+                new TextEncoder().encode(serializeTombstone(tombstone))
+              );
+              changed = true;
+            } catch (err2) {
+              log5.warn(`[ConfigRepo] prefetch tombstone write failed for ${tombstone.path}:`, err2);
+            }
+            continue;
+          }
+          const merged = {
+            ...prev,
+            deletedAt: Math.min(prev.deletedAt, tombstone.deletedAt),
+            confirmedBy: Array.from(/* @__PURE__ */ new Set([...prev.confirmedBy, ...tombstone.confirmedBy]))
+          };
+          if (isDirectoryTombstone(tombstone) && !isDirectoryTombstone(prev)) {
+            merged.type = "directory";
+          }
+          const dirty = merged.deletedAt !== prev.deletedAt || merged.confirmedBy.length !== prev.confirmedBy.length || merged.type === "directory" && prev.type !== "directory";
+          if (!dirty) continue;
+          byPath.set(tombstone.path, merged);
+          try {
+            await writeFileOverwrite(
+              this.cachedFS,
+              tombstonePath,
+              new TextEncoder().encode(serializeTombstone(merged))
+            );
+            changed = true;
+          } catch (err2) {
+            log5.warn(`[ConfigRepo] prefetch tombstone merge failed for ${tombstone.path}:`, err2);
+          }
+        }
+      }
+      if (changed) {
+        this.invalidateTombstoneCache();
+        await this.readTombstones();
+        log5.log("[ConfigRepo] prefetchReplicaTombstones: merged remote tombstones");
+      }
+    }
+    /**
      * 写入成功即撤销该路径（及其被删祖先目录）上的墓碑。
      *
      * 墓碑表达的是「删除意图」，而同一路径被重新写入是更强的意图。只靠
@@ -28498,7 +29200,12 @@ var ZenFSConfigUI = (() => {
       for (const [id, replica] of this.replicaBackends) {
         surfaces.push({ label: id, fs: replica.instance });
       }
+      const isDirTombstone = isDirectoryTombstone(tombstone);
       for (const surface of surfaces) {
+        if (isDirTombstone) {
+          if (await this.dirHasEntryNewerThan(surface.fs, tombstone.path, tombstone.deletedAt)) return true;
+          continue;
+        }
         let mtimeMs;
         try {
           const inode = await surface.fs.stat(tombstone.path);
@@ -28509,6 +29216,44 @@ var ZenFSConfigUI = (() => {
         if (mtimeMs > tombstone.deletedAt + TOMBSTONE_RECREATE_SKEW_MS) return true;
       }
       return false;
+    }
+    /**
+     * 目录墓碑专用：目录下是否存在「删除之后写入」的真实数据项。
+     *
+     * 只递归看普通文件，不看目录 inode 的 mtime；`.keep` / `.mtime` / `.version`
+     * 这些后端元数据每轮同步都可能被重写，不能当作重建证据。目录里只剩占位
+     * 文件时返回 false —— 那属于待清理残留，不是用户重建。
+     */
+    async dirHasEntryNewerThan(fs, dirPath, deletedAt, depth = 0) {
+      let names;
+      try {
+        names = await fs.readdir(dirPath);
+      } catch {
+        return false;
+      }
+      for (const name of names) {
+        const childPath = `${dirPath}/${name}`;
+        if (this.isBackendMetadataPath(childPath)) continue;
+        let inode;
+        try {
+          inode = await fs.stat(childPath);
+        } catch {
+          continue;
+        }
+        const childIsDir = typeof inode?.isDirectory === "function" ? inode.isDirectory() : !!(inode && ((inode.mode ?? 0) & 61440) === 16384);
+        if (childIsDir) {
+          if (depth < 4 && await this.dirHasEntryNewerThan(fs, childPath, deletedAt, depth + 1)) {
+            return true;
+          }
+          continue;
+        }
+        if (Number(inode?.mtimeMs ?? 0) > deletedAt + TOMBSTONE_RECREATE_SKEW_MS) return true;
+      }
+      return false;
+    }
+    /** 后端内部元数据：不作为「删除后重建」的证据。 */
+    isBackendMetadataPath(filePath) {
+      return filePath.endsWith("/.keep") || isMtimeSidecar(filePath) || filePath.endsWith(".version");
     }
     /**
      * Before sync: for each tombstone, delete the actual file on all replicas.
@@ -28832,6 +29577,12 @@ var ZenFSConfigUI = (() => {
     async initialSyncAndDedup() {
       this.syncEngine.unwatchAll();
       await this.healEmptyBootstrapDescriptors();
+      try {
+        await this.prefetchReplicaTombstones();
+        await this.processTombstones();
+      } catch (err2) {
+        log5.warn("[ConfigRepo] initial tombstone prefetch failed:", err2);
+      }
       await this.syncEngine.syncAll();
       await this.readAllBackendDescriptors();
       await this.processTombstones();
@@ -29325,6 +30076,8 @@ var ZenFSConfigUI = (() => {
               filter: this.syncFilter,
               preSyncHook: async () => {
                 try {
+                  this.invalidateTombstoneCache();
+                  await this.prefetchReplicaTombstones(TOMBSTONE_PREFETCH_INTERVAL_MS);
                   this.invalidateTombstoneCache();
                   await this.processTombstones();
                 } catch (err2) {
@@ -29845,6 +30598,21 @@ var ZenFSConfigUI = (() => {
       const syncable = backendToSyncableFS(instance, `${type}(${id})`);
       const desc = { id, type, options, description };
       await this.writeBackendDescriptor(desc);
+      const owned = await this.bindBackendIdentity(instance, id);
+      if (owned === "conflict") {
+        const reason = this.skippedBackends.get(id) ?? "\u8FDC\u7AEF\u6839\u5C5E\u4E8E\u53E6\u4E00\u4E2A\u540C\u6B65\u7EC4";
+        try {
+          await this.cachedFS.unlink(this.backendFilePath(id));
+          await this.unlinkVersionSidecar(this.cachedFS, this.backendFilePath(id));
+        } catch {
+        }
+        try {
+          await instance.dispose?.();
+        } catch {
+        }
+        this.skippedBackends.delete(id);
+        throw new Error(`\u65E0\u6CD5\u63A5\u5165\u540E\u7AEF "${id}"\uFF1A${reason}`);
+      }
       const pair = this.syncEngine.addPair(
         this.fullFS,
         syncable,
@@ -29855,6 +30623,8 @@ var ZenFSConfigUI = (() => {
           filter: this.syncFilter,
           preSyncHook: async () => {
             try {
+              this.invalidateTombstoneCache();
+              await this.prefetchReplicaTombstones(TOMBSTONE_PREFETCH_INTERVAL_MS);
               this.invalidateTombstoneCache();
               await this.processTombstones();
             } catch (err2) {
@@ -30003,12 +30773,28 @@ var ZenFSConfigUI = (() => {
         }
         const known = pickInstanceId(existing);
         existingFeatures = existing?.features ?? CONFIG_GROUP_FEATURES;
+        if (!this.profileExplicit && existing?.profile) this.profile = existing.profile.trim() || "config";
         if (known) {
           this.instanceId = known;
         } else {
           const collected = await this.collectConfigIdentityCandidates(kind, id);
           this.identityCandidates = collected.candidates;
           const distinct = collected.distinct;
+          if (!distinct.length && collected.backendCount === 0) {
+            this.instanceId = void 0;
+            this.configIdentityUnsettled = false;
+            log5.log(
+              `[ConfigRepo] no backend configured \u2014 group instanceId left unset (profile "${this.profile}")`
+            );
+            existingFeatures = existingFeatures ?? CONFIG_GROUP_FEATURES;
+            return {
+              kind,
+              id,
+              instanceId: "",
+              ...this.name ? { name: this.name } : {},
+              ...existingFeatures ? { features: existingFeatures } : {}
+            };
+          }
           if (!distinct.length && collected.backendCount > 0 && collected.readableCount === 0) {
             this.instanceId = void 0;
             this.configIdentityUnsettled = true;
@@ -30024,7 +30810,7 @@ var ZenFSConfigUI = (() => {
               features: existingFeatures
             };
           }
-          const assigned = distinct[0] ?? newGroupInstanceId();
+          const assigned = distinct[0] ?? deriveGroupInstanceId("config", { profile: this.profile });
           this.instanceId = assigned;
           this.configIdentityUnsettled = distinct.length > 1;
           if (this.configIdentityUnsettled) {
@@ -30033,7 +30819,9 @@ var ZenFSConfigUI = (() => {
             );
           }
           if (!distinct.length) {
-            log5.log(`[ConfigRepo] no identity anywhere (local/remote all empty) \u2014 generated ${assigned}`);
+            log5.log(
+              `[ConfigRepo] no identity anywhere (local/remote all empty) \u2014 derived ${assigned} from profile "${this.profile}"`
+            );
           }
           try {
             await writeGroupDescriptor(this.cachedFS, {
@@ -30041,6 +30829,7 @@ var ZenFSConfigUI = (() => {
               kind: existing?.kind ?? kind,
               id: existing?.id ?? id,
               instanceId: assigned,
+              profile: this.profile,
               ...existing?.name ?? this.name ? { name: existing?.name ?? this.name } : {},
               features: existing?.features ?? CONFIG_GROUP_FEATURES
             });
@@ -30175,7 +30964,7 @@ var ZenFSConfigUI = (() => {
     async setGroupInstanceId(instanceId, options = {}) {
       const roots = [];
       if (!isValidGroupInstanceId(instanceId)) {
-        return { ok: false, reason: "\u4E0D\u662F\u5408\u6CD5\u7684 UUID v4", roots };
+        return { ok: false, reason: "\u4E0D\u662F\u5408\u6CD5\u7684 UUID", roots };
       }
       const previous = this.instanceId;
       this.instanceId = instanceId;
@@ -30185,6 +30974,7 @@ var ZenFSConfigUI = (() => {
           kind: "config",
           id: CONFIG_GROUP_ID,
           instanceId,
+          profile: this.profile,
           ...this.name ? { name: this.name } : {},
           features: CONFIG_GROUP_FEATURES
         });
@@ -30219,6 +31009,7 @@ var ZenFSConfigUI = (() => {
               kind: "config",
               id: CONFIG_GROUP_ID,
               instanceId,
+              profile: this.profile,
               ...this.name ? { name: this.name } : {},
               features: CONFIG_GROUP_FEATURES
             });
@@ -30303,6 +31094,7 @@ var ZenFSConfigUI = (() => {
               kind: identity.kind,
               id: identity.id,
               instanceId: this.instanceId,
+              ...identity.kind === "config" ? { profile: this.profile } : {},
               ...this.name ? { name: this.name } : {},
               features: CONFIG_GROUP_FEATURES
             });
@@ -30312,7 +31104,12 @@ var ZenFSConfigUI = (() => {
         }
         this.backendConflicts.delete(backendId);
         this.skippedBackends.delete(backendId);
-        return { mode, ok: true, ...result.instanceId ? { instanceId: result.instanceId } : {} };
+        return {
+          mode,
+          ok: true,
+          ...result.instanceId ? { instanceId: result.instanceId } : {},
+          ...result.aliasInstanceId ? { aliasInstanceId: result.aliasInstanceId } : {}
+        };
       } catch (err2) {
         return { mode, ok: false, reason: `\u5BF9\u9F50\u5931\u8D25\uFF1A${err2?.message ?? String(err2)}` };
       } finally {
@@ -30335,12 +31132,13 @@ var ZenFSConfigUI = (() => {
       log5.log(`[ConfigRepo] ensureGroupType(${type}): \u53EA\u786E\u4FDD group.json\uFF0C\u4E0D\u5199 group-type \u6807\u8BB0`);
       const existingDescriptor = await readGroupDescriptor(this.cachedFS);
       if (!existingDescriptor) {
-        this.instanceId = newGroupInstanceId();
+        this.instanceId = deriveGroupInstanceId("config", { profile: this.profile });
         await writeGroupDescriptor(this.cachedFS, {
           schemaVersion: 2,
           kind: "config",
           id: CONFIG_GROUP_ID,
           instanceId: this.instanceId,
+          profile: this.profile,
           ...this.name ? { name: this.name } : {},
           features: CONFIG_GROUP_FEATURES
         });
@@ -30350,6 +31148,7 @@ var ZenFSConfigUI = (() => {
           schemaVersion: 2,
           kind: "config",
           id: existingDescriptor.id ?? CONFIG_GROUP_ID,
+          ...existingDescriptor.profile ? { profile: existingDescriptor.profile } : {},
           ...name ? { name } : {},
           features: existingDescriptor.features ?? CONFIG_GROUP_FEATURES
         });
@@ -30358,16 +31157,17 @@ var ZenFSConfigUI = (() => {
       if (knownInstanceId) {
         this.instanceId = knownInstanceId;
       } else if (!this.instanceId) {
-        this.instanceId = newGroupInstanceId();
+        this.instanceId = deriveGroupInstanceId("config", { profile: this.profile });
         await writeGroupDescriptor(this.cachedFS, {
           schemaVersion: 2,
           kind: existingDescriptor?.kind ?? "config",
           id: existingDescriptor?.id ?? CONFIG_GROUP_ID,
           instanceId: this.instanceId,
+          profile: this.profile,
           ...existingDescriptor?.name ?? this.name ? { name: existingDescriptor?.name ?? this.name } : {},
           ...existingDescriptor?.features ? { features: existingDescriptor.features } : {}
         });
-        log5.log(`[ConfigRepo] assigned group instanceId ${this.instanceId} (kind=${existingDescriptor?.kind ?? "config"})`);
+        log5.log(`[ConfigRepo] assigned group instanceId ${this.instanceId} (kind=${existingDescriptor?.kind ?? "config"}, profile=${this.profile})`);
       }
       log5.log("[ConfigRepo] group descriptor ensured");
       if (await this.safeExists(this.cachedFS, LEGACY_GROUP_TYPE_FILE)) {
@@ -30396,12 +31196,12 @@ var ZenFSConfigUI = (() => {
     // IConfigRepo — App Data Groups (data-sync groups)
     // -----------------------------------------------------------------------
     /** Path for a single app data group descriptor: .config/app-data-groups/{appId}/{id}.json */
-    appDataGroupFilePath(id) {
-      return `${APP_DATA_GROUPS_DIR}/${this.appId}/${id}.json`;
+    appDataGroupFilePath(id, appId = this.appId) {
+      return `${APP_DATA_GROUPS_DIR}/${appId}/${id}.json`;
     }
     /** Legacy descriptor path: .meta/app-data-groups/{appId}/{id}.json */
-    legacyAppDataGroupFilePath(id) {
-      return `${LEGACY_APP_DATA_GROUPS_DIR}/${this.appId}/${id}.json`;
+    legacyAppDataGroupFilePath(id, appId = this.appId) {
+      return `${LEGACY_APP_DATA_GROUPS_DIR}/${appId}/${id}.json`;
     }
     /**
      * Write a data-group descriptor to `.config/app-data-groups/` (registration
@@ -30427,10 +31227,157 @@ var ZenFSConfigUI = (() => {
       await this.writeVersionSidecar(descPath, version2);
     }
     /**
-     * Resolve a backend descriptor's options by merging account fields
-     * from the referenced config-sync backend (if accountBackendId is set).
+     * 应用数据组后端文件目录（平铺，不额外套 `<groupId>.backends/`）：
+     * `/.config/app-data-groups/<appId>/backends/`。
+     *
+     * 归属靠文件内的 `groupId` 字段区分：同一 app 下不同组即使后端 id 相同，
+     * 也各用各自的文件，不会在同步时互相覆盖（同一组不同端点同理）。
+     */
+    appDataBackendsDirPath(appId = this.appId) {
+      return `${APP_DATA_GROUPS_DIR}/${appId}/backends`;
+    }
+    appDataBackendFilePath(backendId, appId = this.appId) {
+      return `${this.appDataBackendsDirPath(appId)}/${backendId}.json`;
+    }
+    /** 读本 app 目录下所有后端文件（忽略损坏/非本格式的文件）。 */
+    async readAppDataBackendFiles(appId = this.appId) {
+      const dir = this.appDataBackendsDirPath(appId);
+      let entries2;
+      try {
+        entries2 = await this.cachedFS.readdir(dir);
+      } catch {
+        return [];
+      }
+      const out = [];
+      for (const entry of entries2) {
+        if (!entry.endsWith(".json")) continue;
+        try {
+          const raw = await this.cachedFS.readFile(`${dir}/${entry}`);
+          const parsed = JSON.parse(new TextDecoder().decode(toUint8Array22(raw)));
+          if (parsed && typeof parsed.id === "string" && typeof parsed.groupId === "string" && typeof parsed.type === "string" && parsed.options && typeof parsed.options === "object") {
+            out.push(parsed);
+          }
+        } catch {
+        }
+      }
+      return out;
+    }
+    /** 读某个数据组声明的全部后端文件（按 id 去重，先到先得）。 */
+    async readAppDataBackendFilesForGroup(groupId, appId = this.appId) {
+      const byId = /* @__PURE__ */ new Map();
+      for (const file of await this.readAppDataBackendFiles(appId)) {
+        if (file.groupId !== groupId) continue;
+        if (byId.has(file.id)) continue;
+        const { groupId: _groupId, ...desc } = file;
+        byId.set(file.id, desc);
+      }
+      return Array.from(byId.values());
+    }
+    /** 幂等写一个后端文件（`createdAt` 取 min，避免两节点互覆盖时间戳）。 */
+    async writeAppDataBackendFile(groupId, descriptor) {
+      const safe = descriptor.credentialMode === "config" ? { ...descriptor, options: stripAccountFields(descriptor.type, descriptor.options) } : descriptor;
+      const backendPath = this.appDataBackendFilePath(safe.id);
+      let existing = null;
+      try {
+        const raw = await this.cachedFS.readFile(backendPath);
+        existing = JSON.parse(new TextDecoder().decode(toUint8Array22(raw)));
+      } catch {
+      }
+      if (existing && existing.groupId !== groupId) {
+        throw new Error(
+          `Backend id "${descriptor.id}" is already used by data group "${existing.groupId}" in this app; choose a different backend id`
+        );
+      }
+      const merged = mergeBackendDescriptor(
+        existing ?? void 0,
+        { ...safe, groupId }
+      );
+      const text = serializeBackendDescriptor(merged);
+      const bytes = new TextEncoder().encode(text);
+      if (await this.readTextIfExists(backendPath) === text) return;
+      await this.ensureDir(backendPath);
+      await this.cachedFS.writeFile(backendPath, bytes);
+      const version2 = await incrementVersion(
+        this.fullFS,
+        backendPath,
+        bytes,
+        `${this.appId}/${this.nodeId}`
+      );
+      await this.writeVersionSidecar(backendPath, version2);
+    }
+    /**
+     * 用权威后端列表重写本组的后端文件：缺的补齐、多的删除（删除走墓碑）。
+     * 目录是平铺共享的，只处理 `groupId` 属于本组的文件，别组文件不碰。
+     */
+    async reconcileAppDataBackendFiles(groupId, backends) {
+      const keep = new Set(backends.map((b) => b.id));
+      for (const desc of backends) {
+        await this.writeAppDataBackendFile(groupId, desc);
+      }
+      for (const file of await this.readAppDataBackendFiles()) {
+        if (file.groupId !== groupId) continue;
+        if (keep.has(file.id)) continue;
+        await this.deleteFile(this.appDataBackendFilePath(file.id));
+      }
+    }
+    /**
+     * 读组后端：新布局（独立文件）优先；旧描述符里还带 `backends` 数组时，
+     * 迁移成文件并回写描述符（去掉数组），让两种布局收敛到同一种。
+     */
+    async resolveAppDataGroupBackends(id, descriptor) {
+      const files = await this.readAppDataBackendFilesForGroup(id);
+      if (files.length > 0) return files;
+      const legacy = descriptor?.backends ?? [];
+      if (legacy.length === 0) return [];
+      for (const desc of legacy) {
+        await this.writeAppDataBackendFile(id, desc);
+      }
+      await this.writeAppDataGroupDescriptorFile(id, descriptor);
+      log5.log(`[ConfigRepo] ${id}: \u65E7\u63CF\u8FF0\u7B26\u540E\u7AEF\u6570\u7EC4\u5DF2\u8FC1\u79FB\u4E3A ${legacy.length} \u4E2A\u72EC\u7ACB\u6587\u4EF6`);
+      return legacy;
+    }
+    /**
+     * 由端点指纹派生后端 id：同类型 + 同身份参数（不含 token）→ 同 id。
+     *
+     * 不再混入 groupId：共享同一个远端根的几个应用组，必须落到同一个
+     * `.meta/backends/{id}.json`，否则每个组都会把对方的 backend 当自己的候选，
+     * 在同一根上建出重复同步对。不同组指向同一端点本来就会被共享根校验拦下，
+     * 因此去掉 groupId 不会让非共享组发生文件名碰撞。
+     */
+    async deriveAppDataBackendId(_groupId, descriptor) {
+      const fingerprint = `${descriptor.type}:${backendDedupKey({ id: "", ...descriptor })}`;
+      const hash = (await sha256(new TextEncoder().encode(fingerprint))).replace(/^sha256:/, "").slice(0, 10);
+      return `${descriptor.type}-${hash}`;
+    }
+    /**
+     * 规范化一个数据组后端描述符，得到「可以落盘」的形状。
+     *
+     * `credentialMode: 'config'` 的描述符永远不保存账号字段：这里统一剥离，
+     * 保证 `.meta/backends/`、引导副本和 listDeclaredBackends() 都不会带凭据。
+     */
+    prepareAppDataBackendDescriptor(desc) {
+      if (desc.credentialMode !== "config") return desc;
+      const stripped = stripAccountFields(desc.type, desc.options);
+      return stripped === desc.options ? desc : { ...desc, options: stripped };
+    }
+    /**
+     * Resolve the options a data backend must be CONNECTED with.
+     *
+     * - `credentialMode: 'config'` → borrow account fields from the referenced
+     *   config-sync backend at call time. The result is memory-only: callers must
+     *   persist the descriptor returned by prepareAppDataBackendDescriptor().
+     * - `credentialMode: 'inline'` (default) → legacy behavior: options are used
+     *   as-is; an optional `accountBackendId` still merges MISSING account fields.
      */
     async resolveAppDataBackendOptions(desc) {
+      if (desc.accessMode === "ro" && !backendSupportsAccessMode(desc.type, "ro")) {
+        throw new Error(
+          `\u6570\u636E\u540E\u7AEF\u300C${desc.id}\u300D\u7C7B\u578B ${desc.type} \u4E0D\u652F\u6301\u53EA\u8BFB\u6A21\u5F0F\uFF08accessMode=ro\uFF09`
+        );
+      }
+      if (desc.credentialMode === "config") {
+        return this.resolveConfigAccountOptions(desc);
+      }
       if (!desc.accountBackendId) {
         return desc.options;
       }
@@ -30440,6 +31387,64 @@ var ZenFSConfigUI = (() => {
         throw new Error(`Account backend "${desc.accountBackendId}" not found for data backend "${desc.id}"`);
       }
       return mergeAccountFields(desc.type, accountBackend.options, desc.options);
+    }
+    /**
+     * `credentialMode: 'config'` 的账号解析。
+     *
+     * 规则（与设计稿一致）：
+     * - 必须有 accountBackendId，且在配置同步组里能找到同 id 的后端；
+     * - 类型必须一致（不做跨类型字段猜测）；
+     * - 必填账号字段在源里不能为空；
+     * - 账号字段一律以源为准（覆盖本地残留），其余字段用数据后端自己的。
+     * 错误信息只出现 backend id / 字段名，绝不带凭据值。
+     */
+    async resolveConfigAccountOptions(desc) {
+      const accountBackendId = typeof desc.accountBackendId === "string" ? desc.accountBackendId.trim() : "";
+      if (!accountBackendId) {
+        throw new Error(
+          `\u6570\u636E\u540E\u7AEF\u300C${desc.id}\u300D\u4F7F\u7528 credentialMode=config\uFF0C\u4F46\u6CA1\u6709\u6307\u5B9A accountBackendId\uFF08\u8D26\u53F7\u6765\u6E90\uFF09`
+        );
+      }
+      const accountFields = getAccountFields(desc.type);
+      if (accountFields.length === 0) {
+        throw new Error(
+          `\u6570\u636E\u540E\u7AEF\u300C${desc.id}\u300D\uFF08${desc.type}\uFF09\u6CA1\u6709\u58F0\u660E accountFields\uFF0CcredentialMode=config \u4E0D\u9002\u7528\uFF1B\u8BF7\u6539\u6210 inline \u6216\u53BB\u6389\u8BE5\u6A21\u5F0F`
+        );
+      }
+      const findSource = async () => (await this.readAllBackendDescriptors()).find((b) => b.id === accountBackendId);
+      let source = await findSource();
+      if (!source) {
+        source = await findSource();
+      }
+      if (!source) {
+        throw new Error(
+          `\u914D\u7F6E\u540C\u6B65\u7EC4\u91CC\u627E\u4E0D\u5230\u8D26\u53F7\u540E\u7AEF\u300C${accountBackendId}\u300D\uFF08\u6570\u636E\u540E\u7AEF\u300C${desc.id}\u300D\u9700\u8981\u5B83\u63D0\u4F9B\u8D26\u53F7\uFF09\u3002\u8BF7\u5148\u8FDE\u63A5\u914D\u7F6E\u540C\u6B65\u7EC4\u3001\u6062\u590D\u8BE5\u8D26\u53F7\uFF0C\u6216\u628A\u8BE5\u540E\u7AEF\u5207\u6362\u4E3A inline`
+        );
+      }
+      if (source.type !== desc.type) {
+        throw new Error(
+          `\u6570\u636E\u540E\u7AEF\u300C${desc.id}\u300D\u7684\u7C7B\u578B\u662F ${desc.type}\uFF0C\u4F46\u8D26\u53F7\u540E\u7AEF\u300C${accountBackendId}\u300D\u7684\u7C7B\u578B\u662F ${source.type}\uFF1AcredentialMode=config \u8981\u6C42\u540C\u7C7B\u578B\u8D26\u53F7`
+        );
+      }
+      const requiredKeys = new Set(
+        (getBackendMetadata(desc.type)?.fields ?? []).filter((f) => f.required && accountFields.includes(f.key)).map((f) => f.key)
+      );
+      const missing = accountFields.filter((field2) => {
+        const value = source.options?.[field2];
+        const empty = value === void 0 || value === null || value === "";
+        return empty && requiredKeys.has(field2);
+      });
+      if (missing.length > 0) {
+        throw new Error(
+          `\u8D26\u53F7\u540E\u7AEF\u300C${accountBackendId}\u300D\u7F3A\u5C11\u5FC5\u586B\u8D26\u53F7\u5B57\u6BB5\uFF1A${missing.join(", ")}\uFF08\u6570\u636E\u540E\u7AEF\u300C${desc.id}\u300D\uFF09`
+        );
+      }
+      const resolved = { ...stripAccountFields(desc.type, desc.options) };
+      for (const field2 of accountFields) {
+        const value = source.options?.[field2];
+        if (value !== void 0 && value !== null) resolved[field2] = value;
+      }
+      return resolved;
     }
     /**
      * 读一个数据组后端根上的 `.meta/group.json`（只读，不写、不建同步对）。
@@ -30468,9 +31473,12 @@ var ZenFSConfigUI = (() => {
      * 同一个远端目录只能归一个组。`.meta/group.json` 里的 `kind`/`id` 就是归属
      * 记录 —— 它与「本地方知不知道这个组」无关，描述符丢了也照样能判定。
      */
-    assertRemoteNotOwnedByOthers(remote, backendId, ownerId) {
+    assertRemoteNotOwnedByOthers(remote, backendId, ownerId, options = {}) {
       if (!remote) return;
       if (remote.kind === "data" && remote.id === ownerId) return;
+      if (options.allowSharedRoot && remote.kind === "data") {
+        return;
+      }
       const who = remote.kind === "data" ? `\u6570\u636E\u7EC4\u300C${remote.id}\u300D${remote.instanceId ? `\uFF08instanceId=${remote.instanceId}\uFF09` : ""}` : `\u914D\u7F6E\u540C\u6B65\u7EC4\uFF08kind=${remote.kind ?? "\u672A\u77E5"}${remote.id ? `\uFF0Cid=${remote.id}` : ""}\uFF09`;
       throw new Error(
         `\u540E\u7AEF\u300C${backendId}\u300D\u6307\u5411\u7684\u8FDC\u7AEF\u76EE\u5F55\u5DF2\u88AB${who}\u5360\u7528\uFF1A\u540C\u4E00\u4E2A\u8FDC\u7AEF\u76EE\u5F55\u4E0D\u80FD\u5F52\u4E24\u4E2A\u7EC4\uFF08\u5426\u5219\u4E24\u6761\u540C\u6B65\u94FE\u4F1A\u4E92\u76F8\u6539\u5199\u8EAB\u4EFD\u3001\u7248\u672C\u4E0E\u5893\u7891\uFF09\u3002\u8BF7\u76F4\u63A5\u52A0\u8F7D\u8BE5\u7EC4\uFF0C\u6216\u4E3A\u5B83\u6539\u7528\u4E0D\u540C\u7684 basePath/repo`
@@ -30481,7 +31489,7 @@ var ZenFSConfigUI = (() => {
      * syncing the same files independently would fight over deletions and
      * tombstones (see SYNC-GROUP-UNIFICATION §4.3).
      */
-    async assertNoSharedRemote(backends, ownerId) {
+    async assertNoSharedRemote(backends, ownerId, options = {}) {
       const candidates = new Set(backends.map((b) => backendDedupKey(b)));
       if (candidates.size === 0) return;
       for (const backend of await this.readAllBackendDescriptors()) {
@@ -30491,13 +31499,15 @@ var ZenFSConfigUI = (() => {
           );
         }
       }
-      for (const other of await this.listAppDataGroups()) {
-        if (other.id === ownerId) continue;
-        for (const backend of other.backends) {
-          if (candidates.has(backendDedupKey(backend))) {
-            throw new Error(
-              `\u6570\u636E\u7EC4\u300C${ownerId}\u300D\u7684\u540E\u7AEF\u300C${backend.id}\u300D\u4E0E\u6570\u636E\u7EC4\u300C${other.id}\u300D\u7684\u540E\u7AEF\u300C${backend.id}\u300D\u6307\u5411\u540C\u4E00\u8FDC\u7AEF\uFF08\u7C7B\u578B\u4E0E\u53C2\u6570\u5B8C\u5168\u76F8\u540C\uFF09\uFF0C\u8BF7\u4E3A\u5176\u4E2D\u4E00\u4E2A\u7EC4\u66F4\u6362 basePath`
-            );
+      if (!options.allowSharedRoot) {
+        for (const other of await this.listAppDataGroups()) {
+          if (other.id === ownerId) continue;
+          for (const backend of other.backends) {
+            if (candidates.has(backendDedupKey(backend))) {
+              throw new Error(
+                `\u6570\u636E\u7EC4\u300C${ownerId}\u300D\u7684\u540E\u7AEF\u300C${backend.id}\u300D\u4E0E\u6570\u636E\u7EC4\u300C${other.id}\u300D\u7684\u540E\u7AEF\u300C${backend.id}\u300D\u6307\u5411\u540C\u4E00\u8FDC\u7AEF\uFF08\u7C7B\u578B\u4E0E\u53C2\u6570\u5B8C\u5168\u76F8\u540C\uFF09\uFF0C\u8BF7\u4E3A\u5176\u4E2D\u4E00\u4E2A\u7EC4\u66F4\u6362 basePath`
+              );
+            }
           }
         }
       }
@@ -30530,7 +31540,7 @@ var ZenFSConfigUI = (() => {
           } catch {
           }
         }
-        this.assertRemoteNotOwnedByOthers(remote, backend.id, ownerId);
+        this.assertRemoteNotOwnedByOthers(remote, backend.id, ownerId, options);
       }
     }
     async createAppDataGroup(id, backends, options = {}) {
@@ -30539,19 +31549,28 @@ var ZenFSConfigUI = (() => {
         throw new Error(`App data group "${id}" already exists. Use removeAppDataGroup() first.`);
       }
       log5.log(`[ConfigRepo] createAppDataGroup: creating "${id}" with ${backends.length} backend(s)`);
+      const declaredBackends = [];
       const resolvedBackends = [];
       for (const desc of backends) {
-        assertValidBackendId(desc.id);
-        const mergedOptions = await this.resolveAppDataBackendOptions(desc);
-        resolvedBackends.push({ ...desc, options: mergedOptions });
+        const prepared = this.prepareAppDataBackendDescriptor(desc);
+        const backendId = prepared.id === id ? await this.deriveAppDataBackendId(id, prepared) : prepared.id;
+        assertValidBackendId(backendId);
+        const declared = { ...prepared, id: backendId };
+        declaredBackends.push(declared);
+        const runtimeOptions = await this.resolveAppDataBackendOptions(declared);
+        resolvedBackends.push({ ...declared, options: runtimeOptions });
       }
-      await this.assertNoSharedRemote(resolvedBackends, id);
+      await this.assertNoSharedRemote(resolvedBackends, id, options);
       const registered = await this.readAppDataGroupDescriptor(id).catch(() => null);
+      if (declaredBackends.length === 0 && registered) {
+        const existingBackends = await this.resolveAppDataGroupBackends(id, registered);
+        if (existingBackends.length > 0) declaredBackends.push(...existingBackends);
+      }
       const instanceId = pickInstanceId(registered) ?? void 0;
       const group = new AppDataGroupImpl(
         id,
         this.appId,
-        resolvedBackends,
+        declaredBackends,
         this.pollIntervalMs,
         this,
         // 显式新拓扑：以参数为准并写入 `.meta/backends/`。
@@ -30572,6 +31591,9 @@ var ZenFSConfigUI = (() => {
         backends: group.listDeclaredBackends()
       };
       await this.writeAppDataGroupDescriptorFile(id, descriptor);
+      if (!(backends.length === 0 && !registered)) {
+        await this.reconcileAppDataBackendFiles(id, group.listDeclaredBackends());
+      }
       this.appDataGroups.set(id, group);
       log5.log(`[ConfigRepo] createAppDataGroup: "${id}" created`);
       return group;
@@ -30587,6 +31609,7 @@ var ZenFSConfigUI = (() => {
      */
     async updateAppDataGroupDescriptor(id, backends, meta) {
       this.assertNotDisposed();
+      const safeBackends = backends.map((backend) => this.prepareAppDataBackendDescriptor(backend));
       const existing = await this.readAppDataGroupDescriptor(id);
       const name = meta?.name ?? existing?.name;
       const features = meta?.features ?? existing?.features;
@@ -30599,11 +31622,12 @@ var ZenFSConfigUI = (() => {
         ...instanceId ? { instanceId } : {},
         ...name ? { name } : {},
         ...features ? { features } : {},
-        backends
+        backends: safeBackends
       };
-      if (backends.length === 0) this.explicitEmptyDescriptors.add(id);
+      if (safeBackends.length === 0) this.explicitEmptyDescriptors.add(id);
       else this.explicitEmptyDescriptors.delete(id);
       await this.writeAppDataGroupDescriptorFile(id, descriptor);
+      await this.reconcileAppDataBackendFiles(id, safeBackends);
       this.scheduleDescriptorPush();
     }
     /**
@@ -30661,7 +31685,7 @@ var ZenFSConfigUI = (() => {
      * data is NOT migrated. If the new options cannot be instantiated, nothing is
      * touched; if re-initialisation fails, the old descriptor is restored.
      */
-    async replaceAppDataGroupBackend(groupId, backendId, type, options, description) {
+    async replaceAppDataGroupBackend(groupId, backendId, type, options, description, meta) {
       this.assertNotDisposed();
       assertValidBackendId(backendId);
       const descriptor = await this.readAppDataGroupDescriptor(groupId);
@@ -30669,12 +31693,25 @@ var ZenFSConfigUI = (() => {
         throw new Error(`App data group "${groupId}" not found`);
       }
       const live = this.appDataGroups.get(groupId);
-      const declared = live?.listDeclaredBackends() ?? descriptor.backends;
+      const declared = live?.listDeclaredBackends() ?? await this.resolveAppDataGroupBackends(groupId, descriptor);
       const index = declared.findIndex((b) => b.id === backendId);
       if (index < 0) {
         throw new Error(`Backend "${backendId}" not found in data group "${groupId}"`);
       }
-      const candidate = { ...declared[index], type, options, description: description ?? declared[index].description };
+      const base = {
+        ...declared[index],
+        type,
+        options,
+        description: description ?? declared[index].description
+      };
+      if (meta?.accountBackendId === null) delete base.accountBackendId;
+      else if (meta?.accountBackendId !== void 0) base.accountBackendId = meta.accountBackendId;
+      if (meta?.credentialMode !== void 0) base.credentialMode = meta.credentialMode;
+      if (meta?.accessMode !== void 0) {
+        if (meta.accessMode === "rw") delete base.accessMode;
+        else base.accessMode = meta.accessMode;
+      }
+      const candidate = this.prepareAppDataBackendDescriptor(base);
       const mergedOptions = await this.resolveAppDataBackendOptions(candidate);
       const probe2 = await createBackend({ type, options: mergedOptions });
       let probeRemote = null;
@@ -30701,9 +31738,7 @@ var ZenFSConfigUI = (() => {
       }
       this.assertRemoteNotOwnedByOthers(probeRemote, backendId, groupId);
       const oldBackends = declared.map((b) => ({ ...b }));
-      const nextBackends = declared.map(
-        (b, i) => i === index ? { ...candidate, options: mergedOptions } : b
-      );
+      const nextBackends = declared.map((b, i) => i === index ? candidate : b);
       const descriptorNow = await this.readAppDataGroupDescriptor(groupId);
       const instanceIdFromLive = live?.getGroupInstanceId();
       const instanceId = pickInstanceId(descriptorNow) ?? (isValidGroupInstanceId(instanceIdFromLive) ? instanceIdFromLive : void 0);
@@ -30745,6 +31780,194 @@ var ZenFSConfigUI = (() => {
         throw new Error(`\u66F4\u65B0\u540E\u7AEF\u53C2\u6570\u5931\u8D25\uFF1A${reason}\uFF08\u5DF2\u5C1D\u8BD5\u56DE\u6EDA\u65E7\u53C2\u6570\uFF09`);
       }
     }
+    /**
+     * 显式在两种凭证来源之间转换一个数据组后端。
+     *
+     * - `target: 'config'`：剥离自身账号字段，改为引用配置同步组账号（落盘不含凭据）。
+     * - `target: 'inline'`：把当前解析出的账号**写入自身 options**（显式迁移，
+     *   凭据从此随描述符落盘），并清掉 `accountBackendId`。
+     *
+     * 两个方向都用 replace 重建同步对（不迁移远端数据，语义与改参数相同）。
+     */
+    async convertAppDataBackendCredentialMode(groupId, backendId, target, options = {}) {
+      this.assertNotDisposed();
+      const descriptor = await this.readAppDataGroupDescriptor(groupId);
+      if (!descriptor) {
+        throw new Error(`App data group "${groupId}" not found`);
+      }
+      const live = this.appDataGroups.get(groupId);
+      const declared = live?.listDeclaredBackends() ?? await this.resolveAppDataGroupBackends(groupId, descriptor);
+      const current = declared.find((b) => b.id === backendId);
+      if (!current) {
+        throw new Error(`Backend "${backendId}" not found in data group "${groupId}"`);
+      }
+      if (target === "config") {
+        const accountBackendId = options.accountBackendId?.trim();
+        if (!accountBackendId) {
+          throw new Error("\u8F6C\u6210\u5F15\u7528\u6A21\u5F0F\uFF08credentialMode=config\uFF09\u5FC5\u987B\u6307\u5B9A accountBackendId");
+        }
+        if (current.credentialMode === "config" && current.accountBackendId === accountBackendId) {
+          return this.getAppDataGroupOrThrow(groupId);
+        }
+        const locationOnly = stripAccountFields(current.type, current.options);
+        return this.replaceAppDataGroupBackend(
+          groupId,
+          backendId,
+          current.type,
+          locationOnly,
+          current.description,
+          { credentialMode: "config", accountBackendId }
+        );
+      }
+      if (current.credentialMode !== "config") {
+        return this.getAppDataGroupOrThrow(groupId);
+      }
+      const resolved = await this.resolveAppDataBackendOptions(current);
+      return this.replaceAppDataGroupBackend(
+        groupId,
+        backendId,
+        current.type,
+        resolved,
+        current.description,
+        { credentialMode: "inline", accountBackendId: null }
+      );
+    }
+    /** 取一个已加载的数据组；没有则报错（转换入口用）。 */
+    async getAppDataGroupOrThrow(groupId) {
+      const existing = this.appDataGroups.get(groupId);
+      if (existing) return existing;
+      return this.getAppDataGroup(groupId);
+    }
+    /**
+     * 批量转换一个数据组所有后端的凭证来源。
+     *
+     * 逐个走 `convertAppDataBackendCredentialMode`（每次重建同步对，远端数据不动）；
+     * 单个失败只记入 `skipped`，不影响其它后端。类型没有账号字段的后端天然无需转换。
+     */
+    async convertAppDataGroupCredentialMode(groupId, target, options = {}) {
+      this.assertNotDisposed();
+      const descriptor = await this.readAppDataGroupDescriptor(groupId);
+      if (!descriptor) {
+        throw new Error(`App data group "${groupId}" not found`);
+      }
+      const live = this.appDataGroups.get(groupId);
+      const declared = live?.listDeclaredBackends() ?? await this.resolveAppDataGroupBackends(groupId, descriptor);
+      const accountBackends = target === "config" ? await this.listAccountBackends() : [];
+      const converted = [];
+      const skipped = [];
+      for (const desc of declared) {
+        if (options.backendIds && !options.backendIds.includes(desc.id)) continue;
+        if (getAccountFields(desc.type).length === 0) continue;
+        if (target === "config") {
+          if (desc.credentialMode === "config" && desc.accountBackendId) continue;
+          let accountBackendId = options.accountBackendIdByType?.[desc.type];
+          if (!accountBackendId) {
+            const sameType = accountBackends.filter((b) => b.type === desc.type);
+            if (sameType.length === 1) {
+              accountBackendId = sameType[0].id;
+            } else {
+              skipped.push({
+                backendId: desc.id,
+                reason: sameType.length === 0 ? `\u914D\u7F6E\u540C\u6B65\u7EC4\u91CC\u6CA1\u6709 ${desc.type} \u7C7B\u578B\u7684\u8D26\u53F7\u540E\u7AEF` : `${desc.type} \u7C7B\u578B\u6709 ${sameType.length} \u4E2A\u8D26\u53F7\u540E\u7AEF\uFF0C\u8BF7\u7528 accountBackendIdByType \u6307\u5B9A`
+              });
+              continue;
+            }
+          }
+          try {
+            await this.convertAppDataBackendCredentialMode(groupId, desc.id, "config", { accountBackendId });
+            converted.push(desc.id);
+          } catch (err2) {
+            skipped.push({
+              backendId: desc.id,
+              reason: err2 instanceof Error ? err2.message : String(err2)
+            });
+          }
+          continue;
+        }
+        if (desc.credentialMode !== "config") continue;
+        try {
+          await this.convertAppDataBackendCredentialMode(groupId, desc.id, "inline");
+          converted.push(desc.id);
+        } catch (err2) {
+          skipped.push({
+            backendId: desc.id,
+            reason: err2 instanceof Error ? err2.message : String(err2)
+          });
+        }
+      }
+      return { converted, skipped };
+    }
+    /**
+     * 让引用模式的后端用上配置组里的最新账号：先全部解析成功，再整体重建同步对。
+     *
+     * 不做「热替换凭据」：后端实例的凭据在创建时就固定了，只能重建 pair。
+     * 整体重建一次即可，不必逐个后端拆装，也避免中途半旧半新。
+     */
+    async refreshAppDataGroupCredentials(groupId, backendIds) {
+      this.assertNotDisposed();
+      const descriptor = await this.readAppDataGroupDescriptor(groupId);
+      if (!descriptor) {
+        throw new Error(`App data group "${groupId}" not found`);
+      }
+      const live = this.appDataGroups.get(groupId);
+      const declared = live?.listDeclaredBackends() ?? await this.resolveAppDataGroupBackends(groupId, descriptor);
+      const targets = declared.filter((b) => b.credentialMode === "config" && !!b.accountBackendId && (!backendIds || backendIds.includes(b.id)));
+      if (targets.length === 0) return { refreshed: [] };
+      for (const target of targets) {
+        await this.resolveAppDataBackendOptions(target);
+      }
+      const oldBackends = declared.map((b) => ({ ...b }));
+      const instanceIdNow = await this.readAppDataGroupDescriptor(groupId);
+      const instanceIdFromLive = live?.getGroupInstanceId();
+      const instanceId = pickInstanceId(instanceIdNow) ?? (isValidGroupInstanceId(instanceIdFromLive) ? instanceIdFromLive : void 0);
+      if (live) {
+        await live.dispose();
+        this.appDataGroups.delete(groupId);
+      }
+      try {
+        const group = new AppDataGroupImpl(
+          groupId,
+          this.appId,
+          oldBackends,
+          this.pollIntervalMs,
+          this,
+          { backendsAreAuthoritative: true, ...instanceId ? { instanceId } : {} }
+        );
+        await group.init();
+        await this.updateAppDataGroupDescriptor(groupId, group.listDeclaredBackends());
+        this.appDataGroups.set(groupId, group);
+        return { refreshed: targets.map((t) => t.id) };
+      } catch (err2) {
+        const reason = err2 instanceof Error ? err2.message : String(err2);
+        log5.warn(`[ConfigRepo] refreshAppDataGroupCredentials: "${groupId}" failed, rolling back:`, err2);
+        try {
+          const restored = new AppDataGroupImpl(
+            groupId,
+            this.appId,
+            oldBackends,
+            this.pollIntervalMs,
+            this,
+            { backendsAreAuthoritative: true, ...instanceId ? { instanceId } : {} }
+          );
+          await restored.init();
+          await this.updateAppDataGroupDescriptor(groupId, restored.listDeclaredBackends());
+          this.appDataGroups.set(groupId, restored);
+        } catch (rollbackErr) {
+          log5.error("[ConfigRepo] refreshAppDataGroupCredentials: rollback ALSO failed:", rollbackErr);
+        }
+        throw new Error(`\u5237\u65B0\u8D26\u53F7\u5931\u8D25\uFF1A${reason}\uFF08\u5DF2\u5C1D\u8BD5\u6062\u590D\u539F\u8FDE\u63A5\uFF09`);
+      }
+    }
+    /**
+     * 引用账号是否已过期。只检查**已加载**的组（未加载就没有同步对，谈不上
+     * 用着旧账号）；返回空数组即无需处理。
+     */
+    async getAppDataGroupCredentialStaleness(groupId) {
+      this.assertNotDisposed();
+      const live = this.appDataGroups.get(groupId);
+      if (!live?.checkCredentialStaleness) return [];
+      return live.checkCredentialStaleness();
+    }
     async getConfigSyncGroupDescriptor() {
       this.assertNotDisposed();
       for (const path of [CONFIG_SYNC_GROUP_FILE, LEGACY_CONFIG_SYNC_GROUP_FILE]) {
@@ -30783,7 +32006,8 @@ var ZenFSConfigUI = (() => {
         schemaVersion: 2,
         kind: "config",
         id: CONFIG_GROUP_ID,
-        instanceId: identity.instanceId,
+        ...identity.instanceId ? { instanceId: identity.instanceId } : {},
+        profile: this.profile,
         name: normalized,
         features: CONFIG_GROUP_FEATURES
       });
@@ -30810,10 +32034,11 @@ var ZenFSConfigUI = (() => {
       if (!descriptor) {
         throw new Error(`App data group "${id}" not found`);
       }
+      const backends = await this.resolveAppDataGroupBackends(id, descriptor);
       const group = new AppDataGroupImpl(
         id,
         this.appId,
-        descriptor.backends,
+        backends,
         this.pollIntervalMs,
         this,
         descriptor
@@ -30858,13 +32083,21 @@ var ZenFSConfigUI = (() => {
         }
         for (const entry of entries2) {
           if (!entry.endsWith(".json")) continue;
+          const filePath = `${dir}/${entry}`;
+          if (this.missingDescriptorFiles.has(filePath)) continue;
           try {
-            const raw = await this.cachedFS.readFile(`${dir}/${entry}`);
+            const raw = await this.cachedFS.readFile(filePath);
             const desc = JSON.parse(new TextDecoder().decode(toUint8Array22(raw)));
             if (desc.id && desc.groupType === "data-sync" && !byId.has(desc.id)) {
-              byId.set(desc.id, desc);
+              const descriptor = desc;
+              descriptor.backends = await this.resolveAppDataGroupBackends(desc.id, descriptor);
+              byId.set(desc.id, descriptor);
             }
-          } catch {
+          } catch (err2) {
+            const code = err2?.code;
+            if (code === "ENOENT" || err2 instanceof Error && /not\s*found/i.test(err2.message)) {
+              this.missingDescriptorFiles.add(filePath);
+            }
           }
         }
       }
@@ -30893,8 +32126,10 @@ var ZenFSConfigUI = (() => {
         if ((descriptor.backends?.length ?? 0) > 0) continue;
         if (this.explicitEmptyDescriptors.has(descriptor.id)) continue;
         const descPath = this.appDataGroupFilePath(descriptor.id);
+        const backendsDir = this.appDataBackendsDirPath();
         for (const [replicaId, replica] of this.replicaBackends) {
           let remote;
+          let remoteBackends = [];
           try {
             const raw = await withTimeout(
               replica.instance.readFile(descPath),
@@ -30902,11 +32137,29 @@ var ZenFSConfigUI = (() => {
               `${replicaId} \u8BFB\u53D6\u5F15\u5BFC\u526F\u672C`
             );
             remote = JSON.parse(new TextDecoder().decode(toUint8Array22(raw)));
+            let entries2 = [];
+            try {
+              entries2 = await replica.instance.readdir(backendsDir);
+            } catch {
+            }
+            for (const entry of entries2) {
+              if (!entry.endsWith(".json")) continue;
+              try {
+                const rawFile = await replica.instance.readFile(`${backendsDir}/${entry}`);
+                const parsed = JSON.parse(new TextDecoder().decode(toUint8Array22(rawFile)));
+                if (parsed?.groupId !== descriptor.id) continue;
+                const { groupId: _groupId, ...desc } = parsed;
+                remoteBackends.push(desc);
+              } catch {
+              }
+            }
           } catch {
             continue;
           }
           if (!remote || remote.id !== descriptor.id || remote.groupType !== "data-sync") continue;
-          const remoteBackends = Array.isArray(remote.backends) ? remote.backends : [];
+          if (remoteBackends.length === 0 && Array.isArray(remote.backends)) {
+            remoteBackends = remote.backends;
+          }
           if (remoteBackends.length === 0) continue;
           await this.writeAppDataGroupDescriptorFile(descriptor.id, {
             id: descriptor.id,
@@ -30916,6 +32169,7 @@ var ZenFSConfigUI = (() => {
             ...remote.features ? { features: remote.features } : {},
             backends: remoteBackends
           });
+          await this.reconcileAppDataBackendFiles(descriptor.id, remoteBackends);
           log5.warn(
             `[ConfigRepo] ${descriptor.id}: \u672C\u5730\u5F15\u5BFC\u526F\u672C\u4E3A\u7A7A\uFF0C\u91C7\u7528\u8FDC\u7AEF\u62D3\u6251\uFF08${remoteBackends.length} \u4E2A\u540E\u7AEF\uFF09\uFF0C\u907F\u514D\u8986\u76D6\u8FDC\u7AEF\u8BBE\u7F6E`
           );
@@ -30923,14 +32177,37 @@ var ZenFSConfigUI = (() => {
         }
       }
     }
-    async removeAppDataGroup(id) {
+    /**
+     * 删除一个数据组的登记（`.config/app-data-groups/{appId}/{id}.json` + 该组
+     * 在配置仓的后端描述符）。
+     *
+     * @param appId 目标登记所属的 appId，默认为本实例的 appId。传其它 appId 时
+     *   只删配置仓里那份登记与引导副本，不会（也无法）去 dispose 另一个
+     *   appId 实例里的组句柄 —— 调用方应优先走实例注册表，让实例自己刷新。
+     */
+    async removeAppDataGroup(id, appId = this.appId) {
       this.assertNotDisposed();
-      const group = this.appDataGroups.get(id);
-      if (group) {
-        await group.dispose();
-        this.appDataGroups.delete(id);
+      if (appId === this.appId) {
+        const group = this.appDataGroups.get(id);
+        if (group) {
+          await group.dispose();
+          this.appDataGroups.delete(id);
+        }
       }
-      for (const descPath of [this.appDataGroupFilePath(id), this.legacyAppDataGroupFilePath(id)]) {
+      for (const backend of await this.readAppDataBackendFilesForGroup(id, appId)) {
+        const backendPath = this.appDataBackendFilePath(backend.id, appId);
+        try {
+          await this.deleteFile(backendPath);
+        } catch (err2) {
+          log5.log(`[ConfigRepo] removeAppDataGroup: deleteFile failed for backend "${backend.id}" at ${backendPath}:`, err2);
+          try {
+            await this.cachedFS.unlink(backendPath);
+          } catch {
+          }
+          await this.unlinkVersionSidecar(this.cachedFS, backendPath);
+        }
+      }
+      for (const descPath of [this.appDataGroupFilePath(id, appId), this.legacyAppDataGroupFilePath(id, appId)]) {
         try {
           await this.deleteFile(descPath);
         } catch (err2) {
@@ -30942,7 +32219,7 @@ var ZenFSConfigUI = (() => {
           await this.unlinkVersionSidecar(this.cachedFS, descPath);
         }
       }
-      log5.log(`[ConfigRepo] removeAppDataGroup: "${id}" removed`);
+      log5.log(`[ConfigRepo] removeAppDataGroup: "${appId}/${id}" removed`);
     }
     async listAccountBackends() {
       this.assertNotDisposed();
@@ -30979,6 +32256,19 @@ var ZenFSConfigUI = (() => {
    * 所以这里固定排除，刷新墓碑排除表时也不得清掉。
    */
   __publicField(_a9, "PERMANENT_SYNC_EXCLUSIONS", [GROUP_DESCRIPTOR_FILE3]), _a9);
+  function accountFingerprint(type, options) {
+    const fields = getAccountFields(type);
+    const payload = fields.map((f) => {
+      const v = options?.[f];
+      return `${f}=${typeof v === "string" ? v : JSON.stringify(v ?? "")}`;
+    }).join("");
+    let hash = 2166136261;
+    for (let i = 0; i < payload.length; i += 1) {
+      hash ^= payload.charCodeAt(i);
+      hash = Math.imul(hash, 16777619) >>> 0;
+    }
+    return hash.toString(16).padStart(8, "0");
+  }
   var _a10;
   var AppDataGroupImpl = (_a10 = class {
     constructor(groupId, appId, backends, pollIntervalMs, parent, descriptor = {}) {
@@ -31012,6 +32302,18 @@ var ZenFSConfigUI = (() => {
       __publicField(this, "postDeleteTimer");
       __publicField(this, "tombstoneExcludePrefixes", [..._a10.PERMANENT_SYNC_EXCLUSIONS]);
       __publicField(this, "syncFilter", { excludePrefixes: this.tombstoneExcludePrefixes });
+      /**
+       * 只读镜像对专用过滤器：额外把整个 `.meta/` 排除。只读后端不参与墓碑
+       * 确认、版本记录与后端清单的写回，这些元数据不应从它拉下来覆盖本地。
+       */
+      __publicField(this, "readOnlyExcludePrefixes", [
+        ..._a10.PERMANENT_SYNC_EXCLUSIONS,
+        META_DIR,
+        `${META_DIR}/`
+      ]);
+      __publicField(this, "readOnlySyncFilter", { excludePrefixes: this.readOnlyExcludePrefixes });
+      /** 上次从数据后端预取墓碑的时间戳（节流用，见 prefetchRemoteTombstones）。 */
+      __publicField(this, "lastTombstonePrefetchAt", 0);
       __publicField(this, "parent");
       __publicField(this, "_backends");
       /**
@@ -31062,14 +32364,17 @@ var ZenFSConfigUI = (() => {
     get localBackendId() {
       return `local:${this.groupId}`;
     }
-    /** All backend ids that must confirm a tombstone before GC. */
+    /** All backend ids that must confirm a tombstone before GC. Read-only mirrors never confirm. */
     allBackendIds() {
-      return [this.localBackendId, ...this.dataBackends.keys()];
+      return [
+        this.localBackendId,
+        ...Array.from(this.dataBackends.entries()).filter(([, b]) => b.desc.accessMode !== "ro").map(([id]) => id)
+      ];
     }
     tombstoneTargets() {
       return [
         { id: this.localBackendId, fs: this.localFS },
-        ...Array.from(this.dataBackends.entries()).map(([id, b]) => ({ id, fs: b.instance }))
+        ...Array.from(this.dataBackends.entries()).filter(([, b]) => b.desc.accessMode !== "ro").map(([id, b]) => ({ id, fs: b.instance }))
       ];
     }
     // -------------------------------------------------------------------------
@@ -31101,9 +32406,30 @@ var ZenFSConfigUI = (() => {
           pruned = true;
           continue;
         }
+        if (desc.credentialMode === "config") {
+          const stripped = stripAccountFields(desc.type, desc.options);
+          if (stripped !== desc.options) {
+            const clean = { ...desc, options: stripped };
+            await writeBackendMetaDescriptor(this.localFS, clean);
+            kept.push(clean);
+            pruned = true;
+            continue;
+          }
+        }
         kept.push(desc);
       }
-      this._backends = kept;
+      const ownIds = new Set(this._backends.map((b) => b.id));
+      const byEndpoint = /* @__PURE__ */ new Map();
+      for (const desc of kept) {
+        const key = backendDedupKey(desc);
+        const existing = byEndpoint.get(key);
+        if (!existing) {
+          byEndpoint.set(key, desc);
+          continue;
+        }
+        if (!ownIds.has(existing.id) && ownIds.has(desc.id)) byEndpoint.set(key, desc);
+      }
+      this._backends = Array.from(byEndpoint.values());
       return pruned;
     }
     /** Backend ids that currently have a tombstone for `.meta/backends/{id}.json`. */
@@ -31140,10 +32466,12 @@ var ZenFSConfigUI = (() => {
           await this.tombstones.remove(stale);
           tombstones = tombstones.filter((t) => t !== stale);
         }
-        await writeBackendMetaDescriptor(this.localFS, desc);
+        const clean = desc.credentialMode === "config" ? { ...desc, options: stripAccountFields(desc.type, desc.options) } : desc;
+        await writeBackendMetaDescriptor(this.localFS, clean);
       }
       for (const old of await readBackendMetaDescriptors(this.localFS) ?? []) {
         if (keep.has(old.id)) continue;
+        if (!this._backends.some((b) => b.id === old.id)) continue;
         await this.writeTombstoneFor(backendMetaFilePath(old.id));
         await removeBackendMetaDescriptor(this.localFS, old.id);
       }
@@ -31175,7 +32503,7 @@ var ZenFSConfigUI = (() => {
      * - `conflict`：远端属于另一个同步组（或类型不符 / 读不到）→ 跳过，
      *   **绝不建立同步对**，因此跨组数据不会被搬运。
      */
-    async checkBackendOwnership(instance, backendId, prefetched, readError) {
+    async checkBackendOwnership(instance, backendId, prefetched, readError, readOnly = false) {
       if (readError) {
         const reason = `\u8FDC\u7AEF group.json \u8BFB\u4E0D\u5230\uFF1A${readError}`;
         this.skippedBackends.set(backendId, reason);
@@ -31191,6 +32519,72 @@ var ZenFSConfigUI = (() => {
           error: readError
         });
         return "conflict";
+      }
+      if (readOnly) {
+        const remote = prefetched ?? null;
+        if (!remote) {
+          const reason = "\u53EA\u8BFB\u540E\u7AEF\u8FDC\u7AEF\u6CA1\u6709\u672C\u7EC4 group.json\uFF08\u53EA\u8BFB\u6A21\u5F0F\u4E0D\u4F1A\u8BA4\u9886\u8FDC\u7AEF\uFF09";
+          this.skippedBackends.set(backendId, reason);
+          this.backendConflicts.set(backendId, {
+            backendId,
+            reason,
+            conflict: "unreadable",
+            remote: null,
+            local: { kind: "data", id: this.groupId, instanceId: this.instanceId },
+            canAdoptRemoteInstance: false,
+            canRewriteRemoteIdentity: false,
+            unreadable: true
+          });
+          return "conflict";
+        }
+        if (remote.kind !== "data" || remote.id !== this.groupId) {
+          const reason = `\u53EA\u8BFB\u540E\u7AEF\u8FDC\u7AEF\u5C5E\u4E8E\u53E6\u4E00\u4E2A\u7EC4\uFF08kind=${remote.kind} id=${remote.id}\uFF09`;
+          this.skippedBackends.set(backendId, reason);
+          this.backendConflicts.set(backendId, {
+            backendId,
+            reason,
+            conflict: remote.kind !== "data" ? "kind-mismatch" : "id-mismatch",
+            remote,
+            local: { kind: "data", id: this.groupId, instanceId: this.instanceId },
+            canAdoptRemoteInstance: false,
+            canRewriteRemoteIdentity: false,
+            canJoinSharedRoot: false
+          });
+          return "conflict";
+        }
+        if (!isValidGroupInstanceId(remote.instanceId)) {
+          const reason = "\u53EA\u8BFB\u540E\u7AEF\u8FDC\u7AEF group.json \u6CA1\u6709\u5B9E\u4F8B\u8EAB\u4EFD\uFF08\u53EA\u8BFB\u6A21\u5F0F\u65E0\u6CD5\u8BA4\u9886\uFF09";
+          this.skippedBackends.set(backendId, reason);
+          this.backendConflicts.set(backendId, {
+            backendId,
+            reason,
+            conflict: "instance-mismatch",
+            remote,
+            local: { kind: "data", id: this.groupId, instanceId: this.instanceId },
+            canAdoptRemoteInstance: false,
+            canRewriteRemoteIdentity: false,
+            canJoinSharedRoot: false
+          });
+          return "conflict";
+        }
+        if (this.instanceId && remote.instanceId !== this.instanceId) {
+          const reason = "\u53EA\u8BFB\u540E\u7AEF\u8FDC\u7AEF\u7684\u5B9E\u4F8B\u8EAB\u4EFD\u4E0E\u672C\u7EC4\u4E0D\u4E00\u81F4\uFF08\u53EA\u8BFB\u6A21\u5F0F\u4E0D\u6539\u5199\u8FDC\u7AEF\uFF09";
+          this.skippedBackends.set(backendId, reason);
+          this.backendConflicts.set(backendId, {
+            backendId,
+            reason,
+            conflict: "instance-mismatch",
+            remote,
+            local: { kind: "data", id: this.groupId, instanceId: this.instanceId },
+            canAdoptRemoteInstance: true,
+            canRewriteRemoteIdentity: false,
+            canJoinSharedRoot: false
+          });
+          return "conflict";
+        }
+        this.skippedBackends.delete(backendId);
+        this.backendConflicts.delete(backendId);
+        return "match";
       }
       if (!this.instanceId) {
         this.skippedBackends.set(backendId, "\u672C\u7EC4\u5C1A\u672A\u5206\u914D instanceId\uFF0C\u5DF2\u8DF3\u8FC7\u8BE5\u540E\u7AEF");
@@ -31209,6 +32603,7 @@ var ZenFSConfigUI = (() => {
           kind: "data",
           id: this.groupId,
           instanceId: this.instanceId,
+          ...this.appId ? { appId: this.appId } : {},
           ...this.name ? { name: this.name } : {},
           features: this.features
         };
@@ -31225,6 +32620,7 @@ var ZenFSConfigUI = (() => {
             canAdoptRemoteInstance: !!result.remote?.instanceId && result.remote.kind === "data" && result.remote.id === this.groupId,
             // 改写远端：要求 kind 相同（组 id 不同才需要它，代价是动了共享的远端根）。
             canRewriteRemoteIdentity: result.remote ? result.remote.kind === "data" : false,
+            canJoinSharedRoot: result.remote?.kind === "data" && isValidGroupInstanceId(result.remote.instanceId) && isValidGroupInstanceId(this.instanceId) && (result.conflict === "id-mismatch" || result.conflict === "instance-mismatch"),
             ...result.unreadable ? { unreadable: true } : {},
             ...result.error ? { error: result.error } : {}
           });
@@ -31308,9 +32704,12 @@ var ZenFSConfigUI = (() => {
         if (provisional) {
           this.instanceId = provisional;
         } else if (prepared.length > 0) {
-          this.instanceId = newGroupInstanceId();
+          this.instanceId = deriveGroupInstanceId("data", {
+            appId: this.appId,
+            groupId: this.groupId
+          });
           log5.log(
-            `[AppDataGroup:${this.groupId}] no identity anywhere (local / bootstrap / remote all empty) \u2014 generated ${this.instanceId}`
+            `[AppDataGroup:${this.groupId}] no identity anywhere (local / bootstrap / remote all empty) \u2014 derived ${this.instanceId} from appId+groupId`
           );
         } else {
           log5.log(`[AppDataGroup:${this.groupId}] no backends configured \u2014 instanceId left unset`);
@@ -31341,7 +32740,7 @@ var ZenFSConfigUI = (() => {
     async setGroupInstanceId(instanceId, options = {}) {
       const roots = [];
       if (!isValidGroupInstanceId(instanceId)) {
-        return { ok: false, reason: "\u4E0D\u662F\u5408\u6CD5\u7684 UUID v4", roots };
+        return { ok: false, reason: "\u4E0D\u662F\u5408\u6CD5\u7684 UUID", roots };
       }
       this.instanceId = instanceId;
       this.identityUnsettled = false;
@@ -31362,9 +32761,14 @@ var ZenFSConfigUI = (() => {
       }
       if (options.rewriteRoots) {
         for (const desc of this._backends ?? []) {
+          if (desc.accessMode === "ro") {
+            roots.push({ backendId: desc.id, ok: false, reason: "\u53EA\u8BFB\u955C\u50CF\u540E\u7AEF\u4E0D\u6539\u5199\u8FDC\u7AEF\u8EAB\u4EFD" });
+            continue;
+          }
           let inst;
           try {
-            inst = await createBackend({ type: desc.type, options: desc.options });
+            const runtimeOptions = await this.parent.resolveAppDataBackendOptions(desc);
+            inst = await createBackend({ type: desc.type, options: runtimeOptions });
           } catch (err2) {
             roots.push({ backendId: desc.id, ok: false, reason: `\u521B\u5EFA\u540E\u7AEF\u5931\u8D25\uFF1A${err2?.message ?? String(err2)}` });
             continue;
@@ -31438,7 +32842,8 @@ var ZenFSConfigUI = (() => {
       }
       let instance;
       try {
-        instance = await createBackend({ type: desc.type, options: desc.options });
+        const runtimeOptions = await this.parent.resolveAppDataBackendOptions(desc);
+        instance = await createBackend({ type: desc.type, options: runtimeOptions });
       } catch (err2) {
         return { mode, ok: false, reason: `\u521B\u5EFA\u540E\u7AEF\u5931\u8D25\uFF1A${err2?.message ?? String(err2)}` };
       }
@@ -31447,6 +32852,7 @@ var ZenFSConfigUI = (() => {
           kind: "data",
           id: this.groupId,
           instanceId: this.instanceId,
+          ...this.appId ? { appId: this.appId } : {},
           ...this.name ? { name: this.name } : {},
           features: this.features
         };
@@ -31467,7 +32873,12 @@ var ZenFSConfigUI = (() => {
         }
         this.backendConflicts.delete(backendId);
         this.skippedBackends.delete(backendId);
-        return { mode, ok: true, ...result.instanceId ? { instanceId: result.instanceId } : {} };
+        return {
+          mode,
+          ok: true,
+          ...result.instanceId ? { instanceId: result.instanceId } : {},
+          ...result.aliasInstanceId ? { aliasInstanceId: result.aliasInstanceId } : {}
+        };
       } catch (err2) {
         return { mode, ok: false, reason: `\u5BF9\u9F50\u5931\u8D25\uFF1A${err2?.message ?? String(err2)}` };
       } finally {
@@ -31606,9 +33017,91 @@ var ZenFSConfigUI = (() => {
       return this.remoteSetupPromise;
     }
     /**
+     * 检查引用模式后端的账号是否在连接后变过。
+     *
+     * 判定靠连接时记下的账号指纹（不可逆）；解析失败也算过期（fail-closed），
+     * 因为下一次重连一定会失败，UI 需要提前提示而不是等同步报错。
+     */
+    async checkCredentialStaleness() {
+      const out = [];
+      for (const desc of this._backends) {
+        if (desc.credentialMode !== "config" || !desc.accountBackendId) continue;
+        const recorded = this.backendStates.get(desc.id)?.credentialFingerprint;
+        try {
+          const runtime = await this.parent.resolveAppDataBackendOptions(desc);
+          const current = accountFingerprint(desc.type, runtime);
+          if (recorded && current !== recorded) {
+            out.push({
+              backendId: desc.id,
+              accountBackendId: desc.accountBackendId,
+              reason: "\u5F15\u7528\u7684\u8D26\u53F7\u5DF2\u53D8\u66F4\uFF0C\u9700\u8981\u5237\u65B0\u8FDE\u63A5"
+            });
+          }
+        } catch (err2) {
+          out.push({
+            backendId: desc.id,
+            accountBackendId: desc.accountBackendId,
+            reason: `\u5F15\u7528\u7684\u8D26\u53F7\u5DF2\u65E0\u6CD5\u89E3\u6790\uFF1A${err2 instanceof Error ? err2.message : String(err2)}`
+          });
+        }
+      }
+      return out;
+    }
+    /**
      * 后台远端阶段：建实例（并发 + 逐项超时）→ 定身份 → 写 group.json → 建同步对 →
      * 首同步 → watch。内部兜住所有错误（失败落 backendStates），不会 reject。
      */
+    /**
+     * 为一个数据后端建同步对。
+     *
+     * `accessMode: 'ro'` 时方向反过来：远端作为 source、本地作为 target，
+     * 走 OneWay。target 的 `unlink` 被包成 no-op —— 本地多出来、远端没有的
+     * 文件一律不删（只读镜像不替用户删本地数据），远端删除也不会传播到本地
+     * （远端删除由墓碑预取那一套单独处理）。
+     */
+    addDataPair(desc, instance, localSyncable, syncable) {
+      const readOnly = desc.accessMode === "ro";
+      if (readOnly) {
+        if (!backendSupportsAccessMode(desc.type, "ro")) {
+          throw new Error(`\u540E\u7AEF\u7C7B\u578B ${desc.type} \u4E0D\u652F\u6301\u53EA\u8BFB\u6A21\u5F0F\uFF08accessMode=ro\uFF09`);
+        }
+        const target = Object.create(localSyncable);
+        target.unlink = async () => {
+        };
+        const pair2 = this.syncEngine.addPair(syncable, target, {
+          direction: SyncDirection.OneWay,
+          conflictStrategy: "source-wins",
+          pollIntervalMs: this._pollIntervalMs,
+          filter: this.readOnlySyncFilter,
+          // 只读对不跑墓碑写流程（既不确认、也不写远端墓碑）。
+          preSyncHook: async () => {
+          },
+          postSyncHook: async () => {
+          }
+        }, "/");
+        log5.log(
+          `[AppDataGroup:${this.groupId}] read-only mirror ${desc.id} (${desc.type}) connected, pair=${pair2.pairId}`
+        );
+        return { pairId: pair2.pairId, syncable };
+      }
+      const pair = this.syncEngine.addPair(localSyncable, syncable, {
+        direction: SyncDirection.BiDirectional,
+        conflictStrategy: "source-wins",
+        pollIntervalMs: this._pollIntervalMs,
+        // `.meta/` is intentionally NOT excluded: tombstones, versions and
+        // conflicts must sync, otherwise deletions resurrect on other devices.
+        // 但要排除"当前墓碑指向的路径"（与配置组同一张表，实时生效）。
+        filter: this.syncFilter,
+        preSyncHook: async () => {
+          await this.runTombstonePass("preSync");
+        },
+        postSyncHook: async () => {
+          await this.runTombstonePass("postSync");
+          await this.confirmTombstones();
+        }
+      }, "/");
+      return { pairId: pair.pairId, syncable };
+    }
     async runRemoteSetup() {
       const localSyncable = this.localSyncable;
       if (this.disposed || !localSyncable) return;
@@ -31616,8 +33109,9 @@ var ZenFSConfigUI = (() => {
       await Promise.all(this._backends.map(async (desc) => {
         let instance;
         try {
+          const runtimeOptions = await this.parent.resolveAppDataBackendOptions(desc);
           instance = await withTimeout(
-            createBackend({ type: desc.type, options: desc.options }),
+            createBackend({ type: desc.type, options: runtimeOptions }),
             REPLICA_SETUP_TIMEOUT_MS,
             `\u6570\u636E\u7EC4\u540E\u7AEF ${desc.id} \u521B\u5EFA\u5B9E\u4F8B`
           );
@@ -31633,7 +33127,7 @@ var ZenFSConfigUI = (() => {
             readError = err2?.message ?? String(err2);
             log5.warn(`[AppDataGroup:${this.groupId}] failed to read remote group.json of "${desc.id}":`, err2);
           }
-          prepared.push({ desc, instance, remote, readError });
+          prepared.push({ desc, instance, remote, readError, runtimeOptions });
         } catch (err2) {
           try {
             await instance?.dispose?.();
@@ -31675,7 +33169,13 @@ var ZenFSConfigUI = (() => {
         const desc = item.desc;
         const instance = item.instance;
         try {
-          const owned = await this.checkBackendOwnership(instance, desc.id, item.remote, item.readError);
+          const owned = await this.checkBackendOwnership(
+            instance,
+            desc.id,
+            item.remote,
+            item.readError,
+            desc.accessMode === "ro"
+          );
           if (owned === "conflict") {
             try {
               await instance.dispose?.();
@@ -31684,29 +33184,13 @@ var ZenFSConfigUI = (() => {
             continue;
           }
           const syncable = backendToSyncableFS(instance, `${desc.type}(${desc.id})`);
-          const pair = this.syncEngine.addPair(
-            localSyncable,
-            syncable,
-            {
-              direction: SyncDirection.BiDirectional,
-              conflictStrategy: "source-wins",
-              pollIntervalMs: this._pollIntervalMs,
-              // `.meta/` is intentionally NOT excluded: tombstones, versions and
-              // conflicts must sync, otherwise deletions resurrect on other devices.
-              // 但要排除"当前墓碑指向的路径"（与配置组同一张表，实时生效）。
-              filter: this.syncFilter,
-              preSyncHook: async () => {
-                await this.runTombstonePass("preSync");
-              },
-              postSyncHook: async () => {
-                await this.runTombstonePass("postSync");
-                await this.confirmTombstones();
-              }
-            },
-            "/"
-          );
+          const pair = this.addDataPair(desc, instance, localSyncable, syncable);
           this.dataBackends.set(desc.id, { instance, syncable, pairId: pair.pairId, desc });
-          this.backendStates.set(desc.id, { backendId: desc.id, pairId: pair.pairId });
+          this.backendStates.set(desc.id, {
+            backendId: desc.id,
+            pairId: pair.pairId,
+            ...desc.credentialMode === "config" ? { credentialFingerprint: accountFingerprint(desc.type, item.runtimeOptions) } : {}
+          });
           this.trackSyncErrors(desc.id, pair.pairId);
           log5.log(`[AppDataGroup:${this.groupId}] backend ${desc.id} (${desc.type}) connected, pair=${pair.pairId}`);
         } catch (err2) {
@@ -31841,10 +33325,68 @@ var ZenFSConfigUI = (() => {
     /** Delete tombstoned files on local + every connected backend before/after sync. */
     async runTombstonePass(stage) {
       try {
+        await this.prefetchRemoteTombstones(TOMBSTONE_PREFETCH_INTERVAL_MS);
         await this.tombstones.process(this.tombstoneTargets());
         this.refreshSyncExclusions(await this.tombstones.list());
       } catch (err2) {
         log5.warn(`[AppDataGroup:${this.groupId}] ${stage} tombstone pass failed:`, err2);
+      }
+    }
+    /**
+     * 把各数据后端上的墓碑合并进本地 `.meta/tombstones/`。
+     *
+     * 与配置组的 `ConfigRepo.prefetchReplicaTombstones` 同一目的、同一合并规则：
+     * 远端删除意图优先于本地副本，先合并再让 `process()` 清掉陈旧数据，避免
+     * 「本地有、别处已删」的文件被这一轮同步写回后端。
+     */
+    async prefetchRemoteTombstones(minIntervalMs = 0) {
+      if (this.disposed || this.dataBackends.size === 0) return;
+      const now = Date.now();
+      if (minIntervalMs > 0 && now - this.lastTombstonePrefetchAt < minIntervalMs) return;
+      this.lastTombstonePrefetchAt = now;
+      let local;
+      try {
+        local = await this.tombstones.list();
+      } catch {
+        return;
+      }
+      const byPath = new Map(local.map((t) => [t.path, t]));
+      let changed = false;
+      for (const [backendId, backend] of this.dataBackends) {
+        let remote;
+        try {
+          remote = await readTombstonesFromFs(backend.instance, (message) => log5.warn(`[AppDataGroup:${this.groupId}] prefetch tombstones (${backendId}): ${message}`));
+        } catch (err2) {
+          log5.warn(`[AppDataGroup:${this.groupId}] prefetch tombstones from ${backendId} failed:`, err2);
+          continue;
+        }
+        for (const tombstone of remote) {
+          if (!tombstone.path) continue;
+          const prev = byPath.get(tombstone.path);
+          if (!prev) {
+            byPath.set(tombstone.path, tombstone);
+            await this.tombstones.write(tombstone);
+            changed = true;
+            continue;
+          }
+          const merged = {
+            ...prev,
+            deletedAt: Math.min(prev.deletedAt, tombstone.deletedAt),
+            confirmedBy: Array.from(/* @__PURE__ */ new Set([...prev.confirmedBy, ...tombstone.confirmedBy]))
+          };
+          if (isDirectoryTombstone(tombstone) && !isDirectoryTombstone(prev)) {
+            merged.type = "directory";
+          }
+          const dirty = merged.deletedAt !== prev.deletedAt || merged.confirmedBy.length !== prev.confirmedBy.length || merged.type === "directory" && prev.type !== "directory";
+          if (!dirty) continue;
+          byPath.set(tombstone.path, merged);
+          await this.tombstones.write(merged);
+          changed = true;
+        }
+      }
+      if (changed) {
+        this.refreshSyncExclusions(await this.tombstones.list());
+        log5.log(`[AppDataGroup:${this.groupId}] prefetchRemoteTombstones: merged remote tombstones`);
       }
     }
     /**
@@ -31855,9 +33397,11 @@ var ZenFSConfigUI = (() => {
      */
     refreshSyncExclusions(tombstones) {
       this.tombstoneExcludePrefixes.length = _a10.PERMANENT_SYNC_EXCLUSIONS.length;
+      this.readOnlyExcludePrefixes.length = _a10.PERMANENT_SYNC_EXCLUSIONS.length + 2;
       for (const tombstone of tombstones) {
         if (!tombstone.path) continue;
         this.tombstoneExcludePrefixes.push(tombstone.path, `${tombstone.path}/`);
+        this.readOnlyExcludePrefixes.push(tombstone.path, `${tombstone.path}/`);
       }
     }
     /**
@@ -31988,7 +33532,45 @@ var ZenFSConfigUI = (() => {
         event.timestamp
       );
     }
-    async addBackend(id, type, options, description) {
+    /**
+     * 动态加入第一个后端时的身份定夺（只在 `instanceId` 为空时执行）。
+     * 顺序：本地 `.meta/group.json` → 该远端根已有身份 → 确定性派生。
+     * 已有随机身份的老组因此会被沿用，不会因为「后加后端」被换成派生值。
+     */
+    async ensureIdentityForNewBackend(instance) {
+      if (this.instanceId) return;
+      let candidate;
+      try {
+        candidate = pickInstanceId(await readGroupDescriptor(this.localFS));
+      } catch {
+      }
+      if (!candidate) {
+        try {
+          const remote = await readGroupDescriptorStrict(instance);
+          if (remote?.kind === "data" && remote.id === this.groupId) {
+            candidate = pickInstanceId(remote);
+          }
+        } catch {
+        }
+      }
+      if (!candidate) {
+        candidate = deriveGroupInstanceId("data", { appId: this.appId, groupId: this.groupId });
+      }
+      this.instanceId = candidate;
+      try {
+        await writeGroupDescriptor(this.localFS, {
+          schemaVersion: 2,
+          kind: "data",
+          id: this.groupId,
+          instanceId: candidate,
+          ...this.name ? { name: this.name } : {},
+          features: this.features
+        });
+      } catch (err2) {
+        log5.warn(`[AppDataGroup:${this.groupId}] failed to persist first-backend instanceId:`, err2);
+      }
+    }
+    async addBackend(id, type, options, description, meta) {
       if (this.disposed) throw new Error("DataSyncGroup has been disposed");
       await this.whenBackendsReady();
       assertValidBackendId(id);
@@ -31996,30 +33578,66 @@ var ZenFSConfigUI = (() => {
         throw new Error(`Backend "${id}" already exists in data group "${this.groupId}"`);
       }
       log5.log(`[AppDataGroup:${this.groupId}] addBackend: creating ${id} (${type})...`);
-      const instance = await createBackend({ type, options });
+      const declared = this.parent.prepareAppDataBackendDescriptor({
+        id,
+        type,
+        options,
+        description,
+        ...meta?.accountBackendId !== void 0 ? { accountBackendId: meta.accountBackendId } : {},
+        ...meta?.credentialMode !== void 0 ? { credentialMode: meta.credentialMode } : {},
+        ...meta?.accessMode !== void 0 ? { accessMode: meta.accessMode } : {}
+      });
+      const runtimeOptions = await this.parent.resolveAppDataBackendOptions(declared);
+      const instance = await createBackend({ type, options: runtimeOptions });
+      await this.ensureIdentityForNewBackend(instance);
+      const owned = await this.checkBackendOwnership(instance, id, void 0, void 0, declared.accessMode === "ro");
+      if (owned === "conflict") {
+        const info2 = this.backendConflicts.get(id);
+        if (info2?.canJoinSharedRoot) {
+          const desc2 = { ...declared, createdAt: Date.now() };
+          this._backends = [...this._backends.filter((b) => b.id !== id), desc2];
+          try {
+            const stale = (await this.tombstones.list()).find((t) => t.path === backendMetaFilePath(id));
+            if (stale) await this.tombstones.remove(stale);
+            await writeBackendMetaDescriptor(this.localFS, desc2);
+          } catch (err2) {
+            log5.warn(`[AppDataGroup:${this.groupId}] addBackend: failed to persist shared-root candidate ${id}:`, err2);
+          }
+          try {
+            await this.parent.updateAppDataGroupDescriptor(this.groupId, this._backends, {
+              name: this.name,
+              features: this._declaredFeatures
+            });
+          } catch (err2) {
+            log5.warn(`[AppDataGroup:${this.groupId}] addBackend: failed to update bootstrap for ${id}:`, err2);
+          }
+          try {
+            await instance.dispose?.();
+          } catch {
+          }
+          log5.warn(
+            `[AppDataGroup:${this.groupId}] backend ${id} kept as shared-root candidate \u2014 waiting for user to confirm join-shared-root`
+          );
+          return;
+        }
+        const reason = this.skippedBackends.get(id) ?? "\u8FDC\u7AEF\u6839\u5C5E\u4E8E\u53E6\u4E00\u4E2A\u540C\u6B65\u7EC4";
+        try {
+          await instance.dispose?.();
+        } catch {
+        }
+        this.skippedBackends.delete(id);
+        throw new Error(`\u65E0\u6CD5\u63A5\u5165\u540E\u7AEF "${id}"\uFF1A${reason}`);
+      }
       const syncable = backendToSyncableFS(instance, `${type}(${id})`);
       const localSyncable = backendToSyncableFS(this.localFS, `local(${this.groupId})`);
-      const pair = this.syncEngine.addPair(
-        localSyncable,
-        syncable,
-        {
-          direction: SyncDirection.BiDirectional,
-          conflictStrategy: "source-wins",
-          pollIntervalMs: this._pollIntervalMs,
-          filter: this.syncFilter,
-          preSyncHook: async () => {
-            await this.runTombstonePass("preSync");
-          },
-          postSyncHook: async () => {
-            await this.runTombstonePass("postSync");
-            await this.confirmTombstones();
-          }
-        },
-        "/"
-      );
-      const desc = { id, type, options, description, createdAt: Date.now() };
+      const pair = this.addDataPair(declared, instance, localSyncable, syncable);
+      const desc = { ...declared, createdAt: Date.now() };
       this.dataBackends.set(id, { instance, syncable, pairId: pair.pairId, desc });
-      this.backendStates.set(id, { backendId: id, pairId: pair.pairId });
+      this.backendStates.set(id, {
+        backendId: id,
+        pairId: pair.pairId,
+        ...declared.credentialMode === "config" ? { credentialFingerprint: accountFingerprint(type, runtimeOptions) } : {}
+      });
       this.trackSyncErrors(id, pair.pairId);
       this._backends = [...this._backends.filter((b) => b.id !== id), desc];
       log5.log(`[AppDataGroup:${this.groupId}] addBackend: ${id} (${type}) connected, pair=${pair.pairId}`);
@@ -32185,6 +33803,7 @@ var ZenFSConfigUI = (() => {
         // 只纠正 kind/id，instanceId 原样保留：换身份必须由用户拍板，
         // 初始化阶段不得顺手派生新 UUID（那会给远端根引入第三个值）。
         ...isValidGroupInstanceId(declaredIdentity.instanceId) ? { instanceId: declaredIdentity.instanceId } : {},
+        profile: declaredIdentity.profile?.trim() || options.profile?.trim() || "config",
         ...declaredIdentity.name ? { name: declaredIdentity.name } : {},
         features: CONFIG_GROUP_FEATURES
       });
@@ -32213,7 +33832,8 @@ var ZenFSConfigUI = (() => {
       createSerializerChain(),
       void 0,
       options.syncPollIntervalMs,
-      cacheOptions
+      cacheOptions,
+      options.profile
     );
     const oldBackendsMeta = await tempRepo.readMetaFile(BACKENDS_FILE);
     if (oldBackendsMeta && oldBackendsMeta.backends?.length > 0) {
@@ -32281,7 +33901,8 @@ var ZenFSConfigUI = (() => {
       serializer,
       options.onConflict,
       options.syncPollIntervalMs,
-      cacheOptions
+      cacheOptions,
+      options.profile
     );
     try {
       const nameDescriptor = await repo.getConfigSyncGroupDescriptor();
@@ -32564,6 +34185,7 @@ var ZenFSConfigUI = (() => {
       const repo2 = await createConfigRepo(appId, {
         idbStoreName: options.idbStoreName,
         nodeId: options.nodeId,
+        profile: options.profile,
         primaryBackendId: options.primaryBackendId,
         folderPath: options.folderPath,
         cache: options.cache,
@@ -32635,6 +34257,7 @@ var ZenFSConfigUI = (() => {
         deferReplicaSetup,
         idbStoreName: options.idbStoreName,
         nodeId: options.nodeId,
+        profile: options.profile,
         primaryBackendId: options.primaryBackendId,
         folderPath: options.folderPath,
         cache: options.cache,
@@ -32644,6 +34267,7 @@ var ZenFSConfigUI = (() => {
       } : {
         idbStoreName: options.idbStoreName,
         nodeId: options.nodeId,
+        profile: options.profile,
         folderPath: options.folderPath,
         serializer: options.serializer,
         onConflict: options.onConflict,
@@ -32964,17 +34588,44 @@ var ZenFSConfigUI = (() => {
       if (byId) {
         return { backendId: byId.id, addedBackend: false };
       }
-      const endpointKey = backendEndpointKey(type, input.options);
-      const sameEndpoint = declared.find(
-        (backend) => backendEndpointKey(backend.type, backend.options) === endpointKey
-      );
-      if (sameEndpoint) {
+      const credential = {
+        ...input.credentialMode !== void 0 ? { credentialMode: input.credentialMode } : {},
+        ...input.accountBackendId !== void 0 ? { accountBackendId: input.accountBackendId } : {},
+        ...input.accessMode !== void 0 ? { accessMode: input.accessMode } : {}
+      };
+      if (credential.credentialMode === "config" && !credential.accountBackendId) {
+        throw new InvalidBackendError('accountBackendId is required when credentialMode is "config"');
+      }
+      if (input.accessMode === "ro" && !backendSupportsAccessMode(type, "ro")) {
+        throw new InvalidBackendError(`backend type "${type}" does not support accessMode "ro"`);
+      }
+      const declaredInput = this.repo.prepareAppDataBackendDescriptor({
+        id: input.id ?? "",
+        type,
+        options: input.options,
+        ...credential
+      });
+      const runtimeOptions = await this.repo.resolveAppDataBackendOptions(declaredInput);
+      const endpointKey = backendEndpointKey(type, runtimeOptions);
+      let sameEndpoint;
+      for (const backend of declared) {
+        if (backend.type !== type) continue;
+        try {
+          const otherOptions = await this.repo.resolveAppDataBackendOptions(backend);
+          if (backendEndpointKey(backend.type, otherOptions) === endpointKey) {
+            sameEndpoint = backend;
+            break;
+          }
+        } catch {
+        }
+      }
+      if (sameEndpoint && (input.credentialMode !== "config" || sameEndpoint.accountBackendId === input.accountBackendId) && (input.accessMode ?? "rw") === (sameEndpoint.accessMode ?? "rw")) {
         return { backendId: sameEndpoint.id, addedBackend: false };
       }
-      await this.assertEndpointUnusedElsewhere(type, input.options);
+      await this.assertEndpointUnusedElsewhere(type, runtimeOptions);
       const id = input.id ?? generateBackendId(type, declared);
       try {
-        await this.group.addBackend(id, type, input.options, input.description);
+        await this.group.addBackend(id, type, input.options, input.description, credential);
       } catch (err2) {
         throw new DataGroupBackendError(
           `Failed to add backend "${id}" to data group "${this.id}": ${errorMessage(err2)}`
@@ -33489,14 +35140,23 @@ var ZenFSConfigUI = (() => {
   async function removeAppDataGroup(repo, groupId) {
     await repo.removeAppDataGroup(groupId);
   }
-  async function addAppDataGroupBackend(repo, groupId, backendId, type, options, description) {
+  async function addAppDataGroupBackend(repo, groupId, backendId, type, options, description, credential) {
     const groups = await repo.listAppDataGroups();
     const dg = groups.find((g) => g.id === groupId);
     if (!dg) throw new Error(`Data group "${groupId}" not found`);
     if (dg.backends.some((b) => b.id === backendId)) {
       throw new Error(`Backend "${backendId}" already exists in data group "${groupId}"`);
     }
-    const next = [...dg.backends, { id: backendId, type, options, description, createdAt: Date.now() }];
+    const next = [...dg.backends, {
+      id: backendId,
+      type,
+      options,
+      description,
+      createdAt: Date.now(),
+      ...credential?.accountBackendId ? { accountBackendId: credential.accountBackendId } : {},
+      ...credential?.credentialMode ? { credentialMode: credential.credentialMode } : {},
+      ...credential?.accessMode === "ro" ? { accessMode: "ro" } : {}
+    }];
     await repo.updateAppDataGroupDescriptor(groupId, next);
   }
   async function removeAppDataGroupBackend(repo, groupId, backendId) {
@@ -33525,8 +35185,15 @@ var ZenFSConfigUI = (() => {
   async function replaceConfigBackend(repo, id, type, options, description) {
     await repo.replaceBackend(id, type, options, description);
   }
-  async function replaceDataGroupBackend(repo, groupId, backendId, type, options, description) {
-    return repo.replaceAppDataGroupBackend(groupId, backendId, type, options, description);
+  async function replaceDataGroupBackend(repo, groupId, backendId, type, options, description, credential) {
+    return repo.replaceAppDataGroupBackend(
+      groupId,
+      backendId,
+      type,
+      options,
+      description,
+      credential
+    );
   }
   function detectLegacyAppDataGroup(groups) {
     const group = groups.find((g) => g.id === "app-data");
@@ -33986,7 +35653,10 @@ var ZenFSConfigUI = (() => {
       id: editing?.id ?? "",
       description: editing?.description ?? "",
       options: {},
-      accountBackendId: "",
+      accountBackendId: editing?.accountBackendId ?? "",
+      /** 引用模式：在有 accountBackendId 时决定是否只保存位置字段。 */
+      referenceEnabled: (editing?.credentialMode ?? "") === "config",
+      readOnly: editing?.accessMode === "ro",
       importStr: "",
       importError: "",
       submitError: "",
@@ -34066,6 +35736,9 @@ var ZenFSConfigUI = (() => {
       }
       on(typeSelect, "change", () => {
         state.type = typeSelect.value;
+        state.accountBackendId = "";
+        state.referenceEnabled = false;
+        state.readOnly = false;
         const newMeta = metadataList.find((m) => m.type === state.type);
         if (newMeta) {
           state.options = { ...newMeta.defaultOptions };
@@ -34096,21 +35769,64 @@ var ZenFSConfigUI = (() => {
       root.appendChild(idGroup);
       if (meta) {
         const accountFields = new Set(meta.accountFields ?? []);
-        const hasAccountReuse = !editing && opts.allowAccountReuse && accountFields.size > 0 && (opts.accountBackends?.length ?? 0) > 0;
+        const hasAccountReuse = opts.allowAccountReuse && accountFields.size > 0 && (opts.accountBackends?.length ?? 0) > 0;
+        const referenceAllowed = !!(hasAccountReuse && opts.allowAccountReference);
         if (hasAccountReuse) {
           const accGroup = el("div", { className: "zfui-form-group" });
           accGroup.appendChild(el("label", { className: "zfui-form-label" }, "\u590D\u7528\u8D26\u6237\uFF08\u53EF\u9009\uFF09"));
           const accSelect = el("select", { className: "zfui-form-select" });
           accSelect.appendChild(el("option", { value: "" }, "\u2014 \u4E0D\u4F7F\u7528\uFF0C\u624B\u52A8\u586B\u5199 \u2014"));
           for (const ab of opts.accountBackends ?? []) {
-            accSelect.appendChild(el("option", { value: ab.id }, ab.label));
+            const opt = el("option", { value: ab.id }, ab.label);
+            if (state.accountBackendId === ab.id) opt.setAttribute("selected", "");
+            accSelect.appendChild(opt);
           }
           on(accSelect, "change", () => {
             state.accountBackendId = accSelect.value;
+            state.referenceEnabled = referenceAllowed && !!accSelect.value;
             render();
           });
           accGroup.appendChild(accSelect);
+          if (state.accountBackendId && referenceAllowed) {
+            const refLabel = el("label", { className: "zfui-confirm-label" });
+            const refBox = el("input", { type: "checkbox" });
+            refBox.checked = state.referenceEnabled;
+            on(refBox, "change", () => {
+              state.referenceEnabled = refBox.checked;
+              render();
+            });
+            refLabel.appendChild(refBox);
+            refLabel.appendChild(el("span", {}, "\u8FDE\u63A5\u65F6\u5F15\u7528\u8D26\u53F7\uFF08\u4E0D\u4FDD\u5B58\u51ED\u636E\uFF09"));
+            accGroup.appendChild(refLabel);
+            accGroup.appendChild(el(
+              "div",
+              { className: "zfui-form-hint" },
+              state.referenceEnabled ? "\u8D26\u53F7\u5B57\u6BB5\u53EA\u5728\u8FDE\u63A5\u65F6\u4ECE\u914D\u7F6E\u540C\u6B65\u7EC4\u8BFB\u53D6\uFF0C\u672C\u540E\u7AEF\u63CF\u8FF0\u7B26\u91CC\u4E0D\u4F1A\u4FDD\u5B58 token/owner\u3002" : "\u65E7\u6A21\u5F0F\uFF1A\u521B\u5EFA\u65F6\u628A\u8D26\u53F7\u5B57\u6BB5\u6284\u4E00\u4EFD\u5230\u672C\u540E\u7AEF\u63CF\u8FF0\u7B26\u91CC\u3002"
+            ));
+          } else if (state.accountBackendId) {
+            accGroup.appendChild(el("div", { className: "zfui-form-hint" }, "\u521B\u5EFA\u65F6\u4F1A\u8865\u9F50\u8D26\u53F7\u5B57\u6BB5\uFF08\u4E00\u6B21\u6027\u590D\u5236\uFF09\u3002"));
+          }
           root.appendChild(accGroup);
+        }
+        const supportsReadOnly = (meta.accessModes ?? (meta.type === "RemoteStorage" ? ["rw", "ro"] : [])).includes("ro");
+        if (!!opts.allowReadOnlyMirror && supportsReadOnly) {
+          const roGroup = el("div", { className: "zfui-form-group" });
+          const roLabel = el("label", { className: "zfui-confirm-label" });
+          const roBox = el("input", { type: "checkbox" });
+          roBox.checked = state.readOnly;
+          on(roBox, "change", () => {
+            state.readOnly = roBox.checked;
+            render();
+          });
+          roLabel.appendChild(roBox);
+          roLabel.appendChild(el("span", {}, "\u53EA\u8BFB\u955C\u50CF\uFF08\u53EA\u62C9\u53D6\uFF0C\u4E0D\u63A8\u9001\uFF09"));
+          roGroup.appendChild(roLabel);
+          roGroup.appendChild(el(
+            "div",
+            { className: "zfui-form-hint" },
+            state.readOnly ? "\u8FDC\u7AEF\u5FC5\u987B\u5DF2\u5B58\u5728\u672C\u7EC4 .meta/group.json\uFF1B\u672C\u5730\u5199\u5165\u4E0D\u4F1A\u4E0A\u4F20\uFF0C\u672C\u5730\u591A\u51FA\u7684\u6587\u4EF6\u4E5F\u4E0D\u4F1A\u88AB\u5220\u9664\u3002" : "\u53CC\u5411\u540C\u6B65\uFF1A\u672C\u5730\u5199\u5165\u4F1A\u63A8\u9001\u5230\u8BE5\u540E\u7AEF\u3002"
+          ));
+          root.appendChild(roGroup);
         }
         for (const field2 of meta.fields) {
           if (hasAccountReuse && state.accountBackendId && accountFields.has(field2.key)) continue;
@@ -34199,14 +35915,24 @@ var ZenFSConfigUI = (() => {
           render();
           return;
         }
+        if (state.referenceEnabled && !state.accountBackendId) {
+          state.submitError = "\u5F15\u7528\u8D26\u53F7\u6A21\u5F0F\u5FC5\u987B\u9009\u62E9\u4E00\u4E2A\u914D\u7F6E\u540C\u6B65\u7EC4\u8D26\u53F7";
+          render();
+          return;
+        }
         submitBtn.setAttribute("disabled", "true");
         submitBtn.textContent = editing ? "\u4FDD\u5B58\u4E2D..." : "\u8FDE\u63A5\u4E2D...";
+        const accountBackendId = state.accountBackendId.trim();
+        const credentialMode = accountBackendId && state.referenceEnabled ? "config" : void 0;
         try {
           await onSubmit({
             id: state.id.trim(),
             type: state.type,
             options: { ...state.options },
-            description: state.description.trim()
+            description: state.description.trim(),
+            ...accountBackendId ? { accountBackendId } : {},
+            ...credentialMode ? { credentialMode } : {},
+            ...state.readOnly ? { accessMode: "ro" } : {}
           });
           close2();
         } catch (err2) {
@@ -34428,6 +36154,8 @@ var ZenFSConfigUI = (() => {
       /** 已挂过事件的组实例，避免同一实例重复订阅。 */
       this.syncEventGroups = /* @__PURE__ */ new WeakSet();
       this.configBackends = [];
+      /** 配置同步组里可当账号来源的后端（listAccountBackends 结果，供表单下拉）。 */
+      this.accountBackends = [];
       this.dataGroups = [];
       this.dataBackends = [];
       /** Display name of the config-sync group (null → default title). */
@@ -34472,7 +36200,7 @@ var ZenFSConfigUI = (() => {
     }
     // ── Version logging ──────────────────────────────────────────────────
     logVersion() {
-      const uiVersion = true ? "0.6.3" : "dev";
+      const uiVersion = true ? "0.6.5" : "dev";
       console.log(
         `%c[zen-fs-config-ui] v${uiVersion}%c (appId=${this.props.appId})`,
         "color:#2563eb;font-weight:bold",
@@ -34914,6 +36642,15 @@ var ZenFSConfigUI = (() => {
         this.configBackends = [];
       }
       try {
+        const accounts = await this.repo.listAccountBackends();
+        this.accountBackends = accounts.map((b) => ({
+          id: b.id,
+          label: `${b.type} \xB7 ${b.id}${b.description ? ` \xB7 ${b.description}` : ""}`
+        }));
+      } catch {
+        this.accountBackends = [];
+      }
+      try {
         const descriptor = await getConfigGroupDescriptor(this.repo);
         this.configGroupName = descriptor?.name?.trim() || null;
       } catch {
@@ -35025,15 +36762,25 @@ var ZenFSConfigUI = (() => {
         container: this.formContainer,
         mode: "inline",
         title: formTitle,
+        allowAccountReuse: isDataGroup || isGroupBackend,
+        allowAccountReference: isDataGroup || isGroupBackend,
+        allowReadOnlyMirror: isDataGroup || isGroupBackend,
+        accountBackends: this.accountBackends,
         onSubmit: async (result) => {
+          const credential = result.accountBackendId ? {
+            accountBackendId: result.accountBackendId,
+            ...result.credentialMode ? { credentialMode: result.credentialMode } : {},
+            ...result.accessMode === "ro" ? { accessMode: "ro" } : {}
+          } : result.accessMode === "ro" ? { accessMode: "ro" } : {};
           if (isDataGroup) {
             if (!this.repo) return;
             const created = await this.repo.createAppDataGroup(result.id, [{
               id: result.id,
               type: result.type,
               options: result.options,
-              description: result.description
-            }]);
+              description: result.description,
+              ...credential
+            }], { allowSharedRoot: true });
             this.groupInstances.set(created.groupId, created);
             this.subscribeSyncEvents(created);
             await this.loadDataGroups();
@@ -35041,9 +36788,23 @@ var ZenFSConfigUI = (() => {
           } else if (isGroupBackend && this.repo && this.formTargetDataGroup) {
             const live = this.groupInstances.get(this.formTargetDataGroup);
             if (live) {
-              await live.addBackend(result.id, result.type, result.options, result.description);
+              await live.addBackend(
+                result.id,
+                result.type,
+                result.options,
+                result.description,
+                credential
+              );
             } else {
-              await addAppDataGroupBackend(this.repo, this.formTargetDataGroup, result.id, result.type, result.options, result.description);
+              await addAppDataGroupBackend(
+                this.repo,
+                this.formTargetDataGroup,
+                result.id,
+                result.type,
+                result.options,
+                result.description,
+                credential
+              );
             }
             await this.loadDataGroups();
             this.emit("backend-added", { backendId: result.id, type: result.type, groupType: "data-sync" });
@@ -35265,20 +37026,50 @@ var ZenFSConfigUI = (() => {
     openBackendParamEditor(kind, groupId, backend) {
       const oldOptions = backend.options ?? {};
       const oldDescription = backend.description;
+      const isData = kind === "data";
+      const oldCredential = backend;
       openBackendForm({
         metadataList: this.metadata,
         defaultType: backend.type,
+        allowAccountReuse: isData,
+        allowAccountReference: isData,
+        allowReadOnlyMirror: isData,
+        accountBackends: isData ? this.accountBackends : void 0,
         initial: {
           id: backend.id,
           type: backend.type,
           options: oldOptions,
-          description: oldDescription
+          description: oldDescription,
+          ...isData && oldCredential.accountBackendId ? { accountBackendId: oldCredential.accountBackendId } : {},
+          ...isData && oldCredential.credentialMode ? { credentialMode: oldCredential.credentialMode } : {},
+          ...isData && oldCredential.accessMode === "ro" ? { accessMode: "ro" } : {}
         },
-        notice: "\u4FEE\u6539\u53C2\u6570\u7B49\u4E8E\u6362\u4E00\u4E2A\u8FDC\u7AEF\u76EE\u6807\uFF1A\u65E7\u540C\u6B65\u5BF9\u4F1A\u62C6\u6389\u5E76\u91CD\u5EFA\uFF1B\u65E7\u8FDC\u7AEF\u5DF2\u6709\u6570\u636E\u4E0D\u4F1A\u81EA\u52A8\u8FC1\u79FB\u5230\u65B0\u76EE\u6807\uFF1B\u4FDD\u5B58\u540E\u4F1A\u7ACB\u5373\u5BF9\u65B0\u76EE\u6807\u505A\u4E00\u6B21\u521D\u59CB\u540C\u6B65\u3002\u540E\u7AEF id \u4FDD\u6301\u4E0D\u53D8\u3002\u654F\u611F\u5B57\u6BB5\u9ED8\u8BA4\u8131\u654F\uFF08\u53EA\u663E\u793A\u540E 4 \u4F4D\uFF09\uFF0C\u76F4\u63A5\u8F93\u5165\u53EF\u8986\u76D6\uFF0C\u7559\u7A7A\u8868\u793A\u4FDD\u6301\u539F\u503C\u3002\u82E5\u65B0\u53C2\u6570\u4E0E\u5DF2\u6709\u540E\u7AEF\u6307\u5411\u540C\u4E00\u8FDC\u7AEF\uFF08\u7C7B\u578B+\u53C2\u6570\u5B8C\u5168\u76F8\u540C\uFF09\uFF0C\u4FDD\u5B58\u4F1A\u88AB\u62D2\u7EDD\u5E76\u63D0\u793A\u91CD\u590D\u7684\u540E\u7AEF id\u3002",
+        notice: "\u4FEE\u6539\u53C2\u6570\u7B49\u4E8E\u6362\u4E00\u4E2A\u8FDC\u7AEF\u76EE\u6807\uFF1A\u65E7\u540C\u6B65\u5BF9\u4F1A\u62C6\u6389\u5E76\u91CD\u5EFA\uFF1B\u65E7\u8FDC\u7AEF\u5DF2\u6709\u6570\u636E\u4E0D\u4F1A\u81EA\u52A8\u8FC1\u79FB\u5230\u65B0\u76EE\u6807\uFF1B\u4FDD\u5B58\u540E\u4F1A\u7ACB\u5373\u5BF9\u65B0\u76EE\u6807\u505A\u4E00\u6B21\u521D\u59CB\u540C\u6B65\u3002\u540E\u7AEF id \u4FDD\u6301\u4E0D\u53D8\u3002\u654F\u611F\u5B57\u6BB5\u9ED8\u8BA4\u8131\u654F\uFF08\u53EA\u663E\u793A\u540E 4 \u4F4D\uFF09\uFF0C\u76F4\u63A5\u8F93\u5165\u53EF\u8986\u76D6\uFF0C\u7559\u7A7A\u8868\u793A\u4FDD\u6301\u539F\u503C\u3002\u82E5\u65B0\u53C2\u6570\u4E0E\u5DF2\u6709\u540E\u7AEF\u6307\u5411\u540C\u4E00\u8FDC\u7AEF\uFF08\u7C7B\u578B+\u53C2\u6570\u5B8C\u5168\u76F8\u540C\uFF09\uFF0C\u4FDD\u5B58\u4F1A\u88AB\u62D2\u7EDD\u5E76\u63D0\u793A\u91CD\u590D\u7684\u540E\u7AEF id\u3002" + (isData ? "\u9009\u62E9\u300C\u8FDE\u63A5\u65F6\u5F15\u7528\u8D26\u53F7\u300D\u540E\uFF0C\u672C\u540E\u7AEF\u4E0D\u518D\u4FDD\u5B58 token/owner\uFF0C\u6539\u4E3A\u6BCF\u6B21\u8FDE\u63A5\u65F6\u4ECE\u914D\u7F6E\u540C\u6B65\u7EC4\u8BFB\u53D6\u3002" : ""),
         confirm: { label: "\u6211\u5DF2\u77E5\u6653\uFF1A\u6539\u53C2\u6570\u4F1A\u91CD\u5EFA\u540C\u6B65\u5BF9\uFF0C\u65E7\u8FDC\u7AEF\u6570\u636E\u4E0D\u4F1A\u81EA\u52A8\u8FC1\u79FB" },
         submitLabel: "\u786E\u8BA4\u4FEE\u6539\u5E76\u91CD\u5EFA\u540C\u6B65\u5BF9",
         onSubmit: async (result) => {
           const merged = { ...oldOptions, ...result.options };
+          let credential;
+          if (result.accountBackendId) {
+            credential = {
+              accountBackendId: result.accountBackendId,
+              credentialMode: result.credentialMode === "config" ? "config" : "inline"
+            };
+            if (result.credentialMode === "config") {
+              const accountFields = getBackendMetadataList().find((m) => m.type === backend.type)?.accountFields ?? [];
+              for (const field2 of accountFields) delete merged[field2];
+            }
+          } else if (isData && oldCredential.credentialMode === "config") {
+            credential = { accountBackendId: null, credentialMode: "inline" };
+          }
+          if (result.accessMode === "ro") {
+            credential = { ...credential ?? {}, accessMode: "ro" };
+          } else if (isData && oldCredential.accessMode === "ro") {
+            credential = { ...credential ?? {}, accessMode: "rw" };
+          }
+          delete merged.accountBackendId;
+          delete merged.credentialMode;
+          delete merged.accessMode;
           const description = result.description || oldDescription;
           await this.handleSaveBackendParams(
             kind,
@@ -35286,14 +37077,15 @@ var ZenFSConfigUI = (() => {
             backend.id,
             backend.type,
             merged,
-            description
+            description,
+            credential
           );
         },
         onCancel: () => {
         }
       });
     }
-    async handleSaveBackendParams(kind, groupId, id, type, options, description) {
+    async handleSaveBackendParams(kind, groupId, id, type, options, description, credential) {
       if (!this.repo) throw new Error("\u914D\u7F6E\u4ED3\u5E93\u672A\u8FDE\u63A5");
       if (kind === "data" && !groupId) throw new Error("\u7F3A\u5C11\u6570\u636E\u7EC4 id");
       try {
@@ -35307,7 +37099,8 @@ var ZenFSConfigUI = (() => {
             id,
             type,
             options,
-            description
+            description,
+            credential
           );
           this.groupInstances.set(groupId, updated);
           if (this.dataGroup && this.dataGroup.groupId === groupId) {
@@ -35783,7 +37576,7 @@ var ZenFSConfigUI = (() => {
       ));
       notice2.appendChild(el("div", {
         style: "font-size:12px;color:#991b1b;line-height:1.7;margin-bottom:8px"
-      }, "`.meta/group.json` \u91CC\u7684\u8EAB\u4EFD\u51B3\u5B9A\u300C\u8C01\u53EF\u4EE5\u540C\u6B65\u8FD9\u4E2A\u8FDC\u7AEF\u6839\u300D\u3002\u5224\u5B9A\u4F9D\u6B21\u770B\uFF1Akind\uFF08config/data \u7EC4\u7C7B\u578B\uFF09\u2192 id\uFF08\u7EC4\u6807\u8BC6\uFF09\u2192 instanceId\uFF08\u5B9E\u4F8B\u8EAB\u4EFD UUID\uFF0C\u6BCF\u53F0\u8BBE\u5907/\u6BCF\u4E2A origin \u5404\u81EA\u751F\u6210\uFF09\u3002\u4EFB\u4E00\u9879\u4E0D\u4E00\u81F4\uFF0C\u540E\u7AEF\u5C31\u4F1A\u88AB\u8DF3\u8FC7\uFF0C\u4E0D\u4F1A\u642C\u8FD0\u6216\u5220\u9664\u4EFB\u4F55\u8FDC\u7AEF\u6587\u4EF6\u3002\u4E0B\u9762\u628A\u4E24\u4FA7\u8EAB\u4EFD\u5168\u90E8\u5217\u51FA\uFF1B\u80FD\u5C31\u5730\u5BF9\u9F50\u7684\u7ED9\u6309\u94AE\uFF08\u6539\u5199\u524D\u4F1A\u518D\u786E\u8BA4\u4E00\u6B21\uFF09\uFF0C\u4E0D\u80FD\u7684\u4F1A\u5199\u660E\u539F\u56E0\u3002"));
+      }, "`.meta/group.json` \u91CC\u7684\u8EAB\u4EFD\u51B3\u5B9A\u300C\u8C01\u53EF\u4EE5\u540C\u6B65\u8FD9\u4E2A\u8FDC\u7AEF\u6839\u300D\u3002\u5224\u5B9A\u4F9D\u6B21\u770B\uFF1Akind\uFF08config/data \u7EC4\u7C7B\u578B\uFF09\u2192 id\uFF08\u7EC4\u6807\u8BC6\uFF09\u2192 instanceId\uFF08\u5B9E\u4F8B\u8EAB\u4EFD UUID\uFF0C\u6BCF\u53F0\u8BBE\u5907/\u6BCF\u4E2A origin \u5404\u81EA\u751F\u6210\uFF09\u3002\u4EFB\u4E00\u9879\u4E0D\u4E00\u81F4\uFF0C\u540E\u7AEF\u5C31\u4F1A\u88AB\u8DF3\u8FC7\uFF0C\u4E0D\u4F1A\u642C\u8FD0\u6216\u5220\u9664\u4EFB\u4F55\u8FDC\u7AEF\u6587\u4EF6\u3002\u5982\u679C\u51E0\u4E2A\u5E94\u7528\u53EA\u662F\u540C\u4E00\u4EFD\u6570\u636E\u7684\u4E0D\u540C\u524D\u7AEF\uFF0C\u53EF\u4EE5\u70B9\u300C\u52A0\u5165\u540C\u4E00\u4E2A\u5171\u4EAB\u6839\u300D\uFF1A\u5404\u5199\u5404\u7684 alias\u3001\u4FDD\u7559\u5404\u81EA\u8EAB\u4EFD\uFF0C\u4E0D\u4FEE\u6539\u8FDC\u7AEF group.json\u3002\u4E0B\u9762\u628A\u4E24\u4FA7\u8EAB\u4EFD\u5168\u90E8\u5217\u51FA\uFF1B\u80FD\u5C31\u5730\u5BF9\u9F50\u7684\u7ED9\u6309\u94AE\uFF08\u6539\u5199\u524D\u4F1A\u518D\u786E\u8BA4\u4E00\u6B21\uFF09\uFF0C\u4E0D\u80FD\u7684\u4F1A\u5199\u660E\u539F\u56E0\u3002"));
       for (const c of conflicts) {
         const row = el("div", {
           style: "border-top:1px dashed #fca5a5;padding:8px 0;font-size:12px;color:#7f1d1d;line-height:1.7"
@@ -35793,6 +37586,18 @@ var ZenFSConfigUI = (() => {
         row.appendChild(el("div", {}, `\u8FDC\u7AEF\u6839\uFF1A${formatIdentity(c.remote)}`));
         row.appendChild(el("div", {}, `\u672C\u7EC4\uFF1A${formatIdentity(c.local)}`));
         const actions = el("div", { style: "display:flex;gap:8px;flex-wrap:wrap;margin-top:6px" });
+        if (c.canJoinSharedRoot) {
+          const join2 = el(
+            "button",
+            { className: "zfui-btn zfui-btn-secondary zfui-btn-sm" },
+            "\u52A0\u5165\u540C\u4E00\u4E2A\u5171\u4EAB\u6839\uFF08\u4FDD\u7559\u672C\u7EC4\u8EAB\u4EFD\uFF09"
+          );
+          join2.title = "\u5728\u8FDC\u7AEF .meta/aliases/ \u5199\u4E00\u4EFD\u672C\u7EC4 alias\uFF1B\u4E0D\u6539\u8FDC\u7AEF group.json\u3002\u52A0\u5165\u540E\u4E24\u4E2A\u7EC4\u4F1A\u5171\u540C\u540C\u6B65\u8FD9\u4E2A\u8FDC\u7AEF\u6839\u91CC\u7684\u540C\u4E00\u4EFD\u6570\u636E\u3002";
+          on(join2, "click", () => {
+            void this.handleResolveConflict(spec, c, "join-shared-root");
+          });
+          actions.appendChild(join2);
+        }
         if (c.canAdoptRemoteInstance) {
           const adopt = el(
             "button",
@@ -35815,7 +37620,7 @@ var ZenFSConfigUI = (() => {
           });
           actions.appendChild(rewrite);
         }
-        if (!c.canAdoptRemoteInstance && !c.canRewriteRemoteIdentity) {
+        if (!c.canJoinSharedRoot && !c.canAdoptRemoteInstance && !c.canRewriteRemoteIdentity) {
           actions.appendChild(el(
             "div",
             { style: "color:#7f1d1d" },
@@ -35854,7 +37659,7 @@ var ZenFSConfigUI = (() => {
         `\u8FDC\u7AEF\u6839\uFF1A${formatIdentity(conflict.remote)}`,
         `\u672C\u7EC4\uFF1A${formatIdentity(conflict.local)}`,
         "",
-        mode === "adopt-remote-instance" ? "\u5C06\u6267\u884C\uFF1A\u91C7\u7528\u8FDC\u7AEF\u5B9E\u4F8B\u8EAB\u4EFD \u2014\u2014 \u53EA\u628A\u672C\u7EC4\u7684 instanceId \u6539\u6210\u8FDC\u7AEF\u7684\u503C\uFF0C\u672C\u5730\u5E93\u3001\u7EC4 id\u3001kind \u4FDD\u6301\u4E0D\u53D8\uFF0C\u8FDC\u7AEF\u6587\u4EF6\u4E0D\u6539\u52A8\u3002" : "\u5C06\u6267\u884C\uFF1A\u628A\u8FDC\u7AEF `/.meta/group.json` \u7684 kind / id / instanceId \u8986\u76D6\u6210\u672C\u7EC4\u7684\u503C \u2014\u2014 \u8FD9\u4F1A\u6539\u5199\u8FDC\u7AEF\u6839\u7684\u8EAB\u4EFD\uFF0C\u539F\u672C\u8BA4\u9886\u5B83\u7684\u90A3\u4E2A\u540C\u6B65\u7EC4\u5C06\u4E0D\u518D\u80FD\u540C\u6B65\u5B83\uFF08\u5BF9\u65B9\u4E4B\u540E\u4F1A\u770B\u5230\u540C\u6837\u7684\u51B2\u7A81\u63D0\u793A\uFF09\u3002\u8FDC\u7AEF\u6587\u4EF6\u5185\u5BB9\u4E0D\u6539\u52A8\u3002",
+        mode === "adopt-remote-instance" ? "\u5C06\u6267\u884C\uFF1A\u91C7\u7528\u8FDC\u7AEF\u5B9E\u4F8B\u8EAB\u4EFD \u2014\u2014 \u53EA\u628A\u672C\u7EC4\u7684 instanceId \u6539\u6210\u8FDC\u7AEF\u7684\u503C\uFF0C\u672C\u5730\u5E93\u3001\u7EC4 id\u3001kind \u4FDD\u6301\u4E0D\u53D8\uFF0C\u8FDC\u7AEF\u6587\u4EF6\u4E0D\u6539\u52A8\u3002" : mode === "join-shared-root" ? "\u5C06\u6267\u884C\uFF1A\u628A\u672C\u7EC4\u4F5C\u4E3A alias \u52A0\u5165\u8FD9\u4E2A\u5171\u4EAB\u6839 \u2014\u2014 \u53EA\u5199\u672C\u7EC4\u81EA\u5DF1\u7684 `.meta/aliases/{instanceId}.json`\uFF0C\u4FDD\u7559\u672C\u7EC4\u548C\u8FDC\u7AEF\u5404\u81EA\u7684 instanceId\uFF0C\u4E0D\u6539\u8FDC\u7AEF `group.json`\u3002\u52A0\u5165\u540E\u4E24\u4E2A\u7EC4\u4F1A\u5171\u540C\u540C\u6B65\u8FD9\u4E2A\u8FDC\u7AEF\u6839\u91CC\u7684\u540C\u4E00\u4EFD\u6570\u636E\u3002" : "\u5C06\u6267\u884C\uFF1A\u628A\u8FDC\u7AEF `/.meta/group.json` \u7684 kind / id / instanceId \u8986\u76D6\u6210\u672C\u7EC4\u7684\u503C \u2014\u2014 \u8FD9\u4F1A\u6539\u5199\u8FDC\u7AEF\u6839\u7684\u8EAB\u4EFD\uFF0C\u539F\u672C\u8BA4\u9886\u5B83\u7684\u90A3\u4E2A\u540C\u6B65\u7EC4\u5C06\u4E0D\u518D\u80FD\u540C\u6B65\u5B83\uFF08\u5BF9\u65B9\u4E4B\u540E\u4F1A\u770B\u5230\u540C\u6837\u7684\u51B2\u7A81\u63D0\u793A\uFF09\u3002\u8FDC\u7AEF\u6587\u4EF6\u5185\u5BB9\u4E0D\u6539\u52A8\u3002",
         "",
         "\u6267\u884C\u540E\u672C\u9875\u4F1A\u5237\u65B0\u5E76\u91CD\u65B0\u8FDE\u63A5\u8BE5\u540E\u7AEF\u3002\u786E\u5B9A\u7EE7\u7EED\uFF1F"
       ];
@@ -35865,7 +37670,7 @@ var ZenFSConfigUI = (() => {
 ${result.reason ?? "\u672A\u77E5\u539F\u56E0"}`);
         return;
       }
-      window.alert("\u5DF2\u5BF9\u9F50\u8EAB\u4EFD\u3002\u9875\u9762\u5C06\u5237\u65B0\u5E76\u91CD\u65B0\u8FDE\u63A5\u8BE5\u540E\u7AEF\u3002");
+      window.alert(mode === "join-shared-root" ? "\u5DF2\u5199\u5165 alias\u3002\u9875\u9762\u5C06\u5237\u65B0\u5E76\u91CD\u65B0\u8FDE\u63A5\u8BE5\u540E\u7AEF\u3002" : "\u5DF2\u5BF9\u9F50\u8EAB\u4EFD\u3002\u9875\u9762\u5C06\u5237\u65B0\u5E76\u91CD\u65B0\u8FDE\u63A5\u8BE5\u540E\u7AEF\u3002");
       window.location.reload();
     }
     /**
