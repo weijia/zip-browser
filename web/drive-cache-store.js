@@ -11,7 +11,13 @@
 // 写入规则：
 //   - init 阶段绝不写远端（避免「本地空镜像覆盖远端登记」）；
 //   - 合并按 dir 逐条进行，不整表覆盖；
+//   - **每次写盘前重读远端再合并**，远端有、本机不知道的条目一律保留；
+//   - 删除靠墓碑（`deleted[dir] = ts`），不再靠「写一份更短的表」；
+//   - 文档 `updatedAt` 只增不减（= max(now, 远端值 + 1)）；
 //   - 写完再 flush，并返回真实结果供 UI 显示。
+//
+// 这几条是 drive-registry.json 在 3 条 / 39 条之间来回互覆盖的直接对策：
+// 两个客户端各自只持有自己那份内存表，整表写回时会把对方的条目抹掉。
 
 export const STORAGE_KEY = 'zip-browser:drive-registry:v1';
 export const LEGACY_STORAGE_KEY = 'zip-browser:drive-cache:v1';
@@ -28,7 +34,7 @@ function memoryStorage() {
 }
 
 export function emptyData() {
-  return { v: 1, updatedAt: 0, entries: [] };
+  return { v: 1, updatedAt: 0, entries: [], deleted: {} };
 }
 
 /** 附加通用键值：只保留字符串键/值，限长限项，避免脏数据进登记清单。 */
@@ -99,23 +105,65 @@ export function sanitizeData(raw) {
   const entries = (Array.isArray(raw.entries) ? raw.entries : [])
     .map(cleanEntry)
     .filter(Boolean);
-  return { v: 1, updatedAt: Number(raw.updatedAt) || 0, entries };
+  return { v: 1, updatedAt: Number(raw.updatedAt) || 0, entries, deleted: cleanDeleted(raw.deleted) };
 }
 
-/** 按 dir 合并：overlay 覆盖 base 的同名条目，base 里多出来的保留。 */
+/** 墓碑表：dir → 删除时刻。用来把「删除」表达成一次事件，而不是「写一份更短的表」。 */
+function cleanDeleted(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [dir, ts] of Object.entries(raw)) {
+    const key = String(dir || '');
+    if (!key || key === '__proto__') continue;
+    const at = Number(ts);
+    if (!Number.isFinite(at) || at <= 0) continue;
+    out[key] = at;
+    if (Object.keys(out).length >= 500) break;
+  }
+  return out;
+}
+
+/** 同一条登记的两个版本，谁改得晚谁算数（没有时间戳时按调用顺序，后传的赢）。 */
+function pickNewer(prev, next) {
+  return (Number(next.updatedAt) || 0) >= (Number(prev.updatedAt) || 0) ? next : prev;
+}
+
+/** 按 dir 合并：同名条目取 updatedAt 较新的一份，两边多出来的都保留。 */
 export function mergeEntries(base, overlay) {
   const byDir = new Map();
-  for (const entry of (Array.isArray(base) ? base : [])) {
+  for (const entry of [...(Array.isArray(base) ? base : []), ...(Array.isArray(overlay) ? overlay : [])]) {
     const clean = cleanEntry(entry);
-    if (clean) byDir.set(clean.dir, clean);
-  }
-  for (const entry of (Array.isArray(overlay) ? overlay : [])) {
-    const clean = cleanEntry(entry);
-    if (clean) byDir.set(clean.dir, clean);
+    if (!clean) continue;
+    const prev = byDir.get(clean.dir);
+    byDir.set(clean.dir, prev ? pickNewer(prev, clean) : clean);
   }
   return [...byDir.values()].sort((a, b) => (
     a.backend === b.backend ? a.seq - b.seq : a.backend.localeCompare(b.backend)
   ));
+}
+
+/**
+ * 合并两份完整文档：entries 按 dir 并集、墓碑取并集、updatedAt 取较大值。
+ * 结果再按墓碑剔除「删了又没重新登记」的条目。
+ */
+export function mergeDocs(base, overlay) {
+  const a = sanitizeData(base) || emptyData();
+  const b = sanitizeData(overlay) || emptyData();
+  const deleted = { ...a.deleted };
+  for (const [dir, ts] of Object.entries(b.deleted)) {
+    deleted[dir] = Math.max(Number(ts) || 0, Number(deleted[dir]) || 0);
+  }
+  const entries = mergeEntries(a.entries, b.entries).filter((entry) => {
+    const at = deleted[entry.dir];
+    // 墓碑比这条登记的 updatedAt 新 → 它确实被删了；重新登记（updatedAt 更晚）则复活。
+    return !(at && at >= (Number(entry.updatedAt) || 0));
+  });
+  return {
+    v: 1,
+    updatedAt: Math.max(a.updatedAt, b.updatedAt),
+    entries,
+    deleted,
+  };
 }
 
 /** 以已有登记为模板生成新登记的提交内容：字段照搬，名称加「副本」以便区分。 */
@@ -218,13 +266,20 @@ export function createDriveRegistryStore({ storage, readFs, flush, onChange } = 
     return { doc: null, path: null, error: 'not-found' };
   }
 
-  /** 写数据组登记文件并 flush，返回 { ok, path, error }。 */
+  /** 写数据组登记文件并 flush，返回 { ok, path, doc, error, merged }。 */
   async function writeRemote(next) {
     const fp = typeof readFs === 'function' ? readFs() : null;
     if (!fp || typeof fp.writeFile !== 'function') {
       return { ok: false, error: '同步组未连接，登记只保存在本机' };
     }
-    const doc = sanitizeData(next) || emptyData();
+    // 写前重读远端：这一份可能已被另一个页面/另一台机器改过。
+    // 不重读就整表写回，正是「3 条 ↔ 39 条」互相抹掉的根因。
+    const fresh = await readRemote();
+    const base = fresh.doc || emptyData();
+    const doc = mergeDocs(base, sanitizeData(next) || emptyData());
+    const added = doc.entries.length - base.entries.length;
+    // updatedAt 只增不减：远端时钟/本地时钟都不可信，取 max(now, 远端+1)。
+    doc.updatedAt = Math.max(Date.now(), (base.updatedAt || 0) + 1);
     const text = `${JSON.stringify(doc, null, 2)}\n`;
     try {
       await fp.writeFile(REGISTRY_PATH, text);
@@ -238,7 +293,8 @@ export function createDriveRegistryStore({ storage, readFs, flush, onChange } = 
     }
     lastRemote = { doc, path: REGISTRY_PATH };
     backend = 'data-group';
-    return { ok: true, path: REGISTRY_PATH, error: null };
+    data = doc;
+    return { ok: true, path: REGISTRY_PATH, doc, merged: added > 0 ? added : 0, error: null };
   }
 
   /** 启动：只读，不写远端；无同步组时不读旧 localStorage 镜像。 */
@@ -255,21 +311,23 @@ export function createDriveRegistryStore({ storage, readFs, flush, onChange } = 
   /** 合并一组本机条目（服务端落盘结果）进当前登记清单，再写回数据组。 */
   async function upsert(entries) {
     const merged = mergeEntries(data.entries, entries);
-    data = { v: 1, updatedAt: Date.now(), entries: merged };
+    data = { v: 1, updatedAt: Date.now(), entries: merged, deleted: { ...(data.deleted || {}) } };
     writeLocal(data);
     const result = await writeRemote(data);
     if (onChange) onChange(snapshot());
     return { ...result, data: snapshot() };
   }
 
-  /** 从登记清单里移除一条（删除登记），再写回数据组。 */
+  /** 从登记清单里移除一条（删除登记），再写回数据组。删的是「事件」，用墓碑表达。 */
   async function remove(dir) {
     const key = String(dir || '');
     if (!key) return { ok: false, error: '缺少登记目录名', data: snapshot() };
+    const at = Date.now();
     data = {
       v: 1,
-      updatedAt: Date.now(),
+      updatedAt: at,
       entries: data.entries.filter((entry) => entry.dir !== key),
+      deleted: { ...(data.deleted || {}), [key]: at },
     };
     writeLocal(data);
     const result = await writeRemote(data);

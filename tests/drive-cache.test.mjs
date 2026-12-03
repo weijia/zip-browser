@@ -527,3 +527,121 @@ test('前端 store cleanEntry / makeCopyPayload 保留额外字段', async () =>
   assert.equal(copy.keepassId, 'entry-uuid-123');
   assert.deepEqual(copy.extra, { region: 'cn' });
 });
+
+// 两台机器各持一份互相不包含的条目集合，整表写回时会互相抹掉 —— 这就是
+// drive-registry.json 在 3 条 / 39 条之间来回跳的原因。以下用例锁住修复后的语义：
+// 写盘前重读远端再合并，任何人写都不会让表变小。
+function registryHarness(mod, initial) {
+  const files = new Map();
+  if (initial) files.set(mod.REGISTRY_PATH, JSON.stringify(initial));
+  const fsApi = {
+    readFile: async (p) => {
+      if (!files.has(p)) { const err = new Error('ENOENT'); err.code = 'ENOENT'; throw err; }
+      return files.get(p);
+    },
+    writeFile: async (p, text) => { files.set(p, text); },
+  };
+  const store = mod.createDriveRegistryStore({
+    storage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    readFs: () => fsApi,
+    flush: async () => {},
+  });
+  return { files, store, read: () => JSON.parse(files.get(mod.REGISTRY_PATH)) };
+}
+
+const manyDirs = ['WebDav-1', 'WebDav-2', 'S3-1', 'S3-2', 'Lanzou-1', 'E-58D0-CCB4-1', 'I-1EFA-B734-1'];
+
+test('两台机器各自登记：后来的写不会抹掉先来的条目（3 条 ↔ 39 条互覆盖）', async () => {
+  const mod = await import('../web/drive-cache-store.js');
+  const shared = new Map();
+  const filesApi = {
+    readFile: async (p) => {
+      if (!shared.has(p)) { const err = new Error('ENOENT'); err.code = 'ENOENT'; throw err; }
+      return shared.get(p);
+    },
+    writeFile: async (p, text) => { shared.set(p, text); },
+  };
+  const mk = () => mod.createDriveRegistryStore({
+    storage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    readFs: () => filesApi,
+    flush: async () => {},
+  });
+  const a = mk();  // 机器 A：网盘多（39 条那一侧）
+  const b = mk();  // 机器 B：只有本机磁盘（3 条那一侧）
+  await a.init();
+  await b.init();
+
+  await a.upsert(manyDirs.map((dir, i) => ({ dir, seq: i + 1, backend: dir.split('-')[0], label: dir })));
+  assert.equal(JSON.parse(shared.get(mod.REGISTRY_PATH)).entries.length, manyDirs.length);
+
+  // B 只知道自己那 3 条，整表写回 —— 修复前这里会变成 3 条
+  await b.upsert([
+    { dir: 'C-AAAA-1', seq: 1, backend: 'C', label: 'C:' },
+    { dir: 'D-BBBB-1', seq: 1, backend: 'D', label: 'D:' },
+    { dir: 'E-CCCC-1', seq: 1, backend: 'E', label: 'E:' },
+  ]);
+  const afterB = JSON.parse(shared.get(mod.REGISTRY_PATH));
+  assert.equal(afterB.entries.length, manyDirs.length + 3, 'B 写入后 A 的条目必须还在');
+  assert.ok(afterB.entries.some((e) => e.dir === 'WebDav-1'));
+});
+
+test('远端被短表覆盖后，下一次写盘自动补回（自愈）', async () => {
+  const mod = await import('../web/drive-cache-store.js');
+  const h = registryHarness(mod, {
+    v: 1, updatedAt: 100,
+    entries: manyDirs.map((dir, i) => ({ dir, seq: i + 1, backend: dir.split('-')[0], label: dir })),
+  });
+  await h.store.init();
+
+  // 外部（另一台机器 / 另一个页面）把远端换成了 3 条
+  h.files.set(mod.REGISTRY_PATH, JSON.stringify({
+    v: 1, updatedAt: 200,
+    entries: [{ dir: 'C-AAAA-1', seq: 1, backend: 'C' }, { dir: 'D-BBBB-1', seq: 1, backend: 'D' }, { dir: 'E-CCCC-1', seq: 1, backend: 'E' }],
+  }));
+
+  const res = await h.store.upsert([{ dir: 'WebDav-9', seq: 9, backend: 'WebDav' }]);
+  assert.equal(res.ok, true);
+  const doc = h.read();
+  assert.equal(doc.entries.length, manyDirs.length + 3 + 1, '短板 + 本机内存表 + 新条目 = 并集');
+  assert.equal(res.merged, doc.entries.length - 3, 'merged 报告补回的数量');
+});
+
+test('文档 updatedAt 严格递增，不随本机时钟回拨而倒退', async () => {
+  const mod = await import('../web/drive-cache-store.js');
+  const h = registryHarness(mod, { v: 1, updatedAt: Date.now() + 60_000, entries: [] });
+  await h.store.init();
+  const first = await h.store.upsert([{ dir: 'S3-1', seq: 1, backend: 'S3' }]);
+  const t1 = first.doc.updatedAt;
+  const second = await h.store.upsert([{ dir: 'S3-2', seq: 2, backend: 'S3' }]);
+  const t2 = second.doc.updatedAt;
+  assert.ok(t2 > t1, `updatedAt 应递增：${t1} → ${t2}`);
+  assert.ok(t1 > Date.now() - 1, '远端时间戳更晚时沿用远端值而不是本机 now');
+});
+
+test('删除走墓碑：远端还有这条也不会复活', async () => {
+  const mod = await import('../web/drive-cache-store.js');
+  const h = registryHarness(mod, {
+    v: 1, updatedAt: 1,
+    entries: [{ dir: 'S3-1', seq: 1, backend: 'S3' }, { dir: 'S3-2', seq: 2, backend: 'S3' }],
+  });
+  await h.store.init();
+  await h.store.remove('S3-1');
+  assert.deepEqual(h.read().entries.map((e) => e.dir), ['S3-2']);
+  assert.ok(h.read().deleted['S3-1'] > 0, '墓碑写入文档');
+  // 再写一次别的东西，被删的那条依然不回来
+  await h.store.upsert([{ dir: 'S3-3', seq: 3, backend: 'S3' }]);
+  assert.deepEqual(h.read().entries.map((e) => e.dir), ['S3-2', 'S3-3']);
+});
+
+test('同一条目两边都改过时，updatedAt 较新的那份胜出（修 label 漂移）', async () => {
+  const mod = await import('../web/drive-cache-store.js');
+  const h = registryHarness(mod, {
+    v: 1, updatedAt: 1,
+    entries: [{ dir: 'WebDav-1', seq: 1, backend: 'WebDav', label: 'richard432@126.com', updatedAt: 5 }],
+  });
+  await h.store.init();
+  await h.store.upsert([{ dir: 'WebDav-1', seq: 1, backend: 'WebDav', label: 'wangweijia2000@sina.com', updatedAt: 500 }]);
+  assert.equal(h.read().entries[0].label, 'wangweijia2000@sina.com', '新值胜出');
+  await h.store.upsert([{ dir: 'WebDav-1', seq: 1, backend: 'WebDav', label: '旧值回写', updatedAt: 1 }]);
+  assert.equal(h.read().entries[0].label, 'wangweijia2000@sina.com', '旧值不会把新值盖回去');
+});
