@@ -48,6 +48,42 @@ export function chunkBy(values, size) {
 }
 const isWebDav = (target) => String(target?.backend || '') === 'WebDav';
 
+/**
+ * 读数据组里的网盘登记，按 dir 建索引。
+ * 只取上传需要的连接参数：服务端的本机 info.json 只是缓存，可能滞后或是空的。
+ */
+async function readRegistryConfig(connected) {
+  const fp = connected?.fp;
+  if (!fp || typeof fp.readFile !== 'function') return new Map();
+  try {
+    const raw = await fp.readFile('/drive-registry.json', 'utf8');
+    const text = typeof raw === 'string' ? raw : await raw?.text?.();
+    const doc = JSON.parse(String(text || '{}'));
+    const list = Array.isArray(doc?.entries) ? doc.entries : [];
+    const map = new Map();
+    for (const entry of list) {
+      const dir = String(entry?.dir || '');
+      if (!dir) continue;
+      map.set(dir, {
+        id: typeof entry.id === 'string' ? entry.id : null,
+        backend: entry.backend || '',
+        label: entry.label ?? null,
+        url: entry.url ?? null,
+        username: entry.username ?? null,
+        remotePath: entry.remotePath ?? null,
+        keepassId: entry.keepassId ?? null,
+        upQuota: entry.upQuota ?? null,
+        downQuota: entry.downQuota ?? null,
+        upRemaining: entry.upRemaining ?? null,
+        quotaResetDay: Number.isInteger(entry.quotaResetDay) ? entry.quotaResetDay : null,
+      });
+    }
+    return map;
+  } catch {
+    return new Map();
+  }
+}
+
 function apiUrl(url) {
   const value = String(url || '');
   if (/^https?:/i.test(value)) return value;
@@ -139,11 +175,17 @@ export async function preparePublish() {
     errors.push({ stage: 'drives', message: String(err?.message || err) });
   }
   const targets = [];
+  const registry = await readRegistryConfig(connected);
   for (const entry of driveData.networkDrives || []) {
     const dir = String(entry?.dir || '');
     if (!dir) continue;
     const tags = await readNetDriveTags(connected, dir);
-    if (tags.has(TARGET_TAG)) targets.push({ dir, name: entry.name || dir, backend: String(entry.backend || '') });
+    if (tags.has(TARGET_TAG)) targets.push({
+      dir,
+      name: entry.name || dir,
+      backend: String(entry.backend || ''),
+      config: registry.get(dir) || null,
+    });
   }
 
   const files = [];
@@ -299,6 +341,7 @@ export async function executePublish(plan, options = {}) {
           method: 'POST',
           body: JSON.stringify({
             target: targetId,
+            entry: target.config || null,
             files: group.map((file) => ({
               key: keyOf(file), bundleId: file.bundleId, year: file.year, destRel: file.destRel,
             })),
@@ -407,6 +450,7 @@ export async function executePublish(plan, options = {}) {
           method: 'POST',
           body: JSON.stringify({
             target: targetId,
+            entry: target.config || null,
             files: group.map((file) => ({
               key: keyOf(file), bundleId: file.bundleId, year: file.year,
               destRel: file.destRel, size: file.size,
@@ -521,7 +565,7 @@ export async function runPublicPublish(options = {}) {
     try {
       const check = await api('/api/drive/webdav/quota', {
         method: 'POST',
-        body: JSON.stringify({ target: target.dir, estimatedBytes }),
+        body: JSON.stringify({ target: target.dir, entry: target.config || null, estimatedBytes }),
       });
       quotaChecks.push({ target: target.dir, name: target.name, ...check });
     } catch (err) {

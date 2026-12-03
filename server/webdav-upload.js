@@ -52,9 +52,32 @@ export function remoteFileUrl(entry, destRel) {
   return `${root}${prefix}/${encodeRel(clean)}`;
 }
 
-async function getTarget(target, options = {}) {
+/**
+ * 请求体里带的登记覆盖项。
+ * 权威是数据组 `/drive-registry.json`（浏览器端能读，服务端读不到）；
+ * 本机 info.json 只是缓存，缺字段时才回落到它。
+ */
+function inlineEntryOf(body, target) {
+  const raw = body?.entry;
+  if (!raw || typeof raw !== 'object') return null;
+  const pick = (value) => (typeof value === 'string' && value.trim() ? value.trim() : null);
+  const out = {};
+  for (const key of [
+    'backend', 'label', 'url', 'username', 'keepassId', 'remotePath',
+    'upQuota', 'downQuota', 'upRemaining',
+  ]) {
+    const value = pick(raw[key]);
+    if (value) out[key] = value;
+  }
+  if (Number.isInteger(raw.quotaResetDay)) out.quotaResetDay = raw.quotaResetDay;
+  return Object.keys(out).length ? { dir: target, ...out } : null;
+}
+
+async function getTarget(target, options = {}, body = {}) {
   const cache = typeof options.readCache === 'function' ? await options.readCache() : await readCache();
-  const entry = cache.entries.find((item) => item.dir === target);
+  const cached = cache.entries.find((item) => item.dir === target) || null;
+  const inline = inlineEntryOf(body, target);
+  const entry = inline ? { ...(cached || {}), ...inline, dir: target } : cached;
   if (!entry) throw new HttpError(404, '网盘未登记');
   if (entry.backend !== BACKEND) throw new HttpError(400, '该网盘不是 WebDAV 后端');
   if (!entry.url || !entry.username || !entry.keepassId) {
@@ -197,7 +220,7 @@ async function addLedger(dir, periodKey, bytes) {
 
 /** 预检：返回本账期剩余额度、已用流量和本次预估是否允许。 */
 export async function checkWebdavQuota(body, options = {}) {
-  const { entry, dataDir } = await getTarget(String(body?.target || ''), options);
+  const { entry, dataDir } = await getTarget(String(body?.target || ''), options, body);
   const estimatedBytes = Math.max(0, Number(body?.estimatedBytes) || 0);
   const period = billingPeriod(entry.quotaResetDay, Date.now());
   const usedBytes = await readLedger(dataDir, period.key);
@@ -223,7 +246,7 @@ export async function probeWebdav(body, options = {}) {
   const sessionId = String(body?.vaultSessionId || '');
   if (!sessionId) throw new HttpError(401, '请先解锁密码库再探测远端');
 
-  const { entry, dataDir } = await getTarget(target, options);
+  const { entry, dataDir } = await getTarget(target, options, body);
   const prepared = prepareItems(files, entry, dataDir, target);
   const headers = { Authorization: basicAuth(sessionId, entry, options) };
   const results = await mapLimit(prepared, CONCURRENCY, async (item) => {
@@ -258,14 +281,14 @@ export async function uploadWebdav(body, options = {}) {
   if (!sessionId) throw new HttpError(401, '请先解锁密码库再上传');
   const allowPartial = body?.allowPartial === true;
 
-  const { entry, dataDir } = await getTarget(target, options);
+  const { entry, dataDir } = await getTarget(target, options, body);
   const prepared = prepareItems(files, entry, dataDir, target);
 
   const estimates = await Promise.all(prepared.map(async (item) => {
     try { return (await fs.stat(item.localPath)).size; } catch { return 0; }
   }));
   const estimatedBytes = estimates.reduce((sum, size) => sum + size, 0);
-  const quota = await checkWebdavQuota({ target, estimatedBytes }, options);
+  const quota = await checkWebdavQuota({ target, estimatedBytes, entry: body?.entry }, options);
   // 非 partial 保持原行为：超额度整批拒绝。partial 交给下面的挑文件逻辑。
   if (!quota.allowed && !allowPartial) throw new HttpError(409, quota.reason);
 

@@ -110,9 +110,12 @@ export function sanitizeInfo(raw = {}) {
     if (value === null || value === undefined || value === '') return null;
     return String(value).trim().slice(0, MAX_FIELD_LENGTH) || null;
   };
+  const label = text(raw.label);
   return {
     backend,
-    label: text(raw.label),
+    // 稳定身份：dir 的序号会漂，id 跟着账号走。缺省按「后端:账号」现算。
+    id: text(raw.id) || (label ? `${backend.toLowerCase()}:${label}` : null),
+    label,
     total: text(raw.total),
     free: text(raw.free),
     upQuota: text(raw.upQuota),
@@ -144,6 +147,7 @@ function infoDoc(info, updatedAt) {
   return {
     v: 1,
     backend: info.backend,
+    id: info.id,
     label: info.label,
     total: info.total,
     free: info.free,
@@ -217,6 +221,12 @@ export async function listEntries(cacheRoot) {
     }
     out.push({
       dir: entry.name,
+      /** 稳定身份（backend:label）；老 info.json 没有就现算，读端用 dir/id 双键解析 */
+      id: typeof info?.id === 'string'
+        ? info.id
+        : (parsed.backend && typeof info?.label === 'string' && info.label
+          ? `${String(parsed.backend).toLowerCase()}:${info.label}`
+          : null),
       seq: parsed.seq,
       backend: parsed.backend,
       label: typeof info?.label === 'string' ? info.label : null,

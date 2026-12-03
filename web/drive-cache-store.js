@@ -56,11 +56,17 @@ function normalResetDay(value) {
 function cleanEntry(raw) {
   if (!raw || typeof raw !== 'object' || typeof raw.dir !== 'string') return null;
   const text = (value) => (typeof value === 'string' ? value : null);
+  const backend = text(raw.backend) || '';
+  const label = text(raw.label);
+  // 稳定身份：dir 是 <backend>-<seq>，删了重建会换号；id 跟账号走，永不变。
+  // 缺省时按「后端:账号」现算，保证旧登记读进来就有 id。
+  const id = text(raw.id) || (backend && label ? `${backend.toLowerCase()}:${label}` : null);
   return {
     dir: raw.dir,
     seq: Number(raw.seq) || 0,
-    backend: text(raw.backend) || '',
-    label: text(raw.label),
+    id,
+    backend,
+    label,
     total: text(raw.total),
     free: text(raw.free),
     upQuota: text(raw.upQuota),
