@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildUfsHashMap,
   collectHistoryItems,
   extractShareCode,
   fileKeyFromBundle,
@@ -104,6 +105,29 @@ test('planBackfill: 蓝奏云 linked + 手工分享链接 → active share 记�
   assert.equal(r.status, 'active');
 });
 
+test('planBackfill: legacyRefs 带 { refs } 外壳时也能匹配蓝奏云链接', () => {
+  const historyRows = [{
+    run: 'r2b', at: 2001, targets: ['Lanzou-1'],
+    items: [{
+      fileKey: 'vol:v1/b.jpg', targetId: 'Lanzou-1', action: 'linked',
+      hash: 'sha256:abcd', size: 50, remotePath: '2026/bundle/b.jpg',
+    }],
+  }];
+  const letters = new Map([['v1', 'D']]);
+  // selectionStore.get('copies') 的形状是 { v, updatedAt, refs }，不是裸 refs map。
+  const legacyRefs = {
+    v: 1,
+    updatedAt: 2001,
+    refs: {
+      'D:/b.jpg': [{ id: 'r1', kind: 'url', value: 'https://wwbch.lanzouw.com/iPOS04hngjaf', note: '提取码 88ro' }],
+    },
+  };
+  const plan = planBackfill({ historyRows, legacyRefs, letters, entries: [] });
+  assert.equal(plan.records.length, 1);
+  assert.equal(plan.records[0].locator, 'share');
+  assert.equal(plan.records[0].share.code, '88ro');
+});
+
 test('planBackfill: 蓝奏云找不到分享链接时跳过且不产出 share', () => {
   const historyRows = [{
     run: 'r3', at: 3000, targets: ['Lanzou-1'],
@@ -145,6 +169,32 @@ test('planBackfill: failed/deferred 不写；缺字段跳过', () => {
   const plan = planBackfill({ historyRows });
   assert.equal(plan.records.length, 0);
   assert.equal(plan.skipped.length, 3);
+});
+
+test('planBackfill: UFS 节点补回历史 uploaded 缺失的 hash', () => {
+  const bundles = [{
+    meta: { id: 'vol:v1/Photos' },
+    nodes: [
+      { type: 'dir', rel: '', name: 'Photos' },
+      { type: 'file', rel: 'a.jpg', name: 'a.jpg', hash: 'sha256:abcd1234' },
+    ],
+  }];
+  const ufsHashMap = buildUfsHashMap(bundles);
+  assert.equal(ufsHashMap.get('vol:v1/Photos/a.jpg'), 'abcd1234');
+  const historyRows = [{
+    run: 'r5b', at: 5001, targets: ['WebDav-2'],
+    items: [{
+      fileKey: 'vol:v1/Photos/a.jpg', targetId: 'WebDav-2', action: 'uploaded',
+      size: 10, remotePath: '2026/k/a.jpg',
+    }],
+  }];
+  const plan = planBackfill({
+    historyRows, ufsHashMap, entries: [{ dir: 'WebDav-2', backend: 'WebDav' }],
+  });
+  assert.equal(plan.records.length, 1);
+  assert.equal(plan.records[0].contentHash, 'abcd1234');
+  assert.equal(plan.hashRebuilt, 1);
+  assert.equal(plan.skipped.length, 0);
 });
 
 test('planBackfill: 已存在的副本进 duplicates，不重复产出', () => {

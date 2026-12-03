@@ -4394,15 +4394,31 @@ window.addEventListener('zb:copies-change', () => {
 
 // 历史副本回填（一次性工具）：注入 IO 依赖 + 暴露手动入口 + URL 参数自动跑。
 // ?backfill=dry  只读生成报告；?backfill=write 真写 /copies。用后请去掉 URL 参数。
+async function readUfsBundlesForBackfill() {
+  const fs = getDataGroupFs();
+  if (!fs) return [];
+  const bundles = [];
+  const years = await listUfsBundleYears(fs).catch(() => []);
+  for (const row of years) {
+    const listed = await listUfsBundles(fs, row.year).catch(() => ({ bundles: [] }));
+    for (const meta of listed.bundles || []) {
+      const bundle = await readUfsBundle(fs, meta.bundlePath).catch(() => null);
+      if (bundle?.meta?.id && Array.isArray(bundle.nodes)) bundles.push(bundle);
+    }
+  }
+  return bundles;
+}
 configureBackfillIO({
   getConnectedFs,
-  getConfigRepo,
+  getDataGroupFs,
+  // 分享链接现在在数据组 /selection.json，不在配置组 /file-copy-refs。
+  getLegacyRefs: () => selectionStore.get('copies'),
   readPublishHistory,
   readAllCopyRecords,
   appendCopyRecords,
   volumeLetters: ufsVolumeLetters,
+  readUfsBundles: readUfsBundlesForBackfill,
   sanitizeCopyRefs,
-  COPY_REFS_KEY,
   api,
 });
 async function backfillCopies(dryRun = true) {

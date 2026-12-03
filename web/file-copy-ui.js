@@ -56,22 +56,42 @@ export function copyBadgeSlotHtml(item, refs = []) {
  * 合并两份副本引用：按 (路径 key, ref.id) 去重，extra 不在 base 中才追加。
  * 用于把旧位置（配置仓 /file-copy-refs）的引用并入选择集的 copies，避免重复。
  */
+/** 同一个副本只保留一条：按 id 和 URL 去重，先出现的优先。 */
+export function mergeCopyRefLists(...lists) {
+  const out = [];
+  const seenIds = new Set();
+  const seenUrls = new Set();
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const ref of list) {
+      if (!ref || typeof ref !== 'object') continue;
+      const id = String(ref.id || '');
+      const url = String(ref.value || '').trim().toLowerCase();
+      if (id && seenIds.has(id)) continue;
+      // 旧引用 id 是 cp_lanzou_xxx，/copies 记录 id 是内容 hash，
+      // 但指向同一份远端文件时 URL 相同，必须按 URL 再排一次重。
+      if (url && seenUrls.has(url)) continue;
+      if (id) seenIds.add(id);
+      if (url) seenUrls.add(url);
+      out.push({ ...ref });
+    }
+  }
+  return out;
+}
+
 export function mergeCopyRefs(base, extra) {
   const out = {};
   for (const [key, list] of Object.entries(base?.refs || {})) {
-    if (Array.isArray(list) && list.length) out[key] = list.map((ref) => ({ ...ref }));
+    const merged = mergeCopyRefLists(list);
+    if (merged.length) out[key] = merged;
   }
   let added = 0;
   for (const [key, list] of Object.entries(extra?.refs || {})) {
     if (!Array.isArray(list) || !list.length) continue;
-    const target = out[key] || (out[key] = []);
-    const seen = new Set(target.map((ref) => ref?.id).filter(Boolean));
-    for (const ref of list) {
-      if (!ref || (ref.id && seen.has(ref.id))) continue;
-      target.push({ ...ref });
-      if (ref.id) seen.add(ref.id);
-      added += 1;
-    }
+    const before = (out[key] || []).length;
+    const merged = mergeCopyRefLists(out[key] || [], list);
+    added += merged.length - before;
+    if (merged.length) out[key] = merged;
   }
   return { doc: { v: 1, updatedAt: Date.now(), refs: out }, added };
 }

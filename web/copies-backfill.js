@@ -2,7 +2,7 @@
 //
 // 数据来自两处：
 //   1) 数据组 ufs-public-state/<run>/<年>/publish-*.json —— 发布历史；
-//   2) 配置组 /file-copy-refs —— 手工登记的蓝奏云分享链接（短链 + 提取码）。
+//   2) 数据组 /selection.json 的 copies.refs —— 手工登记的蓝奏云分享链接（短链 + 提取码）。
 // 写入目标是数据组 /copies/<targetKey>/<年>/copies-<stamp>.json，只追加不改写。
 // copyId = sha1(fileKey + hash + targetId)[0..20]，不含路径 → 同一事实重复回填同 id，天然幂等。
 //
@@ -82,6 +82,27 @@ export function fileKeyFromBundle(bundleId, rel) {
   return `${cleanBundle}/${cleanRel}`;
 }
 
+/**
+ * 用 UFS bundle 节点重建 fileKey → 内容哈希索引。
+ * 有些历史 uploaded 结果没写 hash；UFS 节点里有 sha256，可以现场补上。
+ */
+export function buildUfsHashMap(bundles) {
+  const map = new Map();
+  for (const bundle of Array.isArray(bundles) ? bundles : []) {
+    const bundleId = String(bundle?.meta?.id || bundle?.id || '').replace(/\\/g, '/').replace(/\/+$/, '');
+    if (!bundleId) continue;
+    for (const node of Array.isArray(bundle?.nodes) ? bundle.nodes : []) {
+      if (node?.type !== 'file' || !node.hash) continue;
+      const rel = String(node.rel || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      const fileKey = fileKeyFromBundle(bundleId, rel);
+      if (!fileKey || map.has(fileKey)) continue;
+      const hash = normalizeHash(node.hash);
+      if (hash) map.set(fileKey, hash);
+    }
+  }
+  return map;
+}
+
 /** 蓝奏云提取码：从 note 里抓「提取码 XXXX」。 */
 export function extractShareCode(note) {
   const match = /提取码\s*[:：]?\s*([A-Za-z0-9]{4,8})/.exec(String(note || ''));
@@ -129,12 +150,16 @@ export function findLegacyRef(refs, rel, targetId) {
  * 生成回填计划（纯函数，不写盘）。
  * @returns { records: CopyRecord[], skipped: {reason,key}[], duplicates: {id,reason}[] }
  */
-export function planBackfill({ historyRows = [], legacyRefs = null, existingRecords = [], entries = [], letters = null } = {}) {
+export function planBackfill({ historyRows = [], legacyRefs = null, existingRecords = [], entries = [], letters = null, ufsHashMap = null } = {}) {
   const existing = buildCopyIndex(existingRecords);
   const records = [];
   const skipped = [];
   const duplicates = [];
   const seen = new Set();
+  let hashRebuilt = 0;
+  const shareStats = { linked: 0, newBackup: 0, matched: 0, sampleMiss: [] };
+  // selectionStore.get('copies') 返回 { v, updatedAt, refs }；findLegacyRef 要的是 refs 本体。
+  const refMap = legacyRefs?.refs || legacyRefs || null;
 
   for (const { item, run, at, host, targets } of collectHistoryItems(historyRows)) {
     const action = String(item.action || '');
@@ -148,7 +173,7 @@ export function planBackfill({ historyRows = [], legacyRefs = null, existingReco
     let fileKey = String(item.fileKey || '');
     let targetId = String(item.targetId || '');
     let remotePath = String(item.remotePath || item.destRel || '');
-    const contentHash = normalizeHash(item.hash || item.contentHash);
+    let contentHash = normalizeHash(item.hash || item.contentHash);
     if (!fileKey || !targetId) {
       const legacy = legacyParts(item.key);
       if (legacy) {
@@ -159,6 +184,14 @@ export function planBackfill({ historyRows = [], legacyRefs = null, existingReco
     }
     // 最后兜底：从 run 的 targets 里取唯一目标（v1 某些 results 没写 targetId）。
     if (!targetId && targets.length === 1) targetId = targets[0];
+    // 历史 uploaded 结果有些只写 remoteUrl、不写 hash；按 fileKey 从 UFS 节点补。
+    if (!contentHash && fileKey && ufsHashMap?.get) {
+      const rebuilt = normalizeHash(ufsHashMap.get(fileKey));
+      if (rebuilt) {
+        contentHash = rebuilt;
+        hashRebuilt += 1;
+      }
+    }
 
     if (!fileKey || !contentHash || !targetId || !remotePath) {
       skipped.push({
@@ -191,13 +224,20 @@ export function planBackfill({ historyRows = [], legacyRefs = null, existingReco
       // findLegacyRef 的 pathTail 会按路径尾部匹配手工引用，不再依赖 /api/hostinfo 的稳定性。
       const fromKey = String(fileKey).replace(/^(vol|local):[^/]+\//, '');
       const rel = hostPath ? hostRelativePath(hostPath) : fromKey;
-      const ref = findLegacyRef(legacyRefs, rel, targetId);
+      const ref = findLegacyRef(refMap, rel, targetId);
+      shareStats.linked += 1;
+      if (/newbackup/i.test(String(rel || ''))) shareStats.newBackup += 1;
       if (ref) {
+        shareStats.matched += 1;
         input.locator = 'share';
         input.share = { url: String(ref.value), code: extractShareCode(ref.note) };
       } else {
         // 蓝奏云没有分享链接就不要写 path 记录——remotePath 是本地缓存路径，
         // 用它拼出的 URL 打不开，留着会误导。整条跳过，reason 带 rel 便于排查卷映射。
+        // 收集 NewBackup 的未匹配样例（用户关心的那批），避开老目录刷屏
+        if (/newbackup/i.test(String(rel || '')) && shareStats.sampleMiss.length < 4) {
+          shareStats.sampleMiss.push(`rel=${String(rel).slice(0, 100)} | key=${String(item.key || '').slice(0, 130)}`);
+        }
         skipped.push({ reason: `蓝奏云未找到分享链接（rel=${rel || '无法由卷映射还原'}）`, key: fileKey });
         continue;
       }
@@ -222,7 +262,7 @@ export function planBackfill({ historyRows = [], legacyRefs = null, existingReco
     records.push(record);
   }
 
-  return { records, skipped, duplicates };
+  return { records, skipped, duplicates, shareStats, hashRebuilt };
 }
 
 /** 生成人类可读的 dry-run 报告文本。 */
@@ -231,12 +271,19 @@ export function formatReport(plan) {
     `待写入 ${plan.records.length} 条`,
     `跳过 ${plan.skipped.length} 条`,
     `重复 ${plan.duplicates.length} 条`,
+    `UFS 重建哈希 ${plan.hashRebuilt || 0} 条`,
   ];
   if (plan.diagnostics) {
     const d = plan.diagnostics;
-    lines.push(`[诊断] 历史片 ${d.historyRows} / 条目 ${d.historyItems} / 现有副本 ${d.existingCopies} / 手工引用 ${d.legacyRefs}`);
+    lines.push(`[诊断] 历史片 ${d.historyRows} / 条目 ${d.historyItems} / 现有副本 ${d.existingCopies} / 手工引用 ${d.legacyRefs} / UFS hash ${d.ufsHashKeys ?? 0}`);
+    if (plan.shareStats) {
+      const s = plan.shareStats;
+      lines.push(`[蓝奏云] linked 条目 ${s.linked} / NewBackup ${s.newBackup} / 匹配到链接 ${s.matched}`);
+      if (s.sampleMiss.length) lines.push(`  未匹配样例: ${s.sampleMiss.join(' | ')}`);
+    }
     lines.push(`[卷映射] ${(d.lettersSample || []).join(', ') || '(空)'}`);
     lines.push(`[手工引用key] ${(d.legacyRefKeys || []).join(' | ') || '(空)'}`);
+    for (const sample of d.legacyRefSamples || []) lines.push(`  ref: ${sample}`);
     for (const shape of (d.rowShapes || []).slice(0, 1)) {
       lines.push(`[片] run=${shape.run} items=${shape.itemKeys} results=${shape.resultKeys}`);
     }
@@ -269,13 +316,14 @@ export function formatReport(plan) {
 
 const browserIO = {
   getConnectedFs: () => null,
-  getConfigRepo: () => null,
+  getDataGroupFs: () => null,
+  getLegacyRefs: () => null,
   readPublishHistory: async () => [],
   readAllCopyRecords: async () => new Map(),
   appendCopyRecords: async () => null,
   volumeLetters: async () => new Map(),
+  readUfsBundles: async () => [],
   sanitizeCopyRefs: (v) => v,
-  COPY_REFS_KEY: '/file-copy-refs',
   api: async () => ({}),
 };
 
@@ -285,18 +333,23 @@ export function configureBackfillIO(io) {
 }
 
 async function readLegacyRefs() {
-  const repo = browserIO.getConfigRepo();
-  if (!repo) return null;
-  const fs = repo.fullFS || repo.cachedFS;
-  if (!fs || typeof fs.readFile !== 'function') return null;
-  const path = `/${repo.appId || 'dir-struct-gen'}${browserIO.COPY_REFS_KEY}`;
-  try {
-    const raw = await fs.readFile(path);
-    const text = typeof raw === 'string' ? raw : new TextDecoder().decode(raw);
-    return browserIO.sanitizeCopyRefs(JSON.parse(text));
-  } catch {
-    return null;
+  // 主路径：页面已加载的 selectionStore（数据组 /selection.json 的 copies 段）。
+  const fromStore = browserIO.getLegacyRefs?.();
+  if (fromStore && Object.keys(fromStore.refs || fromStore).length) return fromStore;
+  // 兜底：直接从数据组读 /selection.json。早期读配置组 /file-copy-refs 是错的源，
+  // 那份文件在新架构里根本不存在，导致 303 条蓝奏云链接全部读不到。
+  const fs = browserIO.getDataGroupFs?.();
+  if (fs && typeof fs.readFile === 'function') {
+    try {
+      const raw = await fs.readFile('/selection.json', 'utf8');
+      const text = typeof raw === 'string' ? raw : new TextDecoder().decode(raw);
+      const refs = browserIO.sanitizeCopyRefs(JSON.parse(text)?.copies || {});
+      if (Object.keys(refs.refs || refs).length) return refs;
+    } catch {
+      /* 数据组没就绪时忽略，交给报告里的 diagnostics 显示 0 */
+    }
   }
+  return null;
 }
 
 /**
@@ -306,25 +359,35 @@ async function readLegacyRefs() {
 export async function runBackfill({ dryRun = true } = {}) {
   const connected = browserIO.getConnectedFs();
   if (!connected?.fp) throw new Error('数据同步组尚未就绪');
-  const [historyRows, grouped, legacyRefs, letters, driveData] = await Promise.all([
+  const [historyRows, grouped, legacyRefs, letters, driveData, ufsBundles] = await Promise.all([
     browserIO.readPublishHistory(connected),
     browserIO.readAllCopyRecords(connected),
     readLegacyRefs(),
     browserIO.volumeLetters().catch(() => new Map()),
     browserIO.api('/api/drives').catch(() => ({})),
+    browserIO.readUfsBundles(connected).catch(() => []),
   ]);
   const existingRecords = [...grouped.values()].flat();
   const entries = Array.isArray(driveData?.networkDrives) ? driveData.networkDrives : [];
-  const plan = planBackfill({ historyRows, legacyRefs, existingRecords, entries, letters });
+  const refMap = legacyRefs?.refs || legacyRefs || null;
+  const ufsHashMap = buildUfsHashMap(ufsBundles);
+  const plan = planBackfill({ historyRows, legacyRefs, existingRecords, entries, letters, ufsHashMap });
   plan.written = 0;
   plan.writeErrors = [];
   plan.diagnostics = {
     historyRows: historyRows.length,
     historyItems: collectHistoryItems(historyRows).length,
     existingCopies: existingRecords.length,
-    legacyRefs: legacyRefs ? Object.keys(legacyRefs.refs || legacyRefs || {}).length : 0,
+    legacyRefs: refMap ? Object.keys(refMap).length : 0,
+    ufsHashKeys: ufsHashMap.size,
     lettersSample: letters ? [...letters.entries()].slice(0, 5).map(([k, v]) => `${k}=>${v}`) : [],
-    legacyRefKeys: legacyRefs ? Object.keys(legacyRefs.refs || {}).slice(0, 5) : [],
+    legacyRefKeys: refMap ? Object.keys(refMap).slice(0, 5) : [],
+    // dump 前 3 条完整引用，核实 value/note 是否真是蓝奏云链接+提取码
+    legacyRefSamples: refMap
+      ? Object.entries(refMap).slice(0, 3).map(([k, list]) => {
+        const first = Array.isArray(list) ? list[0] : null;
+        return `${k} => ${first?.kind || '?'} | ${String(first?.value || '').slice(0, 60)} | ${String(first?.note || '').slice(0, 30)}`;
+      }) : [],
     rowShapes: historyRows.slice(0, 3).map((row) => ({
       run: row?.run,
       at: row?.at,

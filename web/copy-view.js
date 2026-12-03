@@ -4,6 +4,7 @@
 // 所以换了域名/前缀不用改历史记录。/selection.json 里的旧副本引用只读保留，
 // 不再写回——副本从此只有 /copies 一个入口。
 
+import { mergeCopyRefLists } from './file-copy-ui.js';
 import { hostRelativePath } from './manifest-export.js';
 import { emptyCopyRefs, sanitizeCopyRefs } from './manifest-selection.js';
 import { buildCopyIndex, hostPathForFileKey, readAllCopyRecords, remoteUrlFor } from './copy-store.js';
@@ -66,10 +67,14 @@ function buildDerived(records, letters, entries) {
 
 function rebuild() {
   const refs = {};
-  for (const [key, list] of Object.entries(legacy?.refs || {})) refs[key] = list.map((ref) => ({ ...ref }));
-  for (const [key, list] of Object.entries(derived)) {
+  const legacyMap = new Map(
+    Object.entries(legacy?.refs || {}).map(([key, list]) => [key.toLowerCase(), list]),
+  );
+  const keys = [...new Set([...Object.keys(derived), ...legacyMap.keys()])];
+  for (const key of keys) {
     const target = Object.keys(refs).find((item) => item.toLowerCase() === key.toLowerCase()) || key;
-    refs[target] = [...(refs[target] || []), ...list];
+    // /copies 记录排在前面：同一 URL 与 selection.json 旧引用重复时保留新记录。
+    refs[target] = mergeCopyRefLists(refs[target] || [], derived[key] || [], legacyMap.get(key.toLowerCase()) || []);
   }
   state = sanitizeCopyRefs({ v: 1, updatedAt: Date.now(), refs });
   if (typeof options.onChange === 'function') options.onChange(state);

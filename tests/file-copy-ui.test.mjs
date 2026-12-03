@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { copyBadgeHtml, copyBadgeSlotHtml, copyRefsHtml, ufsCopyBadgeSlotHtml, mergeCopyRefs } from '../web/file-copy-ui.js';
+import { copyBadgeHtml, copyBadgeSlotHtml, copyRefsHtml, ufsCopyBadgeSlotHtml, mergeCopyRefLists, mergeCopyRefs } from '../web/file-copy-ui.js';
 import { resolveSource } from '../web/ufs-public-publisher.js';
 import { compactTarget, localTargetFromCompact, encodeLocation, decodeLocation } from '../web/location.js';
 
@@ -66,8 +66,10 @@ test('legacy copy refs merge into selection store without duplicates', () => {
   const legacy = {
     v: 1, updatedAt: 0,
     refs: {
-      'C:/a.jpg': [ref, { ...ref, id: 'cp_new' }], // 同 id 去重，新 id 追加
-      'C:/b.jpg': [{ ...ref, id: 'cp_b' }],
+      // 同 URL 同 id 去掉；同 URL 不同 id 也只算同一个副本；
+      // 真不同 URL 才追加。
+      'C:/a.jpg': [ref, { ...ref, id: 'cp_new', value: 'https://wwbch.lanzouw.com/iOTHER1' }],
+      'C:/b.jpg': [{ ...ref, id: 'cp_b', value: 'https://wwbch.lanzouw.com/iBBBBBB' }],
     },
   };
   const { doc, added } = mergeCopyRefs(base, legacy);
@@ -80,6 +82,18 @@ test('legacy copy refs merge into selection store without duplicates', () => {
   // 完全重复时不再追加
   const again = mergeCopyRefs(doc, legacy);
   assert.equal(again.added, 0);
+});
+
+test('mergeCopyRefLists 按 URL 去重，先出现的 /copies 记录优先', () => {
+  const oldRef = { ...ref };
+  const newRef = {
+    ...ref, id: 'cp_553f36ba59755e3028d6',
+    label: '蓝奏云 · 159', note: '已上传 提取码 88ro 2026/...',
+  };
+  const merged = mergeCopyRefLists([newRef], [oldRef]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].id, newRef.id);
+  assert.match(merged[0].note, /已上传/);
 });
 
 test('UFS node resolves to the local path used as copy-ref key', () => {
