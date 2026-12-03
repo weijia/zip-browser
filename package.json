@@ -16,7 +16,7 @@
     "hash-wasm": "^4.13.0",
     "kdbxweb": "^2.1.1",
     "sharp": "^0.35.5",
-    "zen-fs-config": "file:vendor/zen-fs-config-0.11.1.tgz",
+    "zen-fs-config": "file:vendor/zen-fs-config-0.11.2.tgz",
     "zen-fs-config-ui": "^0.6.4"
   },
   "engines": {
