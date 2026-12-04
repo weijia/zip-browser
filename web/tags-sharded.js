@@ -45,7 +45,32 @@ export function ufsTagsDir(bundleId) {
   return `ufs-tags/${ufsTagKey(bundleId)}`;
 }
 
+/**
+ * 网盘标签的命名空间键。
+ *
+ * 网盘登记名可以是中文，而 safeKey 只保留 [A-Za-z0-9._-]，纯中文名会被压成同一个
+ * `unknown`，两个网盘就共用一套标签——发布时「所有 public_target 都发布」会把文件
+ * 传到错误的网盘。这里在「净化结果丢了信息」时追加原名短哈希（与 ufsTagKey 同口径）；
+ * 纯 ASCII 安全名保持原路径，已有标签不用迁移。
+ */
+export function netDriveKey(dir) {
+  const raw = String(dir || '');
+  const clean = safeKey(raw);
+  return clean === raw ? clean : `${clean}-${shortHash(raw)}`;
+}
+
 export function netDriveTagsDir(dir) {
+  return `net-drive-tags/${netDriveKey(dir)}`;
+}
+
+/**
+ * 加哈希之前的旧目录，仅供排查/一次性迁移使用，读取路径不再引用它。
+ *
+ * 有意不做自动兜底：旧目录里 oracle 名（中文名）全塌进同一个 `unknown/`，无法判断
+ * 某一片属于哪个网盘。把别人的 public_target 读过来会让发布扇出到错误目标，比丢掉
+ * 一次旧标签更糟。受影响的网盘重新点一次按钮即可，现有 ASCII 名路径完全不变。
+ */
+export function netDriveTagsDirLegacy(dir) {
   return `net-drive-tags/${safeKey(dir)}`;
 }
 

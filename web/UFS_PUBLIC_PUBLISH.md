@@ -121,9 +121,10 @@ zip-browser 能把本地目录/文件以 UFS bundle 形式登记到数据组 `/u
 |---|---|---|
 | 卷/文件标签 | `file-tags/<volumeId>/<年>/tags-<ts>-<rand>.json` | `{version, at, host, events:[{op:'set'\|'remove', rel:'Photos/2024', tags:[...]}]}` |
 | UFS 快照标签 | `ufs-tags/<bundleKey>/<年>/tags-<ts>-<rand>.json` | `{version, at, host, bundleId, events:[{op:'set'\|'remove', rel:'子目录/a.jpg', tags:[...]}]}` |
-| 网络存储标签 | `net-drive-tags/<dir>/<年>/tags-<ts>-<rand>.json` | `{version, at, host, events:[{op:'set'\|'remove', tag:'public_target'}]}` |
+| 网络存储标签 | `net-drive-tags/<netDriveKey>/<年>/tags-<ts>-<rand>.json` | `{version, at, host, events:[{op:'set'\|'remove', tag:'public_target'}]}` |
 
 - `<bundleKey>` = `ufsTagKey(bundleId)`，与 UFS 标签现状同名规则。
+- `<netDriveKey>` = `netDriveKey(dir)`：网盘登记名允许中文，而字符净化只会保留 `[A-Za-z0-9._-]`，纯中文名会全部塌成 `unknown` 导致多个网盘共用一套标签、发布时扇出到错误目标。因此净化结果与原名不一致时追加 `shortHash(原名)` 后缀（与 `ufsTagKey` 同口径）；纯 ASCII 安全名保持原名，已有数据不受影响。
 - `events[]` 是相对上一片的增量，不是整表快照；`op:'set'` 覆盖该 rel/tag 的标签数组，`op:'remove'` 清空。`rel` 一律是**不含盘符的相对路径**（卷标签为卷内相对，UFS 标签为 bundle 内相对，根节点为空串）；详见 §3.0a。
 - 旧格式 `file-tags/<key>.json`、`ufs-tags/<key>.json`（整表 `{tags:{...}}`）移入只读兼容：读取侧先读旧单片作基线，再按片名升序重放新片；写入只产生新片。旧片不删、不改。
 - **跨项目影响（必须同步改，否则数据不统一）**：onenav 的 `fetch.ts:getFileTags/putFileTags`、`ufs.ts:readUfsTags/putUfsTags` 目前是「固定路径 + 整表覆盖写」，读取侧要改为列目录+重放，写入侧要改为追加事件片；`FileBrowserApp.tsx` 与 `UfsView.tsx` 的调用签名若需变化一并调整。这两个项目连的是同一个数据组，任一侧不改就会互相覆盖。
@@ -139,7 +140,7 @@ zip-browser 能把本地目录/文件以 UFS bundle 形式登记到数据组 `/u
 |---|---|---|---|
 | 卷/文件标签 `file-tags` | 目录名 `<volumeId>`（卷根 `.dir-struct-id` UUID，跨机器稳定） | 卷内 `rel`，如 `Photos/2024`，无盘符 | 换机器后按当前盘符重解，标签命中 |
 | UFS 标签 `ufs-tags` | `<bundleKey>`（bundleId 派生，与机器无关） | bundle 内 `rel` | 天然稳定，无需改 |
-| 网盘标签 `net-drive-tags` | `<dir>`（网盘登记名） | 无路径键，只有 `tag` | 天然稳定，无需改 |
+| 网盘标签 `net-drive-tags` | `netDriveKey(dir)`（网盘登记名的稳定键） | 无路径键，只有 `tag` | 登记名改一下就会换 key，改名需连同标签目录一起迁 |
 
 **本机路径反解（复用现有代码，不另造）**：
 - `web/app.js:relInVolume(abs)` 把本机绝对路径拆成 `{letter, rel}`；`localVolumeForPath()` 用 `hostInfo.volumes[letter]` 得到 `volumeId`；`localPathForVolume(volumeId, rel)` 用当前 `volumes` 映射反查盘符、拼回 `X:\<rel>`。
@@ -179,7 +180,7 @@ key = `${safe || 'bundle'}-${shortHash}`
 与现有标签并列新增 `/net-drive-tags/`，按 §3.0 分片：
 
 ```
-net-drive-tags/<dir>/<年>/tags-<ts>-<rand>.json
+net-drive-tags/<netDriveKey>/<年>/tags-<ts>-<rand>.json
 ```
 
 ```json
@@ -194,7 +195,7 @@ net-drive-tags/<dir>/<年>/tags-<ts>-<rand>.json
 ```
 
 - `<dir>` 与 `/drive-registry.json` 条目的 `dir` 一致，只做安全化（`[^A-Za-z0-9._-]` → `_`）。
-- 读取某网盘当前标签 = 列 `net-drive-tags/<dir>/` 下所有年目录的片 → 按片名升序重放 `events`（`set` 加入、`remove` 移除）。
+- 读取某网盘当前标签 = 列 `net-drive-tags/<netDriveKey>/` 下所有年目录的片 → 按片名升序重放 `events`（`set` 加入、`remove` 移除）。
 - 不塞进 `/file-tags/`（**已定**）：那套键空间是 `volumeId + 卷内相对路径 rel`（§3.0a），网络存储登记不是磁盘卷，混用会让筛选和路径解析产生歧义。独立命名空间还能避免"网盘登记名恰好等于某 volumeId"时的键碰撞。
 - UI 在网盘卡片和“网盘信息登记”面板提供标签编辑入口；每次编辑追加一片，走数据组写 + flush。
 
@@ -244,7 +245,7 @@ ufs-public-state/<runId>/<年>/publish-<ts>-<rand>.json
         ↓
 按 bundleId 重放 /ufs-tags/<bundleKey>/<年>/*.json 的事件片，筛出 public 节点
         ↓
-重放 /net-drive-tags/<dir>/<年>/*.json 找 public_target（0 个 → 停止；N 个 → 全部目标）
+重放 /net-drive-tags/<netDriveKey>/<年>/*.json 找 public_target（0 个 → 停止；N 个 → 全部目标）
         ↓
 预检摘要（含目标列表、旧分片/zip 节点跳过数）→ 用户确认
         ↓
@@ -435,3 +436,4 @@ ufs-public-state/<runId>/<年>/publish-<ts>-<rand>.json
 - 根因：`Enter` 分支调用 `input.remove()` 触发 `blur`，`blur` 又调用 `finish()`，同一输入框被二次删除。
 - 修复：`finish` 增加一次性 `done` 标志；删除前先解绑 `keydown` / `blur` 监听；删除用 `parentNode.removeChild()` 并判空；`refreshUfsTags` 与根节点刷新跳过正含 `.row-tag-input` 的编辑区，避免重绘吞掉正在输入的 DOM。
 - 验证：语法检查、`npm test` 217 项（216 通过 1 跳过）、`npm run dist` 44 文件成功；已推送 `git@github.com:weijia/zip-browser.git main`，`origin/main` 同步至 `775b4fb`。
+
