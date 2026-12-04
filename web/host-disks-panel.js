@@ -366,6 +366,12 @@ export function collectDiskSerialGroups(localInfo, hosts) {
       size: fmtGB(d?.sizeBytes),
       bus: d?.busType || null,
       wmiSerial: d?.wmiSerial && d.wmiSerial !== d.serial ? d.wmiSerial : null,
+      // 占用率分母是「该盘已格式化卷之和」，未分配空间不算已用。
+      // Number(null) === 0，必须显式判空，否则读不到占用的盘会被当成 0%。
+      usedPercent: d?.usedPercent == null ? null : (Number.isFinite(Number(d.usedPercent)) ? Number(d.usedPercent) : null),
+      used: fmtGB(d?.usedBytes),
+      usable: fmtGB(d?.volumeSizeBytes),
+      free: fmtGB(d?.freeBytes),
     }))
     .sort((a, b) => (a.index ?? 99) - (b.index ?? 99));
   if (localDisks.length) {
@@ -378,8 +384,14 @@ export function collectDiskSerialGroups(localInfo, hosts) {
     const name = h?.hostname || h?.deviceName || h?.hostId;
     if (localName && String(name || '').toLowerCase() === localName) continue;
     const disks = (h?.disks || []).map((d) => {
-      const sumGB = (d?.logicalDisks || []).map((l) => l?.sizeGB).filter((x) => x != null)
+      const logicals = d?.logicalDisks || [];
+      const sumGB = logicals.map((l) => l?.sizeGB).filter((x) => x != null)
         .reduce((a, b) => (a || 0) + b, 0);
+      const usedGB = logicals.map((l) => l?.usedSpaceGB).filter((x) => x != null)
+        .reduce((a, b) => (a || 0) + b, 0);
+      const freeGB = logicals.map((l) => l?.freeSpaceGB).filter((x) => x != null)
+        .reduce((a, b) => (a || 0) + b, 0);
+      const hasUsed = logicals.some((l) => l?.usedSpaceGB != null);
       return {
         index: null,
         model: d?.model || null,
@@ -390,6 +402,10 @@ export function collectDiskSerialGroups(localInfo, hosts) {
         size: sumGB > 0 ? `${sumGB} GB` : null,
         bus: d?.deviceId || null,
         wmiSerial: null,
+        usedPercent: hasUsed && sumGB > 0 ? usedGB / sumGB : null,
+        used: hasUsed && usedGB > 0 ? `${usedGB.toFixed(1)} GB` : null,
+        usable: sumGB > 0 ? `${sumGB.toFixed(1)} GB` : null,
+        free: logicals.some((l) => l?.freeSpaceGB != null) ? `${freeGB.toFixed(1)} GB` : null,
       };
     });
     if (!disks.length) continue;
@@ -397,6 +413,22 @@ export function collectDiskSerialGroups(localInfo, hosts) {
   }
 
   return groups;
+}
+
+/** 占用条：百分比 + 已用/可容量。读不到占用时返回空串，不占版面。 */
+export function renderUsage(d) {
+  // 注意 Number(null) === 0：必须先挡掉 null/undefined，否则读不到占用的盘会显示 0%。
+  const raw = d?.usedPercent;
+  if (raw == null || raw === '' || !Number.isFinite(Number(raw))) return '';
+  const percent = Math.round(Math.min(1, Math.max(0, Number(raw))) * 100);
+  const tone = percent >= 90 ? ' is-bad' : percent >= 75 ? ' is-warn' : '';
+  const detail = [d.used ? `已用 ${d.used}` : null, d.usable ? `/ ${d.usable}` : null]
+    .filter(Boolean).join(' ');
+  return `<div class="hd-usage">`
+    + `<span class="hd-usage-bar"><span class="hd-usage-fill${tone}" style="width:${percent}%"></span></span>`
+    + `<span>${percent}%</span>`
+    + (detail ? `<span class="hd-unassigned" style="margin:0">${esc(detail)}</span>` : '')
+    + `</div>`;
 }
 
 function renderDiskSerials() {
@@ -438,10 +470,12 @@ function renderDiskSerials() {
       const where = [d.letters.length ? `${d.letters.join(' ')}` : null,
         d.volumeIds.length ? d.volumeIds.map((v) => `<code>${esc(v)}</code>`).join(' ') : null]
         .filter(Boolean).join(' · ');
+      const usage = renderUsage(d);
       return `<div class="hd-map-row">
         <div>
           <div>${head}</div>
           <div>${sn}</div>
+          ${usage}
           ${where ? `<div class="hd-unassigned">${where}</div>` : ''}
         </div>
       </div>`;

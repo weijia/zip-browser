@@ -73,7 +73,9 @@ const DISK_QUERY = [
   '$d = Get-CimInstance Win32_DiskDrive | ForEach-Object { [pscustomobject]@{ deviceId = $_.DeviceID; index = $_.Index; model = $_.Model; serial = $_.SerialNumber; pnp = $_.PNPDeviceID; bus = $_.InterfaceType; media = $_.MediaType; size = $_.Size } };',
   '$dp = Get-CimInstance Win32_DiskDriveToDiskPartition | ForEach-Object { [pscustomobject]@{ disk = $_.Antecedent.DeviceID; partition = $_.Dependent.DeviceID } };',
   '$pl = Get-CimInstance Win32_LogicalDiskToPartition | ForEach-Object { [pscustomobject]@{ partition = $_.Antecedent.DeviceID; logical = $_.Dependent.DeviceID } };',
-  '[pscustomobject]@{ disks = @($d); diskPart = @($dp); partLogical = @($pl) } | ConvertTo-Json -Compress -Depth 5',
+  // 卷容量与剩余空间：只取本地固定盘（DriveType=3），网络盘/光驱的体积与占用没有意义。
+  '$ld = Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | ForEach-Object { [pscustomobject]@{ id = $_.DeviceID; size = $_.Size; free = $_.FreeSpace } };',
+  '[pscustomobject]@{ disks = @($d); diskPart = @($dp); partLogical = @($pl); logicals = @($ld) } | ConvertTo-Json -Compress -Depth 5',
 ].join(' ');
 
 /**
@@ -128,6 +130,7 @@ function readDiskTable() {
     disks: Array.isArray(parsed?.disks) ? parsed.disks : [],
     diskParts: Array.isArray(parsed?.diskPart) ? parsed.diskPart : [],
     partLogicals: Array.isArray(parsed?.partLogical) ? parsed.partLogical : [],
+    logicals: Array.isArray(parsed?.logicals) ? parsed.logicals : [],
     override: readSerialOverride(),
   };
   diskCache = { at: now, value: table };
@@ -177,6 +180,14 @@ export function listPhysicalDisks(volumeIdByLetter = {}) {
   if (!table) return {};
 
   const { disks, diskParts, partLogicals, override } = table;
+  const logicalByLetter = new Map();
+  for (const item of table.logicals || []) {
+    const id = String(item?.id || '').toUpperCase().replace(/:$/, '').slice(0, 1);
+    const size = Number(item?.size);
+    const free = Number(item?.free);
+    if (!/^[A-Z]$/.test(id) || !Number.isFinite(size) || size <= 0) continue;
+    logicalByLetter.set(id, { size, free: Number.isFinite(free) ? Math.min(Math.max(free, 0), size) : null });
+  }
 
   const lettersByPartition = new Map();
   for (const link of partLogicals) {
@@ -202,6 +213,18 @@ export function listPhysicalDisks(volumeIdByLetter = {}) {
     const wmiSerial = String(disk?.serial || '').trim();
     const overrideSerial = override[key] || '';
     const serial = overrideSerial || wmiSerial;
+    // 占用率按「该盘下各卷容量之和」算，未分配空间不算已用；整块盘都没卷时回退盘容量。
+    let volumeSizeBytes = 0;
+    let freeBytes = 0;
+    let seenFree = false;
+    for (const letter of letters) {
+      const logical = logicalByLetter.get(letter);
+      if (!logical) continue;
+      volumeSizeBytes += logical.size;
+      if (logical.free != null) { freeBytes += logical.free; seenFree = true; }
+    }
+    const usableBytes = volumeSizeBytes > 0 ? volumeSizeBytes : (Number.isFinite(Number(disk?.size)) ? Number(disk.size) : null);
+    const usedBytes = usableBytes != null && seenFree ? Math.max(0, usableBytes - freeBytes) : null;
     out[key] = {
       diskNumber: Number(key),
       model: String(disk?.model || '').trim() || null,
@@ -214,6 +237,11 @@ export function listPhysicalDisks(volumeIdByLetter = {}) {
       sizeBytes: Number.isFinite(Number(disk?.size)) ? Number(disk.size) : null,
       letters: letters.sort(),
       volumeIds: letters.map((l) => volumeIdByLetter[l]).filter(Boolean),
+      // 占用：容量取已格式化卷之和，used/free 为各卷累加；usedPercent 由前端直接展示。
+      volumeSizeBytes: volumeSizeBytes > 0 ? volumeSizeBytes : null,
+      usedBytes,
+      freeBytes: usedBytes != null ? freeBytes : null,
+      usedPercent: usedBytes != null && usableBytes ? usedBytes / usableBytes : null,
     };
   }
   return out;
