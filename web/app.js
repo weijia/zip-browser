@@ -2715,7 +2715,7 @@ async function removeUfsById(id) {  const fs = getDataGroupFs();
   if (current().kind === 'ufs') render(current()).catch(showError);
 }
 
-async function renderDrives() {
+async function renderDrives(seq) {
   const [{ drives, networkDrives }, hdState] = await Promise.all([
     api('/api/drives'),
     loadHostDisksDoc(),
@@ -2806,6 +2806,7 @@ async function renderDrives() {
   const unit = LABELS.drivesUnit || '磁盘';
   const empty = LABELS.drivesEmpty || '没有检测到可用磁盘';
   const hint = LABELS.drivesHint || '';
+  if (staleRender(seq)) return;
   stage.classList.remove('list-mode');
   const localHint = hostInfo?.host
     ? `本机 ${esc(hostInfo.host)} · 卷 ID 取卷根的 <code>.dir-struct-id</code>，没有标记文件时为 Windows 卷序列号`
@@ -3582,8 +3583,9 @@ async function cycleMtimeSort() {
   await render(current());
 }
 
-async function renderDir(abs) {
+async function renderDir(abs, seq) {
   const data = await api(`/api/list?path=${encodeURIComponent(abs)}`);
+  if (staleRender(seq)) return;
   // 每次重列目录都清空勾选，避免上一目录的选中项被误删
   resetTrashSelection();
   const items = sortedDirItems(data.items);
@@ -3817,24 +3819,35 @@ function renderFileDetail(target) {
     <div class="side-empty">${esc(name)}<br>网络副本 ${refs.length} 个</div>`;
 }
 
+// 渲染序号：首屏 restore() 的渲染可能比用户点击慢，先发起、后返回的那次会把
+// 已经切走的视图盖回首页。每次 render 取一个更大的序号，各 renderXxx 在拿到
+// 数据、写 DOM 之前比对序号，过期就放弃。
+let renderSeq = 0;
+function staleRender(seq) {
+  return seq !== undefined && seq !== renderSeq;
+}
+
 async function render(target) {
+  const seq = (renderSeq += 1);
   // 导航 / 刷新 / 前进后退后自动收起手机端的菜单与抽屉。
   closeMobileChrome();
   status('正在加载…');
   try {
-    if (target.kind === 'drives') await renderDrives();
+    if (target.kind === 'drives') await renderDrives(seq);
     else if (target.kind === 'ufs') await renderUfs(target);
     else if (target.kind === 'ufs-tree') await renderUfsTree(target);
     else if (target.kind === 'tags') renderTagView(target);
     else if (target.kind === 'hd') await renderHostDisks(target);
-    else if (target.kind === 'dir') await renderDir(target.path);
+    else if (target.kind === 'dir') await renderDir(target.path, seq);
     else if (target.kind === 'zip') renderZip(target);
     else if (target.kind === 'preview') renderPreview(target);
     else if (target.kind === 'file-detail') renderFileDetail(target);
+    if (staleRender(seq)) return;
     renderCrumbs(target);
     onRender(target);
     status('就绪 · 只读浏览');
   } catch (err) {
+    if (staleRender(seq)) return;
     showError(err);
   }
 }
