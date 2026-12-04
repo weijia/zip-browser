@@ -149,6 +149,122 @@ function driveKind(type) {
   }
 }
 
+// --- 磁盘元数据缓存 ---------------------------------------------------------
+// 枚举盘符与剩余空间靠 fs.access / fs.statfs，毫秒级；WMI 只补三样东西：
+// 卷标、DriveType、总容量兜底。这三样几乎不随使用变化，而 Get-CimInstance 每次
+// 要起一个 powershell.exe 进程（本机实测 2.8–3.0 秒）—— 这是「进此电脑要等很久」
+// 的全部成本。所以只缓存 WMI 结果：TTL 5 分钟，过期后台刷新不阻塞，缓存里没有
+// 的盘符（刚插的 U 盘）才当场补一次。口径见 docs/data-model-v2.md §7.2。
+export const DRIVE_META_TTL_MS = 5 * 60 * 1000;
+// 查询失败后这么久内不再重试，避免每次请求都重打一次 4 秒超时的 PowerShell。
+export const DRIVE_META_RETRY_MS = 60 * 1000;
+
+const driveMeta = { at: 0, byLetter: new Map(), failedAt: 0 };
+let driveMetaInflight = null;
+let queryDriveMeta = readDriveMetaFromWmi;
+
+async function readDriveMetaFromWmi() {
+  const { stdout } = await execFileAsync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-Command', PS_COMMAND],
+    { timeout: 4000, windowsHide: true, maxBuffer: 1024 * 1024 },
+  );
+  const cleaned = String(stdout).replace(/^\uFEFF/, '').trim();
+  const byLetter = new Map();
+  if (!cleaned) return byLetter;
+  const parsed = JSON.parse(cleaned);
+  const rows = Array.isArray(parsed) ? parsed : [parsed];
+  for (const row of rows) {
+    const letter = String(row.DeviceID || '').replace(':', '').toUpperCase();
+    if (!letter) continue;
+    byLetter.set(letter, {
+      label: String(row.VolumeName || ''),
+      type: Number(row.DriveType) || 3,
+      size: Number(row.Size) || 0,
+      free: Number(row.FreeSpace) || 0,
+    });
+  }
+  return byLetter;
+}
+
+export function driveMetaFresh(now = Date.now()) {
+  return Boolean(driveMeta.at) && now - driveMeta.at < DRIVE_META_TTL_MS;
+}
+
+/** 失败退避：与成功时间分开记，否则一次失败会把 TTL 也顺延 5 分钟。 */
+function driveMetaBackoff(now = Date.now()) {
+  return Boolean(driveMeta.failedAt) && now - driveMeta.failedAt < DRIVE_META_RETRY_MS;
+}
+
+/** 重查 WMI。wait=false 时只发起、不等结果（过期刷新走这条），并发调用共用一次查询。 */
+export async function refreshDriveMeta({ force = false, wait = false } = {}) {
+  if (!force) {
+    if (driveMetaFresh()) return false;
+    if (driveMetaBackoff()) return false;
+  }
+  if (!driveMetaInflight) {
+    driveMetaInflight = queryDriveMeta()
+      .then((byLetter) => {
+        if (byLetter instanceof Map) {
+          driveMeta.byLetter = byLetter;
+          driveMeta.at = Date.now();
+          driveMeta.failedAt = 0;
+        }
+      })
+      .catch(() => {
+        // 旧值继续用，退避期内不再重打。
+        driveMeta.failedAt = Date.now();
+      })
+      .finally(() => { driveMetaInflight = null; });
+  }
+  if (wait) await driveMetaInflight;
+  return true;
+}
+
+/**
+ * 把缓存的 WMI 元数据并进已枚举的盘符。剩余空间永远来自调用方的实时 statfs；
+ * 只有 statfs 完全失败（这个挂载不支持 statfs）时才退回缓存值，且 total 与 free
+ * 必须成对使用同源缓存，否则会出现「总容量 512G / 可用 0B / 占用 100%」的误报。
+ */
+export function applyDriveMeta(found, byLetter = driveMeta.byLetter) {
+  for (const drive of found) {
+    const meta = byLetter.get(String(drive.letter || '').toUpperCase());
+    if (!meta) continue;
+    drive.label = meta.label || '';
+    drive.type = meta.type || drive.type;
+    drive.kind = driveKind(drive.type);
+    if (!drive.total && meta.size) {
+      drive.total = meta.size;
+      drive.free = meta.free || 0;
+    }
+  }
+  for (const drive of found) {
+    if (!drive.total || drive.total > 64 * 1024 ** 4 || drive.total < drive.free) {
+      drive.total = 0;
+      drive.free = 0;
+    }
+  }
+  return found;
+}
+
+/** 仅供测试：替换 WMI 查询、读/改缓存状态，避免真起 PowerShell。 */
+export const __driveMetaInternals = {
+  setQuery(fn) { queryDriveMeta = fn; },
+  reset() {
+    driveMeta.at = 0;
+    driveMeta.byLetter = new Map();
+    driveMeta.failedAt = 0;
+    driveMetaInflight = null;
+    queryDriveMeta = readDriveMetaFromWmi;
+  },
+  backdate(ms) { driveMeta.at = Date.now() - ms; },
+  backdateFailure(ms) { driveMeta.failedAt = Date.now() - ms; },
+  snapshot() {
+    return { at: driveMeta.at, failedAt: driveMeta.failedAt, byLetter: new Map(driveMeta.byLetter) };
+  },
+};
+
+
 export async function listDrives() {
   const found = [];
   for (let code = 65; code <= 90; code += 1) {
@@ -173,39 +289,17 @@ export async function listDrives() {
     found.push({ letter, path: root, label: '', total, free, type: 3, kind: driveKind(3) });
   }
 
-  try {
-    const { stdout } = await execFileAsync(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', PS_COMMAND],
-      { timeout: 4000, windowsHide: true, maxBuffer: 1024 * 1024 },
-    );
-    const cleaned = String(stdout).replace(/^\uFEFF/, '').trim();
-    if (cleaned) {
-      const parsed = JSON.parse(cleaned);
-      const rows = Array.isArray(parsed) ? parsed : [parsed];
-      const byId = new Map(rows.map((row) => [String(row.DeviceID || '').toUpperCase(), row]));
-      for (const drive of found) {
-        const meta = byId.get(`${drive.letter}:`);
-        if (!meta) continue;
-        drive.label = String(meta.VolumeName || '');
-        drive.total = Number(meta.Size) || drive.total;
-        drive.free = Number(meta.FreeSpace) || drive.free;
-        drive.type = Number(meta.DriveType) || drive.type;
-        drive.kind = driveKind(drive.type);
-      }
-    }
-  } catch {
-    // volume labels are cosmetic; keep the statfs fallback
+  // 冷缓存阻塞一次拿卷标（进程刚起，只此一次）；之后过期只后台刷，本次用旧值。
+  if (!driveMeta.at) await refreshDriveMeta({ wait: true });
+  else refreshDriveMeta().catch(() => {});
+
+  // 枚举出的盘符不在缓存里 = 新插的盘，补一次；失败退避期内不重试。
+  const hasUnknown = found.some((drive) => !driveMeta.byLetter.has(drive.letter));
+  if (hasUnknown && !driveMetaBackoff()) {
+    await refreshDriveMeta({ force: true, wait: true });
   }
 
-  for (const drive of found) {
-    if (!drive.total || drive.total > 64 * 1024 ** 4 || drive.total < drive.free) {
-      drive.total = 0;
-      drive.free = 0;
-    }
-  }
-
-  return found;
+  return applyDriveMeta(found);
 }
 
 // 单个目录的自动标签：直接子项名 → 规则表；读失败/超时按「无标签」处理（同 dir-struct-gen）。

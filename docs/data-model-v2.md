@@ -1090,7 +1090,38 @@ meta 首行：
 
 **什么条件下能统一成一条路**：把 `ufs-nodes/` 移到 `app_data/folders/` 之下即可。代价是 CPP daemon 的上报路径与 RemoteStorage 授权 scope 都要同步改，并且会打断既有 16 台主机的遥测连续性，暂不做。
 
+### 7.2 磁盘列表的元数据缓存（2026-12-04）
 
+`GET /api/drives` 返回本机磁盘 + 网盘登记。慢的不是文件系统，是 WMI：`server/fs-service.js` 原本每次请求都起一个 `powershell.exe` 跑 `Get-CimInstance Win32_LogicalDisk`，本机实测 **2.8–3.0 s / 次**；与 `/api/hostinfo`（同样起 PowerShell 查四条 CIM）并发时实测 3.0 s → 6.0 s → 7.0 s。这就是「进此电脑要等很久」的全部成本。
+
+按变化频率拆开，只有两样是真正实时的：
+
+| 字段 | 来源 | 变化频率 | 处理 |
+| --- | --- | --- | --- |
+| 盘符是否存在 | `fs.access` + `fs.stat` | 插拔盘、映射网络驱动器 | **每次实时** |
+| 剩余空间 `free` | `fs.statfs` | 秒级 | **每次实时** |
+| 总容量 `total` | `fs.statfs` 优先 / WMI `Size` 兜底 | 重新分区、格式化 | 缓存兜底 |
+| 卷标 `VolumeName` | WMI | 用户改名，极低频 | 缓存 |
+| 类型 `DriveType` | WMI | 盘符换了才变 | 缓存 |
+
+例外一条：`statfs` 完全失败（该挂载不支持）时，`total` 与 `free` **成对**取缓存值。不能只补 `total` 不补 `free` —— 那会渲染成「总容量 512G / 可用 0B / 占用 100%」并把卡片标红。此时数字可能滞后至多一个 TTL。
+
+所以只缓存 WMI 三件套，规则（`server/fs-service.js` 的 `refreshDriveMeta` / `applyDriveMeta`）：
+
+1. **TTL 5 分钟**（`DRIVE_META_TTL_MS`），命中期间不查 WMI。
+2. **过期不阻塞**：后台发起重查，本次请求先用旧值，下次请求自然拿到新值。
+3. **冷缓存阻塞一次**：进程刚起（`driveMeta.at === 0`）时等待这一次查询，否则首屏没有卷标。
+4. **新盘符当场补**：枚举出的盘符不在缓存里（刚插的 U 盘），同步查一次。这是唯一会给单个请求附加约 3 s 的路径，且只发生在新盘第一次出现时。
+5. **失败退避 60 秒**（`DRIVE_META_RETRY_MS`）：WMI 失败不抛错，旧值继续用，1 分钟内不重试，避免每次进「此电脑」都重打一次 4 s 超时。
+6. **缓存只在进程内存**：不落盘、不进数据组、不进 `drive-registry.json`，重启即失效。
+
+明确不在缓存里的东西：
+
+- 盘符增删实时反映，拔掉盘不会留幽灵卡片；
+- 网盘登记列表 `networkDrives` 仍每次读 `codes/` 下的 `info.json`，与本缓存无关；
+- 前端对 `/api/drives` **没有**额外缓存；`/api/hostinfo`（卷 ID / 磁盘 SN）另有 30 s 前端缓存（`app.js` 的 `localHostInfoFor`），两者互不影响。
+
+接受的取舍：在资源管理器里改了卷标，页面最多 5 分钟内仍显示旧名。
 
 ***
 
