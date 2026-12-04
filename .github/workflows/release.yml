@@ -1,6 +1,7 @@
 name: Release zb web
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - 'v*'
