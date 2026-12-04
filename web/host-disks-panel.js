@@ -340,15 +340,11 @@ function renderDiskAliases() {
 }
 
 /**
- * 「磁盘 SN」视图：按主机列出物理磁盘序列号，一块盘一行。
- * 本机一栏走实时 /api/hostinfo（盘号 → 标识），其余主机走 RS 遥测上报；
- * 同名的遥测主机不再重复列出，避免本机出现两次。
+ * 纯函数：把本机实时探测与 RS 遥测合成「主机 → 磁盘 SN」分组。
+ * 本机一栏走 /api/hostinfo 的 physicalDisks（按盘号归并，一块盘一条）；
+ * 其余主机走遥测上报；与本机同名的遥测主机跳过，避免本机出现两次。
  */
-function renderDiskSerials() {
-  const list = $('hdDiskSerialList');
-  const count = $('hdDiskSerialCount');
-  if (!list) return;
-
+export function collectDiskSerialGroups(localInfo, hosts) {
   const fmtGB = (bytes) => {
     const n = Number(bytes);
     if (!Number.isFinite(n) || n <= 0) return null;
@@ -358,8 +354,7 @@ function renderDiskSerials() {
   const groups = [];
 
   // 1) 本机实时探测
-  const local = localHostInfo;
-  const physical = local?.physicalDisks || {};
+  const physical = localInfo?.physicalDisks || {};
   const localDisks = Object.values(physical)
     .map((d) => ({
       index: d?.diskNumber ?? null,
@@ -374,30 +369,42 @@ function renderDiskSerials() {
     }))
     .sort((a, b) => (a.index ?? 99) - (b.index ?? 99));
   if (localDisks.length) {
-    groups.push({ label: local?.host || '本机', tag: '本机实时', isLocal: true, disks: localDisks });
+    groups.push({ label: localInfo?.host || '本机', tag: '本机实时', isLocal: true, disks: localDisks });
   }
 
   // 2) RS 遥测主机
-  const localName = String(local?.host || '').toLowerCase();
-  for (const h of (currentTree?.hosts || [])) {
-    const name = h.hostname || h.deviceName || h.hostId;
+  const localName = String(localInfo?.host || '').toLowerCase();
+  for (const h of (Array.isArray(hosts) ? hosts : [])) {
+    const name = h?.hostname || h?.deviceName || h?.hostId;
     if (localName && String(name || '').toLowerCase() === localName) continue;
-    const disks = (h.disks || []).map((d) => ({
-      index: null,
-      model: d.model || null,
-      serial: d.serial || d.diskId || null,
-      source: 'rs',
-      letters: (d.volumes || []).map((v) => v.drive).filter(Boolean),
-      volumeIds: (d.volumes || []).map((v) => v.volumeId).filter(Boolean),
-      size: (d.logicalDisks || []).map((l) => l.sizeGB).filter((x) => x != null)
-        .reduce((a, b) => (a || 0) + b, 0) || d.totalSizeGB || null,
-      sizeIsGB: true,
-      bus: d.deviceId || null,
-      wmiSerial: null,
-    }));
+    const disks = (h?.disks || []).map((d) => {
+      const sumGB = (d?.logicalDisks || []).map((l) => l?.sizeGB).filter((x) => x != null)
+        .reduce((a, b) => (a || 0) + b, 0);
+      return {
+        index: null,
+        model: d?.model || null,
+        serial: d?.serial || d?.diskId || null,
+        source: 'rs',
+        letters: (d?.volumes || []).map((v) => v?.drive).filter(Boolean),
+        volumeIds: (d?.volumes || []).map((v) => v?.volumeId).filter(Boolean),
+        size: sumGB > 0 ? `${sumGB} GB` : null,
+        bus: d?.deviceId || null,
+        wmiSerial: null,
+      };
+    });
     if (!disks.length) continue;
     groups.push({ label: name || h.hostId, tag: 'RS 遥测', isLocal: false, disks });
   }
+
+  return groups;
+}
+
+function renderDiskSerials() {
+  const list = $('hdDiskSerialList');
+  const count = $('hdDiskSerialCount');
+  if (!list) return;
+
+  const groups = collectDiskSerialGroups(localHostInfo, currentTree?.hosts);
 
   const totalDisks = groups.reduce((n, g) => n + g.disks.length, 0);
   const withSerial = groups.reduce((n, g) => n + g.disks.filter((d) => d.serial).length, 0);
@@ -420,7 +427,7 @@ function renderDiskSerials() {
 
   list.innerHTML = summary + groups.map((g) => {
     const rows = g.disks.map((d) => {
-      const size = d.sizeIsGB ? (Number(d.size) > 0 ? `${d.size} GB` : null) : d.size;
+      const size = d.size;
       const head = [d.index != null ? `<span class="hd-unassigned">#${d.index}</span>` : null,
         d.model ? `<span>${esc(d.model)}</span>` : null,
         size ? `<span class="hd-unassigned">${esc(size)}</span>` : null,
