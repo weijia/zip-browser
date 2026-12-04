@@ -117,6 +117,9 @@ input[type="password"] { width: 100%; padding: 8px 10px; }
 .drive-name { font-weight: 500; }
 .drive-bar { height: 5px; border-radius: 99px; background: var(--bg-soft); margin: 14px 0 7px; overflow: hidden; }
 .drive-bar > div { height: 100%; background: #378add; }
+/* 剩余空间不足 10%：进度条与占用数字转红，其余布局不变 */
+.drive-card.drive-low .drive-bar > div { background: #c0503f; }
+.drive-card.drive-low .drive-meta .drive-used { color: #c0503f; }
 .drive-meta { font-size: 11px; color: var(--text-2); }
 .drive-volume { display: inline-block; margin-top: 4px; word-break: break-all; }
 /* 网络存储：只有登记信息、没有本地路径，卡片不可进入 */
