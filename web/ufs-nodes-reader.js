@@ -1,19 +1,46 @@
 // 从 RemoteStorage 账户根 ufs-nodes/ 读取 CPP daemon / home_cloud 上报的主机+磁盘信息。
 //
 // 与清单数据的区别：struct/、file-list/ 走 zen-fs-config 数据组 fs（挂载到 basePath），
-// 而 ufs-nodes/ 在 RS 账户根，数据组 fs 读不到，必须用独立 RS 客户端直连。
+// 而 ufs-nodes/ 在 RS 账户根（与 basePath 同级），数据组 fs 读不到，必须用独立 RS 客户端直连。
 // 凭据来自 manifest-sync.getRsCredentials()（复用同步组已连 RS 后端，零额外配置）。
 // 客户端 zen-rs-client.global.js（RemoteStorageFileSystem）按需注入，避免拖慢主页面。
+//
+// 成本控制：readFile 没有内容缓存，每个文件都是一次真实 HTTP RTT（实测 300-900ms），
+// 所以这里加了两层——应用层 TTL（本文件的 cache）挡掉重复开面板，目录列表靠复用
+// 同一客户端实例命中的 5 分钟 TTL 缓存，读文件本身并发 6 路。
 //
 // 归一化逻辑移植自 onenav/src/components/apps/hostmonitor/{fetch,normalize}.ts，
 // 分类规则与 my-data/docs/formats/host-disk-info-format.md 一致。
 
 const UFS_DIR = 'ufs-nodes';
 const ONLINE_THRESHOLD_MS = 30 * 60 * 1000;
+/** 遥测目录的缓存时效：面板反复开关不该每次都把 20+ 个文件重拉一遍。 */
+const CACHE_TTL_MS = 120 * 1000;
+/** 单次读取的并发上限：23 个文件串行要串 23 个 RTT。 */
+const READ_CONCURRENCY = 6;
 
 // 最近一次读取的详细过程，供「主机磁盘」面板显示诊断，定位「有卷没主机」断在哪一步。
 let lastDiagnostic = null;
 export function getLastReadDiagnostic() { return lastDiagnostic; }
+
+/** 缓存按「端点」区分：换账号 / 换 basePath 后不能复用上一份。 */
+let cache = { key: '', at: 0, value: null };
+/** 面板要显示「几分钟前读到的那份」，读数从这里取。 */
+export function getUfsCacheInfo() {
+  if (!cache.value) return null;
+  return { key: cache.key, at: cache.at, ageMs: Date.now() - cache.at, count: cache.value.length };
+}
+export function clearUfsCache() { cache = { key: '', at: 0, value: null }; }
+
+/** 复用同一个 RS 客户端实例：目录列表缓存挂在实例上，每次 new 就等于每次都重新拉目录。 */
+let rsClient = { key: '', fs: null };
+function getRsFs(Ctor, credentials) {
+  const key = `${String(credentials.href)}|${String(credentials.token)}`;
+  if (rsClient.fs && rsClient.key === key) return rsClient.fs;
+  const fs = new Ctor({ href: credentials.href, token: credentials.token, timeout: 30000 });
+  rsClient = { key, fs };
+  return fs;
+}
 
 function asString(v) {
   if (typeof v === 'string') return v;
@@ -221,8 +248,17 @@ function ensureClient() {
 /**
  * 从 RS 账户根列出并读取 ufs-nodes/ 下全部 JSON，返回归一化前的原始对象数组。
  * credentials: { href, token }。单文件失败跳过；401/403 抛特定错误提示重新授权。
+ *
+ * options.force=true 跳过缓存并失效目录列表（用户点「重新读取」时用）；
+ * 默认命中 2 分钟内的缓存——这个目录只在 CPP daemon 上报时变化，没必要每次开面板都全量拉。
  */
-export async function fetchUfsNodesRaw(credentials) {
+export async function fetchUfsNodesRaw(credentials, options = {}) {
+  const force = options.force === true;
+  const key = `${String(credentials?.href || '')}|${String(credentials?.basePath || '')}`;
+  if (!force && cache.value && cache.key === key && Date.now() - cache.at < CACHE_TTL_MS) {
+    return cache.value;
+  }
+
   const diag = {
     at: new Date().toISOString(),
     href: String(credentials?.href || ''),
@@ -230,6 +266,7 @@ export async function fetchUfsNodesRaw(credentials) {
     attempts: [],
     files: [],
     rawCount: 0,
+    cached: false,
     error: null,
   };
   lastDiagnostic = diag;
@@ -239,9 +276,14 @@ export async function fetchUfsNodesRaw(credentials) {
   }
   await ensureClient();
   const Ctor = globalThis.ZenRSClient.RemoteStorageFileSystem;
-  const fs = new Ctor({ href: credentials.href, token: credentials.token, timeout: 30000 });
-  // 清目录列表缓存，确保枚举到最新文件（写文件只失效直接父目录）。
-  try { await fs.invalidateDirListing(); } catch { /* ignore */ }
+  const fs = getRsFs(Ctor, credentials);
+  // 目录列表在客户端里有 5 分钟 TTL（getCachedDirListing/ensureDirListing），
+  // 只有强制刷新时才清掉它；清的是 Field，不是已废弃的 invalidateDirListing。
+  if (force) {
+    for (const field of ['dirListingCache', 'existenceCache']) {
+      try { fs[field]?.clear?.(); } catch { /* ignore */ }
+    }
+  }
 
   let names = [];
   for (const dir of [UFS_DIR, `${UFS_DIR}/`]) {
@@ -260,32 +302,46 @@ export async function fetchUfsNodesRaw(credentials) {
     }
   }
   const jsonNames = names.map((n) => String(n).replace(/^\.\//, '')).filter((n) => /\.json$/i.test(n));
-  const raws = [];
-  for (const name of jsonNames) {
-    const rec = { name };
-    diag.files.push(rec);
-    try {
-      const text = await decodeFileText(await fs.readFile(`${UFS_DIR}/${name}`));
-      rec.bytes = text.length;
-      rec.head = text.slice(0, 80);
+  // 按索引分配，保证诊断顺序与目录顺序一致，同时拿到并发收益。
+  const raws = new Array(jsonNames.length).fill(null);
+  const recs = jsonNames.map((name) => ({ name }));
+  diag.files.push(...recs);
+  let fatal = null;
+  let next = 0;
+  const worker = async () => {
+    for (;;) {
+      if (fatal) return;
+      const i = next++;
+      if (i >= jsonNames.length) return;
+      const name = jsonNames[i];
+      const rec = recs[i];
       try {
-        const obj = JSON.parse(text);
-        raws.push(obj);
-        const kind = classifyUfsNodes([obj])[0]?.kind;
-        rec.kind = kind;
-        rec.identity = obj.host_info?.device_uuid || obj.uuid || obj.serial || obj.host_uuid || null;
-        rec.hostname = obj.host_info?.hostname || obj.host_info?.device_name || obj.name || null;
-      } catch (e) { rec.parseError = `JSON 解析失败：${String(e?.message || e)}`; }
-    } catch (e) {
-      rec.readError = String(e?.message || e);
-      rec.status = e?.status ?? null;
-      if (e?.status === 401 || e?.status === 403) {
-        diag.error = '读文件鉴权失败 401/403';
-        throw new Error('RemoteStorage 鉴权失败（401/403）：当前令牌缺少 ufs-nodes 读权限，请重新连接同步组');
+        const text = await decodeFileText(await fs.readFile(`${UFS_DIR}/${name}`));
+        rec.bytes = text.length;
+        rec.head = text.slice(0, 80);
+        try {
+          const obj = JSON.parse(text);
+          raws[i] = obj;
+          const kind = classifyUfsNodes([obj])[0]?.kind;
+          rec.kind = kind;
+          rec.identity = obj.host_info?.device_uuid || obj.uuid || obj.serial || obj.host_uuid || null;
+          rec.hostname = obj.host_info?.hostname || obj.host_info?.device_name || obj.name || null;
+        } catch (e) { rec.parseError = `JSON 解析失败：${String(e?.message || e)}`; }
+      } catch (e) {
+        rec.readError = String(e?.message || e);
+        rec.status = e?.status ?? null;
+        if (e?.status === 401 || e?.status === 403) {
+          diag.error = '读文件鉴权失败 401/403';
+          fatal = new Error('RemoteStorage 鉴权失败（401/403）：当前令牌缺少 ufs-nodes 读权限，请重新连接同步组');
+        }
+        // 其它单文件错误跳过
       }
-      // 单文件读取失败跳过
     }
-  }
-  diag.rawCount = raws.length;
-  return raws;
+  };
+  await Promise.all(Array.from({ length: Math.min(READ_CONCURRENCY, jsonNames.length || 1) }, worker));
+  if (fatal) throw fatal;
+  const out = raws.filter(Boolean);
+  diag.rawCount = out.length;
+  cache = { key, at: Date.now(), value: out };
+  return out;
 }

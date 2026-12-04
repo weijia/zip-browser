@@ -2,7 +2,7 @@
 import { getConnectedFs, getRsCredentials, getActiveDataGroup, fetchLocalHostInfo, getDataGroupFs } from './manifest-sync.js';
 const getManifestFs = getConnectedFs;
 import { collectVolumes } from './manifest-volume-import.js';
-import { fetchUfsNodesRaw, normalizeUfsNodes, getLastReadDiagnostic } from './ufs-nodes-reader.js';
+import { fetchUfsNodesRaw, normalizeUfsNodes, getLastReadDiagnostic, getUfsCacheInfo } from './ufs-nodes-reader.js';
 import { mergeHostsWithVolumes, buildHostDiskDocument, buildHostTree } from './host-disk-merge.js';
 import {
   createDeviceRegistryStore, mappingBySerial, listVolumeMappings,
@@ -520,9 +520,9 @@ function recompute() {
   render();
 }
 
-async function reload() {
+async function reload({ force = false } = {}) {
   setError('');
-  setStatus('正在读取 RemoteStorage 遥测…');
+  setStatus(force ? '正在重新读取 RemoteStorage 遥测…' : '正在读取 RemoteStorage 遥测…');
   try {
     // 本机卷身份先读：/api/hostinfo 不依赖 RS，读不到（如兼容层没有该接口）只降级提示，不阻断归并。
     localHostError = '';
@@ -536,7 +536,9 @@ async function reload() {
     if (!creds) {
       throw new Error('未找到 RemoteStorage 凭据：请先在「同步收藏」面板连接一个含 RemoteStorage 后端的同步组');
     }
-    const raws = await fetchUfsNodesRaw(creds);
+    const raws = await fetchUfsNodesRaw(creds, { force });
+    const seen = getUfsCacheInfo();
+    const seenText = seen ? ` · 遥测读取于 ${Math.max(0, Math.round(seen.ageMs / 1000))} 秒前` : '';
     setStatus(`读到 ${raws.length} 份遥测记录，正在读取清单卷…`);
     currentRaw = raws;
     const { hosts } = normalizeUfsNodes(raws);
@@ -552,7 +554,7 @@ async function reload() {
     const local = s.localVolumes
       ? ` · 本机卷 ${s.localVolumes}（ID 精确 ${s.localMatched}${s.localOnly ? ` / 未入清单 ${s.localOnly}` : ''}）`
       : '';
-    setStatus(`归并完成：${s.volumes} 卷 / ${s.hosts} 主机 / ${s.matched} 已关联（手工 ${s.manualMatched}）${local}${localHostError ? `｜本机卷身份读取失败：${localHostError}` : ''}`, true);
+    setStatus(`归并完成：${s.volumes} 卷 / ${s.hosts} 主机 / ${s.matched} 已关联（手工 ${s.manualMatched}）${local}${localHostError ? `｜本机卷身份读取失败：${localHostError}` : ''}${seenText}`, true);
   } catch (err) {
     currentMerge = null;
     currentDoc = null;
@@ -1041,7 +1043,7 @@ export function initHostDisksPanel({ status } = {}) {
   void registry.init().then(() => { renderMappings(); });
   $('hostDiskBtn')?.addEventListener('click', open);
   $('hdClose')?.addEventListener('click', close);
-  $('hdRefresh')?.addEventListener('click', () => void reload());
+  $('hdRefresh')?.addEventListener('click', () => void reload({ force: true }));
   $('hdHideNoDisk')?.addEventListener('change', (e) => {
     setHideNoDisk(e.target?.checked);
     renderHosts();
