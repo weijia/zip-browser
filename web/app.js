@@ -2724,7 +2724,9 @@ async function renderDrives() {
     : '未写回数据组（点顶部「主机磁盘」读取并写回）';
   const mounts = HOST.drivesMode === 'mounts';
   const cards = drives.map((drive) => {
-    const used = drive.total ? Math.round(((drive.total - drive.free) / drive.total) * 100) : 0;
+    // 容量未知时不给百分比：显示 0% 会误导读成空盘。
+    const used = drive.total ? Math.round(((drive.total - drive.free) / drive.total) * 100) : null;
+    const usedText = used == null ? null : `占用 ${used}%`;
     // 本机卷身份：与「主机磁盘」归并里用的同一个 volumeId（.dir-struct-id / Windows 卷序列号）。
     const letter = String(drive.letter || '').toUpperCase();
     const localVolumeId = hostInfo?.volumes?.[letter] || null;
@@ -2734,8 +2736,8 @@ async function renderDrives() {
       const volumeID = volumeTagOf(drive.volumeId || localVolumeId);
       return `<div class="drive-card" data-action="drive" data-path="${esc(drive.path)}" data-name="${esc(label)}">
         <div class="drive-head"><span class="drive-letter"><span class="icon icon-dir"></span></span><span class="drive-name">${esc(label)}</span></div>
-        <div class="drive-bar"><div style="width:${used}%"></div></div>
-        <div class="drive-meta">${drive.total ? `${formatSize(drive.free)} 可用 / ${formatSize(drive.total)}` : '容量未知'} · ${esc(drive.kind || '存储')}<br><code>${esc(drive.path || '')}</code>${volumeID}</div>
+        <div class="drive-bar"><div style="width:${used ?? 0}%"></div></div>
+        <div class="drive-meta">${drive.total ? `${formatSize(drive.free)} 可用 / ${formatSize(drive.total)}` : '容量未知'}${usedText ? ` · ${usedText}` : ''} · ${esc(drive.kind || '存储')}<br><code>${esc(drive.path || '')}</code>${volumeID}</div>
       </div>`;
     }
     const kindClass = drive.kind === '可移动' ? ' removable' : (drive.kind === '网络映射' ? ' network' : '');
@@ -2748,8 +2750,8 @@ async function renderDrives() {
     const cardTitle = titleBits.length > 1 ? ` title="${esc(titleBits.join(' · '))}"` : '';
     return `<div class="drive-card" data-action="drive" data-path="${esc(drive.path)}" data-name="${esc(label)}" data-drive-letter="${esc(letter)}"${cardTitle}>
       <div class="drive-head"><span class="drive-letter${kindClass}">${drive.letter}:</span><span class="drive-name">${esc(label)}</span></div>
-      <div class="drive-bar"><div style="width:${used}%"></div></div>
-      <div class="drive-meta">${drive.total ? `${formatSize(drive.free)} 可用 / ${formatSize(drive.total)}` : '容量未知'} · ${esc(drive.kind)}${volumeTag}</div>
+      <div class="drive-bar"><div style="width:${used ?? 0}%"></div></div>
+      <div class="drive-meta">${drive.total ? `${formatSize(drive.free)} 可用 / ${formatSize(drive.total)}` : '容量未知'}${usedText ? ` · ${usedText}` : ''} · ${esc(drive.kind)}${volumeTag}</div>
     </div>`;
   }).join('');
 
