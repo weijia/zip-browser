@@ -120,6 +120,7 @@ zip-browser 能把本地目录/文件以 UFS bundle 形式登记到数据组 `/u
 | 类别 | 新路径 | 片内关键字段 |
 |---|---|---|
 | 卷/文件标签 | `file-tags/<volumeId>/<年>/tags-<ts>-<rand>.json` | `{version, at, host, events:[{op:'set'\|'remove', rel:'Photos/2024', tags:[...]}]}` |
+| 卷自身标签 | `volume-tags/<volumeKey>/<年>/tags-<ts>-<rand>.json` | `{version, kind:'volume-tags', at, host, volumeId, events:[{op:'set'\|'remove', rel:'', tags:[...]}]}` |
 | UFS 快照标签 | `ufs-tags/<bundleKey>/<年>/tags-<ts>-<rand>.json` | `{version, at, host, bundleId, events:[{op:'set'\|'remove', rel:'子目录/a.jpg', tags:[...]}]}` |
 | 网络存储标签 | `net-drive-tags/<netDriveKey>/<年>/tags-<ts>-<rand>.json` | `{version, at, host, events:[{op:'set'\|'remove', tag:'public_target'}]}` |
 
@@ -139,6 +140,7 @@ zip-browser 能把本地目录/文件以 UFS bundle 形式登记到数据组 `/u
 | 标签类别 | 身份（键的一部分） | 路径键 | 环境适应性 |
 |---|---|---|---|
 | 卷/文件标签 `file-tags` | 目录名 `<volumeId>`（卷根 `.dir-struct-id` UUID，跨机器稳定） | 卷内 `rel`，如 `Photos/2024`，无盘符 | 换机器后按当前盘符重解，标签命中 |
+| 卷自身标签 `volume-tags` | 目录名 `<volumeKey>` = `netDriveKey(volumeId)` | 无路径键，`rel` 恒为空串 | 跟着卷走；换机器、换盘符都不变 |
 | UFS 标签 `ufs-tags` | `<bundleKey>`（bundleId 派生，与机器无关） | bundle 内 `rel` | 天然稳定，无需改 |
 | 网盘标签 `net-drive-tags` | `netDriveKey(dir)`（网盘登记名的稳定键） | 无路径键，只有 `tag` | 登记名改一下就会换 key，改名需连同标签目录一起迁 |
 

@@ -883,6 +883,32 @@ meta 首行：
 
 * **这一步会破坏 onenav 的整表读写，必须两边同时改**；见 §10 D3。
 
+**卷标签** `/volume-tags`（2026-12-04 新增，只描述卷本身，不含路径）：
+
+```
+/volume-tags/<volumeKey>/<年>/tags-<YYYYMMDD-HHMMSS>-<6hex>.json
+```
+
+```
+{
+  "v": 2,
+  "kind": "volume-tags",
+  "at": 1764669600000,
+  "hostId": "dev_desktop",
+  "volumeId": "vol-...",
+  "events": [
+    { "op": "set", "rel": "", "tags": ["系统盘", "常用"] },
+    { "op": "remove", "rel": "" }
+  ]
+}
+```
+
+* `rel` 恒为空串，表示卷根本身——与 `ufs-tags` 的根节点同一约定，因此重放直接复用 `replayUfsTags`，不新增重放实现。
+* `<volumeKey>` = `netDriveKey(volumeId)`（净化 + 条件哈希）。新命名空间没有历史数据，直接采用安全键；`file-tags` 仍用 `safeKey`，两者只在 `volumeId` 含 `:` 等被净化字符时（如 `Richard::C`）得到不同目录名，待 `file-tags` 迁移时收敛，见 §10 D6。
+* 与 `file-tags` 的分工：`file-tags/<volumeKey>/` 存**卷内路径**的标签，`volume-tags/<volumeKey>/` 存**卷本身**的标签；同一个卷两个目录同时存在，互不覆盖，也不合并重放。
+* **不影响副本**：`copies/<targetKey>/` 的 `targetId` 依旧是网盘 `dir`（`ufs-public-publisher.js` 的 `const targetId = target.dir`），卷标签不参与副本去重、不改 `copyIdFor` 的输入。
+* 没有 `volumeId` 的卷不打卷标签，界面不显示入口——盘符和主机名都不是稳定身份，不能拿来当键。
+
 **UFS 标签**：保持 `/ufs-tags/<bundleKey>/<年>/tags-*.json`，不并入 `file-tags`；读侧把 `rel` 映射到 `fileKey` 做 join。
 
 **网盘标签**：保持 `/net-drive-tags/<safeDir>/<年>/tags-*.json`；`safeDir` 使用不可变 `dir`；`public_target` 只在这里。
@@ -1260,6 +1286,15 @@ meta 首行：
 * **B**：全部改成新命名（`publish-runs`、`user-index` 等）。更干净，但迁移面大、外部读取方要跟。
 
 * **C**：全部不动，只在 schema 内加字段。最保守，但 `selection.json` 的坏语义会继续。
+
+### D6. `file-tags` 的 `safeKey` 何时收敛到 `netDriveKey`？
+
+
+
+* **现状**：新命名空间 `volume-tags` 用 `netDriveKey`（净化 + 条件哈希），`file-tags` 用 `safeKey`（纯净化）。`volumeId` 含 `:` 时两者目录名不同（`Richard::C` → `Richard__C` vs `Richard__C-<hash>`）。
+* **A（本次采用）**：`volume-tags` 先独立用安全键，`file-tags` 不动。两者靠 `volumeId` 语义对应，不靠目录名对应；`file-tags` 将来迁移时一起切。
+* **B**：`volume-tags` 也用 `safeKey`，与 `file-tags` 目录名逐字一致。代价是继承 `safeKey` 的塌陷风险，新空间没必要背这个包袱。
+* **C**：立刻把 `file-tags` 切到 `netDriveKey` 并迁移旧目录。会同时动 onenav 读侧，本期不做。
 
 ***
 

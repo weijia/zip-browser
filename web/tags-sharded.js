@@ -78,6 +78,51 @@ export function fileTagsDir(volumeId) {
   return `file-tags/${safeKey(volumeId)}`;
 }
 
+/**
+ * 卷自身标签的命名空间（2026-12-04 新增）。
+ *
+ * 与 file-tags 的分工：file-tags 存「卷内路径」的标签，volume-tags 存「卷本身」的标签，
+ * 同一个卷两个目录同时存在，互不覆盖。
+ *
+ * 键用 netDriveKey（净化 + 条件哈希）：volumeId 含 `:` 时（如 `Richard::C`）不会被压成
+ * 同一个目录。新空间没有历史数据，不用背 safeKey 的塌陷包袱。
+ */
+export function volumeTagsDir(volumeId) {
+  return `volume-tags/${netDriveKey(volumeId)}`;
+}
+
+/** 读卷根标签，投影响成纯数组，调用方不用关心 rel。 */
+export async function readVolumeTags(connected, volumeId) {
+  const shards = await listShards(connected, volumeTagsDir(volumeId));
+  return replayUfsTags(shards).get('') || [];
+}
+
+/**
+ * 写卷根标签：整组替换，diff 成一片事件追加，不改旧片。
+ * tags 为空时写 remove，与重放语义一致（不留下空数组键）。
+ */
+export async function setVolumeTags(connected, volumeId, tags, options = {}) {
+  const clean = [];
+  const seen = new Set();
+  for (const tag of Array.isArray(tags) ? tags : []) {
+    const value = String(tag ?? '').trim();
+    if (!value || seen.has(value)) continue;
+    seen.add(value);
+    clean.push(value);
+  }
+  const capped = clean.slice(0, 8);
+  return appendShard(connected, volumeTagsDir(volumeId), 'tags', {
+    version: 2,
+    kind: 'volume-tags',
+    at: options.at ?? Date.now(),
+    host: options.host || 'zip-browser',
+    volumeId,
+    events: [capped.length
+      ? { op: 'set', rel: '', tags: capped }
+      : { op: 'remove', rel: '' }],
+  }, options);
+}
+
 export function stamp(now = Date.now(), random = Math.random()) {
   const date = new Date(now);
   const time = `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-`

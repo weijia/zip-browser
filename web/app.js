@@ -11,7 +11,7 @@ import { addTag, removeTag, rememberPath, listTags, keyForTarget } from './annot
 import { tagEntries, matchTagEntries, tagCounts, filterTagCounts, pickTagForQuery } from './tag-filter.js';
 import { initVault, openVault, openVaultForPassword, saveZipPassword, getVaultSessionId, getDefaultPassword, openDefaultPasswordModal } from './vault.js';
 import { initManifestSync, scheduleSync, fetchLocalHostInfo, getDataGroupFs, getConnectedFs, getActiveDataGroup, waitForDataGroupFs } from './manifest-sync.js';
-import { readUfsTags, setUfsNodeTags, setUfsNodesTags, readNetDriveTags } from './tags-sharded.js';
+import { readUfsTags, setUfsNodeTags, setUfsNodesTags, readNetDriveTags, readVolumeTags, setVolumeTags } from './tags-sharded.js';
 import { installPublisherCommand, runPublicPublish, readPublishHistory, setPublicTarget, resolveSource as ufsResolveSource, volumeLetters as ufsVolumeLetters } from './ufs-public-publisher.js';
 import { initDriveCache } from './drive-cache.js';
 import { initManifestVolumeImport } from './manifest-volume-import.js';
@@ -2836,6 +2836,7 @@ function fillDriveVolumeIds(hostInfo) {
     hint.hidden = false;
     hint.innerHTML = `本机 ${esc(hostInfo.host)} · 卷 ID 取卷根的 <code>.dir-struct-id</code>，没有标记文件时为 Windows 卷序列号`;
   }
+  const volumeIds = new Set();
   for (const card of stage.querySelectorAll('.drive-card[data-drive-letter]')) {
     const letter = card.dataset.driveLetter;
     const id = hostInfo?.volumes?.[letter];
@@ -2844,6 +2845,13 @@ function fillDriveVolumeIds(hostInfo) {
     const meta = card.querySelector('.drive-meta');
     if (meta && id && !meta.querySelector('.drive-volume')) {
       meta.insertAdjacentHTML('beforeend', `<br><span class="drive-volume" title="卷根的 .dir-struct-id；没有标记文件时回退 Windows 卷序列号">卷 ID <code>${esc(id)}</code></span>`);
+    }
+    // 卷标签挂在卡片底部；卷身份晚到，所以只在这里补，首屏不渲染空壳。
+    if (id) {
+      volumeIds.add(id);
+      if (!card.querySelector('.drive-tags')) {
+        card.insertAdjacentHTML('beforeend', volumeTagsHtml(id));
+      }
     }
     const bits = [`${letter}:`];
     if (id) bits.push(`卷 ID ${id}`);
@@ -2860,6 +2868,109 @@ function fillDriveVolumeIds(hostInfo) {
     if (serial) bits.push(`磁盘 SN ${serial}`);
     item.title = bits.join(' · ');
   }
+  if (volumeIds.size) void loadVolumeTags([...volumeIds]);
+}
+
+// 卷标签：缓存在内存里，卡片渲染是同步的，数据到了再替换那一段 DOM。
+const volumeTagsCache = new Map();
+
+function volumeTagsHtml(volumeId) {
+  const tags = volumeTagsCache.get(volumeId) || [];
+  const chips = tags.map((tag) => `<span class="tz-manual">${esc(tag)}<button type="button" class="tz-x" data-action="vol-tag-remove" data-volume-id="${esc(volumeId)}" data-tag="${esc(tag)}" title="移除这个标签">×</button></span>`).join('');
+  return `<div class="drive-tags" data-volume-id="${esc(volumeId)}">${chips}<button type="button" class="tz-add" data-action="vol-tag-add" data-volume-id="${esc(volumeId)}" title="给这个卷加标签（跟着卷走，换机器换盘符都还在）">+标签</button></div>`;
+}
+
+function refreshDriveTagRow(volumeId) {
+  document.querySelectorAll('.drive-tags[data-volume-id]').forEach((node) => {
+    if (node.dataset.volumeId !== volumeId) return;
+    node.outerHTML = volumeTagsHtml(volumeId);
+  });
+}
+
+async function loadVolumeTags(volumeIds) {
+  const connected = getConnectedFs();
+  if (!connected?.fp) return;
+  const missing = volumeIds.filter((id) => !volumeTagsCache.has(id));
+  if (!missing.length) return;
+  await Promise.all(missing.map(async (id) => {
+    try {
+      volumeTagsCache.set(id, await readVolumeTags(connected, id));
+    } catch {
+      volumeTagsCache.set(id, []);
+    }
+  }));
+  missing.forEach(refreshDriveTagRow);
+}
+
+function commitVolumeTag(volumeId, value) {
+  const tags = String(value || '').split(/[,，、]+/).map((tag) => tag.trim()).filter(Boolean).slice(0, 8);
+  const connected = getConnectedFs();
+  if (!connected?.fp) {
+    showError(new Error('数据同步组尚未就绪，无法写入卷标签'));
+    return;
+  }
+  if (!volumeId || !tags.length) return;
+  const next = [...(volumeTagsCache.get(volumeId) || [])];
+  for (const tag of tags) if (!next.includes(tag)) next.push(tag);
+  const capped = next.slice(0, 8);
+  volumeTagsCache.set(volumeId, capped);
+  refreshDriveTagRow(volumeId);
+  setVolumeTags(connected, volumeId, capped, { host: String(window.ZB_HOST?.host || 'pc') })
+    .then(() => status(`已给卷加标签：${tags.join('、')}`))
+    .catch((err) => {
+      volumeTagsCache.delete(volumeId);
+      refreshDriveTagRow(volumeId);
+      showError(err);
+    });
+}
+
+function removeVolumeTag(volumeId, tag) {
+  const connected = getConnectedFs();
+  if (!connected?.fp) {
+    showError(new Error('数据同步组尚未就绪，无法写入卷标签'));
+    return;
+  }
+  if (!volumeId || !tag) return;
+  const next = (volumeTagsCache.get(volumeId) || []).filter((item) => item !== tag);
+  volumeTagsCache.set(volumeId, next);
+  refreshDriveTagRow(volumeId);
+  setVolumeTags(connected, volumeId, next, { host: String(window.ZB_HOST?.host || 'pc') })
+    .then(() => status(`已移除标签：${tag}`))
+    .catch((err) => {
+      volumeTagsCache.delete(volumeId);
+      refreshDriveTagRow(volumeId);
+      showError(err);
+    });
+}
+
+function openVolumeTagInput(button) {
+  const host = button.closest('.drive-tags');
+  if (!host || host.querySelector('.row-tag-input')) return;
+  button.classList.add('hidden');
+  const input = document.createElement('input');
+  input.className = 'row-tag-input';
+  input.maxLength = 32;
+  input.placeholder = '标签名，回车确认';
+  input.autocomplete = 'off';
+  host.appendChild(input);
+  input.focus();
+  const finish = (commit) => {
+    if (!input.isConnected) return;
+    const value = input.value;
+    input.remove();
+    button.classList.remove('hidden');
+    if (commit) commitVolumeTag(host.dataset.volumeId, value);
+  };
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      finish(true);
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      finish(false);
+    }
+  });
+  input.addEventListener('blur', () => finish(true));
 }
 
 async function renderHostDisks(target) {
@@ -3812,11 +3923,23 @@ document.addEventListener('click', async (event) => {
     return;
   }
   // 行内标签区（含就地输入框）没有要导航的动作，避免 closest 落到行上触发目录导航。
-  const tagHost = event.target.closest?.('.row-tags');
-  if (tagHost && !event.target.closest?.('[data-action="row-tag-add"], [data-action="row-tag-remove"], [data-action="ufs-tag-add"], [data-action="ufs-tag-remove"]')) return;
+  const tagHost = event.target.closest?.('.row-tags, .drive-tags');
+  if (tagHost && !event.target.closest?.('[data-action="row-tag-add"], [data-action="row-tag-remove"], [data-action="ufs-tag-add"], [data-action="ufs-tag-remove"], [data-action="vol-tag-add"], [data-action="vol-tag-remove"]')) return;
   const element = event.target.closest('[data-action]');
   if (!element) return;
   const action = element.dataset.action;
+  if (action === 'vol-tag-add') {
+    event.preventDefault();
+    event.stopPropagation();
+    openVolumeTagInput(element);
+    return;
+  }
+  if (action === 'vol-tag-remove') {
+    event.preventDefault();
+    event.stopPropagation();
+    removeVolumeTag(element.dataset.volumeId, element.dataset.tag);
+    return;
+  }
   if (action === 'row-tag-add') {
     openRowTagInput(element);
     return;
