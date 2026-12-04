@@ -6,7 +6,7 @@ import { fetchUfsNodesRaw, normalizeUfsNodes, getLastReadDiagnostic } from './uf
 import { mergeHostsWithVolumes, buildHostDiskDocument, buildHostTree } from './host-disk-merge.js';
 import {
   createDeviceRegistryStore, mappingBySerial, listVolumeMappings,
-  hostAliasIndex, listHostAliases, diskAliasIndex, listDiskAliases,
+  hostAliasIndex, listHostAliases, diskAliasIndex, listDiskAliases, listDiskIdentities,
 } from './device-registry-store.js';
 import { invalidateHostDisksDoc, readHostDisksFrom, readHideNoDisk, writeHideNoDisk, HOST_DISKS_V2_PATH, HOST_DISKS_MIRROR_PATH, attachVolumeAliases } from './host-disks-browser.js';
 
@@ -304,7 +304,7 @@ function renderHostAliases() {
 function renderDiskAliases() {
   const list = $('hdDiskAliasList');
   const count = $('hdDiskAliasCount');
-  const groups = listDiskAliases(registry.data);
+  const groups = listDiskIdentities(registry.data);
   if (count) count.textContent = String(groups.length);
   if (!list) return;
   const datalist = $('hdDiskAliasIdOptions');
@@ -325,13 +325,18 @@ function renderDiskAliases() {
     list.innerHTML = '<div class="dc-empty">尚无磁盘归并。同一块盘的 SN 与 UUID 指向不同视图时，把别名归并到规范标识，磁盘会自动合并。</div>';
     return;
   }
-  list.innerHTML = groups.map((g) => `<div class="hd-map-row">
+  list.innerHTML = groups.map((g) => {
+    const self = (g.aliases || []).filter((a) => a.value.toLowerCase() !== g.id.toLowerCase());
+    const vols = g.volumeIds || [];
+    return `<div class="hd-map-row">
     <div>
-      <div><span class="hd-unassigned">规范</span> <code>${esc(g.canonicalId)}</code>${g.primaryName && g.primaryName !== g.canonicalId ? ` <span class="hd-host-uuid">${esc(g.primaryName)}</span>` : ''}</div>
-      <div>${g.aliases.map((a) => `<span class="hd-unassigned">别名 · ${esc(a.kind)}</span> <code>${esc(a.value)}</code>`).join('<br>') || '<span class="hd-unassigned">（无别名）</span>'}</div>
+      <div><span class="hd-unassigned">规范</span> <code>${esc(g.id)}</code>${g.primaryName && g.primaryName !== g.id ? ` <span class="hd-host-uuid">${esc(g.primaryName)}</span>` : ''}</div>
+      <div>${self.map((a) => `<span class="hd-unassigned">别名 · ${esc(a.kind)}${a.source ? ` / ${esc(a.source)}` : ''}</span> <code>${esc(a.value)}</code>`).join('<br>') || '<span class="hd-unassigned">（无别名）</span>'}</div>
+      ${vols.length ? `<div><span class="hd-unassigned">所属卷</span> ${vols.map((v) => `<code>${esc(v)}</code>`).join(' ')}</div>` : ''}
     </div>
-    <div class="hd-host-alias-actions">${g.aliases.map((a) => `<button type="button" class="dc-mini hd-host-alias-del hd-disk-alias-del" data-canonical="${esc(g.canonicalId)}" data-alias="${esc(a.value)}" title="删除这条别名">×</button>`).join('')}</div>
-  </div>`).join('');
+    <div class="hd-host-alias-actions">${self.map((a) => `<button type="button" class="dc-mini hd-host-alias-del hd-disk-alias-del" data-canonical="${esc(g.id)}" data-alias="${esc(a.value)}" title="删除这条别名">×</button>`).join('')}</div>
+  </div>`;
+  }).join('');
 }
 
 function renderStats() {
@@ -454,6 +459,89 @@ async function addMapping() {
     setStatus(`已添加映射 SN ${serial} → ${volumeId}`, true);
   } catch (err) {
     setMapError(err?.message || String(err));
+  }
+}
+
+/**
+ * 采集本机物理盘身份，两级写入设备身份注册表：
+ *   盘级 —— disk 实体，SN / WMI 原值 / PNPDeviceID 各一条 alias，links.volumeIds 记这块盘上有哪些卷；
+ *   卷级 —— volume 实体，只记自己的 volumeId / 盘符 / 所属盘 links.diskIds，不再抢占 SN。
+ * 一块盘对应多个卷是常态（D/E/I 同在一块 WD20EARX 上），所以 SN 必须落在盘上。
+ */
+async function collectLocalSerials() {
+  setMapError('');
+  const btn = $('hdCollectSerial');
+  if (btn) btn.disabled = true;
+  try {
+    const info = await fetchLocalHostInfo();
+    const physical = info?.physicalDisks || {};
+    const letters = Object.keys(info?.disks || {});
+    if (!Object.keys(physical).length && !letters.length) {
+      setMapError('本机没有读到物理磁盘（/api/hostinfo 未返回 physicalDisks）');
+      return;
+    }
+    let diskAdded = 0;
+    let volumeAdded = 0;
+    const skipped = [];
+
+    for (const [num, d] of Object.entries(physical)) {
+      const model = d?.model || null;
+      const pnp = d?.pnpDeviceId || null;
+      const serial = d?.serial || null;
+      const aliases = [];
+      if (serial) aliases.push({ value: serial, kind: 'serial', source: d?.serialSource || 'user' });
+      // WMI 原始值与真 SN 不同时也留一条，便于反查这块盘曾经报过什么
+      if (d?.wmiSerial && d.wmiSerial !== serial && !/^0+$/.test(d.wmiSerial)) {
+        aliases.push({ value: d.wmiSerial, kind: 'other', source: 'wmi' });
+      }
+      if (pnp) aliases.push({ value: pnp, kind: 'other', source: 'wmi' });
+      const canonical = serial || pnp;
+      if (!canonical) { skipped.push(`磁盘 ${num}: 无任何可用标识`); continue; }
+
+      try {
+        registry.upsertDiskIdentity({ id: canonical, serial, model, aliases, volumeIds: d?.volumeIds || [] });
+        diskAdded += 1;
+      } catch (err) {
+        skipped.push(`磁盘 ${num}: ${err?.message || String(err)}`);
+        continue;
+      }
+
+      for (const letter of d?.letters || []) {
+        const volumeId = info?.volumes?.[letter];
+        if (!volumeId) { skipped.push(`${letter}: 没有 volumeId`); continue; }
+        try {
+          registry.upsert({
+            volumeId,
+            serial,                       // 盘没 SN 时留空，卷仍登记归属
+            drive: letter,
+            hostname: info?.host,
+            diskIds: [canonical],
+          });
+          volumeAdded += 1;
+        } catch (err) {
+          skipped.push(`${letter}: ${err?.message || String(err)}`);
+        }
+      }
+    }
+
+    let syncNote = '';
+    if (diskAdded || volumeAdded) {
+      recompute();
+      // 落盘可能被同步组拖住：界面先给出结果，flush 超时不回滚（内存里已生效，后续同步会补上）。
+      const flushed = await Promise.race([
+        registry.flush().then(() => true, () => false),
+        new Promise((resolve) => setTimeout(() => resolve(false), 20000)),
+      ]);
+      if (!flushed) syncNote = '；数据组同步未完成，后台继续';
+    }
+    setStatus(
+      `采集本机 SN：磁盘 ${diskAdded} 块、卷 ${volumeAdded} 个${skipped.length ? `，跳过 ${skipped.length} 项（${skipped.join('；')}）` : ''}${syncNote}`,
+      diskAdded > 0 || volumeAdded > 0,
+    );
+  } catch (err) {
+    setMapError(`采集本机 SN 失败：${err?.message || String(err)}`);
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -851,6 +939,7 @@ export function initHostDisksPanel({ status } = {}) {
   }, true);
   $('hdWriteBack')?.addEventListener('click', () => void writeBack());
   $('hdMapAdd')?.addEventListener('click', () => void addMapping());
+  $('hdCollectSerial')?.addEventListener('click', () => void collectLocalSerials());
   $('hdMapSerial')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') void addMapping(); });
   $('hdMapVolume')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') void addMapping(); });
   for (const view of ['volumes', 'hosts', 'mappings', 'hostaliases', 'diskaliases']) {

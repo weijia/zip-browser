@@ -552,14 +552,34 @@ local:<hostId>:<abs>                 # 未归属任何已登记卷的本机路�
         { "value": "SN-XXXX", "kind": "serial", "source": "user", "observedAt": "..." },
         { "value": "D:", "kind": "driveLetter", "source": "scan", "observedAt": "..." }
       ],
-      "links": { "hostnames": ["DESKTOP-A"] },
+      "links": { "hostnames": ["DESKTOP-A"], "diskIds": ["SN-XXXX"] },
       "status": "active",
       "deletedAt": null,
+      "updatedAt": "..."
+    },
+    {
+      "id": "SN-XXXX",
+      "type": "disk",
+      "primaryName": "WDC WD20EARX-00PASB0",
+      "aliases": [
+        { "value": "SN-XXXX", "kind": "serial", "source": "smartctl" },
+        { "value": "5 0014ee 207fb2865", "kind": "wwn", "source": "smartctl" },
+        { "value": "SCSI\\DISK&VEN_WDC_WD20&PROD_EARX-00PASB0\\6&312728AD&1&000000", "kind": "other", "source": "wmi" }
+      ],
+      "links": { "volumeIds": ["vol-550e8400-...", "vol-550e8400-..."] },
       "updatedAt": "..."
     }
   ]
 }
 ```
+
+**盘与卷的分层**：SN 是物理盘的属性，不是卷的属性。一块盘常被切成多个卷（一块 WD20EARX 上同时挂 D/E/I 三个卷），所以：
+
+* `disk` 实体承载物理盘身份，`aliases` 可同时有 `serial`（真 SN）、`wwn`（LU WWN）、`other`（WMI 原始值 / PNPDeviceID）等多条；`links.volumeIds` 记录这块盘上有哪些卷。
+* `volume` 实体只承载卷身份（`volumeId` / `driveLetter` / `hostname`），`links.diskIds` 指向所属盘。卷上的 `serial` 只是冗余展示，用于按卷反查，不作为唯一性约束——同盘的多个卷里通常只有一个带 `serial`。
+* 采集入口：面板「采集本机 SN」读 `/api/hostinfo` 的 `physicalDisks`（按盘号归并），先落 `disk` 实体再把每个盘符落成 `volume`。WMI 读不到 SN 的老盘靠 `server/data/disk-serial-override.json`（管理员 `smartctl` 采集结果）补齐，该文件属本机、不入库。
+
+**别名唯一性分级**：`volumeId`、`volumeKey`、`serial`、`wwn`、`cacheDir` 是身份型，整表唯一（同一 value 只能指向一个实体）；`hostname`、`driveLetter`、`volumeLabel`、`deviceUuid` 等是属性型，允许多个实体同值（一台主机的每个卷都写同一个 `hostname`）。`host` / `disk` 的别名另按 type 分域，因此 `disk.serial` 与 `volume.serial` 可同值。
 
 
 

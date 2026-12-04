@@ -11,6 +11,7 @@
 import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { listDrives } from './fs-service.js';
 
@@ -58,15 +59,189 @@ export function readVolumeId(root) {
   return volumeSerial(root);
 }
 
+const ZERO_SERIAL_RE = /^0+$/;
+
+/**
+ * 物理磁盘 SN：盘符 → 所在磁盘的 SerialNumber。
+ * 走三条 CIM 关联（DiskDrive → DiskDriveToDiskPartition → LogicalDiskToPartition）在本地拼链；
+ * 不用 Get-Disk——这台机器上 Get-Disk 单次约 6 秒，会把这个接口拖到十几秒。
+ * 全零 SN（老盘常见 00000000000000000000）视为读不到，但仍保留盘条目：
+ * 盘本身有 PNPDeviceID 等标识，SN 只是其中一条 alias，不能因为 SN 读不到就整盘丢掉。
+ */
+const DISK_QUERY = [
+  '$ErrorActionPreference="SilentlyContinue";',
+  '$d = Get-CimInstance Win32_DiskDrive | ForEach-Object { [pscustomobject]@{ deviceId = $_.DeviceID; index = $_.Index; model = $_.Model; serial = $_.SerialNumber; pnp = $_.PNPDeviceID; bus = $_.InterfaceType; media = $_.MediaType; size = $_.Size } };',
+  '$dp = Get-CimInstance Win32_DiskDriveToDiskPartition | ForEach-Object { [pscustomobject]@{ disk = $_.Antecedent.DeviceID; partition = $_.Dependent.DeviceID } };',
+  '$pl = Get-CimInstance Win32_LogicalDiskToPartition | ForEach-Object { [pscustomobject]@{ partition = $_.Antecedent.DeviceID; logical = $_.Dependent.DeviceID } };',
+  '[pscustomobject]@{ disks = @($d); diskPart = @($dp); partLogical = @($pl) } | ConvertTo-Json -Compress -Depth 5',
+].join(' ');
+
+/**
+ * 管理员用 smartctl 采集到的真 SN，按物理盘号覆盖 WMI 的全零值。
+ * 文件不入同步组：只属于这台机器，换了机器就是无效数据。
+ * 格式：{ "1": "WD-WCAZAK926835", "2": "080305BB2200WBCVZR5C" }
+ */
+const SERIAL_OVERRIDE_PATH = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  'data',
+  'disk-serial-override.json',
+);
+
+function readSerialOverride() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(SERIAL_OVERRIDE_PATH, 'utf8'));
+    const out = {};
+    for (const [k, v] of Object.entries(raw || {})) {
+      const s = String(v ?? '').trim();
+      if (/^\d+$/.test(k) && s) out[k] = s;
+    }
+    return out;
+  } catch { return {}; }
+}
+
+/** SN 是否可作为身份：非全零、非空、不是重复填充。 */
+function trustedSerial(value) {
+  const s = String(value || '').trim();
+  if (!s || ZERO_SERIAL_RE.test(s)) return false;
+  // 老盘桥有时吐出 "        " 或 "000000000000" 加尾随空格
+  if (/^[0\s]+$/.test(s)) return false;
+  return s.length >= 6;
+}
+
+/** 一次 PowerShell 查询，缓存 30 秒：disks / physicalDisks 两个视图都从它派生，避免重复起进程。 */
+let diskCache = { at: 0, value: null };
+
+function readDiskTable() {
+  const now = Date.now();
+  if (diskCache.value && now - diskCache.at < 30000) return diskCache.value;
+  if (process.platform !== 'win32') return null;
+  let raw;
+  try {
+    raw = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', DISK_QUERY], {
+      windowsHide: true, timeout: 20000,
+    }).toString().trim();
+  } catch { return null; }
+  if (!raw) return null;
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch { return null; }
+  const table = {
+    disks: Array.isArray(parsed?.disks) ? parsed.disks : [],
+    diskParts: Array.isArray(parsed?.diskPart) ? parsed.diskPart : [],
+    partLogicals: Array.isArray(parsed?.partLogical) ? parsed.partLogical : [],
+    override: readSerialOverride(),
+  };
+  diskCache = { at: now, value: table };
+  return table;
+}
+
+/** 盘符 → 所在磁盘的可信 SN（供 /api/hostinfo 的 disks 字段与卡片悬浮提示用）。 */
+export function listDiskSerials() {
+  const table = readDiskTable();
+  if (!table) return {};
+  const { disks, diskParts, partLogicals } = table;
+
+  const letterByPartition = new Map();
+  for (const link of partLogicals) {
+    const partition = String(link?.partition || '').toLowerCase();
+    const letter = String(link?.logical || '').toUpperCase().replace(/:$/, '').slice(0, 1);
+    if (partition && /^[A-Z]$/.test(letter)) letterByPartition.set(partition, letter);
+  }
+
+  const out = {};
+  for (const link of diskParts) {
+    const diskKey = String(link?.disk || '').toLowerCase();
+    const letter = letterByPartition.get(String(link?.partition || '').toLowerCase());
+    if (!diskKey || !letter) continue;
+    const disk = disks.find((d) => String(d?.deviceId || '').toLowerCase() === diskKey);
+    if (!disk) continue;
+    const overrideSerial = table.override[String(disk.index ?? '')] || '';
+    const serial = overrideSerial || String(disk.serial || '').trim();
+    if (!trustedSerial(serial)) continue;
+    out[letter] = {
+      serial,
+      model: String(disk.model || '').trim() || null,
+      diskNumber: Number.isFinite(disk.index) ? disk.index : null,
+      serialSource: overrideSerial ? 'smartctl' : 'wmi',
+    };
+  }
+  return out;
+}
+
+/**
+ * 按物理盘归并：盘号 → { 型号、各标识、所属盘符与卷 }。
+ * 一块盘会被多个盘符共用（D/E/I 都在同一块 WD20EARX 上），所以身份必须落在盘上，
+ * 不能像串行映射那样一个 SN 只认一个卷。
+ */
+export function listPhysicalDisks(volumeIdByLetter = {}) {
+  const table = readDiskTable();
+  if (!table) return {};
+
+  const { disks, diskParts, partLogicals, override } = table;
+
+  const lettersByPartition = new Map();
+  for (const link of partLogicals) {
+    const partition = String(link?.partition || '').toLowerCase();
+    const letter = String(link?.logical || '').toUpperCase().replace(/:$/, '').slice(0, 1);
+    if (!partition || !/^[A-Z]$/.test(letter)) continue;
+    if (!lettersByPartition.has(partition)) lettersByPartition.set(partition, []);
+    lettersByPartition.get(partition).push(letter);
+  }
+
+  const out = {};
+  for (const disk of disks) {
+    const key = String(disk?.index ?? '');
+    if (!/^\d+$/.test(key)) continue;
+    const deviceId = String(disk?.deviceId || '').toLowerCase();
+    const letters = [];
+    for (const link of diskParts) {
+      if (String(link?.disk || '').toLowerCase() !== deviceId) continue;
+      for (const letter of lettersByPartition.get(String(link?.partition || '').toLowerCase()) || []) {
+        if (!letters.includes(letter)) letters.push(letter);
+      }
+    }
+    const wmiSerial = String(disk?.serial || '').trim();
+    const overrideSerial = override[key] || '';
+    const serial = overrideSerial || wmiSerial;
+    out[key] = {
+      diskNumber: Number(key),
+      model: String(disk?.model || '').trim() || null,
+      serial: trustedSerial(serial) ? serial : null,
+      wmiSerial: wmiSerial || null,
+      serialSource: overrideSerial ? 'smartctl' : (trustedSerial(wmiSerial) ? 'wmi' : null),
+      pnpDeviceId: String(disk?.pnp || '').trim() || null,
+      busType: String(disk?.bus || '').trim() || null,
+      mediaType: String(disk?.media || '').trim() || null,
+      sizeBytes: Number.isFinite(Number(disk?.size)) ? Number(disk.size) : null,
+      letters: letters.sort(),
+      volumeIds: letters.map((l) => volumeIdByLetter[l]).filter(Boolean),
+    };
+  }
+  return out;
+}
+
+/** 卷身份缓存：每盘一次 vol 调用，11 个盘串行要 10 秒上下，60 秒内复用。 */
+let volumesCache = { at: 0, value: null };
+
 export async function getHostInfo() {
   let host = 'pc';
   try { host = os.hostname() || 'pc'; } catch { /* 保持兜底 */ }
-  const drives = await listDrives().catch(() => []);
-  const volumes = {};
-  for (const drive of drives) {
-    const letter = String(drive?.letter || '').toUpperCase();
-    if (!/^[A-Z]$/.test(letter)) continue;
-    volumes[letter] = readVolumeId(`${letter}:\\`);
+  const now = Date.now();
+  let volumes = volumesCache.value;
+  if (!volumes || now - volumesCache.at > 60000) {
+    const drives = await listDrives().catch(() => []);
+    volumes = {};
+    for (const drive of drives) {
+      const letter = String(drive?.letter || '').toUpperCase();
+      if (!/^[A-Z]$/.test(letter)) continue;
+      volumes[letter] = readVolumeId(`${letter}:\\`);
+    }
+    volumesCache = { at: now, value: volumes };
   }
-  return { host, volumes };
+  return {
+    host,
+    volumes,
+    disks: listDiskSerials(),
+    // 盘级身份：一块盘一条，带 SN / PNPDeviceID / 所属盘符与卷，供注册表整盘落库。
+    physicalDisks: listPhysicalDisks(volumes),
+  };
 }

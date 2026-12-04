@@ -24,6 +24,9 @@ tests/dl-*/
 *.tmp
 ~$*
 
+# 本机物理盘 SN 覆盖（管理员 smartctl 采集，换机器即无效，不入库）
+server/data/
+
 # 操作系统
 Thumbs.db
 .DS_Store

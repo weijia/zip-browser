@@ -15,8 +15,14 @@ export const DATA_PATH = '/device-registry.json';
 
 const ALIAS_KINDS = new Set([
   'volumeId', 'volumeKey', 'serial', 'diskUuid', 'deviceUuid', 'hostname', 'volumeLabel',
-  'driveLetter', 'backendId', 'backendName', 'cacheDir', 'cacheLabel', 'webUuid', 'other',
+  'driveLetter', 'backendId', 'backendName', 'cacheDir', 'cacheLabel', 'webUuid', 'wwn', 'other',
 ]);
+
+/** links 里允许的数组键：volumes↔disks 双向归属，其余为历史键。 */
+const LINK_ARRAY_KEYS = ['hostnames', 'volumeIds', 'diskIds', 'backendIds', 'cacheDirs'];
+
+/** 身份型别名：整表唯一，同一 value 只能指向一个实体。其余 kind 是属性，允许多实体同值。 */
+const IDENTITY_ALIAS_KINDS = new Set(['volumeId', 'volumeKey', 'serial', 'wwn', 'cacheDir']);
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -68,13 +74,14 @@ export function sanitizeRegistry(raw) {
       const value = asString(a.value);
       const kind = asString(a.kind);
       if (!value || !kind || !ALIAS_KINDS.has(kind)) continue;
-      // deviceUuid / serial 等 alias 在不同实体类型上语义不同：
-      //   volume.deviceUuid = 「该卷来自哪台主机」的冗余标记
-      //   host.deviceUuid   = 主机的别名 UUID
-      //   disk.serial       = 物理磁盘别名（可与 volume.serial 映射同值但语义不同）
-      // 因此 host / disk 按 type 分域去重，volume / network 共用默认域。
-      const unique = type === 'host' || type === 'disk'
-        ? `${type}\u0000${kind}\u0000${value.toLowerCase()}`
+      // 按 my-data 第 6 节：同一 value+kind 整表最多指向一个 id —— 只对「身份型」别名成立。
+      // 身份型（volumeId / serial / wwn / cacheDir…）整表唯一，重复时保留首次出现；
+      // 属性型（hostname / driveLetter / volumeLabel / deviceUuid…）多个实体天然同值：
+      // 一台主机上的每个卷都写同一个 hostname，若按整表去重就只剩第一个卷有主机。
+      // 另外 host / disk 的别名按 type 分域：disk.serial 与 volume.serial 语义不同，可同值。
+      const scoped = type === 'host' || type === 'disk' || !IDENTITY_ALIAS_KINDS.has(kind);
+      const unique = scoped
+        ? `${type}\u0000${id}\u0000${kind}\u0000${value.toLowerCase()}`
         : `${kind}\u0000${value.toLowerCase()}`;
       if (claimed.has(unique)) continue;
       claimed.add(unique);
@@ -87,7 +94,7 @@ export function sanitizeRegistry(raw) {
     if (d.links && typeof d.links === 'object') {
       const deviceUuid = asString(d.links.deviceUuid);
       if (deviceUuid) links.deviceUuid = deviceUuid;
-      for (const key of ['hostnames', 'volumeIds', 'backendIds', 'cacheDirs']) {
+      for (const key of LINK_ARRAY_KEYS) {
         const arr = (Array.isArray(d.links[key]) ? d.links[key] : [])
           .map(asString).filter(Boolean);
         if (arr.length) links[key] = arr;
@@ -116,12 +123,22 @@ export function upsertVolumeMapping(registry, input) {
   const base = sanitizeRegistry(registry) || emptyRegistry();
   const volumeId = asString(input?.volumeId);
   const serial = asString(input?.serial);
-  if (!volumeId || !serial) throw new Error('缺少 volumeId 或 SN');
+  // SN 可以为空：老盘经 USB 桥读不到 SN 时，卷仍要登记自己的 volumeId / 盘符 / 所属盘。
+  if (!volumeId) throw new Error('缺少 volumeId');
 
-  for (const d of base.devices) {
-    if (d.id === volumeId) continue;
-    if (d.aliases.some((a) => a.kind === 'serial' && a.value.toLowerCase() === serial.toLowerCase())) {
-      throw new Error(`SN ${serial} 已映射到 ${d.id}，请先删除原映射`);
+  // 只在 volume 域内互斥：disk 实体上的 serial 与 volume.serial 语义不同
+  // （前者是物理盘标识，后者是"这个卷在哪块盘上"的映射），可同值共存。
+  // 带 diskIds 的调用来自采集：同一块盘的多个卷必然同 SN，盘级已登记且唯一，
+  // 此时卷上的 serial 只是冗余展示，撞车就跳过它，不能因此整条卷不写。
+  let writeSerial = !!serial;
+  if (serial) {
+    for (const d of base.devices) {
+      if (d.type !== 'volume') continue;
+      if (d.id === volumeId) continue;
+      if (d.aliases.some((a) => a.kind === 'serial' && a.value.toLowerCase() === serial.toLowerCase())) {
+        if (Array.isArray(input?.diskIds) && input.diskIds.length) { writeSerial = false; break; }
+        throw new Error(`SN ${serial} 已映射到 ${d.id}，请先删除原映射`);
+      }
     }
   }
 
@@ -138,12 +155,16 @@ export function upsertVolumeMapping(registry, input) {
     else device.aliases.push({ value, kind, source });
   };
   setAlias('volumeId', volumeId, 'dir-struct-gen');
-  setAlias('serial', serial, 'user');
+  setAlias('serial', writeSerial ? serial : null, 'user');
   setAlias('hostname', asString(input.hostname), 'user');
   setAlias('driveLetter', asString(input.drive), 'user');
   setAlias('deviceUuid', asString(input.deviceUuid), 'user');
   if (Array.isArray(input.hostnames) && input.hostnames.length) {
     device.links = { ...(device.links || {}), hostnames: input.hostnames.map(asString).filter(Boolean) };
+  }
+  if (Array.isArray(input.diskIds) && input.diskIds.length) {
+    const merged = new Set([...(device.links?.diskIds || []), ...input.diskIds.map(asString).filter(Boolean)]);
+    device.links = { ...(device.links || {}), diskIds: [...merged] };
   }
   if (asString(input.deviceUuid)) {
     device.links = { ...(device.links || {}), deviceUuid: asString(input.deviceUuid) };
@@ -355,7 +376,88 @@ export function removeDiskAlias(registry, canonicalId, aliasId) {
   return base;
 }
 
-/** 纯函数：别名标识（小写）→ 规范磁盘标识的索引；规范标识自身也指向自己。 */
+/**
+ * 纯函数：把一块物理盘的完整身份写入 disk 实体（一次可带多条标识）。
+ *
+ * 与 upsertDiskAlias 的分工：那个是「把某个标识归并到另一个标识」，一次只加一条、要求两者不同；
+ * 这个是从采集结果整盘落库，SN / WWN / PNPDeviceID 各一条 alias，并写 links.volumeIds 表示
+ * 这块盘上有哪些卷（一个盘对应多个卷是常态，因此不能把 SN 只挂到"代表卷"上）。
+ *
+ * input: { id?, idKind?, serial?, model?, aliases?: (string|{value,kind?,source?})[], volumeIds?, source? }
+ */
+export function upsertDiskIdentity(registry, input) {
+  const base = sanitizeRegistry(registry) || emptyRegistry();
+  const entries = [];
+  const push = (value, kind, source) => {
+    const v = asString(value);
+    if (!v) return;
+    const k = kind || diskIdKind(v);
+    if (!ALIAS_KINDS.has(k)) return;
+    if (entries.some((e) => e.value.toLowerCase() === v.toLowerCase())) return;
+    entries.push({ value: v, kind: k, source: asString(source) || 'user' });
+  };
+  push(input?.id, input?.idKind, input?.source);
+  push(input?.serial, 'serial', input?.source);
+  for (const a of Array.isArray(input?.aliases) ? input.aliases : []) {
+    if (a === null || a === undefined) continue;
+    if (typeof a === 'object') push(a.value, a.kind, a.source || input?.source);
+    else push(a, null, input?.source);
+  }
+  if (!entries.length) throw new Error('缺少磁盘标识');
+
+  const canonical = asString(input?.id)
+    || entries.find((e) => e.kind === 'serial')?.value
+    || entries[0].value;
+
+  for (const d of base.devices) {
+    if (d.type !== 'disk') continue;
+    if (d.id.toLowerCase() === canonical.toLowerCase()) continue;
+    const clash = d.aliases.find((a) => entries.some((e) => e.value.toLowerCase() === a.value.toLowerCase()));
+    if (clash) throw new Error(`磁盘标识 ${clash.value} 已归并到 ${d.id}，请先删除原归并`);
+  }
+
+  const now = new Date().toISOString();
+  let disk = base.devices.find((d) => d.type === 'disk' && d.id.toLowerCase() === canonical.toLowerCase());
+  if (!disk) {
+    disk = {
+      id: canonical,
+      type: 'disk',
+      primaryName: asString(input?.model) || asString(input?.primaryName) || canonical,
+      aliases: [],
+      updatedAt: now,
+    };
+    base.devices.push(disk);
+  } else if (asString(input?.model) && (!disk.primaryName || disk.primaryName === disk.id)) {
+    disk.primaryName = asString(input.model);
+  }
+  for (const e of entries) {
+    if (!disk.aliases.some((a) => a.value.toLowerCase() === e.value.toLowerCase())) disk.aliases.push(e);
+  }
+  const volumeIds = (Array.isArray(input?.volumeIds) ? input.volumeIds : []).map(asString).filter(Boolean);
+  if (volumeIds.length) {
+    const merged = new Set([...(disk.links?.volumeIds || []), ...volumeIds]);
+    disk.links = { ...(disk.links || {}), volumeIds: [...merged] };
+  }
+  disk.updatedAt = now;
+  base.updatedAt = now;
+  return base;
+}
+
+/** 纯函数：列出 disk 实体（含全部标识与所属卷），供面板展示与采集后核对。 */
+export function listDiskIdentities(registry) {
+  return (sanitizeRegistry(registry) || emptyRegistry()).devices
+    .filter((d) => d.type === 'disk')
+    .map((d) => ({
+      id: d.id,
+      primaryName: d.primaryName,
+      aliases: d.aliases.map((a) => ({ value: a.value, kind: a.kind, source: a.source })),
+      volumeIds: d.links?.volumeIds || [],
+      updatedAt: d.updatedAt,
+    }))
+    .sort((a, b) => a.id.localeCompare(b.id));
+}
+
+/** 纯函数：磁盘标识（小写）→ 规范磁盘标识的索引；规范标识自身也指向自己。 */
 export function diskAliasIndex(registry) {
   const out = new Map();
   for (const d of (sanitizeRegistry(registry) || emptyRegistry()).devices) {
@@ -430,8 +532,13 @@ export function createDeviceRegistryStore({ storage, repoFactory, readFs, flush,
       return true;
     } catch { return false; }
   }
+  // 写盘串行化：一次采集会连续 upsert 多条，并发 writeFile 可能让旧快照后落盘。
+  let writeChain = Promise.resolve();
   function persist(next) {
-    if (fileMode) { void writeFileData(next); return; }
+    if (fileMode) {
+      writeChain = writeChain.then(() => writeFileData(data), () => writeFileData(data));
+      return;
+    }
     writeLocal(next);
     writeRepo(next);
   }
@@ -511,6 +618,13 @@ export function createDeviceRegistryStore({ storage, repoFactory, readFs, flush,
     if (onChange) onChange(snapshot());
     return snapshot();
   }
+  /** 整盘落库：一次写入 SN / WWN / PNPDeviceID 等多条标识与所属卷。 */
+  function upsertDiskFull(input) {
+    data = upsertDiskIdentity(data, input);
+    persist(data);
+    if (onChange) onChange(snapshot());
+    return snapshot();
+  }
   function removeDisk(canonicalId, aliasId) {
     data = removeDiskAlias(data, canonicalId, aliasId);
     persist(data);
@@ -518,7 +632,10 @@ export function createDeviceRegistryStore({ storage, repoFactory, readFs, flush,
     return snapshot();
   }
   function flush() {
-    if (fileMode) return writeFileData(data);
+    if (fileMode) {
+      writeChain = writeChain.then(() => writeFileData(data), () => writeFileData(data));
+      return writeChain;
+    }
     if (repo && typeof repo.flush === 'function') {
       try { return repo.flush(); } catch { /* 离线忽略 */ }
     }
@@ -526,7 +643,8 @@ export function createDeviceRegistryStore({ storage, repoFactory, readFs, flush,
   }
 
   return {
-    init, snapshot, upsert, remove, upsertHost, removeHost, upsertDisk, removeDisk, flush,
+    init, snapshot, upsert, remove, upsertHost, removeHost, upsertDisk, removeDisk,
+    upsertDiskIdentity: upsertDiskFull, flush,
     get backend() { return backend; },
     get data() { return data; },
   };

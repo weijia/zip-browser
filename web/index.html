@@ -241,6 +241,7 @@
         <label>卷 volumeId <input id="hdMapVolume" type="text" list="hdMapVolumeOptions" placeholder="选择或输入 volumeId" autocomplete="off"></label>
         <datalist id="hdMapVolumeOptions"></datalist>
         <button id="hdMapAdd" type="button" class="primary">添加映射</button>
+        <button id="hdCollectSerial" type="button" class="dc-mini" title="读取本机物理磁盘 SerialNumber，按「盘符 → volumeId」自动补齐映射；同一块盘多个分区只写第一条，其余留给人工裁决">采集本机 SN</button>
       </div>
       <div id="hdMapError" class="modal-error"></div>
       <div id="hdMapList" class="dc-list hd-list"></div>

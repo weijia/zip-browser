@@ -457,8 +457,11 @@ let activeDirSizeJob = null;
 
 async function flushDirSizeQueue() {
   if (dirSizeRunning || !dirSizeQueue.size) return;
-  const paths = Array.from(dirSizeQueue).slice(0, 40);
-  for (const path of paths) dirSizeQueue.delete(path);
+  // 一次只送一个根目录：全选时排队几十上百个目录，逐个递归扫描，
+  // 避免多个目录同时 stat 把目标磁盘的 IO 抢光。
+  const [next] = dirSizeQueue;
+  dirSizeQueue.delete(next);
+  const paths = [next];
   dirSizeRunning = true;
   let jobId = '';
   let sawDone = false;
@@ -468,7 +471,8 @@ async function flushDirSizeQueue() {
   const controller = new AbortController();
   activeDirSizeJob = { controller, jobId: '', roots: paths };
   try {
-    // 一次任务可以带多个根目录；服务端全量递归，前端拿进度和每个目录的子树汇总。
+    // 每个任务只带一个根目录，服务端全量递归后回进度和子树汇总；
+    // 队列靠 dirSizeRunning 串行，前一个 done 才发下一个。
     const started = await api('/api/scan/jobs', {
       method: 'POST',
       body: JSON.stringify({
@@ -508,7 +512,10 @@ async function flushDirSizeQueue() {
           const dirs = Number(event.dirs) || 0;
           const files = Number(event.files) || 0;
           const bytes = Number(event.bytes) || 0;
-          status(`正在扫描：${dirs.toLocaleString('zh-CN')} 个目录 / ${files.toLocaleString('zh-CN')} 个文件 / ${formatSize(bytes)}`);
+          const queueText = dirSizeQueue.size ? ` · 队列还有 ${dirSizeQueue.size} 个目录` : '';
+          const currentName = event.current ? winBasename(event.current) : '';
+          const where = currentName ? `（${currentName}）` : '';
+          status(`正在扫描${where}：${dirs.toLocaleString('zh-CN')} 个目录 / ${files.toLocaleString('zh-CN')} 个文件 / ${formatSize(bytes)}${queueText}`);
           return;
         }
         if (event?.type === 'done') {
@@ -531,7 +538,10 @@ async function flushDirSizeQueue() {
           }
           applyDirSizeCache();
           const root = results.find((item) => pathKey(item.path) === pathKey(paths[0]));
-          if (root) status(`目录体积：${dirSizeDetail(root)}`);
+          if (root) {
+            const label = dirSizeNotify.get(paths[0]) || winBasename(paths[0]) || paths[0];
+            status(`${label}：${dirSizeDetail(root)}`);
+          }
           return;
         }
         if (event?.type === 'error') {
@@ -566,7 +576,14 @@ async function flushDirSizeQueue() {
   }
 }
 
-function cancelActiveDirSizeScan() {
+function cancelActiveDirSizeScan(clearQueue = false) {
+  if (clearQueue && dirSizeQueue.size) {
+    // 离开这棵目录树就把还没轮到的目录丢掉，别在别的页面上继续压磁盘。
+    for (const path of dirSizeQueue) {
+      if (dirSizeCache.get(path) === 'pending') dirSizeCache.delete(path);
+    }
+    dirSizeQueue.clear();
+  }
   if (!activeDirSizeJob) return;
   activeDirSizeJob.controller.abort();
 }
@@ -595,6 +612,32 @@ function requestDirSize(path, name, notify = false) {
   if (notify) dirSizeNotify.set(path, name || path);
   updateDirSizeDisplays(path);
   scheduleDirSizeFlush();
+}
+
+// 「全选」：把当前页所有目录行排进队列。队列本身一次只跑一个目录，
+// 所以这里是「全部都要算，但一个一个来」，不会同时压目标磁盘。
+function requestDirSizeForAllDirs() {
+  const seen = new Set();
+  const targets = [];
+  for (const box of document.querySelectorAll('.trash-check[data-dir="true"]')) {
+    const path = box.dataset.path;
+    if (!path) continue;
+    const key = pathKey(path);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    targets.push({ path, name: box.dataset.name || path });
+  }
+  if (!targets.length) return 0;
+  let queued = 0;
+  for (const item of targets) {
+    const before = cachedDirSize(item.path);
+    requestDirSize(item.path, item.name, false);
+    if (!(before && typeof before === 'object')) queued += 1;
+  }
+  status(queued
+    ? `已排队计算 ${queued} 个目录的体积，逐个扫描（一次只读一个目录）`
+    : `这 ${targets.length} 个目录的体积已经算过`);
+  return queued;
 }
 
 // 加密归档标记：后端列目录时只读头尾探测，encrypted === true 才显示；
@@ -1063,7 +1106,7 @@ function navigate(target, push = true) {
   // 只有离开这棵正在扫描的树才取消任务，避免白扫。
   const keepScan = target?.kind === 'dir'
     && activeDirSizeJob?.roots?.some((root) => pathWithin(target.path, root));
-  if (!keepScan) cancelActiveDirSizeScan();
+  if (!keepScan) cancelActiveDirSizeScan(true);
   state.target = target;
   if (push) {
     state.index += 1;
@@ -2697,7 +2740,13 @@ async function renderDrives() {
     }
     const kindClass = drive.kind === '可移动' ? ' removable' : (drive.kind === '网络映射' ? ' network' : '');
     const label = drive.label || drive.kind;
-    return `<div class="drive-card" data-action="drive" data-path="${esc(drive.path)}" data-name="${esc(label)}" data-drive-letter="${esc(letter)}"${localVolumeId ? ` title="${esc(`${drive.letter}: · 卷 ID ${localVolumeId}`)}"` : ''}>
+    // 悬浮提示带上物理盘 SN：/api/hostinfo 已按盘符读到 SerialNumber，卡片版面保持原样不占一行。
+    const localSerial = hostInfo?.disks?.[letter]?.serial || '';
+    const titleBits = [`${drive.letter}:`];
+    if (localVolumeId) titleBits.push(`卷 ID ${localVolumeId}`);
+    if (localSerial) titleBits.push(`磁盘 SN ${localSerial}`);
+    const cardTitle = titleBits.length > 1 ? ` title="${esc(titleBits.join(' · '))}"` : '';
+    return `<div class="drive-card" data-action="drive" data-path="${esc(drive.path)}" data-name="${esc(label)}" data-drive-letter="${esc(letter)}"${cardTitle}>
       <div class="drive-head"><span class="drive-letter${kindClass}">${drive.letter}:</span><span class="drive-name">${esc(label)}</span></div>
       <div class="drive-bar"><div style="width:${used}%"></div></div>
       <div class="drive-meta">${drive.total ? `${formatSize(drive.free)} 可用 / ${formatSize(drive.total)}` : '容量未知'} · ${esc(drive.kind)}${volumeTag}</div>
@@ -2786,16 +2835,26 @@ function fillDriveVolumeIds(hostInfo) {
   for (const card of stage.querySelectorAll('.drive-card[data-drive-letter]')) {
     const letter = card.dataset.driveLetter;
     const id = hostInfo?.volumes?.[letter];
-    if (!id) continue;
+    const serial = hostInfo?.disks?.[letter]?.serial || '';
+    if (!id && !serial) continue;
     const meta = card.querySelector('.drive-meta');
-    if (!meta || meta.querySelector('.drive-volume')) continue;
-    meta.insertAdjacentHTML('beforeend', `<br><span class="drive-volume" title="卷根的 .dir-struct-id；没有标记文件时回退 Windows 卷序列号">卷 ID <code>${esc(id)}</code></span>`);
-    card.title = `${letter}: · 卷 ID ${id}`;
+    if (meta && id && !meta.querySelector('.drive-volume')) {
+      meta.insertAdjacentHTML('beforeend', `<br><span class="drive-volume" title="卷根的 .dir-struct-id；没有标记文件时回退 Windows 卷序列号">卷 ID <code>${esc(id)}</code></span>`);
+    }
+    const bits = [`${letter}:`];
+    if (id) bits.push(`卷 ID ${id}`);
+    if (serial) bits.push(`磁盘 SN ${serial}`);
+    card.title = bits.join(' · ');
   }
   for (const item of sidebar.querySelectorAll('.side-item[data-drive-letter]')) {
     const letter = item.dataset.driveLetter;
     const id = hostInfo?.volumes?.[letter];
-    if (id) item.title = `${letter}: · 卷 ID ${id}`;
+    const serial = hostInfo?.disks?.[letter]?.serial || '';
+    if (!id && !serial) continue;
+    const bits = [`${letter}:`];
+    if (id) bits.push(`卷 ID ${id}`);
+    if (serial) bits.push(`磁盘 SN ${serial}`);
+    item.title = bits.join(' · ');
   }
 }
 
@@ -4047,6 +4106,8 @@ document.addEventListener('click', async (event) => {
   }
   if (action.startsWith('trash-')) {
     await handleTrashAction(action, element, event);
+    // 全选后把每个目录都算上体积，但排队逐个跑。
+    if (action === 'trash-all' && element.checked) requestDirSizeForAllDirs();
     return;
   }
   if (action === 'selection-add-files') {
