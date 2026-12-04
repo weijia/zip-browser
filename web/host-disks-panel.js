@@ -104,15 +104,27 @@ const MATCH_BADGE = {
 function rowCard(r) {
   const badge = MATCH_BADGE[r.matchBy] || MATCH_BADGE.unmatched;
   const t = r.telemetry;
+  // 占用百分比：优先用遥测自带的容量/剩余算，没有则回退本机 /api/hostinfo 的盘符占用。
+  const usagePct = (() => {
+    if (t && t.sizeGB != null && t.freeSpaceGB != null && Number(t.sizeGB) > 0) {
+      return (Number(t.sizeGB) - Number(t.freeSpaceGB)) / Number(t.sizeGB);
+    }
+    const letter = String(r.drive || '').toUpperCase().replace(/:$/, '').slice(0, 1);
+    const usage = localHostInfo?.volumeUsage?.[letter];
+    return usage?.usedPercent == null ? null : Number(usage.usedPercent);
+  })();
   // 本机读到的卷 ID 与清单 volumeId 不一致时单独标出来：两个都是同一块盘的身份，不能丢。
   const localId = r.localVolumeId && r.localVolumeId !== r.volumeId ? `本机卷 ID ${r.localVolumeId}` : null;
   const meta = t
     ? [t.hostname || t.deviceName, t.serial ? `SN ${t.serial}` : null,
        t.volumeName, t.sizeGB != null ? `容量 ${t.sizeGB} GB` : null,
        t.freeSpaceGB != null ? `剩余 ${t.freeSpaceGB} GB` : null,
+       usagePct != null ? `占用 ${Math.round(usagePct * 100)}%` : null,
        t.health ? `SMART ${t.health}` : null, localId].filter(Boolean).map(esc).join(' · ')
     : (r.localOnly
-      ? `本机卷 ID ${esc(r.localVolumeId || r.volumeId)} · 本机磁盘还没导出清单，文件列表未知`
+      ? [`本机卷 ID ${esc(r.localVolumeId || r.volumeId)}`,
+         usagePct != null ? `占用 ${Math.round(usagePct * 100)}%` : null,
+         '本机磁盘还没导出清单，文件列表未知'].filter(Boolean).join(' · ')
       : (r.manualSerial ? `映射 SN ${esc(r.manualSerial)} · （遥测无记录）` : '（遥测无匹配记录）'));
   const key = foldKey('vol', r.volumeId);
   return `<details class="hd-item hd-fold" ${foldAttrs(key)}>
@@ -369,9 +381,6 @@ export function collectDiskSerialGroups(localInfo, hosts) {
       // 占用率分母是「该盘已格式化卷之和」，未分配空间不算已用。
       // Number(null) === 0，必须显式判空，否则读不到占用的盘会被当成 0%。
       usedPercent: d?.usedPercent == null ? null : (Number.isFinite(Number(d.usedPercent)) ? Number(d.usedPercent) : null),
-      used: fmtGB(d?.usedBytes),
-      usable: fmtGB(d?.volumeSizeBytes),
-      free: fmtGB(d?.freeBytes),
     }))
     .sort((a, b) => (a.index ?? 99) - (b.index ?? 99));
   if (localDisks.length) {
@@ -389,8 +398,6 @@ export function collectDiskSerialGroups(localInfo, hosts) {
         .reduce((a, b) => (a || 0) + b, 0);
       const usedGB = logicals.map((l) => l?.usedSpaceGB).filter((x) => x != null)
         .reduce((a, b) => (a || 0) + b, 0);
-      const freeGB = logicals.map((l) => l?.freeSpaceGB).filter((x) => x != null)
-        .reduce((a, b) => (a || 0) + b, 0);
       const hasUsed = logicals.some((l) => l?.usedSpaceGB != null);
       return {
         index: null,
@@ -403,9 +410,6 @@ export function collectDiskSerialGroups(localInfo, hosts) {
         bus: d?.deviceId || null,
         wmiSerial: null,
         usedPercent: hasUsed && sumGB > 0 ? usedGB / sumGB : null,
-        used: hasUsed && usedGB > 0 ? `${usedGB.toFixed(1)} GB` : null,
-        usable: sumGB > 0 ? `${sumGB.toFixed(1)} GB` : null,
-        free: logicals.some((l) => l?.freeSpaceGB != null) ? `${freeGB.toFixed(1)} GB` : null,
       };
     });
     if (!disks.length) continue;
@@ -415,20 +419,13 @@ export function collectDiskSerialGroups(localInfo, hosts) {
   return groups;
 }
 
-/** 占用条：百分比 + 已用/可容量。读不到占用时返回空串，不占版面。 */
+/** 占用百分比一行。读不到占用时返回空串，不占版面。 */
 export function renderUsage(d) {
   // 注意 Number(null) === 0：必须先挡掉 null/undefined，否则读不到占用的盘会显示 0%。
   const raw = d?.usedPercent;
   if (raw == null || raw === '' || !Number.isFinite(Number(raw))) return '';
   const percent = Math.round(Math.min(1, Math.max(0, Number(raw))) * 100);
-  const tone = percent >= 90 ? ' is-bad' : percent >= 75 ? ' is-warn' : '';
-  const detail = [d.used ? `已用 ${d.used}` : null, d.usable ? `/ ${d.usable}` : null]
-    .filter(Boolean).join(' ');
-  return `<div class="hd-usage">`
-    + `<span class="hd-usage-bar"><span class="hd-usage-fill${tone}" style="width:${percent}%"></span></span>`
-    + `<span>${percent}%</span>`
-    + (detail ? `<span class="hd-unassigned" style="margin:0">${esc(detail)}</span>` : '')
-    + `</div>`;
+  return `<div class="hd-usage">占用 ${percent}%</div>`;
 }
 
 function renderDiskSerials() {

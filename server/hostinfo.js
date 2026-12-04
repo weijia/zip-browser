@@ -247,6 +247,30 @@ export function listPhysicalDisks(volumeIdByLetter = {}) {
   return out;
 }
 
+/**
+ * 盘符 → 容量 / 剩余 / 占用。只取本地固定盘（DriveType=3），
+ * 网络盘和光驱的体积对「占用百分比」没有意义。
+ */
+export function listVolumeUsage() {
+  const table = readDiskTable();
+  if (!table) return {};
+  const out = {};
+  for (const item of table.logicals || []) {
+    const letter = String(item?.id || '').toUpperCase().replace(/:$/, '').slice(0, 1);
+    const size = Number(item?.size);
+    const free = Number(item?.free);
+    if (!/^[A-Z]$/.test(letter) || !Number.isFinite(size) || size <= 0) continue;
+    const freeBytes = Number.isFinite(free) ? Math.min(Math.max(free, 0), size) : null;
+    out[letter] = {
+      sizeBytes: size,
+      freeBytes,
+      usedBytes: freeBytes == null ? null : size - freeBytes,
+      usedPercent: freeBytes == null ? null : (size - freeBytes) / size,
+    };
+  }
+  return out;
+}
+
 /** 卷身份缓存：每盘一次 vol 调用，11 个盘串行要 10 秒上下，60 秒内复用。 */
 let volumesCache = { at: 0, value: null };
 
@@ -271,5 +295,7 @@ export async function getHostInfo() {
     disks: listDiskSerials(),
     // 盘级身份：一块盘一条，带 SN / PNPDeviceID / 所属盘符与卷，供注册表整盘落库。
     physicalDisks: listPhysicalDisks(volumes),
+    // 盘符级占用：容量、剩余、已用百分比，供卷视图与磁盘 SN 视图直接展示。
+    volumeUsage: listVolumeUsage(),
   };
 }
