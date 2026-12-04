@@ -281,3 +281,33 @@ export async function setNetDriveTag(connected, dir, tag, enabled, options = {})
     events: [{ op: enabled ? 'set' : 'remove', tag: String(tag) }],
   }, options);
 }
+
+/**
+ * 整组替换网盘标签：先读现状，只把差异写成一片事件，不动旧片。
+ *
+ * 与 setVolumeTags 对称。不改重放器、不引入 reset 操作，所以旧片和 oneNAV 侧
+ * 都不受影响；代价是多一次读，标签数量很小。
+ * 无变化时不写片，避免空片堆积。
+ */
+export async function setNetDriveTags(connected, dir, tags, options = {}) {
+  const clean = [];
+  const seen = new Set();
+  for (const tag of Array.isArray(tags) ? tags : []) {
+    const value = String(tag ?? '').trim();
+    if (!value || seen.has(value)) continue;
+    seen.add(value);
+    clean.push(value);
+  }
+  const capped = clean.slice(0, 8);
+  const prev = await readNetDriveTags(connected, dir);
+  const events = [];
+  for (const tag of capped) if (!prev.has(tag)) events.push({ op: 'set', tag });
+  for (const tag of prev) if (!capped.includes(tag)) events.push({ op: 'remove', tag });
+  if (!events.length) return null;
+  return appendShard(connected, netDriveTagsDir(dir), 'tags', {
+    version: 1,
+    at: options.at ?? Date.now(),
+    host: options.host || 'pc',
+    events,
+  }, options);
+}

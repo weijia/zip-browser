@@ -122,7 +122,7 @@ zip-browser 能把本地目录/文件以 UFS bundle 形式登记到数据组 `/u
 | 卷/文件标签 | `file-tags/<volumeId>/<年>/tags-<ts>-<rand>.json` | `{version, at, host, events:[{op:'set'\|'remove', rel:'Photos/2024', tags:[...]}]}` |
 | 卷自身标签 | `volume-tags/<volumeKey>/<年>/tags-<ts>-<rand>.json` | `{version, kind:'volume-tags', at, host, volumeId, events:[{op:'set'\|'remove', rel:'', tags:[...]}]}` |
 | UFS 快照标签 | `ufs-tags/<bundleKey>/<年>/tags-<ts>-<rand>.json` | `{version, at, host, bundleId, events:[{op:'set'\|'remove', rel:'子目录/a.jpg', tags:[...]}]}` |
-| 网络存储标签 | `net-drive-tags/<netDriveKey>/<年>/tags-<ts>-<rand>.json` | `{version, at, host, events:[{op:'set'\|'remove', tag:'public_target'}]}` |
+| 网络存储标签 | `net-drive-tags/<netDriveKey>/<年>/tags-<ts>-<rand>.json` | `{version, at, host, events:[{op:'set'\|'remove', tag:'<任意标签>'}]}`；`public_target` 是其中一个普通标签 |
 
 - `<bundleKey>` = `ufsTagKey(bundleId)`，与 UFS 标签现状同名规则。
 - `<netDriveKey>` = `netDriveKey(dir)`：网盘登记名允许中文，而字符净化只会保留 `[A-Za-z0-9._-]`，纯中文名会全部塌成 `unknown` 导致多个网盘共用一套标签、发布时扇出到错误目标。因此净化结果与原名不一致时追加 `shortHash(原名)` 后缀（与 `ufsTagKey` 同口径）；纯 ASCII 安全名保持原名，已有数据不受影响。

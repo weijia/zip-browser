@@ -911,7 +911,12 @@ meta 首行：
 
 **UFS 标签**：保持 `/ufs-tags/<bundleKey>/<年>/tags-*.json`，不并入 `file-tags`；读侧把 `rel` 映射到 `fileKey` 做 join。
 
-**网盘标签**：保持 `/net-drive-tags/<safeDir>/<年>/tags-*.json`；`safeDir` 使用不可变 `dir`；`public_target` 只在这里。
+**网盘标签**：保持 `/net-drive-tags/<safeDir>/<年>/tags-*.json`；`safeDir` 使用不可变 `dir`。
+
+* 标签是任意字符串；`public_target` 只是其中一个普通标签，由发布逻辑消费。取消它就等于该网盘不再是发布目标（2026-12-04 定，B 方案：标签行上可以直接点 × 删掉，不再单独保护）。
+* 写入用 `setNetDriveTags`（整组替换），与 `setVolumeTags` 对称；单标签开关 `setNetDriveTag` 保留给「设为 / 取消发布目标」按钮，两者写同一份数据。
+* `public_target` 与普通标签共用同一命名空间，不另开目录；发布读取仍只认这一个值，其他标签不影响发布扇出。
+* 与 `copies/` 的关系：`targetId` 仍取 `dir`，网盘标签不参与副本键计算。
 
 **自动标签**：只在 `struct` 导出时计算，不落事实源。
 

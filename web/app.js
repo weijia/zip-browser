@@ -11,7 +11,7 @@ import { addTag, removeTag, rememberPath, listTags, keyForTarget } from './annot
 import { tagEntries, matchTagEntries, tagCounts, filterTagCounts, pickTagForQuery } from './tag-filter.js';
 import { initVault, openVault, openVaultForPassword, saveZipPassword, getVaultSessionId, getDefaultPassword, openDefaultPasswordModal } from './vault.js';
 import { initManifestSync, scheduleSync, fetchLocalHostInfo, getDataGroupFs, getConnectedFs, getActiveDataGroup, waitForDataGroupFs } from './manifest-sync.js';
-import { readUfsTags, setUfsNodeTags, setUfsNodesTags, readNetDriveTags, readVolumeTags, setVolumeTags } from './tags-sharded.js';
+import { readUfsTags, setUfsNodeTags, setUfsNodesTags, readNetDriveTags, setNetDriveTag, setNetDriveTags, readVolumeTags, setVolumeTags } from './tags-sharded.js';
 import { installPublisherCommand, runPublicPublish, readPublishHistory, setPublicTarget, resolveSource as ufsResolveSource, volumeLetters as ufsVolumeLetters } from './ufs-public-publisher.js';
 import { initDriveCache } from './drive-cache.js';
 import { initManifestVolumeImport } from './manifest-volume-import.js';
@@ -1626,19 +1626,30 @@ function describeKeyForTags(key) {
 
 let ufsView = { path: UFS_ROOT, entries: [], bundles: [] };
 let publicTargets = new Set();
+// 网盘标签缓存：dir -> string[]。publicTargets 是它的派生视图，给发布流程和快捷按钮用。
+const netDriveTagsCache = new Map();
 
-/** 从数据组重放各网盘的 public_target 标签；未就绪时按空集合处理。 */
-async function refreshPublicTargets(entries) {
+/** 从数据组重放每个网盘的全部标签；未就绪时按空处理。 */
+async function refreshNetDriveTags(entries) {
+  netDriveTagsCache.clear();
   const connected = getConnectedFs();
-  if (!connected?.fp) return new Set();
-  const out = new Set();
+  if (!connected?.fp) return;
   const list = Array.isArray(entries) ? entries : await api('/api/drives').then((data) => data.networkDrives || []).catch(() => []);
   for (const entry of list) {
     const dir = String(entry?.dir || '');
     if (!dir) continue;
-    if ((await readNetDriveTags(connected, dir)).has('public_target')) out.add(dir);
+    try {
+      netDriveTagsCache.set(dir, [...(await readNetDriveTags(connected, dir))]);
+    } catch {
+      netDriveTagsCache.set(dir, []);
+    }
   }
-  return out;
+}
+
+function syncPublicTargets() {
+  publicTargets = new Set([...netDriveTagsCache]
+    .filter(([, tags]) => tags.includes('public_target'))
+    .map(([dir]) => dir));
 }
 let ufsTreeView = null;
 // UFS 页「发布历史」面板状态；面板挂在 #ufsPublishHistory，重绘 UFS 页不会丢失展开项。
@@ -2717,7 +2728,8 @@ async function renderDrives() {
     ? `<br><span class="drive-volume" title="卷根的 .dir-struct-id；没有标记文件时回退 Windows 卷序列号">卷 ID <code>${esc(id)}</code></span>`
     : '');
   const registered = Array.isArray(networkDrives) ? networkDrives : [];
-  publicTargets = await refreshPublicTargets(registered).catch(() => new Set());
+  await refreshNetDriveTags(registered).catch(() => {});
+  syncPublicTargets();
   const hdDoc = hdState.doc;
   const hdMeta = hdDoc
     ? `主机 ${hdDoc.hosts?.length || 0} · 卷 ${hdDoc.volumes?.length || 0}${hdDoc.generatedAt ? ` · 更新 ${esc(hdDoc.generatedAt)}` : ''}`
@@ -2775,6 +2787,7 @@ async function renderDrives() {
     return `<div class="drive-card network-storage${canOpen ? '' : ' net-static'}"${canOpen ? ` data-action="drive" data-path="${esc(item.path)}"` : ''} title="${canOpen ? '点击进入该网盘的本地缓存目录' : '登记的网络存储信息'}">
       <div class="drive-head"><span class="drive-letter net">网</span><span class="drive-name" title="${esc(name)}">${esc(name)}</span><button type="button" class="net-edit dc-mini" data-action="net-drive-edit" data-dir="${esc(item.dir)}" title="编辑这个网盘的信息">编辑</button><button type="button" class="dc-mini" data-action="net-drive-tag" data-dir="${esc(item.dir)}" title="切换 public_target 标签">${publicTargets.has(item.dir) ? '取消 public_target' : '设为 public_target'}</button></div>
       <div class="drive-meta net-meta"><span class="net-type">${esc(item.backend || '未知后端')}</span> #${esc(item.seq)}<br>${meta}${item.hasInfo === false ? '<br><span class="dc-warn">info.json 缺失或损坏</span>' : ''}</div>
+      ${item.dir ? netDriveTagsHtml(item.dir) : ''}
     </div>`;
   }).join('');
 
@@ -2960,6 +2973,100 @@ function openVolumeTagInput(button) {
     input.remove();
     button.classList.remove('hidden');
     if (commit) commitVolumeTag(host.dataset.volumeId, value);
+  };
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      finish(true);
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      finish(false);
+    }
+  });
+  input.addEventListener('blur', () => finish(true));
+}
+
+// 网盘标签：与卷标签同一套分片，public_target 只是其中一个普通标签。
+function netDriveTagsHtml(dir) {
+  const tags = netDriveTagsCache.get(dir) || [];
+  const chips = tags.map((tag) => {
+    const cls = tag === 'public_target' ? 'tz-manual tz-public' : 'tz-manual';
+    return `<span class="${cls}">${esc(tag)}<button type="button" class="tz-x" data-action="net-tag-remove" data-dir="${esc(dir)}" data-tag="${esc(tag)}" title="移除这个标签">×</button></span>`;
+  }).join('');
+  return `<div class="drive-tags" data-net-dir="${esc(dir)}">${chips}<button type="button" class="tz-add" data-action="net-tag-add" data-dir="${esc(dir)}" title="给这个网盘加标签">+标签</button></div>`;
+}
+
+function syncNetTagButton(dir) {
+  const btn = document.querySelector(`[data-action="net-drive-tag"][data-dir="${CSS.escape(dir)}"]`);
+  if (btn) btn.textContent = publicTargets.has(dir) ? '取消 public_target' : '设为 public_target';
+}
+
+function refreshNetTagRow(dir) {
+  document.querySelectorAll('.drive-tags[data-net-dir]').forEach((node) => {
+    if (node.dataset.netDir !== dir) return;
+    node.outerHTML = netDriveTagsHtml(dir);
+  });
+  syncPublicTargets();
+  syncNetTagButton(dir);
+}
+
+async function commitNetTags(dir, nextTags) {
+  const connected = getConnectedFs();
+  if (!connected?.fp) {
+    showError(new Error('数据同步组尚未就绪，无法写入网盘标签'));
+    return;
+  }
+  netDriveTagsCache.set(dir, nextTags);
+  refreshNetTagRow(dir);
+  try {
+    await setNetDriveTags(connected, dir, nextTags, { host: String(window.ZB_HOST?.host || 'pc') });
+  } catch (err) {
+    showError(err);
+    // 写失败：从远端恢复真实标签，别把乐观值留在界面上。
+    try {
+      netDriveTagsCache.set(dir, [...(await readNetDriveTags(connected, dir))]);
+    } catch {
+      netDriveTagsCache.delete(dir);
+    }
+    refreshNetTagRow(dir);
+    return;
+  }
+  // 写完整组再读一次，避免本地缓存与远端分叉；读失败就保留乐观值。
+  try {
+    netDriveTagsCache.set(dir, [...(await readNetDriveTags(connected, dir))]);
+    refreshNetTagRow(dir);
+  } catch { /* 保留乐观值 */ }
+}
+
+function removeNetTag(dir, tag) {
+  if (!dir || !tag) return;
+  const next = (netDriveTagsCache.get(dir) || []).filter((item) => item !== tag);
+  void commitNetTags(dir, next).then(() => status(`已移除标签：${tag}`));
+}
+
+function openNetTagInput(button) {
+  const host = button.closest('.drive-tags');
+  if (!host || host.querySelector('.row-tag-input')) return;
+  button.classList.add('hidden');
+  const input = document.createElement('input');
+  input.className = 'row-tag-input';
+  input.maxLength = 32;
+  input.placeholder = '标签名，回车确认';
+  input.autocomplete = 'off';
+  host.appendChild(input);
+  input.focus();
+  const finish = (commit) => {
+    if (!input.isConnected) return;
+    const value = input.value;
+    input.remove();
+    button.classList.remove('hidden');
+    if (!commit) return;
+    const tags = String(value || '').split(/[,，、]+/).map((tag) => tag.trim()).filter(Boolean).slice(0, 8);
+    if (!tags.length) return;
+    const next = [...(netDriveTagsCache.get(host.dataset.netDir) || [])];
+    for (const tag of tags) if (!next.includes(tag)) next.push(tag);
+    void commitNetTags(host.dataset.netDir, next.slice(0, 8))
+      .then(() => status(`已给网盘加标签：${tags.join('、')}`));
   };
   input.addEventListener('keydown', (event) => {
     if (event.key === 'Enter') {
@@ -3924,7 +4031,7 @@ document.addEventListener('click', async (event) => {
   }
   // 行内标签区（含就地输入框）没有要导航的动作，避免 closest 落到行上触发目录导航。
   const tagHost = event.target.closest?.('.row-tags, .drive-tags');
-  if (tagHost && !event.target.closest?.('[data-action="row-tag-add"], [data-action="row-tag-remove"], [data-action="ufs-tag-add"], [data-action="ufs-tag-remove"], [data-action="vol-tag-add"], [data-action="vol-tag-remove"]')) return;
+  if (tagHost && !event.target.closest?.('[data-action="row-tag-add"], [data-action="row-tag-remove"], [data-action="ufs-tag-add"], [data-action="ufs-tag-remove"], [data-action="vol-tag-add"], [data-action="vol-tag-remove"], [data-action="net-tag-add"], [data-action="net-tag-remove"]')) return;
   const element = event.target.closest('[data-action]');
   if (!element) return;
   const action = element.dataset.action;
@@ -3938,6 +4045,18 @@ document.addEventListener('click', async (event) => {
     event.preventDefault();
     event.stopPropagation();
     removeVolumeTag(element.dataset.volumeId, element.dataset.tag);
+    return;
+  }
+  if (action === 'net-tag-add') {
+    event.preventDefault();
+    event.stopPropagation();
+    openNetTagInput(element);
+    return;
+  }
+  if (action === 'net-tag-remove') {
+    event.preventDefault();
+    event.stopPropagation();
+    removeNetTag(element.dataset.dir, element.dataset.tag);
     return;
   }
   if (action === 'row-tag-add') {
@@ -4005,12 +4124,12 @@ document.addEventListener('click', async (event) => {
     event.preventDefault();
     event.stopPropagation();
     const dir = element.dataset.dir;
+    const tags = netDriveTagsCache.get(dir) || [];
+    const on = tags.includes('public_target');
+    const next = on ? tags.filter((tag) => tag !== 'public_target') : [...tags, 'public_target'];
     try {
-      await setPublicTarget(dir, !publicTargets.has(dir));
-      if (publicTargets.has(dir)) publicTargets.delete(dir);
-      else publicTargets.add(dir);
-      await render(current());
-      status(`已更新 ${dir} 的 public_target 标签`);
+      await commitNetTags(dir, next);
+      status(on ? `已取消 ${dir} 的 public_target` : `已设置 ${dir} 为 public_target`);
     } catch (err) {
       showError(err);
     }
