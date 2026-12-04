@@ -339,6 +339,113 @@ function renderDiskAliases() {
   }).join('');
 }
 
+/**
+ * 「磁盘 SN」视图：按主机列出物理磁盘序列号，一块盘一行。
+ * 本机一栏走实时 /api/hostinfo（盘号 → 标识），其余主机走 RS 遥测上报；
+ * 同名的遥测主机不再重复列出，避免本机出现两次。
+ */
+function renderDiskSerials() {
+  const list = $('hdDiskSerialList');
+  const count = $('hdDiskSerialCount');
+  if (!list) return;
+
+  const fmtGB = (bytes) => {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    return `${(n / 1e9).toFixed(n >= 1e12 ? 0 : 1)} GB`;
+  };
+
+  const groups = [];
+
+  // 1) 本机实时探测
+  const local = localHostInfo;
+  const physical = local?.physicalDisks || {};
+  const localDisks = Object.values(physical)
+    .map((d) => ({
+      index: d?.diskNumber ?? null,
+      model: d?.model || null,
+      serial: d?.serial || null,
+      source: d?.serialSource || null,
+      letters: d?.letters || [],
+      volumeIds: d?.volumeIds || [],
+      size: fmtGB(d?.sizeBytes),
+      bus: d?.busType || null,
+      wmiSerial: d?.wmiSerial && d.wmiSerial !== d.serial ? d.wmiSerial : null,
+    }))
+    .sort((a, b) => (a.index ?? 99) - (b.index ?? 99));
+  if (localDisks.length) {
+    groups.push({ label: local?.host || '本机', tag: '本机实时', isLocal: true, disks: localDisks });
+  }
+
+  // 2) RS 遥测主机
+  const localName = String(local?.host || '').toLowerCase();
+  for (const h of (currentTree?.hosts || [])) {
+    const name = h.hostname || h.deviceName || h.hostId;
+    if (localName && String(name || '').toLowerCase() === localName) continue;
+    const disks = (h.disks || []).map((d) => ({
+      index: null,
+      model: d.model || null,
+      serial: d.serial || d.diskId || null,
+      source: 'rs',
+      letters: (d.volumes || []).map((v) => v.drive).filter(Boolean),
+      volumeIds: (d.volumes || []).map((v) => v.volumeId).filter(Boolean),
+      size: (d.logicalDisks || []).map((l) => l.sizeGB).filter((x) => x != null)
+        .reduce((a, b) => (a || 0) + b, 0) || d.totalSizeGB || null,
+      sizeIsGB: true,
+      bus: d.deviceId || null,
+      wmiSerial: null,
+    }));
+    if (!disks.length) continue;
+    groups.push({ label: name || h.hostId, tag: 'RS 遥测', isLocal: false, disks });
+  }
+
+  const totalDisks = groups.reduce((n, g) => n + g.disks.length, 0);
+  const withSerial = groups.reduce((n, g) => n + g.disks.filter((d) => d.serial).length, 0);
+  if (count) count.textContent = String(totalDisks);
+
+  if (!groups.length) {
+    list.innerHTML = '<div class="dc-empty">还没有读到任何主机磁盘。先打开「同步收藏」连接数据组，或点「重新读取」拉一次遥测。</div>';
+    return;
+  }
+
+  const summary = `<div class="hd-unassigned">${groups.length} 台主机 · 磁盘 <b>${totalDisks}</b> 块 · 有 SN <b>${withSerial}</b> 块${totalDisks > withSerial ? ` · 缺 SN <b>${totalDisks - withSerial}</b> 块` : ''}</div>`;
+
+  const srcTag = (s) => (s === 'smartctl'
+    ? '<span class="hd-match hd-match-ok">smartctl</span>'
+    : s === 'wmi'
+      ? '<span class="hd-match hd-match-none">wmi</span>'
+      : s === 'rs'
+        ? '<span class="hd-match">遥测</span>'
+        : '<span class="hd-match hd-match-none">无</span>');
+
+  list.innerHTML = summary + groups.map((g) => {
+    const rows = g.disks.map((d) => {
+      const size = d.sizeIsGB ? (Number(d.size) > 0 ? `${d.size} GB` : null) : d.size;
+      const head = [d.index != null ? `<span class="hd-unassigned">#${d.index}</span>` : null,
+        d.model ? `<span>${esc(d.model)}</span>` : null,
+        size ? `<span class="hd-unassigned">${esc(size)}</span>` : null,
+        d.bus ? `<span class="hd-host-uuid">${esc(d.bus)}</span>` : null].filter(Boolean).join(' ');
+      const sn = d.serial
+        ? `<code>${esc(d.serial)}</code> ${srcTag(d.source)}`
+        : `<span class="hd-match hd-match-none">读不到</span>${d.wmiSerial ? ` <span class="hd-unassigned">WMI 值 ${esc(d.wmiSerial)}</span>` : ''}`;
+      const where = [d.letters.length ? `${d.letters.join(' ')}` : null,
+        d.volumeIds.length ? d.volumeIds.map((v) => `<code>${esc(v)}</code>`).join(' ') : null]
+        .filter(Boolean).join(' · ');
+      return `<div class="hd-map-row">
+        <div>
+          <div>${head}</div>
+          <div>${sn}</div>
+          ${where ? `<div class="hd-unassigned">${where}</div>` : ''}
+        </div>
+      </div>`;
+    }).join('');
+    return `<details class="hd-host hd-fold" ${foldAttrs(foldKey('host', `serials:${g.label}`))}>
+      <summary class="hd-host-title">${esc(g.label)} <span class="hd-match">${g.tag}</span> <span class="hd-unassigned">${g.disks.length} 块</span></summary>
+      ${rows}
+    </details>`;
+  }).join('');
+}
+
 function renderStats() {
   const el = $('hdStats');
   if (!el) return;
@@ -375,6 +482,7 @@ function render() {
   renderLocalVolumes();
   renderVolumes();
   renderHosts();
+  renderDiskSerials();
   renderMappings();
   renderHostAliases();
   renderDiskAliases();
@@ -382,7 +490,10 @@ function render() {
 
 function setView(view) {
   currentView = view;
-  const views = { volumes: 'Volumes', hosts: 'Hosts', mappings: 'Mappings', hostaliases: 'HostAliases', diskaliases: 'DiskAliases' };
+  const views = {
+    volumes: 'Volumes', hosts: 'Hosts', diskserials: 'DiskSerials', mappings: 'Mappings',
+    hostaliases: 'HostAliases', diskaliases: 'DiskAliases',
+  };
   for (const [v, suffix] of Object.entries(views)) {
     $(`hdView${suffix}`)?.classList.toggle('hidden', v !== view);
     $(`hdTab${suffix}`)?.classList.toggle('active', v === view);
@@ -942,8 +1053,11 @@ export function initHostDisksPanel({ status } = {}) {
   $('hdCollectSerial')?.addEventListener('click', () => void collectLocalSerials());
   $('hdMapSerial')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') void addMapping(); });
   $('hdMapVolume')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') void addMapping(); });
-  for (const view of ['volumes', 'hosts', 'mappings', 'hostaliases', 'diskaliases']) {
-    const id = { volumes: 'Volumes', hosts: 'Hosts', mappings: 'Mappings', hostaliases: 'HostAliases', diskaliases: 'DiskAliases' }[view];
+  for (const view of ['volumes', 'hosts', 'diskserials', 'mappings', 'hostaliases', 'diskaliases']) {
+    const id = {
+      volumes: 'Volumes', hosts: 'Hosts', diskserials: 'DiskSerials', mappings: 'Mappings',
+      hostaliases: 'HostAliases', diskaliases: 'DiskAliases',
+    }[view];
     $(`hdTab${id}`)?.addEventListener('click', () => setView(view));
   }
   $('hdHostAliasAdd')?.addEventListener('click', () => void addHostAlias());

@@ -210,6 +210,7 @@
     <div class="hd-tabs" role="tablist">
       <button id="hdTabVolumes" type="button" class="hd-tab active" data-view="volumes" role="tab">按卷</button>
       <button id="hdTabHosts" type="button" class="hd-tab" data-view="hosts" role="tab">按主机 / 磁盘</button>
+      <button id="hdTabDiskSerials" type="button" class="hd-tab" data-view="diskserials" role="tab">磁盘 SN <span id="hdDiskSerialCount">0</span></button>
       <button id="hdTabMappings" type="button" class="hd-tab" data-view="mappings" role="tab">SN 映射 <span id="hdMapCount">0</span></button>
       <button id="hdTabHostAliases" type="button" class="hd-tab" data-view="hostaliases" role="tab">UUID 归并 <span id="hdHostAliasCount">0</span></button>
       <button id="hdTabDiskAliases" type="button" class="hd-tab" data-view="diskaliases" role="tab">磁盘归并 <span id="hdDiskAliasCount">0</span></button>
@@ -233,6 +234,10 @@
         <span id="hdHideNoDiskHint" class="hd-filter-hint"></span>
       </label>
       <div id="hdHostList" class="dc-list hd-list"></div>
+    </div>
+    <div id="hdViewDiskSerials" class="hidden">
+      <p class="modal-note">按主机列出物理磁盘序列号（一块盘一行）。本机一栏来自 <code>/api/hostinfo</code> 的实时探测，标 <span class="hd-match hd-match-ok">smartctl</span> 表示经 ATA 直通读到的真 SN，标 <span class="hd-match hd-match-none">wmi</span> 表示 WMI 读到的值；其余主机来自 RemoteStorage 遥测上报。</p>
+      <div id="hdDiskSerialList" class="dc-list hd-list"></div>
     </div>
     <div id="hdViewMappings" class="hidden">
       <p class="modal-note">手工确认的 <code>SN → volumeId</code> 映射，存于设备身份注册表 <code>/device-registry/identities</code>，优先于软关联。一个 SN 只能映射到一台卷。</p>
