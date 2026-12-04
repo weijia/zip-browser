@@ -521,6 +521,8 @@ local:<hostId>:<abs>                 # 未归属任何已登记卷的本机路�
 
 `/index/` 不存在：hash 反查与目录反查都在读时从 UFS 片 + 副本片构建内存索引，缓存到本机，不落数据组（§5.3 #1 / #10）。
 
+以上路径全部**相对于数据组根**（即后端 `basePath`，当前 `app_data/folders`）。CPP daemon 的原始遥测 `ufs-nodes/` 不在这个根下，读法不同，见 §7.1。
+
 命名规则：**顶层目录表示事实类别，不表示流程阶段。** 作业是 “意图”，副本是 “结果”，两者生命周期完全不同（作业不可变、副本追加），因此不能共用一个父目录。`selection` 只保留为旧 `/selection.json` 的迁移来源，新结构不再使用这个词。
 
 
@@ -1015,6 +1017,47 @@ meta 首行：
 | 多端同时改选择              | 各写各的草稿（本机）                                                              | 各自                                         | 不再有全局 LWW；job 不冲突                    |
 
 **落地状态（2026-12-02）**：副本事实源、发布三态、bundleKey 内容指纹、`copyId` 派生、oneNAV 读 `/copies` 显示徽标与远端目录均已实现；`/export/jobs`、`/index/*`、`copies/tree` 未实现（后者已判定不需要）。逐结构现状见 `docs/data-model.md`。
+
+### 7.1 读取路径：数据组 fs 还是账户根直连（2026-12-04 核实）
+
+不是二选一，而是**按文件在远端的位置分流**。「主机磁盘」面板一次打开会两条路都跑。
+
+判断一份文件能不能用数据组 fs 读，只有一条判据：**它是否在后端的 `basePath` 之下**。数据组 fs 的根就是 `basePath`（当前 `app_data/folders`），挂载点之上的内容一律不可见。
+
+账户根的实际布局（以 RemoteStorage 为例）：
+
+```
+/                                     账户根，需账户级 scope 才能枚举
+├── app_data/folders/                 ← 数据组 fs 的根（basePath）
+│   ├── struct/<host>.json            清单卷
+│   ├── device-registry.json          设备 / 磁盘身份权威
+│   └── host-disks/host-disks.v2.json 归并快照
+└── ufs-nodes/<uuid>.json             CPP daemon 原始遥测，在挂载点之外
+```
+
+| 数据 | 远端路径 | 读取入口 | 为什么这样走 |
+| --- | --- | --- | --- |
+| 清单卷 | `struct/*.json` | `getConnectedFs()` → `appFs`（数据组 fs） | 在 `basePath` 下 |
+| 设备注册表 | `device-registry.json` | `createDeviceRegistryStore({ readFs: getDataGroupFs })` | 同上 |
+| 归并快照 | `host-disks/host-disks.v2.json`（§6.3 写作 `v3` 是计划名，代码与远端仍是 `v2`） | `readHostDisksAny()` → `getConnectedFs()` | 同上 |
+| 原始遥测 | `ufs-nodes/*.json` | `fetchUfsNodesRaw()` 新建 `RemoteStorageFileSystem` 直连 | 在 `basePath` 之上 |
+
+`ufs-nodes/` 走不了数据组 fs，三条原因都可复现：
+
+1. **位置**：`ufs-nodes` 与 `app_data` 在账户根同级，`pathFor()` 只会拼出 `app_data/folders/...`，够不到。
+2. **接口**：`zen-fs-config` 只暴露 `getAppDataGroup(id).fs`，没有“账户根 fs”入口；`ConfigRepo.rootFS` 是本地进程的 `node:fs`，与远端无关。
+3. **授权**：RemoteStorage 令牌 scope 单独列了 `ufs-nodes:r`（与 `app_data:rw` 并列）；用同一令牌枚举账户根 `/` 返回 `401 Unauthorized`，只能直接访问 `/ufs-nodes/`。
+
+**读取成本与兜底**：`RemoteStorageFileSystem.readFile()` 没有内容缓存，每次都是真实 HTTP RTT（实测 22 个文件，单文件 297–1123 ms，中位 325 ms）。目录列表有 5 分钟 TTL 缓存（`getCachedDirListing`），但缓存挂在实例上，换实例即失效。因此读取端必须自己兜底：
+
+- 复用同一 RS 客户端实例，否则每次都重拉目录列表；
+- 应用层对整批结果做 TTL 缓存（`ufs-nodes-reader.js` 的 `CACHE_TTL_MS`，当前 120 s）；
+- 多文件并发读取（`READ_CONCURRENCY = 6`，实测 10.1 s → 3.0 s）；
+- 只有用户显式点「重新读取」才 `force`，此时清 `dirListingCache` / `existenceCache`。
+
+> 注：`fs.invalidateDirListing()` 在 `RemoteStorageFileSystem.prototype` 上并不存在（已核对完整方法列表），此前该调用一直被 `try/catch` 静默吞掉，属于死代码，已删除。
+
+**什么条件下能统一成一条路**：把 `ufs-nodes/` 移到 `app_data/folders/` 之下即可。代价是 CPP daemon 的上报路径与 RemoteStorage 授权 scope 都要同步改，并且会打断既有 16 台主机的遥测连续性，暂不做。
 
 
 
