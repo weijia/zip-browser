@@ -9,15 +9,19 @@
     "start": "node server/index.js",
     "samples": "node scripts/make-samples.js",
     "dist": "node scripts/build-dist.mjs",
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test tests/*.test.mjs",
+    "android:setup": "sh scripts/android/termux-setup.sh",
+    "android:start": "sh scripts/android/start.sh"
   },
   "dependencies": {
     "@zip.js/zip.js": "^2.24.0",
     "hash-wasm": "^4.13.0",
     "kdbxweb": "^2.1.1",
-    "sharp": "^0.35.5",
-    "zen-fs-config": "file:vendor/zen-fs-config-0.11.5.tgz",
+"zen-fs-config": "file:vendor/zen-fs-config-0.11.5.tgz",
     "zen-fs-config-ui": "^0.6.6"
+  },
+  "optionalDependencies": {
+    "sharp": "^0.35.5"
   },
   "engines": {
     "node": ">=18"

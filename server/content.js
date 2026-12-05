@@ -1,3 +1,4 @@
+import { P } from './platform.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { HttpError, decodePath, sendBuffer } from './util.js';
@@ -61,7 +62,7 @@ function withNavigation(payload, isNavigate, rawUrl) {
 }
 
 async function localFilePayload(abs, isNavigate, rawUrl) {
-  const name = path.win32.basename(abs);
+  const name = P.basename(abs);
   const buffer = await fs.readFile(abs);
   return withNavigation({ buffer, contentType: mimeOf(name), csp: CONTENT_CSP, name }, isNavigate, rawUrl);
 }

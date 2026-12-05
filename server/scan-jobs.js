@@ -1,3 +1,4 @@
+import { P } from './platform.js';
 // 目录体积/树扫描的长任务层。
 //
 // 目的：不再让一个 HTTP 请求把整棵大目录扫完才回包。任务在后台推进，
@@ -271,7 +272,7 @@ async function walkDir(job, abs, parent, depth, deadline, state) {
   const subdirs = [];
   for (const entry of dirents) {
     if (SKIP_NAMES.has(entry.name) || entry.isSymbolicLink()) continue;
-    const full = path.win32.join(abs, entry.name);
+    const full = P.join(abs, entry.name);
     if (entry.isDirectory()) {
       if (depth + 1 > job.maxDepth) agg.partial = true;
       else subdirs.push(full);

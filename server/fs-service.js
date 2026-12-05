@@ -7,6 +7,7 @@ import { HttpError } from './util.js';
 import { isStaticAllowed, isArchiveName } from './mime.js';
 import { detectTags } from './tag-rules.js';
 import { probeArchiveEncryption } from './archive-flags.js';
+import { P, paths, IS_POSIX, posixRoots, withinRoots, readVolumeMarker } from './platform.js';
 
 const execFileAsync = promisify(execFile);
 // 一个目录里最多探测这么多压缩包，避免成百上千个归档把列目录拖慢。
@@ -20,55 +21,64 @@ const PS_COMMAND = 'Get-CimInstance Win32_LogicalDisk | Select-Object DeviceID,V
 
 const allowedPrefixes = new Set();
 
-function key(value) {
-  return String(value).replace(/\//g, '\\').toLowerCase();
+function pathError(err) {
+  return err instanceof HttpError ? err : new HttpError(400, err?.message || 'invalid path');
 }
 
+/**
+ * 归一化本机绝对路径。
+ * Windows 只认盘符路径（C:\…）；POSIX（Android/Termux、Linux、macOS）只认绝对路径，
+ * 且必须落在 ZIP_BROWSER_ROOTS 允许的存储根内，避免浏览器变成读全盘 /data 的通道。
+ */
 export function normalizeLocalPath(input) {
-  if (typeof input !== 'string' || !input.trim()) throw new HttpError(400, 'path is required');
-  const raw = input.trim().replace(/\//g, '\\');
-  if (!/^[A-Za-z]:(?:\\|$)/.test(raw)) throw new HttpError(400, 'invalid windows path');
-  const resolved = path.win32.resolve(raw);
-  if (!/^[A-Za-z]:\\/.test(resolved)) throw new HttpError(400, 'path resolves outside a drive');
-  return resolved;
+  let abs;
+  try {
+    abs = paths.normalize(input);
+  } catch (err) {
+    throw pathError(err);
+  }
+  if (IS_POSIX) {
+    const roots = posixRoots();
+    if (!withinRoots(abs, roots)) {
+      throw new HttpError(403, `路径不在允许的存储根内（ZIP_BROWSER_ROOTS）：${abs}`);
+    }
+  }
+  return abs;
 }
 
 export function fsUrlToLocalPath(rest) {
-  const pieces = rest.split('/').filter(Boolean).map((piece) => {
-    let value;
-    try {
-      value = decodeURIComponent(piece);
-    } catch {
-      throw new HttpError(400, 'malformed url');
-    }
-    if (value === '.' || value === '..' || value.includes('\\') || value.includes(':')) {
-      throw new HttpError(400, 'invalid path segment');
-    }
-    return value;
-  });
-  const letter = pieces.shift();
-  if (!letter || !/^[A-Za-z]$/.test(letter)) throw new HttpError(400, 'invalid drive letter');
-  return normalizeLocalPath(`${letter}:\\${pieces.join('\\')}`);
+  let abs;
+  try {
+    abs = paths.fromUrl(rest);
+  } catch (err) {
+    throw pathError(err);
+  }
+  return normalizeLocalPath(abs);
 }
 
 export function localPathToUrl(abs) {
-  const match = /^([A-Za-z]):\\(.*)$/.exec(abs);
-  if (!match) throw new HttpError(400, 'cannot map path to url');
-  const parts = match[2]
-    ? match[2].split('\\').filter(Boolean).map(encodeURIComponent)
-    : [];
-  return `/fs/${match[1].toUpperCase()}/${parts.join('/')}`;
+  try {
+    return paths.toUrl(abs);
+  } catch (err) {
+    throw new HttpError(400, err?.message || 'cannot map path to url');
+  }
 }
 
 export function allowDirectory(abs) {
-  const normalized = key(abs);
-  allowedPrefixes.add(normalized.endsWith('\\') ? normalized : `${normalized}\\`);
+  const normalized = paths.key(abs);
+  const hasSep = normalized.endsWith(paths.sep);
+  if (normalized === '/' ) {
+    allowedPrefixes.add('/');
+    return;
+  }
+  allowedPrefixes.add(hasSep ? normalized : `${normalized}${paths.sep}`);
 }
 
 export function isPathAllowed(abs) {
-  const target = key(abs);
+  const target = paths.key(abs);
   for (const prefix of allowedPrefixes) {
-    if (target.startsWith(prefix) || target === prefix.slice(0, -1)) return true;
+    if (target === prefix || target.startsWith(prefix)) return true;
+    if (prefix.length > 1 && prefix.endsWith(paths.sep) && target === prefix.slice(0, -1)) return true;
   }
   return false;
 }
@@ -85,7 +95,7 @@ export async function allowPaths(paths) {
     try {
       const abs = normalizeLocalPath(raw);
       const stat = await fs.stat(abs);
-      const parent = stat.isDirectory() ? abs : path.win32.dirname(abs);
+      const parent = stat.isDirectory() ? abs : P.dirname(abs);
       allowDirectory(parent);
       return { path: abs, ok: true, allowed: parent };
     } catch (err) {
@@ -96,7 +106,7 @@ export async function allowPaths(paths) {
 }
 
 export function isFileReadable(abs) {
-  return isPathAllowed(abs) && isStaticAllowed(path.win32.basename(abs));
+  return isPathAllowed(abs) && isStaticAllowed(P.basename(abs));
 }
 
 /**
@@ -265,7 +275,54 @@ export const __driveMetaInternals = {
 };
 
 
+// POSIX 侧的「磁盘」= 允许浏览的存储根（Android 上是内部存储、/sdcard、家目录等）。
+const POSIX_LABELS = new Map([
+  ['/storage/emulated/0', '内部存储'],
+  ['/sdcard', '内部存储（旧路径）'],
+  ['/storage', '存储'],
+  ['/tmp', '临时目录'],
+  ['/data/data/com.termux/files/home/storage/shared', '共享存储（Termux）'],
+]);
+
+async function listPosixMounts() {
+  const out = [];
+  for (const root of posixRoots()) {
+    try {
+      const stat = await fs.stat(root);
+      if (!stat.isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    let total = 0;
+    let free = 0;
+    try {
+      const usage = await fs.statfs(root);
+      total = Number(usage.blocks) * Number(usage.bsize);
+      free = Number(usage.bavail) * Number(usage.bsize);
+    } catch {
+      // statfs 在某些 FUSE 挂载点上不可用，保持容量未知
+    }
+    if (!Number.isFinite(total) || total < free || total > 64 * 1024 ** 4) {
+      total = 0;
+      free = 0;
+    }
+    const normalized = root.length > 1 ? root.replace(/\/+$/, '') : root;
+    out.push({
+      letter: '',
+      path: normalized,
+      label: POSIX_LABELS.get(normalized) || P.basename(normalized) || normalized,
+      total,
+      free,
+      type: 3,
+      kind: '本地磁盘',
+      volumeId: readVolumeMarker(normalized),
+    });
+  }
+  return out;
+}
+
 export async function listDrives() {
+  if (IS_POSIX) return listPosixMounts();
   const found = [];
   for (let code = 65; code <= 90; code += 1) {
     const letter = String.fromCharCode(code);
@@ -347,7 +404,7 @@ export async function listDirectory(abs) {
   // 大目录逐项 stat 很慢；并行有上限，既不串行等 N 次，也不一次打开太多句柄。
   const items = (await mapLimit(entries, 32, async (entry) => {
     if (entry.isSymbolicLink()) return null;
-    const full = path.win32.join(abs, entry.name);
+    const full = P.join(abs, entry.name);
     try {
       const stat = await fs.stat(full);
       const dir = stat.isDirectory();
@@ -417,7 +474,7 @@ function mapLimit(items, limit, fn) {
 
 export async function findIndexFile(abs) {
   for (const name of ['index.html', 'index.htm', 'default.html']) {
-    const candidate = path.win32.join(abs, name);
+    const candidate = P.join(abs, name);
     if (!isStaticAllowed(name)) continue;
     try {
       const stat = await fs.stat(candidate);

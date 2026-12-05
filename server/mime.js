@@ -6,6 +6,7 @@ const TYPES = {
   '.mjs': 'text/javascript',
   '.cjs': 'text/javascript',
   '.json': 'application/json',
+  '.webmanifest': 'application/manifest+json',
   '.map': 'application/json',
   '.txt': 'text/plain',
   '.md': 'text/markdown',

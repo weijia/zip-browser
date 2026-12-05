@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
-import sharp from 'sharp';
 import { HttpError, decodePath } from './util.js';
 import { isImage } from './mime.js';
+import { paths } from './platform.js';
 import {
   fsUrlToLocalPath,
   localPathToUrl,
@@ -17,6 +17,19 @@ const MAX_INPUT_PIXELS = 40 * 1024 * 1024;
 const CACHE_LIMIT = 300;
 
 const cache = new Map();
+
+// sharp 是可选依赖：Android/Termux 上装不上原生 libvips 时这里拿不到模块，
+// 缩略图统一退化成占位图，浏览/解压等主流程不受影响。
+let sharp = null;
+try {
+  sharp = (await import('sharp')).default;
+} catch {
+  sharp = null;
+}
+
+export function thumbnailEngineAvailable() {
+  return Boolean(sharp);
+}
 
 const PLACEHOLDER = Buffer.from(
   '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160" viewBox="0 0 160 160">'
@@ -71,6 +84,7 @@ function cachePut(key, value) {
 }
 
 async function makeThumb(source, key) {
+  if (!sharp) return placeholder();
   try {
     const buffer = await sharp(source, {
       animated: false,
@@ -95,7 +109,7 @@ async function localThumb(rest) {
     throw new HttpError(404, 'not found');
   });
   if (!stat.isFile()) throw new HttpError(404, 'not found');
-  const key = `fs:${abs.toLowerCase()}:${stat.size}:${Math.round(stat.mtimeMs)}`;
+  const key = `fs:${paths.key(abs)}:${stat.size}:${Math.round(stat.mtimeMs)}`;
   const hit = cacheGet(key);
   if (hit) return hit;
   if (stat.size > MAX_SOURCE_BYTES) return placeholder();
@@ -171,7 +185,7 @@ async function archiveCoverFs(rest, vsid, defpw) {
   let probed;
   try { probed = await probeArchiveBytes(bytes, { password }); }
   catch { return zipIcon(); }
-  return coverFromProbed(probed, { password, keyPrefix: `zipcover:fs:${abs.toLowerCase()}` });
+  return coverFromProbed(probed, { password, keyPrefix: `zipcover:fs:${paths.key(abs)}` });
 }
 
 async function archiveCoverZip(rest, defpw) {

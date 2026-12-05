@@ -69,7 +69,18 @@
     return out;
   }
 
-  var incoming = merge(merge(defaults, legacy), window.ZB_HOST || {});
+  // 自带 Node 服务把宿主配置写成 <script type="application/json" id="zb-host-config">；
+  // 外部宿主（OpenList 的 /zb）不替换这个占位符，JSON.parse 失败就忽略，
+  // 最终仍以 window.ZB_HOST 为准（顺序：defaults ← 服务端注入 ← 外部宿主注入）。
+  var serverConfig = {};
+  try {
+    var configNode = document.getElementById('zb-host-config');
+    if (configNode) serverConfig = JSON.parse(configNode.textContent || '{}') || {};
+  } catch (err) {
+    serverConfig = {};
+  }
+
+  var incoming = merge(merge(merge(defaults, legacy), serverConfig), window.ZB_HOST || {});
   var base = String(incoming.basePath || '').replace(/\/+$/, '');
   if (base && base.charAt(0) !== '/') base = '/' + base;
   incoming.basePath = base;

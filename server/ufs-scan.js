@@ -1,3 +1,4 @@
+import { P } from './platform.js';
 // UFS 目录采集：一次请求递归扫完一个目录，按批流式返回目录/文件节点。
 //
 // 目标不是复用 /api/list 的逐目录请求，而是避免大目录把前端请求打爆：
@@ -30,7 +31,7 @@ export async function hashLocalFile(input) {
   if (!stat.isFile()) throw new HttpError(400, '只接受文件');
   return {
     path: abs,
-    name: path.win32.basename(abs) || abs,
+    name: P.basename(abs) || abs,
     size: Number(stat.size) || 0,
     mtime: Number(stat.mtimeMs) || null,
     hash: await sha256File(abs),
@@ -68,7 +69,7 @@ function relOf(abs, root) {
 }
 
 function baseName(abs) {
-  return path.win32.basename(abs) || abs;
+  return P.basename(abs) || abs;
 }
 
 function abortError() {
@@ -178,7 +179,7 @@ export async function collectUfsTree(root, {
       const files = [];
       for (const entry of dirents) {
         if (SKIP_NAMES.has(entry.name) || entry.isSymbolicLink()) continue;
-        const full = path.win32.join(abs, entry.name);
+        const full = P.join(abs, entry.name);
         if (entry.isDirectory()) dirs.push(full);
         else if (entry.isFile()) files.push(full);
       }

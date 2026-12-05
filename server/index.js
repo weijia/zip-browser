@@ -1,8 +1,10 @@
+import { P } from './platform.js';
 import http from 'node:http';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { HOST, PORT, TOKEN, ACCESS_CODE, WEB_DIR, ROOT_DIR } from './config.js';
+import { IS_POSIX, PATH_STYLE } from './platform.js';
 import { basicAuthAccepted, isLoopbackRequest, sendAccessChallenge } from './access.js';
 import { json, fail, readJson, requireToken, sendBuffer, HttpError } from './util.js';
 import { mimeOf } from './mime.js';
@@ -102,12 +104,34 @@ function bindHintText() {
   return `监听 ${HOST}${suffix || ' · 未启用访问码'}`;
 }
 
+// 自带服务注入宿主配置：Windows 保持盘符模式；POSIX（Android/Termux、Linux、macOS）
+// 切成 POSIX 路径 + 挂载点模式，并关掉只对 Windows 有意义的资源管理器与回收站。
+function hostConfigForPlatform() {
+  if (!IS_POSIX) return { pathStyle: 'windows', drivesMode: 'drives' };
+  return {
+    pathStyle: PATH_STYLE,
+    drivesMode: 'mounts',
+    labels: {
+      root: '存储',
+      sidebarRoot: '存储',
+      mode: '本地存储',
+      drivesTitle: '存储',
+      drivesUnit: '个存储',
+      drivesEmpty: '没有检测到可访问的存储',
+      drivesHint: '当前运行在 POSIX 宿主（Android / Termux）：只列出 ZIP_BROWSER_ROOTS 允许的存储根，默认 /storage/emulated/0、/sdcard、/storage、/tmp 与家目录。',
+    },
+    features: { explorer: false, remove: false, admin: false, login: false, encoding: true },
+  };
+}
+
 async function serveIndex(res) {
   const source = await fs.readFile(path.join(WEB_DIR, 'index.html'), 'utf8');
   const version = JSON.stringify(await getVersionInfo()).replace(/</g, '\\u003c');
+  const hostConfig = JSON.stringify(hostConfigForPlatform()).replace(/</g, '\\u003c');
   const body = Buffer.from(source
     .replace('__ZIP_BROWSER_TOKEN__', TOKEN)
     .replace('__ZIP_BROWSER_VERSION__', version)
+    .replace('__ZIP_BROWSER_HOST_CONFIG__', () => hostConfig)
     .replace('__ZIP_BROWSER_HOST__', () => escHtml(bindHintText())));
   res.writeHead(200, {
     'Content-Type': 'text/html; charset=utf-8',
@@ -316,7 +340,7 @@ async function handleApi(req, res, url) {
     return sendBuffer(req, res, buffer, {
       contentType: mimeOf(abs),
       attachment: true,
-      name: path.win32.basename(abs),
+      name: P.basename(abs),
     });
   }
 
@@ -418,7 +442,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && pathname.startsWith('/vendor/')) {
       return await serveVendor(res, pathname);
     }
-    if (req.method === 'GET' && ['/host.js', '/app.js', '/vault.js', '/vault-sync.js', '/drive-quota.js', '/style.css', '/location.js', '/update-checker.js', '/annotations-store.js', '/annotations-ui.js', '/image-viewer.js', '/manifest-export.js', '/manifest-sync.js', '/manifest-selection.js', '/manifest-payload.js', '/manifest-builder.js', '/file-list-export.js', '/zip-writer.js', '/trash-ui.js', '/drive-backends.js', '/drive-cache-store.js', '/drive-cache.js', '/manifest-volume-import.js', '/config-repo.js', '/tag-filter.js', '/ufs-nodes-reader.js', '/host-disk-merge.js', '/host-disks-panel.js', '/host-disks-browser.js', '/volume-tree.js', '/data-group-fs.js', '/device-registry-store.js', '/text-selection-guard.js', '/ufs-store.js', '/tags-sharded.js', '/ufs-public-publisher.js', '/copy-store.js', '/copy-view.js', '/file-copy-ui.js', '/copies-backfill.js'].includes(pathname)) {
+    if (req.method === 'GET' && ['/host.js', '/app.js', '/vault.js', '/vault-sync.js', '/drive-quota.js', '/style.css', '/location.js', '/update-checker.js', '/annotations-store.js', '/annotations-ui.js', '/image-viewer.js', '/manifest-export.js', '/manifest-sync.js', '/manifest-selection.js', '/manifest-payload.js', '/manifest-builder.js', '/file-list-export.js', '/zip-writer.js', '/trash-ui.js', '/drive-backends.js', '/drive-cache-store.js', '/drive-cache.js', '/manifest-volume-import.js', '/config-repo.js', '/tag-filter.js', '/ufs-nodes-reader.js', '/host-disk-merge.js', '/host-disks-panel.js', '/host-disks-browser.js', '/volume-tree.js', '/data-group-fs.js', '/device-registry-store.js', '/text-selection-guard.js', '/ufs-store.js', '/tags-sharded.js', '/ufs-public-publisher.js', '/copy-store.js', '/copy-view.js', '/file-copy-ui.js', '/copies-backfill.js', '/manifest.webmanifest', '/icon.svg'].includes(pathname)) {
       return await serveStatic(res, pathname);
     }
     if (pathname.startsWith('/api/')) return await handleApi(req, res, url);

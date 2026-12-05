@@ -1,3 +1,4 @@
+import { P } from './platform.js';
 /**
  * 归档加密探测 —— 只服务于文件列表里的「🔒 加密」标记。
  *
@@ -35,7 +36,7 @@ const RAR5_MAGIC = Buffer.from([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x01, 0x00])
 const cache = new Map();
 
 function extOf(abs) {
-  return String(path.win32.extname(abs) || '').toLowerCase();
+  return String(P.extname(abs) || '').toLowerCase();
 }
 
 async function readAt(handle, position, length) {

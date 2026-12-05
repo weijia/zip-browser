@@ -1,3 +1,4 @@
+import { P } from './platform.js';
 // 网盘信息本地缓存：把用户手工登记的网盘元信息写进本机磁盘。
 //
 // 目录规则：
@@ -60,9 +61,9 @@ export async function resolveCodesRoot(options = {}) {
   const env = options.env || process.env;
   const home = options.homedir || os.homedir();
   if (platform === 'win32') {
-    const dCodes = path.win32.join('D:\\', CODES_DIRNAME);
+    const dCodes = P.join('D:\\', CODES_DIRNAME);
     if (await isDirectory(dCodes)) return dCodes;
-    return path.win32.join('C:\\', CODES_DIRNAME);
+    return P.join('C:\\', CODES_DIRNAME);
   }
   return path.join(home, CODES_DIRNAME);
 }

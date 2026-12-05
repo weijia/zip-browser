@@ -1,3 +1,4 @@
+import { P } from './platform.js';
 // 目录清单 / 文件列表共用的物理扫描层（ESM，零第三方依赖）。
 //
 // 移植自 dir-struct-gen 的 buildTree + summary-core，但简化为「一次扫描产出三种结果」：
@@ -125,7 +126,7 @@ async function statPair(abs) {
 async function scanDir(abs, depth, opts, visited) {
   const node = {
     path: abs,
-    name: path.win32.basename(abs) || abs,
+    name: P.basename(abs) || abs,
     tags: [],
     incomplete: false,
     children: [],
@@ -163,7 +164,7 @@ async function scanDir(abs, depth, opts, visited) {
     const files = [];
     for (const dirent of dirents) {
       if (SKIP_NAMES.has(dirent.name) || dirent.isSymbolicLink()) continue;
-      const full = path.win32.join(abs, dirent.name);
+      const full = P.join(abs, dirent.name);
       if (dirent.isDirectory()) dirs.push({ name: dirent.name, full });
       else if (dirent.isFile()) files.push({ name: dirent.name, full });
     }
@@ -339,7 +340,7 @@ export async function listTreeLevel(input) {
   // 提前探测每个直接子目录是否还有下一层，避免 UI 给空目录画一个点开才知道是空的箭头。
   // 读不到时返回 null，前端按“未知”处理，不把可能非空的目录误标成空。
   const children = await mapLimit(childDirs, CONCURRENCY, async (dirent) => {
-    const childPath = path.win32.join(abs, dirent.name);
+    const childPath = P.join(abs, dirent.name);
     let hasChildren = null;
     try {
       const entries = await fs.readdir(childPath, { withFileTypes: true });
@@ -353,7 +354,7 @@ export async function listTreeLevel(input) {
   });
   return {
     path: abs,
-    name: path.win32.basename(abs) || abs,
+    name: P.basename(abs) || abs,
     tags: detectTags(dirents.map((dirent) => dirent.name)),
     children,
   };

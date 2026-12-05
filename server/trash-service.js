@@ -1,3 +1,4 @@
+import { P } from './platform.js';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -82,14 +83,14 @@ function protectedKeys() {
     process.env.APPDATA,
     process.env.LOCALAPPDATA,
     home,
-    path.win32.join(home, 'Desktop'),
-    path.win32.join(home, 'Documents'),
-    path.win32.join(home, 'Downloads'),
+    P.join(home, 'Desktop'),
+    P.join(home, 'Documents'),
+    P.join(home, 'Downloads'),
     ROOT_DIR,
-    path.win32.join(ROOT_DIR, 'server'),
-    path.win32.join(ROOT_DIR, 'web'),
-    path.win32.join(ROOT_DIR, 'node_modules'),
-    path.win32.join(ROOT_DIR, 'tests'),
+    P.join(ROOT_DIR, 'server'),
+    P.join(ROOT_DIR, 'web'),
+    P.join(ROOT_DIR, 'node_modules'),
+    P.join(ROOT_DIR, 'tests'),
   ];
   return new Set(values.filter(Boolean).map(key));
 }
@@ -154,7 +155,7 @@ export async function validateTrashTargets(dirInput, pathsInput) {
     const abs = normalizeLocalPath(raw);
     const targetKey = key(abs);
     if (targetKey === dirKey) throw new HttpError(400, '不能删除当前目录本身');
-    if (key(path.win32.dirname(abs)) !== dirKey) {
+    if (key(P.dirname(abs)) !== dirKey) {
       throw new HttpError(400, `只能删除当前目录下的直接子项：${abs}`);
     }
     assertDeletable(abs);

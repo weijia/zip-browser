@@ -14,6 +14,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { listDrives } from './fs-service.js';
+import { IS_POSIX } from './platform.js';
 
 export const VOLUME_MARKER = '.dir-struct-id';
 const ID_RE = /^[0-9a-fA-F-]{8,}$/;
@@ -277,6 +278,9 @@ let volumesCache = { at: 0, value: null };
 export async function getHostInfo() {
   let host = 'pc';
   try { host = os.hostname() || 'pc'; } catch { /* 保持兜底 */ }
+// POSIX（Android/Termux、Linux、macOS）没有盘符：卷身份只取存储根的 .dir-struct-id，
+  // 由 listDrives() 直接挂在每个挂载项上，这里不再按字母索引。
+  if (IS_POSIX) return { host, pathStyle: 'posix', volumes: {} };
   const now = Date.now();
   let volumes = volumesCache.value;
   if (!volumes || now - volumesCache.at > 60000) {
@@ -291,6 +295,7 @@ export async function getHostInfo() {
   }
   return {
     host,
+    pathStyle: 'windows',
     volumes,
     disks: listDiskSerials(),
     // 盘级身份：一块盘一条，带 SN / PNPDeviceID / 所属盘符与卷，供注册表整盘落库。
