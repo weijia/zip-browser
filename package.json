@@ -1,6 +1,6 @@
 {
   "name": "zip-browser",
-  "version": "0.1.1",
+  "version": "0.1.3",
   "private": true,
   "type": "module",
   "description": "Local disk and encrypted zip browser",
@@ -17,7 +17,7 @@
     "@zip.js/zip.js": "^2.24.0",
     "hash-wasm": "^4.13.0",
     "kdbxweb": "^2.1.1",
-"zen-fs-config": "file:vendor/zen-fs-config-0.11.6.tgz",
+    "zen-fs-config": "file:vendor/zen-fs-config-0.11.6.tgz",
     "zen-fs-config-ui": "^0.6.6",
     "zen-fs-sync": "^0.4.20"
   },
