@@ -47,6 +47,17 @@ function physicalLabel(physical) {
   return physical?.label || '';
 }
 
+/**
+ * 目标盘剩余空间的短写法：`剩 1.6 GB / 39.1 GB`。
+ * 越水位加 warn 记号——页面上要能直接看出「这块盘已经不让写了」。
+ */
+function capacityHint({ freeBytes, sizeBytes, usedPercent, maxPercent } = {}) {
+  if (freeBytes == null || sizeBytes == null) return '';
+  const over = usedPercent != null && maxPercent != null && usedPercent >= maxPercent * 100;
+  const text = `剩 ${formatBytes(freeBytes)} / ${formatBytes(sizeBytes)}`;
+  return `<span class="tier-cap${over ? ' over' : ''}" title="${over ? `已用 ${usedPercent.toFixed(1)}%，到/超上限 ${(maxPercent * 100).toFixed(0)}%` : `已用 ${usedPercent == null ? '未知' : `${usedPercent.toFixed(1)}%`}`}">${esc(text)}</span>`;
+}
+
 function cardHtml(label, value, hint, tone = '') {
   return `<div class="tier-card${tone ? ` ${tone}` : ''}">
     <div class="tier-card-label">${esc(label)}</div>
@@ -236,7 +247,12 @@ function groupsHtml(view) {
       <td class="num">${group.fileCount}</td>
       <td class="num">${esc(formatBytes(group.sizeBytes))}</td>
       <td class="mono">${esc(targetPath)}</td>
-      <td class="mono">${group.targetLetter ? `${esc(group.targetLetter)}:` : '—'}${group.physicalDisk ? `<span class="tier-hint-inline" title="${esc(group.physicalDisk.model || '')}">${esc(physicalLabel(group.physicalDisk))}</span>` : ''}${group.samePhysicalDisk ? '<span class="tier-hint-inline" title="和已有副本在同一块物理盘上，坏了会一起丢">同盘</span>' : ''}</td>
+      <td class="mono">${group.targetLetter ? `${esc(group.targetLetter)}:` : '—'}${group.physicalDisk ? `<span class="tier-hint-inline" title="${esc(group.physicalDisk.model || '')}">${esc(physicalLabel(group.physicalDisk))}</span>` : ''}${group.samePhysicalDisk ? '<span class="tier-hint-inline" title="和已有副本在同一块物理盘上，坏了会一起丢">同盘</span>' : ''}${capacityHint({
+        freeBytes: group.targetFreeBytes,
+        sizeBytes: group.targetSizeBytes,
+        usedPercent: group.targetUsedPercent,
+        maxPercent: group.targetMaxPercent,
+      })}</td>
       <td class="tier-action">${action}</td>
     </tr>`);
   };
@@ -272,6 +288,20 @@ function groupsHtml(view) {
     }
     if (sameDisk) {
       diskBits.push(`<span class="tier-hint-inline" title="其中 ${sameDisk} 组和已有副本在同一块物理盘上，坏了会一起丢">同盘 ${sameDisk} 组</span>`);
+    }
+    // 整棵子树都落到同一块盘时，把这块盘的剩余空间也写出来；混了盘就不写，免得误读。
+    const diskIds = uniqueSorted(runnable.map((group) => group.diskId));
+    if (diskIds.length === 1) {
+      const sample = runnable.find((group) => group.diskId === diskIds[0]);
+      if (sample) {
+        const hint = capacityHint({
+          freeBytes: sample.targetFreeBytes,
+          sizeBytes: sample.targetSizeBytes,
+          usedPercent: sample.targetUsedPercent,
+          maxPercent: sample.targetMaxPercent,
+        });
+        if (hint) diskBits.push(hint);
+      }
     }
     const diskCell = diskBits.length ? diskBits.join(' ') : '—';
     // 子树里可执行的组 ≥2 才给「搬这棵子树」：只有自己一组时，叶子行上的按钮已经够了。
@@ -476,7 +506,12 @@ function queueRowHtml(row, { depth = 0, hidden = false, parentKey = '' } = {}) {
       <td class="tier-file" title="${esc(row.fileKey)}" style="padding-left:${8 + depth * 18}px">${esc(row.name)}</td>
       <td class="num">${esc(formatBytes(row.size))}</td>
       <td>${esc(row.from)} → <b>${esc(row.to)}</b></td>
-      <td class="mono">${esc(row.diskId.replace(/^vol:/, ''))}${row.samePhysicalDisk ? '<span class="tier-hint-inline" title="和已有副本在同一块物理盘上，坏了会一起丢">同盘</span>' : ''}</td>
+      <td class="mono">${row.targetLetter ? `${esc(row.targetLetter)}:<span class="tier-hint-inline">${esc(row.diskId.replace(/^vol:/, ''))}</span>` : esc(row.diskId.replace(/^vol:/, ''))}${row.samePhysicalDisk ? '<span class="tier-hint-inline" title="和已有副本在同一块物理盘上，坏了会一起丢">同盘</span>' : ''}${capacityHint({
+        freeBytes: row.targetFreeBytes,
+        sizeBytes: row.targetSizeBytes,
+        usedPercent: row.targetUsedPercent,
+        maxPercent: row.targetMaxPercent,
+      })}</td>
       <td>${row.encrypted ? '加密' : '—'}</td>
       <td class="num">${row.copies == null ? '—' : row.copies}</td>
       <td class="tier-reason" title="${esc(row.reason)}">${esc(row.reason)}${esc(slot)}</td>
@@ -500,6 +535,64 @@ function queueHtml(view) {
       <thead><tr><th>文件</th><th class="num">体积</th><th>迁往</th><th>目标盘</th><th>加密</th><th class="num">已有副本</th><th>依据</th><th class="tier-action-head">操作</th></tr></thead>
       <tbody>${body}</tbody>
     </table></div>
+  </div>`;
+}
+
+/**
+ * 磁盘均衡：哪块盘到/超水位、还差多少、打算把哪几份搬到哪。
+ *
+ * 这里只出计划；执行侧走「先在新盘复制并校验、写好新记录 → 再删旧盘文件 → 写 deleted」，
+ * 中途断掉最多是多一份副本，不会出现「账本说没了、其实也没有别处」。
+ */
+function rebalanceHtml(view) {
+  const plan = view.rebalance;
+  if (!plan?.over?.length) return '';
+  const moves = plan.moves || [];
+  const rowHtml = (disk) => {
+    const own = moves.filter((move) => move.fromDiskId === disk.diskId);
+    const bytes = own.reduce((sum, move) => sum + Number(move.size || 0), 0);
+    const toLetters = uniqueSorted(own.map((move) => move.toLetter).filter(Boolean));
+    const planText = own.length
+      ? `搬 ${own.length} 份（${formatBytes(bytes)}）→ ${toLetters.map((letter) => `${esc(letter)}:`).join(' / ')}`
+      : '这块盘上没有可搬的副本（同层没有别的盘，或别的盘也放不下）';
+    const runText = disk.letter ? `${esc(disk.letter)}:` : esc(disk.diskId);
+    return `<tr>
+      <td class="mono">${runText}<span class="tier-hint-inline">${esc(disk.tier || '')}</span></td>
+      <td class="num">${disk.usedPercent == null ? '—' : `${disk.usedPercent.toFixed(1)}%`}</td>
+      <td class="num">${disk.limitPercent == null ? '—' : `${disk.limitPercent.toFixed(0)}%`}</td>
+      <td class="num">${disk.needBytes ? esc(formatBytes(disk.needBytes)) : '—'}</td>
+      <td>${esc(planText)}</td>
+      <td class="tier-action">${own.length
+        ? `<button type="button" class="tv-mini tier-run" data-action="tier-rebalance" data-disk-id="${esc(disk.diskId)}"
+            title="按计划把这 ${own.length} 份搬到别的盘：先复制校验并记账，再删这块盘上的旧文件">搬这 ${own.length} 份</button>
+          <button type="button" class="tv-mini" data-action="tier-drop-disk" data-disk-id="${esc(disk.diskId)}"
+            title="不找新落点，直接把这 ${own.length} 份撤掉（进回收站，并把记录标 deleted）">只撤这 ${own.length} 份</button>`
+        : '<span class="tier-hint-inline">无可搬项</span>'}</td>
+    </tr>`;
+  };
+  const moveRows = moves.map((move) => `<tr data-parent-key="rebalance"${''}>
+      <td class="tier-file" title="${esc(move.fileKey)}">${esc(move.name)}</td>
+      <td class="num">${esc(formatBytes(move.size))}</td>
+      <td class="mono">${move.fromLetter ? `${esc(move.fromLetter)}:` : esc(move.fromDiskId)} → ${move.toLetter ? `${esc(move.toLetter)}:` : esc(move.toDiskId)}</td>
+      <td class="mono tier-dest" title="${esc(move.remotePath)}">${esc(move.remotePath)}</td>
+      <td class="tier-action"><button type="button" class="tv-mini" data-action="tier-drop-copy"
+        data-target-id="${esc(move.targetId)}" data-remote-path="${esc(move.remotePath)}" data-hash="${esc(move.contentHash)}"
+        data-size="${esc(String(move.size || 0))}" data-file-key="${esc(move.fileKey)}" data-letter="${esc(move.fromLetter)}"
+        title="只撤这一份：进回收站并把记录标 deleted，不找新落点">撤这份</button></td>
+    </tr>`);
+  const totalBytes = plan.totalBytes || 0;
+  return `<div class="tier-block" data-tier-block="rebalance">
+    <div class="tier-block-title">磁盘均衡 <span class="tier-count">${plan.over.length} 块盘到/超水位${totalBytes ? ` · 可腾 ${esc(formatBytes(totalBytes))}` : ''}</span></div>
+    <p class="tier-note">到/超水位的盘不再往新副本里写（除非同层没有更合适的盘，那时行上会标「勉强」）。
+    这里的计划只搬「这块盘上确实还有别的落点」的副本：先在新盘复制并校验、写好新记录，再删旧文件、写 deleted —— 中途断掉最多多一份，不会少。</p>
+    <div class="tier-table-wrap"><table class="tier-table">
+      <thead><tr><th>盘</th><th class="num">已用</th><th class="num">上限</th><th class="num">要腾</th><th>计划</th><th class="tier-action-head">操作</th></tr></thead>
+      <tbody>${plan.over.map(rowHtml).join('')}</tbody>
+    </table></div>
+    ${moveRows.length ? `<div class="tier-table-wrap" style="margin-top:8px"><table class="tier-table">
+      <thead><tr><th>要搬的文件</th><th class="num">体积</th><th>从 → 到</th><th>落点</th><th class="tier-action-head">操作</th></tr></thead>
+      <tbody>${moveRows.join('')}</tbody>
+    </table></div>` : ''}
   </div>`;
 }
 
@@ -747,7 +840,7 @@ export function renderTierHtml(view) {
     <div class="stage-scroll tier-scroll">
       ${view.missingConfig ? '' : cardsHtml(view)}
       ${fleetHtml(view)}
-      ${view.missingConfig ? missingConfigHtml(view) : `${alertsHtml(view)}${groupsHtml(view)}${queueHtml(view)}${devicesHtml(view)}`}
+      ${view.missingConfig ? missingConfigHtml(view) : `${alertsHtml(view)}${groupsHtml(view)}${rebalanceHtml(view)}${queueHtml(view)}${devicesHtml(view)}`}
       ${tierEditorHtml(view)}
       ${view.missingConfig ? '' : `${rulesHtml(view)}${labelsHtml(view)}${aliasHtml(view)}`}
     </div>`;
@@ -765,6 +858,7 @@ export function tierBlocks(view) {
     fleet: fleetHtml(view),
     alerts: view.missingConfig ? '' : alertsHtml(view),
     groups: view.missingConfig ? '' : groupsHtml(view),
+    rebalance: view.missingConfig ? '' : rebalanceHtml(view),
     queue: view.missingConfig ? '' : queueHtml(view),
     devices: view.missingConfig ? '' : devicesHtml(view),
     editor: tierEditorHtml(view),

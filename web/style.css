@@ -1082,6 +1082,9 @@ button.sel-pill:hover { filter: brightness(.92); }
 .tier-run[disabled] { opacity: .6; cursor: progress; }
 .tier-blocked { color: var(--text-3); font-size: 11px; border-bottom: 1px dotted currentColor; cursor: help; }
 .tier-hint-inline { color: var(--text-3); font-size: 11px; margin-left: 8px; }
+/* 目标盘剩余空间：正常灰，越水位红——「为什么不再往这块盘写」一眼可见。 */
+.tier-cap { color: var(--text-3); font-size: 11px; margin-left: 8px; white-space: nowrap; }
+.tier-cap.over { color: var(--danger, #d4553d); font-weight: 600; }
 /* 改完就一句话：浮在底部中间，3 秒多自己消失，不挡内容、不用点。 */
 .tier-toast {
   position: fixed; left: 50%; bottom: 48px; transform: translate(-50%, 12px);

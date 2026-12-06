@@ -72,6 +72,24 @@ export function destRelFor({ tier, year, bundleId, rel }) {
   return [sanitizeTierName(tier), sanitizeYear(year), ...bundleDestSegments(bundleId), ...sanitizeRel(rel)].join('/');
 }
 
+/**
+ * 按「已经算好的落点相对路径」定位目标文件。
+ *
+ * 再平衡用这条：把同一份副本从一块盘搬到另一块盘，落点相对路径必须**原样保留**，
+ * 不能重算 —— 记录里的 remotePath 是事实，重算就会变成「同一内容两条不同路径」。
+ */
+export function buildDestPathFromRel({ destRoot, destRel }) {
+  const root = normalizeLocalPath(destRoot);
+  if (!path.isAbsolute(root)) throw new HttpError(400, `destRoot 必须是绝对路径：${destRoot}`);
+  const segments = sanitizeRel(destRel);
+  const dest = path.join(root, ...segments);
+  const inside = path.relative(root, dest);
+  if (!inside || inside.startsWith('..') || path.isAbsolute(inside)) {
+    throw new HttpError(400, `目标路径越界：${dest}`);
+  }
+  return dest;
+}
+
 async function sha256File(abs) {
   const hash = createHash('sha256');
   const handle = await fs.open(abs, 'r');
@@ -95,14 +113,19 @@ export async function copyInto({
   year,
   bundleId,
   rel,
+  destRel = '',
   dryRun = false,
 } = {}) {
   const source = normalizeLocalPath(sourcePath);
   if (!path.isAbsolute(source)) throw new HttpError(400, `sourcePath 必须是绝对路径：${sourcePath}`);
   if (!isPathAllowed(source)) throw new HttpError(403, '源文件不在本次会话已放行的路径里');
 
-  const dest = buildDestPath({ destRoot, tier, year, bundleId, rel });
-  const destRel = destRelFor({ tier, year, bundleId, rel });
+  // 两种定位方式：按「层/年/bundle/rel」现算，或按调用方给的落点相对路径原样落（再平衡）。
+  const fixedRel = destRel ? sanitizeRel(destRel).join('/') : '';
+  const dest = fixedRel
+    ? buildDestPathFromRel({ destRoot, destRel: fixedRel })
+    : buildDestPath({ destRoot, tier, year, bundleId, rel });
+  const finalRel = fixedRel || destRelFor({ tier, year, bundleId, rel });
 
   let stat;
   try {
@@ -125,10 +148,10 @@ export async function copyInto({
     }
     const [a, b] = [await sha256File(source), await sha256File(dest)];
     if (a !== b) return { ok: false, action: 'conflict', destPath: dest, reason: '目标已存在且内容不同' };
-    return { ok: true, action: 'exists', destPath: dest, destRel, size: stat.size, hash: a };
+    return { ok: true, action: 'exists', destPath: dest, destRel: finalRel, size: stat.size, hash: a };
   }
 
-  if (dryRun) return { ok: true, action: 'dry-run', destPath: dest, destRel, size: stat.size };
+  if (dryRun) return { ok: true, action: 'dry-run', destPath: dest, destRel: finalRel, size: stat.size };
 
   try {
     await fs.mkdir(path.dirname(dest), { recursive: true });
@@ -144,7 +167,7 @@ export async function copyInto({
     await fs.unlink(dest).catch(() => {});
     return { ok: false, action: 'verify-failed', destPath: dest, reason: '复制后 hash 与源不一致，已删除目标文件' };
   }
-  return { ok: true, action: 'copied', destPath: dest, destRel, size: stat.size, hash: copied };
+  return { ok: true, action: 'copied', destPath: dest, destRel: finalRel, size: stat.size, hash: copied };
 }
 
 /** 已存在且一致时也算成功（幂等重跑），但要把 action 透出来。 */
@@ -176,7 +199,7 @@ export async function copyMany({
     const sourcePath = String(item?.sourcePath || '');
     let result;
     try {
-      result = await copyInto({ sourcePath, destRoot, tier, year, bundleId, rel, dryRun });
+      result = await copyInto({ sourcePath, destRoot, tier, year, bundleId, rel, destRel: item?.destRel || '', dryRun });
     } catch (err) {
       // 放行/参数这类整批都会中的错，直接抛出去，不要逐条重试。
       if (err instanceof HttpError) throw err;

@@ -461,7 +461,7 @@ test('tierBlocks：每块自带 data-tier-block，规则/标签/别名拆成三�
   const model = matrixModel({ rawConfig: await rawConfig() });
   const blocks = tierBlocks(blankView({ matrix: model }));
   assert.deepEqual(Object.keys(blocks).sort(),
-    ['alerts', 'alias', 'cards', 'devices', 'editor', 'fleet', 'groups', 'labels', 'queue', 'rules']);
+    ['alerts', 'alias', 'cards', 'devices', 'editor', 'fleet', 'groups', 'labels', 'queue', 'rebalance', 'rules']);
 
   for (const [name, html] of Object.entries(blocks)) {
     if (!html) continue;

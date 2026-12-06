@@ -8,6 +8,17 @@
 // 2. 这里只算「目标布局 + 缺口」，不决定「源能不能删」。删源是执行阶段的事。
 // 3. 证据不足（bundle partial / 没算出 hash）的节点一律标 `insufficient`，不得当成达标。
 
+import {
+  DEFAULT_MAX_PERCENT,
+  capacityOf,
+  placementPolicy,
+  planRebalance,
+  pickPlacement,
+  rankDisks,
+} from './tier-placement.js';
+
+export { capacityOf, placementPolicy, planRebalance };
+
 export const TIER_LABEL_PREFIXES = { ret: 'ret:', use: 'use:', size: 'size:', sec: 'sec:' };
 
 const ENCRYPT_RANK = { never: 0, 'if-untrusted': 1, always: 2 };
@@ -152,6 +163,9 @@ export function normalizeConfig(raw = {}) {
 
   // 介质属性按「盘」登记，tier 上的同名字段只作为默认值。
   // 一个 tier 里可能既有同步盘又有本地盘（Hot 就是），只按 tier 判断 isSyncDisk 会误伤。
+  //
+  // 容量策略也在这层登记（maxPercent / keepFreeBytes / weight）：
+  // 同一层里 39 GB 的 U 盘和 2 TB 的机械盘不能按同一个水位对待。
   const disks = new Map();
   for (const [diskId, props] of Object.entries(source.disks && typeof source.disks === 'object' ? source.disks : {})) {
     if (!diskId || !props || typeof props !== 'object') continue;
@@ -160,6 +174,9 @@ export function normalizeConfig(raw = {}) {
       alwaysOnline: props.alwaysOnline !== false,
       offsite: props.offsite === true,
       trust: props.trust === 'trusted' ? 'trusted' : (props.trust === 'untrusted' ? 'untrusted' : null),
+      maxPercent: props.maxPercent == null ? null : num(props.maxPercent, DEFAULT_MAX_PERCENT),
+      keepFreeBytes: props.keepFreeBytes == null ? null : Math.max(0, num(props.keepFreeBytes, 0)),
+      weight: props.weight == null ? null : Math.max(0.01, num(props.weight, 1)),
     });
   }
 
@@ -621,6 +638,14 @@ export function diffSpec(spec, copyIndex, config, ctx = {}) {
     }
     const need = want.count - have;
     const requiresOffsite = want.offsite === true || tier.offsite === true;
+    // 选盘的上下文：容量遥测 + 每块盘自己的水位策略。
+    // 没有遥测时 assessDisk 一律返回 unknown，rankDisks 保持传入顺序，等于退回旧行为。
+    const placementCtx = {
+      needBytes: num(spec.size, 0),
+      letterByVolume: ctx.letterByVolume,
+      volumeUsage: ctx.volumeUsage,
+      policyOf: (diskId) => placementPolicy(diskId, cfg),
+    };
     for (let index = 0; index < need; index += 1) {
       const fresh = candidates.filter((diskId) => !usedPhysical.has(physicalKeyOf(diskId)));
       if (!fresh.length && requiresOffsite) {
@@ -632,7 +657,17 @@ export function diffSpec(spec, copyIndex, config, ctx = {}) {
         continue;
       }
       const pool = fresh.length ? fresh : candidates;
-      const diskId = pool[index % pool.length];
+      // 按「写完剩余比例 × 权重」挑，满盘/越水位直接跳过；一块都放不下时把原因说出来。
+      const picked = pickPlacement(pool, placementCtx);
+      if (!picked.diskId) {
+        actions.push({
+          op: 'blocked',
+          tier: want.tier,
+          reason: `${want.tier} 的 ${pool.length} 块盘都放不下 ${formatSize(num(spec.size, 0))}：${picked.reason}`,
+        });
+        continue;
+      }
+      const diskId = picked.diskId;
       const trust = mediaTrustOf(diskId, cfg);
       const props = diskProps(diskId, cfg);
       const encrypted = spec.encryptPolicy === 'always'
@@ -656,6 +691,10 @@ export function diffSpec(spec, copyIndex, config, ctx = {}) {
         samePhysicalDisk,
         copySeq: copySeq + index + 1,
         copySlots,
+        // 为什么落在这块盘：页面直接显示，避免「同样两份，为什么这次全塞进小盘」。
+        placementReason: picked.reason,
+        placementSoft: picked.soft === true,
+        usedPercentAfter: picked.assessment?.usedPercentAfter ?? null,
       });
     }
     copySeq += want.count;
@@ -717,8 +756,19 @@ export function composeTierView(input = {}) {
   const diffs = [];
   const physicalMap = physicalDiskOf(input.hostInfo);
   const physicalOfDisk = (diskId) => physicalMap.get(bareDiskId(diskId).toLowerCase()) || null;
+  // 选盘要按真实剩余空间算，所以把「卷 → 盘符」「盘符 → 容量」也带进 diff。
+  const letterByVolume = new Map();
+  for (const [letter, volumeId] of Object.entries(input.hostInfo?.volumes || {})) {
+    if (volumeId) letterByVolume.set(str(volumeId), letter);
+  }
+  const volumeUsage = input.hostInfo?.volumeUsage || {};
   for (const file of files) {
-    diffs.push(diffSpec(resolveSpec(file, config), index, config, { onlineDiskIds, physicalOf: physicalOfDisk }));
+    diffs.push(diffSpec(resolveSpec(file, config), index, config, {
+      onlineDiskIds,
+      physicalOf: physicalOfDisk,
+      letterByVolume,
+      volumeUsage,
+    }));
   }
   const view = dashboardView({ config, diffs, hostInfo: input.hostInfo, copyIndex: index, generatedAt: input.generatedAt, fleet });
   view.degraded = [...new Set([...degraded, ...view.degraded])];
@@ -1057,6 +1107,11 @@ export function groupActions(queue) {
         tier: str(row.to),
         diskId: str(row.diskId),
         targetLetter: str(row.targetLetter),
+        // 目标盘现状跟着组走，页面上的「剩 X / Y」不用再去查一遍设备表。
+        targetFreeBytes: row.targetFreeBytes ?? null,
+        targetSizeBytes: row.targetSizeBytes ?? null,
+        targetUsedPercent: row.targetUsedPercent ?? null,
+        targetMaxPercent: row.targetMaxPercent ?? null,
         sourceDir: '',
         rows: [],
         fileCount: 0,
@@ -1224,6 +1279,7 @@ export function dashboardView(input = {}) {
   for (const tier of cfg.tiers) {
     for (const diskId of tier.disks) {
       const props = diskProps(diskId, cfg);
+      const policy = placementPolicy(diskId, cfg);
       const letter = letterByVolume.get(bareDiskId(diskId)) || '';
       const online = diskId.startsWith('net:') ? null : (hostInfo ? Boolean(letter) : null);
       const usageRow = letter ? usage[letter] : null;
@@ -1240,12 +1296,28 @@ export function dashboardView(input = {}) {
         usedPercent: usageRow ? num(usageRow.usedPercent, 0) * 100 : null,
         sizeBytes: usageRow ? bytesOrNull(usageRow.sizeBytes) : null,
         freeBytes: usageRow ? bytesOrNull(usageRow.freeBytes) : null,
+        // 这块盘自己的水位：页面要说清「为什么它已经不让写了」。
+        maxPercent: policy.maxPercent,
+        keepFreeBytes: policy.keepFreeBytes,
+        weight: policy.weight,
         lastSeenAt: num(input.deviceSeen?.[diskId], 0) || null,
+      });
+    }
+  }
+  // 水位告警对所有层生效，不只 Stage：Archive 的小盘被写满就是这条没做导致的。
+  for (const device of devices) {
+    if (device.usedPercent == null) continue;
+    if (device.usedPercent >= device.maxPercent * 100) {
+      alerts.push({
+        level: 'warn',
+        code: 'disk.over-watermark',
+        message: `${device.diskId}${device.letter ? `（${device.letter}:）` : ''}已用 ${device.usedPercent.toFixed(1)}%，到/超上限 ${(device.maxPercent * 100).toFixed(0)}%——层 ${device.tier} 不再往这块盘写新副本`,
       });
     }
   }
 
   // 待写队列：规则算出的「要做的事」，每条都带可执行判断，供页面逐条人工触发。
+  const deviceByDisk = new Map(devices.map((device) => [device.diskId, device]));
   const queue = [];
   for (const item of diffs) {
     for (const action of asArray(item.actions)) {
@@ -1278,6 +1350,13 @@ export function dashboardView(input = {}) {
         targetLetter: state.targetLetter,
         physicalDisk: physicalOf(action.diskId),
         samePhysicalDisk: action.samePhysicalDisk === true,
+        placementReason: str(action.placementReason),
+        placementSoft: action.placementSoft === true,
+        // 目标盘现状：页面上直接写「剩 1.6 GB / 39.1 GB」，而不是让人自己去算。
+        targetFreeBytes: deviceByDisk.get(action.diskId)?.freeBytes ?? null,
+        targetSizeBytes: deviceByDisk.get(action.diskId)?.sizeBytes ?? null,
+        targetUsedPercent: deviceByDisk.get(action.diskId)?.usedPercent ?? null,
+        targetMaxPercent: deviceByDisk.get(action.diskId)?.maxPercent ?? null,
       });
     }
   }
@@ -1314,6 +1393,7 @@ export function dashboardView(input = {}) {
   }
 
   // 空间预检：目标盘剩余空间装不下这批写动作就提前说，别等执行到一半才发现。
+  // 上限按每块盘自己的 maxPercent/keepFreeBytes 算（39 GB 的盘和 2 TB 的盘不是一个水位）。
   const needByDisk = new Map();
   for (const row of queue) {
     needByDisk.set(row.diskId, (needByDisk.get(row.diskId) || 0) + row.size);
@@ -1321,12 +1401,37 @@ export function dashboardView(input = {}) {
   for (const device of devices) {
     const need = needByDisk.get(device.diskId) || 0;
     if (!need || device.freeBytes == null) continue;
-    if (need > device.freeBytes * 0.9) {
+    const usable = device.freeBytes - (device.keepFreeBytes || 0);
+    const limitPercent = (device.maxPercent ?? DEFAULT_MAX_PERCENT) * 100;
+    const usedAfter = device.sizeBytes ? 1 - (device.freeBytes - need) / device.sizeBytes : null;
+    const overLimit = usedAfter != null && usedAfter * 100 > limitPercent + 1e-9;
+    if (need > usable || overLimit) {
       alerts.push({
         level: 'warn',
         code: 'capacity.short',
-        message: `${device.diskId} 需要写入 ${formatSize(need)}，可用 ${formatSize(device.freeBytes)}，装不下（按 90% 上限）`,
+        message: `${device.diskId}${device.letter ? `（${device.letter}:）` : ''}需要写入 ${formatSize(need)}，可用 ${formatSize(Math.max(0, usable))}`
+          + `${usedAfter != null ? `，写完 ${(usedAfter * 100).toFixed(1)}% 超过上限 ${limitPercent.toFixed(0)}%` : ''}——这批会在选盘时被跳过`,
       });
+    }
+  }
+
+  // 再平衡：某块盘到/超水位时，把它上面还能搬的副本列出来（只出计划，不执行）。
+  // 执行侧必须「先在新盘复制并校验、写好新记录，再删旧盘文件、写 deleted」；
+  // 顺序反了就会出现「账本说没了、其实也没了别处」。
+  let rebalance = { over: [], moves: [], totalBytes: 0 };
+  if (copyIndex?.byId?.values && hostInfo) {
+    try {
+      rebalance = planRebalance({
+        devices,
+        records: [...copyIndex.byId.values()],
+        policyOf: (diskId) => placementPolicy(diskId, cfg),
+        tierOf: (diskId) => tierOfDisk(diskId, cfg),
+        physicalKeyOf: (diskId) => physicalOf(diskId)?.key || '',
+        letterByVolume,
+        volumeUsage: usage,
+      });
+    } catch (error) {
+      degraded.push(`再平衡计划算不出来：${error?.message || error}`);
     }
   }
 
@@ -1368,6 +1473,7 @@ export function dashboardView(input = {}) {
     devices,
     queue,
     groups,
+    rebalance,
     files,
     summary,
     tiers: cfg.tiers.map((tier) => ({

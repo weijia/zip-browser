@@ -1,0 +1,338 @@
+// 磁盘放置器：容量与水位、按剩余空间选盘、再平衡计划。
+//
+// 与 tier-model 同样的约束：纯函数，无 DOM / 无 fs / 无网络，浏览器与 Node 共用。
+// 这里不 import tier-model（模型要 import 这里），凡是需要「盘属于哪层」「两块卷是不是
+// 同一块物理盘」的判断，都由调用方以函数形式传进来，避免循环依赖。
+
+export const DEFAULT_MAX_PERCENT = 0.9;
+export const DEFAULT_KEEP_FREE_BYTES = 0;
+export const DEFAULT_WEIGHT = 1;
+
+function num(value, fallback = 0) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function str(value) {
+  return value == null ? '' : String(value);
+}
+
+function bareId(diskId) {
+  const id = str(diskId);
+  return id.startsWith('vol:') ? id.slice(4) : id;
+}
+
+export function formatSize(bytes) {
+  const value = num(bytes, 0);
+  if (value >= 1024 ** 3) return `${(value / 1024 ** 3).toFixed(2)} GiB`;
+  if (value >= 1024 ** 2) return `${(value / 1024 ** 2).toFixed(1)} MiB`;
+  if (value >= 1024) return `${(value / 1024).toFixed(0)} KiB`;
+  return `${value} B`;
+}
+
+/**
+ * 盘级放置策略：配置 `disks[diskId]` 上的覆盖 → 全局默认。
+ * maxPercent 用 0–1 的小数（0.9 = 90%），和 hostinfo 的 usedPercent 口径一致。
+ */
+export function placementPolicy(diskId, config) {
+  const id = str(diskId);
+  const props = config?.disks?.get?.(id) || config?.disks?.get?.(bareId(id)) || null;
+  const rawPercent = props?.maxPercent == null ? null : num(props.maxPercent, DEFAULT_MAX_PERCENT);
+  const maxPercent = rawPercent == null ? DEFAULT_MAX_PERCENT : Math.min(1, Math.max(0.1, rawPercent));
+  return {
+    maxPercent,
+    keepFreeBytes: Math.max(0, num(props?.keepFreeBytes, DEFAULT_KEEP_FREE_BYTES)),
+    weight: Math.max(0.01, num(props?.weight, DEFAULT_WEIGHT)),
+  };
+}
+
+/**
+ * 一块卷的容量现状。
+ * `letterByVolume` 是 `Map<volumeId, 'D'>`，`volumeUsage` 是 hostinfo 的 `{ D: {sizeBytes, freeBytes, usedPercent} }`。
+ * 拿不到遥测时三项都是 null —— 调用方据此走「未知容量」分支，不用 0 冒充。
+ */
+export function capacityOf(diskId, { letterByVolume, volumeUsage } = {}) {
+  const bare = bareId(diskId);
+  const letter = letterByVolume?.get?.(bare) || letterByVolume?.get?.(str(diskId)) || '';
+  const row = letter ? (volumeUsage?.[letter] || volumeUsage?.[`${letter}:`]) : null;
+  const sizeBytes = row?.sizeBytes == null ? null : num(row.sizeBytes, NaN);
+  const freeBytes = row?.freeBytes == null ? null : num(row.freeBytes, NaN);
+  const size = Number.isFinite(sizeBytes) && sizeBytes > 0 ? sizeBytes : null;
+  const free = Number.isFinite(freeBytes) ? freeBytes : null;
+  let usedPercent = null;
+  if (row?.usedPercent != null && Number.isFinite(Number(row.usedPercent))) usedPercent = Number(row.usedPercent);
+  else if (size && free != null) usedPercent = 1 - free / size;
+  return {
+    diskId: str(diskId),
+    letter,
+    sizeBytes: size,
+    freeBytes: free,
+    usedPercent,
+  };
+}
+
+/**
+ * 单块盘能不能再接下 `needBytes`。
+ *
+ * 三种结果：
+ * - 能放：ok=true，score 越高越优先（写完的剩余比例 × 权重）；
+ * - 勉强能放（soft=true）：放得下，但写完越过 maxPercent / 低于 keepFreeBytes。
+ *   这种盘**只在同层没有更合适的盘时才用**，并且必须把原因说出来——
+ *   否则「所有盘都超水位」会被当成「整个层不可用」，用户一个文件都搬不动；
+ * - 放不下（ok=false, soft=false）：字节层面就装不下。
+ * 没有容量遥测时按 soft 处理（ok=true, unknown=true, score:-1）：排在最后，但不判死。
+ */
+export function assessDisk({ diskId, capacity, needBytes = 0, policy } = {}) {
+  const p = policy || { maxPercent: DEFAULT_MAX_PERCENT, keepFreeBytes: DEFAULT_KEEP_FREE_BYTES, weight: DEFAULT_WEIGHT };
+  const need = Math.max(0, num(needBytes, 0));
+  const size = capacity?.sizeBytes ?? null;
+  const free = capacity?.freeBytes ?? null;
+  if (size == null || free == null) {
+    return {
+      diskId: str(diskId),
+      ok: true,
+      soft: false,
+      unknown: true,
+      score: -1,
+      reason: '没有容量遥测，按最后选择',
+      usedPercentAfter: null,
+      freeBytesAfter: null,
+      capacity,
+      policy: p,
+    };
+  }
+  const freeAfter = free - need;
+  const usedAfter = 1 - freeAfter / size;
+  const limitText = `${(p.maxPercent * 100).toFixed(0)}%`;
+  const base = {
+    diskId: str(diskId),
+    unknown: false,
+    usedPercentAfter: usedAfter,
+    freeBytesAfter: freeAfter,
+    capacity,
+    policy: p,
+  };
+  if (freeAfter < 0) {
+    return {
+      ...base,
+      ok: false,
+      soft: false,
+      score: -3,
+      reason: `放不下：剩 ${formatSize(free)}，需要 ${formatSize(need)}`,
+    };
+  }
+  if (usedAfter > p.maxPercent + 1e-9) {
+    return {
+      ...base,
+      ok: false,
+      soft: true,
+      score: -(usedAfter - p.maxPercent),
+      reason: `写完 ${(usedAfter * 100).toFixed(1)}%，越过上限 ${limitText}（剩 ${formatSize(free)}，需 ${formatSize(need)}）`,
+    };
+  }
+  if (freeAfter < p.keepFreeBytes) {
+    return {
+      ...base,
+      ok: false,
+      soft: true,
+      score: -(usedAfter - p.maxPercent) - 0.01,
+      reason: `写完只剩 ${formatSize(freeAfter)}，低于保留水位 ${formatSize(p.keepFreeBytes)}`,
+    };
+  }
+  // 分 = 写完的剩余比例（越大越好）× 权重；同分再按容量大的优先（see rankDisks）。
+  return {
+    ...base,
+    ok: true,
+    soft: false,
+    score: Math.max(0, 1 - usedAfter) * (p.weight || 1),
+    reason: `写完剩 ${formatSize(freeAfter)}（${(usedAfter * 100).toFixed(1)}%）`,
+  };
+}
+
+/**
+ * 给一组候选盘打分排序：能放的在前，按「写完剩余比例 × 权重」降序，
+ * 同分先看剩余字节、再看容量；不能放的留在后面，带上原因供页面解释。
+ *
+ * 全部没有遥测时保持传入顺序（score 都是 -1），也就是不改变原有行为。
+ */
+export function rankDisks(disks, ctx = {}) {
+  const list = Array.isArray(disks) ? disks : [];
+  const { needBytes = 0, capacity, policyOf, letterByVolume, volumeUsage } = ctx;
+  const rows = list.map((diskId, index) => {
+    const cap = capacity || capacityOf(diskId, { letterByVolume, volumeUsage });
+    const policy = typeof policyOf === 'function' ? policyOf(diskId) : ctx.policy;
+    const row = assessDisk({ diskId, capacity: cap, needBytes, policy });
+    // 0 = 正常可选，1 = 勉强能放（超水位），2 = 放不下
+    const rank = row.ok ? 0 : (row.soft ? 1 : 2);
+    return { ...row, index, rank };
+  });
+  rows.sort((a, b) => {
+    if (a.rank !== b.rank) return a.rank - b.rank;
+    if (b.score !== a.score) return b.score - a.score;
+    const freeA = a.capacity?.freeBytes ?? -1;
+    const freeB = b.capacity?.freeBytes ?? -1;
+    if (freeB !== freeA) return freeB - freeA;
+    const sizeA = a.capacity?.sizeBytes ?? -1;
+    const sizeB = b.capacity?.sizeBytes ?? -1;
+    if (sizeB !== sizeA) return sizeB - sizeA;
+    return a.index - b.index;
+  });
+  return rows;
+}
+
+/**
+ * 从候选里挑一块盘。`pickPlacement` 与 `rankDisks` 的区别只在返回值形状：
+ * 正常能放 → 直接选；只剩「超水位但放得下」→ 选它，并把 `soft` 带给调用方去提示；
+ * 连放都放不下 → 给出最接近能放下那条原因，而不是一句「没有可用盘」。
+ */
+export function pickPlacement(disks, ctx = {}) {
+  const ranked = rankDisks(disks, ctx);
+  const best = ranked.find((row) => row.ok) || null;
+  if (best) return { diskId: best.diskId, reason: best.reason, ranked, assessment: best, soft: false };
+  const fallback = ranked.find((row) => row.soft) || null;
+  if (fallback) {
+    return {
+      diskId: fallback.diskId,
+      reason: `没有更合适的盘，只能落 ${fallback.diskId}：${fallback.reason}`,
+      ranked,
+      assessment: fallback,
+      soft: true,
+    };
+  }
+  const first = ranked[0] || null;
+  return {
+    diskId: '',
+    reason: first?.reason || '这一层没有登记任何盘',
+    ranked,
+    assessment: first,
+    soft: false,
+  };
+}
+
+/**
+ * 再平衡计划：把超水位的盘上的副本，搬到同层里「放得下、又不破坏冗余」的盘上。
+ *
+ * 约束（每一条都对应一次真实事故）：
+ * 1. 只搬 active 记录，且只搬「这块盘上确实还有别的落点能接」的；
+ * 2. 目标盘不能是源盘本身，也不能和源盘同一块物理盘（那样腾不出空间）；
+ * 3. 目标盘上不能已经有同一个文件的另一份（否则搬过去等于把两份挤在一块盘上）；
+ * 4. 目标盘写入后不能越过它的水位（含本次计划里已经预定的字节）。
+ *
+ * 只出计划，不执行；执行方（tier-actions）必须先复制校验、再删旧，顺序不能反。
+ */
+export function planRebalance({
+  devices = [],
+  records = [],
+  policyOf,
+  tierOf,
+  physicalKeyOf,
+  letterByVolume,
+  volumeUsage,
+  maxMoves = 40,
+  overBandPercent = 0,
+} = {}) {
+  const policy = typeof policyOf === 'function' ? policyOf : () => placementPolicy('');
+  const tier = typeof tierOf === 'function' ? tierOf : () => null;
+  const physical = typeof physicalKeyOf === 'function' ? physicalKeyOf : () => '';
+
+  const devicesByTier = new Map();
+  for (const device of devices) {
+    const tierId = tier(device.diskId) || '';
+    if (!devicesByTier.has(tierId)) devicesByTier.set(tierId, []);
+    devicesByTier.get(tierId).push(device);
+  }
+
+  const active = records.filter((record) => record?.status === 'active' && record.targetId && record.remotePath);
+  const byFileKey = new Map();
+  for (const record of active) {
+    if (!byFileKey.has(record.fileKey)) byFileKey.set(record.fileKey, []);
+    byFileKey.get(record.fileKey).push(record);
+  }
+
+  const over = [];
+  for (const device of devices) {
+    const usedPercent = device.usedPercent == null ? null : num(device.usedPercent, NaN);
+    if (!Number.isFinite(usedPercent)) continue;
+    const p = policy(device.diskId);
+    const limitPercent = p.maxPercent * 100;
+    if (usedPercent < limitPercent - overBandPercent) continue;
+    const sizeBytes = num(device.sizeBytes, 0);
+    const needBytes = Math.max(0, Math.round(((usedPercent - limitPercent) / 100) * sizeBytes));
+    over.push({
+      diskId: str(device.diskId),
+      letter: str(device.letter),
+      tier: tier(device.diskId) || '',
+      usedPercent,
+      limitPercent,
+      sizeBytes,
+      freeBytes: device.freeBytes ?? null,
+      needBytes,
+    });
+  }
+  over.sort((a, b) => (b.usedPercent - b.limitPercent) - (a.usedPercent - a.limitPercent));
+
+  const reserved = new Map();
+  const moves = [];
+  for (const source of over) {
+    const sourceKey = physical(source.diskId);
+    const candidates = (devicesByTier.get(source.tier) || [])
+      .filter((device) => device.diskId !== source.diskId)
+      .filter((device) => {
+        const key = physical(device.diskId);
+        return !key || key !== sourceKey;
+      });
+    if (!candidates.length) continue;
+    const own = active
+      .filter((record) => record.targetId === source.diskId)
+      .sort((a, b) => num(b.size, 0) - num(a.size, 0));
+    let freed = 0;
+    for (const record of own) {
+      if (freed >= source.needBytes) break;
+      if (moves.filter((move) => move.fromDiskId === source.diskId).length >= maxMoves) break;
+      const size = num(record.size, 0);
+      const holders = new Set((byFileKey.get(record.fileKey) || []).map((item) => item.targetId));
+      const ranked = rankDisks(
+        candidates
+          .filter((device) => !holders.has(device.diskId))
+          .map((device) => device.diskId),
+        {
+          needBytes: size,
+          letterByVolume,
+          volumeUsage,
+          policyOf: (diskId) => policy(diskId),
+        },
+      );
+      // 把本次计划里已经预定出去的字节算进去，避免同一次计划把一块盘又排满。
+      const target = ranked.find((row) => {
+        if (!row.ok) return false;
+        const cap = row.capacity;
+        if (cap?.freeBytes == null) return true;
+        const extra = reserved.get(row.diskId) || 0;
+        const freeAfter = cap.freeBytes - extra - size;
+        const usedAfter = cap.sizeBytes ? 1 - freeAfter / cap.sizeBytes : 1;
+        return freeAfter >= (row.policy?.keepFreeBytes || 0) && usedAfter <= (row.policy?.maxPercent ?? DEFAULT_MAX_PERCENT) + 1e-9;
+      }) || null;
+      if (!target) continue;
+      reserved.set(target.diskId, (reserved.get(target.diskId) || 0) + size);
+      freed += size;
+      moves.push({
+        fileKey: record.fileKey,
+        name: record.remoteName || str(record.fileKey).split('/').pop() || '',
+        size,
+        targetId: record.targetId,
+        contentHash: record.contentHash || '',
+        remotePath: record.remotePath,
+        tier: source.tier,
+        fromDiskId: source.diskId,
+        fromLetter: source.letter,
+        toDiskId: target.diskId,
+        toLetter: target.capacity?.letter || '',
+        reason: `搬到 ${target.capacity?.letter || target.diskId}：${target.reason}`,
+      });
+    }
+    source.plannedBytes = freed;
+    source.plannedCount = moves.filter((move) => move.fromDiskId === source.diskId).length;
+  }
+
+  return { over, moves, totalBytes: moves.reduce((sum, move) => sum + num(move.size, 0), 0) };
+}

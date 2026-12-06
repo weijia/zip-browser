@@ -279,6 +279,7 @@ export async function runCopySubtree(groups, { api, status, onProgress, connecte
   if (!list.length) return { ok: false, doneGroups: 0, doneFiles: 0, stopped: null, message: '这棵子树里没有可执行的组' };
   let doneGroups = 0;
   let doneFiles = 0;
+  const records = [];
   for (const [index, group] of list.entries()) {
     const where = group.dir || '（bundle 根目录）';
     if (typeof onProgress === 'function') onProgress({ index, total: list.length, group });
@@ -298,14 +299,16 @@ export async function runCopySubtree(groups, { api, status, onProgress, connecte
         ok: false,
         doneGroups,
         doneFiles,
+        records,
         stopped: { index, group, message: result.message },
         message: `停在第 ${index + 1}/${list.length} 组（${where} → ${group.tier}）：${result.message}；前面 ${doneGroups} 组已搬完`,
       };
     }
     doneGroups += 1;
+    records.push(...(result.records || []));
     doneFiles += (result.response?.results || []).filter((row) => row?.ok === true).length;
   }
-  return { ok: true, doneGroups, doneFiles, stopped: null, message: `这棵子树已搬完 ${doneGroups} 组、${doneFiles} 个文件` };
+  return { ok: true, doneGroups, doneFiles, records, stopped: null, message: `这棵子树已搬完 ${doneGroups} 组、${doneFiles} 个文件` };
 }
 
 // ---- 界面上改层位（点选即保存） ----
@@ -618,4 +621,228 @@ export function removeTierAlias(config, { alias } = {}) {
   delete aliases[hit];
   if (!Object.keys(aliases).length) delete next.labels.aliases;
   return { config: next, removed: hit };
+}
+
+// ---- 撤副本 / 再平衡（先复制后删，账本只追加） ----
+
+/** 目标卷上某个落点的绝对路径：`<盘符>:\ufs\<remotePath>`。 */
+export function copyAbsolutePath(letter, remotePath) {
+  const drive = String(letter || '').replace(/:$/, '').trim().toUpperCase();
+  const rel = String(remotePath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!drive || !rel) return '';
+  return `${drive}:\\${TIER_ROOT_DIRNAME}\\${rel.split('/').join('\\')}`;
+}
+
+/** 一句话概括回收站结果：成功多少、第一个失败原因。 */
+function describeTrash(trash, paths) {
+  const results = Array.isArray(trash?.results) ? trash.results : [];
+  const failed = results.filter((row) => !row.ok);
+  if (trash?.ok === true && !failed.length) return { ok: true, message: '', results };
+  const first = failed[0];
+  return {
+    ok: false,
+    message: first?.error || `回收站没有接受 ${paths?.length || 0} 项中的 ${failed.length} 项`,
+    results,
+  };
+}
+
+/**
+ * 撤掉一份副本：文件进回收站（可还原），再写一条 `status:'deleted'` 的记录。
+ *
+ * 顺序不能反：先删文件再写记录，中途断掉就会出现「记录说在、文件没了」的假事实，
+ * 而 `diffSpec` 正是拿记录判断「还差几份」的。反过来断掉最多是记录还当它是 active。
+ */
+export async function runDropCopy({ record, letter } = {}, { api, status, connected } = {}) {
+  if (typeof api !== 'function') throw new Error('缺少 api 通道，无法执行');
+  const fileKey = String(record?.fileKey || '');
+  const targetId = String(record?.targetId || '');
+  const remotePath = String(record?.remotePath || '');
+  if (!fileKey || !targetId || !remotePath) throw new Error('这条副本记录缺 fileKey / targetId / remotePath，撤不了');
+  const abs = copyAbsolutePath(letter, remotePath);
+  if (!abs) throw new Error('不知道这块盘是哪个盘符，撤不了');
+  const dir = abs.slice(0, abs.lastIndexOf('\\'));
+  const name = String(record.remoteName || remotePath.split('/').pop() || fileKey);
+
+  // 目录与文件都要先放行一次：回收站接口要求 dir 在本会话里打开过。
+  await api('/api/fs/allow', { method: 'POST', body: JSON.stringify({ paths: [dir, abs] }) });
+  const trash = await api('/api/trash', { method: 'POST', body: JSON.stringify({ dir, paths: [abs] }) });
+  const described = describeTrash(trash, [abs]);
+  if (!described.ok) {
+    const message = `撤 ${name} 失败：${described.message}`;
+    if (typeof status === 'function') status(message, true);
+    return { ok: false, message, records: [] };
+  }
+
+  const conn = connected || getConnectedFs();
+  if (!conn?.fp) return { ok: false, message: `${name} 已进回收站，但数据组未就绪，没有记账（看板仍会当成还有一份）`, records: [] };
+  const rec = makeCopyRecord({
+    fileKey,
+    contentHash: record.contentHash,
+    size: record.size,
+    targetId,
+    targetKind: record.targetKind || 'volume',
+    remotePath,
+    status: 'deleted',
+  });
+  if (!rec) return { ok: false, message: `${name} 已进回收站，但记录缺 hash，没改账`, records: [] };
+  try {
+    await appendCopyRecords(conn, { targetId: rec.targetId, records: [rec] });
+  } catch (error) {
+    return { ok: false, message: `${name} 已进回收站，但副本记账失败：${error?.message || error}`, records: [] };
+  }
+  const message = `已撤掉 ${name}（${targetId}），记录标 deleted，空间回到回收站之后才算真正释放`;
+  if (typeof status === 'function') status(message);
+  return { ok: true, record: rec, records: [rec], message };
+}
+
+/**
+ * 把一份副本从一块盘搬到另一块盘（再平衡的最小一步）。
+ *
+ * 四步顺序固定：复制并校验 → 写新 active 记录 → 删旧文件 → 写旧 deleted 记录。
+ * 第 3 步失败时停在「两份都在」，并把话说明白；绝不在没复制成功时先删旧文件。
+ */
+export async function runMigrateCopy(move = {}, { api, status, connected } = {}) {
+  if (typeof api !== 'function') throw new Error('缺少 api 通道，无法执行');
+  const fileKey = String(move.fileKey || '');
+  const remotePath = String(move.remotePath || '');
+  const fromDiskId = String(move.fromDiskId || '');
+  const toDiskId = String(move.toDiskId || '');
+  const fromLetter = String(move.fromLetter || '').replace(/:$/, '').toUpperCase();
+  const toLetter = String(move.toLetter || '').replace(/:$/, '').toUpperCase();
+  const name = String(move.name || remotePath.split('/').pop() || fileKey);
+  if (!fileKey || !remotePath || !fromDiskId || !toDiskId) throw new Error('这条迁移计划缺 fileKey / remotePath / 盘');
+  if (!fromLetter || !toLetter) throw new Error('迁移两端都得有盘符');
+  if (fromDiskId === toDiskId) throw new Error('迁移两端是同一块盘');
+
+  const sourcePath = copyAbsolutePath(fromLetter, remotePath);
+  const destRoot = destRootFor(toLetter);
+  await api('/api/fs/allow', { method: 'POST', body: JSON.stringify({ paths: [sourcePath] }) });
+  const result = await api('/api/tier/copy', {
+    method: 'POST',
+    body: JSON.stringify({ sourcePath, destRoot, destRel: remotePath }),
+  });
+  if (result?.ok !== true) {
+    const message = `搬 ${name} 到 ${toLetter}: 失败：${result?.reason || result?.action || '未知原因'}`;
+    if (typeof status === 'function') status(message, true);
+    return { ok: false, message, records: [] };
+  }
+
+  const conn = connected || getConnectedFs();
+  if (!conn?.fp) return { ok: false, message: `${name} 已复制到 ${toLetter}:，但数据组未就绪，没有记账`, records: [] };
+  const hash = result.hash || move.contentHash;
+  const size = Number(result.size) || Number(move.size) || 0;
+  const added = makeCopyRecord({
+    fileKey,
+    contentHash: hash,
+    size,
+    targetId: toDiskId,
+    targetKind: 'volume',
+    remotePath,
+    status: 'active',
+  });
+  if (!added) return { ok: false, message: `${name} 已复制到 ${toLetter}:，但记录缺 hash，没有记账`, records: [] };
+  try {
+    await appendCopyRecords(conn, { targetId: added.targetId, records: [added] });
+  } catch (error) {
+    return { ok: false, message: `${name} 已复制到 ${toLetter}:，但新记录写失败：${error?.message || error}（两份都在）`, records: [] };
+  }
+
+  // 到这里新盘已有实体 + 记录，才允许动旧盘。
+  const oldAbs = sourcePath;
+  const oldDir = oldAbs.slice(0, oldAbs.lastIndexOf('\\'));
+  await api('/api/fs/allow', { method: 'POST', body: JSON.stringify({ paths: [oldDir, oldAbs] }) });
+  const trash = await api('/api/trash', { method: 'POST', body: JSON.stringify({ dir: oldDir, paths: [oldAbs] }) });
+  const described = describeTrash(trash, [oldAbs]);
+  if (!described.ok) {
+    const message = `${name} 已在 ${toLetter}: 落地并记账，但旧文件没删成（${described.message}）——两份都还在，可以再点一次`;
+    if (typeof status === 'function') status(message, true);
+    return { ok: false, message, records: [added] };
+  }
+
+  const removed = makeCopyRecord({
+    fileKey,
+    contentHash: hash,
+    size,
+    targetId: fromDiskId,
+    targetKind: 'volume',
+    remotePath,
+    status: 'deleted',
+  });
+  let records = [added];
+  if (removed) {
+    try {
+      await appendCopyRecords(conn, { targetId: removed.targetId, records: [removed] });
+      records = [added, removed];
+    } catch (error) {
+      return {
+        ok: false,
+        message: `${name} 已搬到 ${toLetter}:，旧文件也已删除，但旧盘的 deleted 记账失败：${error?.message || error}`,
+        records,
+      };
+    }
+  }
+  const message = `已把 ${name}（${formatMoved(size)}）从 ${fromLetter}: 搬到 ${toLetter}:：先复制校验、再删旧`;
+  if (typeof status === 'function') status(message);
+  return { ok: true, records, record: added, message };
+}
+
+function formatMoved(bytes) {
+  const value = Number(bytes) || 0;
+  if (value >= 1024 ** 3) return `${(value / 1024 ** 3).toFixed(2)} GiB`;
+  if (value >= 1024 ** 2) return `${(value / 1024 ** 2).toFixed(1)} MiB`;
+  return `${Math.max(1, Math.round(value / 1024))} KiB`;
+}
+
+/** 一块盘上的多份副本按计划串行搬走；遇到第一份失败就停，并说清停在哪。 */
+export async function runRebalanceDisk(moves = [], deps = {}) {
+  const list = Array.isArray(moves) ? moves : [];
+  if (!list.length) return { ok: true, done: 0, failed: 0, records: [], message: '这块盘没有可搬的副本' };
+  const records = [];
+  let done = 0;
+  for (const move of list) {
+    if (typeof deps.onProgress === 'function') deps.onProgress({ done, total: list.length, move });
+    const result = await runMigrateCopy(move, deps);
+    records.push(...(result.records || []));
+    if (!result.ok) {
+      return { ok: false, done, failed: 1, records, message: `搬到第 ${done + 1}/${list.length} 份时停了：${result.message}` };
+    }
+    done += 1;
+  }
+  const bytes = list.reduce((sum, move) => sum + (Number(move.size) || 0), 0);
+  return {
+    ok: true,
+    done,
+    failed: 0,
+    records,
+    message: `搬完 ${done} 份（${formatMoved(bytes)}）`,
+  };
+}
+
+/** 一块盘上的多份副本直接撤掉（不找新落点）。 */
+export async function runDropDisk(moves = [], deps = {}) {
+  const list = Array.isArray(moves) ? moves : [];
+  if (!list.length) return { ok: true, done: 0, failed: 0, records: [], message: '这块盘没有可撤的副本' };
+  const records = [];
+  let done = 0;
+  for (const move of list) {
+    if (typeof deps.onProgress === 'function') deps.onProgress({ done, total: list.length, move });
+    const result = await runDropCopy({
+      record: {
+        fileKey: move.fileKey,
+        targetId: move.fromDiskId || move.targetId,
+        remotePath: move.remotePath,
+        remoteName: move.name,
+        contentHash: move.contentHash,
+        size: move.size,
+        targetKind: 'volume',
+      },
+      letter: move.fromLetter,
+    }, deps);
+    records.push(...(result.records || []));
+    if (!result.ok) {
+      return { ok: false, done, failed: 1, records, message: `撤到第 ${done + 1}/${list.length} 份时停了：${result.message}` };
+    }
+    done += 1;
+  }
+  return { ok: true, done, failed: 0, records, message: `撤掉 ${done} 份` };
 }

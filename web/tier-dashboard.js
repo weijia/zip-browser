@@ -28,6 +28,9 @@ import {
   setTierUnknownCell,
   setTierAlias,
   removeTierAlias,
+  runDropCopy,
+  runDropDisk,
+  runRebalanceDisk,
 } from './tier-actions.js';
 import { renderTierHtml, tierSidebarHtml, tierBlocks, when, formatBytes, TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH } from './tier-view.js';
 import {
@@ -113,6 +116,30 @@ export function initTierDashboard(options = {}) {
     if (copyButton) {
       event.preventDefault();
       runOneCopy(copyButton).catch((error) => {
+        if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
+      });
+      return;
+    }
+    const rebalanceButton = event.target?.closest?.('[data-action="tier-rebalance"]');
+    if (rebalanceButton) {
+      event.preventDefault();
+      runDiskRebalance(rebalanceButton).catch((error) => {
+        if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
+      });
+      return;
+    }
+    const dropDiskButton = event.target?.closest?.('[data-action="tier-drop-disk"]');
+    if (dropDiskButton) {
+      event.preventDefault();
+      runDiskDrop(dropDiskButton).catch((error) => {
+        if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
+      });
+      return;
+    }
+    const dropCopyButton = event.target?.closest?.('[data-action="tier-drop-copy"]');
+    if (dropCopyButton) {
+      event.preventDefault();
+      runSingleDrop(dropCopyButton).catch((error) => {
         if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
       });
       return;
@@ -260,7 +287,7 @@ async function runOneCopy(button) {
     const result = await runCopyAction(row, { api: hooks.api, status: hooks.status });
     if (result.ok) {
       // 复制成功 = 新事实（多了一条副本记录）。只重读副本账与水位，就地把它从队列里摘掉。
-      const view = await refreshInPlace({ rereadFacts: true, message: result.message || '已复制并记账' });
+      const view = await refreshInPlace({ rereadFacts: true, records: result.record ? [result.record] : [], message: result.message || '已复制并记账' });
       if (!view) {
         cache = null;
         await renderTierDashboard({ kind: 'tier', path: '/refresh' });
@@ -290,7 +317,7 @@ async function runGroupCopy(button) {
   try {
     const result = await runCopyGroup(group, { api: hooks.api, status: hooks.status });
     if (result.ok) {
-      const view = await refreshInPlace({ rereadFacts: true, message: result.message || '这一组已搬完' });
+      const view = await refreshInPlace({ rereadFacts: true, records: result.records || [], message: result.message || '这一组已搬完' });
       if (!view) {
         cache = null;
         await renderTierDashboard({ kind: 'tier', path: '/refresh' });
@@ -343,7 +370,117 @@ async function runSubtreeCopy(button) {
     button.textContent = label;
   }
 
-  const view = await refreshInPlace({ rereadFacts: true, message: result.message });
+  const view = await refreshInPlace({ rereadFacts: true, records: result.records || [], message: result.message });
+  if (!view) {
+    cache = null;
+    await renderTierDashboard({ kind: 'tier', path: '/refresh' });
+  }
+  if (!result.ok && typeof hooks.status === 'function') hooks.status(result.message, true);
+}
+
+/** 一次误点也要能挽回：删除类动作先问一句，说明「进回收站、可还原」。 */
+function confirmDestructive(text) {
+  if (typeof window === 'undefined' || typeof window.confirm !== 'function') return true;
+  return window.confirm(text);
+}
+
+/** 「磁盘均衡」：把这块盘上计划里的那几份搬到别的盘（先复制校验、再删旧）。 */
+async function runDiskRebalance(button) {
+  if (button.dataset.running === '1') return;
+  const diskId = button.dataset.diskId || '';
+  const moves = (cache?.rebalance?.moves || []).filter((move) => move.fromDiskId === diskId);
+  if (!moves.length) {
+    if (typeof hooks.status === 'function') hooks.status('这块盘现在没有可搬的副本，刷新一下再看', true);
+    return;
+  }
+  const bytes = moves.reduce((sum, move) => sum + (Number(move.size) || 0), 0);
+  if (!confirmDestructive(`把 ${moves.length} 份（${formatBytes(bytes)}）搬到别的盘？\n先复制并校验、写好新记录，再删这块盘上的旧文件（进回收站，可还原）。`)) return;
+  button.dataset.running = '1';
+  button.disabled = true;
+  const label = button.textContent;
+  let result;
+  try {
+    result = await runRebalanceDisk(moves, {
+      api: hooks.api,
+      status: hooks.status,
+      onProgress: ({ done, total }) => { button.textContent = `第 ${done + 1}/${total} 份…`; },
+    });
+  } finally {
+    button.dataset.running = '';
+    button.disabled = false;
+    button.textContent = label;
+  }
+  const view = await refreshInPlace({ rereadFacts: true, records: result.records, message: result.message });
+  if (!view) {
+    cache = null;
+    await renderTierDashboard({ kind: 'tier', path: '/refresh' });
+  }
+  if (!result.ok && typeof hooks.status === 'function') hooks.status(result.message, true);
+}
+
+/** 「只撤这 N 份」：不找新落点，直接腾空间。 */
+async function runDiskDrop(button) {
+  if (button.dataset.running === '1') return;
+  const diskId = button.dataset.diskId || '';
+  const moves = (cache?.rebalance?.moves || []).filter((move) => move.fromDiskId === diskId);
+  if (!moves.length) {
+    if (typeof hooks.status === 'function') hooks.status('这块盘现在没有可撤的副本，刷新一下再看', true);
+    return;
+  }
+  const bytes = moves.reduce((sum, move) => sum + (Number(move.size) || 0), 0);
+  if (!confirmDestructive(`只撤掉这 ${moves.length} 份（${formatBytes(bytes)}）？\n不会找新落点，这份副本会少掉；文件进回收站，可还原。`)) return;
+  button.dataset.running = '1';
+  button.disabled = true;
+  const label = button.textContent;
+  let result;
+  try {
+    result = await runDropDisk(moves, {
+      api: hooks.api,
+      status: hooks.status,
+      onProgress: ({ done, total }) => { button.textContent = `第 ${done + 1}/${total} 份…`; },
+    });
+  } finally {
+    button.dataset.running = '';
+    button.disabled = false;
+    button.textContent = label;
+  }
+  const view = await refreshInPlace({ rereadFacts: true, records: result.records, message: result.message });
+  if (!view) {
+    cache = null;
+    await renderTierDashboard({ kind: 'tier', path: '/refresh' });
+  }
+  if (!result.ok && typeof hooks.status === 'function') hooks.status(result.message, true);
+}
+
+/** 计划表里单份「撤这份」。 */
+async function runSingleDrop(button) {
+  if (button.dataset.running === '1') return;
+  const data = button.dataset;
+  const name = String(data.remotePath || '').split('/').pop() || '这一份';
+  if (!confirmDestructive(`撤掉 ${name}？\n文件进回收站（可还原），副本记录会标成 deleted。`)) return;
+  button.dataset.running = '1';
+  button.disabled = true;
+  const label = button.textContent;
+  let result;
+  try {
+    result = await runDropCopy({
+      record: {
+        fileKey: data.fileKey,
+        targetId: data.targetId,
+        remotePath: data.remotePath,
+        remoteName: name,
+        contentHash: data.hash,
+        size: Number(data.size) || 0,
+        targetKind: 'volume',
+      },
+      letter: data.letter,
+    }, { api: hooks.api, status: hooks.status });
+  } finally {
+    button.dataset.running = '';
+    button.disabled = false;
+    button.textContent = label;
+  }
+  const view = await refreshInPlace({ rereadFacts: true, records: result.records, message: result.message });
   if (!view) {
     cache = null;
     await renderTierDashboard({ kind: 'tier', path: '/refresh' });
@@ -902,19 +1039,27 @@ function patchStage(view, names = BLOCK_ORDER) {
  *
  * 返回 null 表示页面还没有可复用的基础（第一次进页面、或本来缺配置），调用方退回整页渲染。
  */
-async function refreshInPlace({ config = null, message = '', rereadFacts = false } = {}) {
+async function refreshInPlace({ config = null, message = '', rereadFacts = false, records = [] } = {}) {
   // 上一次页面是「缺配置」状态时没有可复用的视图，也没地方就地换块——交回整页渲染。
   if (!lastSnapshot || !lastSnapshot.rawConfig) return null;
   let snapshot = lastSnapshot;
   if (config) snapshot = { ...snapshot, rawConfig: config };
   if (rereadFacts) {
     const connected = getConnectedFs();
+    const fresh = (Array.isArray(records) ? records : []).filter(Boolean);
     if (connected?.fp) {
       try {
-        snapshot = { ...snapshot, copyIndex: buildCopyIndex(await readAllCopyRecords(connected)) };
+        const reread = await readAllCopyRecords(connected);
+        // 刚写成功的记录优先：数据组对同一路径的读可能落后于写（缓存），
+        // 只信重读会让页面显示「搬完了但副本数没增加」。同一 id 以 publishedAt 新的为准。
+        snapshot = { ...snapshot, copyIndex: buildCopyIndex([...fresh, ...[...reread.values()].flat()]) };
       } catch (error) {
         if (typeof hooks.status === 'function') hooks.status(`重读副本记录失败：${error?.message || error}`, true);
+        if (fresh.length) snapshot = { ...snapshot, copyIndex: buildCopyIndex(fresh) };
       }
+    } else if (fresh.length) {
+      // 数据组不在时也别把刚记的账丢了：本页仍然按新记录重算。
+      snapshot = { ...snapshot, copyIndex: buildCopyIndex(fresh) };
     }
     if (typeof hooks.api === 'function') {
       try {

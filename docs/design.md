@@ -154,7 +154,8 @@
 | `web/tier-model.js` | 规则内核：解析副本规格、合并规则链、校验、算差集、产出 write 队列、容量预检；另有 `buildFleet()` 归出「主机 → 盘 → 卷 + 空间」总览 |
 | `web/tier-view.js` | 渲染（纯函数，输入快照输出 HTML 片段）：存储总览、卡片、告警、待写队列（含逐条「复制」按钮/不可执行原因）、盘与层 |
 | `web/tier-dashboard.js` | 看板挂载与数据装配（含读身份注册表合并后的分片）；点击委托 → 执行一条动作 → 重读快照 |
-| `web/tier-actions.js` | 执行一条动作：放行源 → `POST /api/tier/copy` → 写 `/copies` 记账；失败原样返回，不假装成功。另有配置侧 `recommendTierDisks`/`buildDraftConfig`/`writeTierConfig`/`tierEditorModel`/`toggleTierDisk` |
+| `web/tier-actions.js` | 执行一条动作：放行源 → `POST /api/tier/copy` → 写 `/copies` 记账；失败原样返回，不假装成功。另有撤副本 `runDropCopy`、换盘搬迁 `runMigrateCopy`、盘级批量 `runRebalanceDisk`/`runDropDisk`；配置侧 `recommendTierDisks`/`buildDraftConfig`/`writeTierConfig`/`tierEditorModel`/`toggleTierDisk` |
+| `web/tier-placement.js` | 选盘与再平衡的纯函数：容量策略（水位/保底/权重）、`assessDisk` 三态、`rankDisks`、`pickPlacement`、`planRebalance`；不碰 DOM/fs，也不 import `tier-model`（避免循环依赖） |
 | `server/tier-copy.js` | 受控写入：`sanitizeRel`/`buildDestPath` 防越界，`copyFile(EXCL)` + `sha256` 校验，重复执行幂等（`exists`） |
 | `scripts/tier-plan.mjs` | 离线评估 CLI，输出 md + json 报告 |
 
@@ -233,6 +234,49 @@ bundle 这一段**按原本的层级铺开**，不是压成一个 key：`vol:BED
   候选盘全在已有副本那块盘上就出 `blocked`（`tier.blocked` 告警），理由写清是哪块盘，不静默降级成一份。
 - 不要求异地的多份，若只能落在同一块物理盘，行上标「同盘」：写是照写，但页面不再假装它是两份冗余。
 - 同一块物理盘上挂着不同层的卷时给 `disk.same-physical` 告警；其中一层要求异地就是 error。
+
+**选盘看剩余空间，不看配置顺序**
+
+`tier.disks` 只是「这一层允许落在哪些盘」，不是落盘顺序。早先按 `pool[index % pool.length]` 轮转，
+结果把副本写进了只剩 1.6 GB 的老 Hitachi（`G:`）——盘不是放不下，是**不该选它**。
+选盘由 `web/tier-placement.js` 决定（纯函数，不碰 DOM/fs，也不 import `tier-model` 以免循环）：
+
+| 函数 | 作用 |
+|---|---|
+| `placementPolicy(diskId, config)` | 读 `config.disks[diskId]` 的 `maxPercent`（默认 0.9）/`keepFreeBytes`（默认 0）/`weight`；`null` 表示不覆盖默认 |
+| `capacityOf(diskId, {letterByVolume, volumeUsage})` | 盘 → 盘符 → 本机实时剩余；拿不到留 `null`，不用 0 冒充 |
+| `assessDisk()` | 三态：`ok`（放得下且不越水位）/ `soft`（放得下但越水位）/ 硬失败（装不下）；无遥测时 `ok + unknown`、分数最低 |
+| `rankDisks()` | 先按 ok/soft/失败分组，再按分数（剩余比例 × 权重）降序，最后按剩余字节与原顺序 |
+| `pickPlacement()` | 给一行动作选盘；全部越水位时退 `soft` 并在 `reason` 里写「没有更合适的盘」 |
+| `planRebalance()` | 给「已经超水位的盘」算搬迁计划（见下） |
+
+**越水位是 soft，不是硬拒**。硬拒的实测后果是：所有盘都过 90% 时整层一个文件都搬不动，
+真实数据上待写队列从 1181 掉到 770——等于把功能关掉。所以越水位仍然可写，只是排到最后，
+并且行上标「勉强」、把 `placementReason` 写进 `reason`（`写完剩 X%`），让人自己判断要不要改盘位。
+
+盘位策略与规则一样在界面里可看可改（`tiers[].disks` 之外新增 `disks[<卷>].maxPercent/keepFreeBytes/weight`）；
+`dashboardView` 对所有层出 `disk.over-watermark` 告警，不只 Stage。
+
+**已写满的盘怎么腾地方**
+
+两条路，都要保证「该有的副本一份不少、账本始终对得上、数据是同步的」：
+
+| 动作 | 做什么 | 顺序为什么是这个顺序 |
+|---|---|---|
+| 撤副本 `runDropCopy` | 删掉这块盘上的一份副本（`/api/trash` 进回收站，可还原），写一条 `status:'deleted'` 记录 | 先删文件、后写 `deleted`。反过来会出现「账本说没了、文件还在」，下次评估把同一件事当成「已满足」而不再提示 |
+| 再平衡 `runMigrateCopy` | 同一份副本换盘：`/api/tier/copy` 带 `destRel` 复制并校验 → 写新盘 `active` → 删旧盘文件进回收站 → 写旧盘 `deleted` | 先复制校验再删。中途断掉最多多一份，**不会少**；第 3 步失败就停在「两份都在」并明确说出来，不假装成功 |
+
+`/api/tier/copy` 因此支持可选的 `destRel`：落点相对路径**原样保留**（`buildDestPathFromRel`），
+不按 `层/年/bundleId/rel` 重算——`remotePath` 是事实，重算就变成「同一内容两条不同路径」。
+越界与非法段的拒绝规则不变（`sanitizeRel`：拒绝 `..`、空段、盘符、绝对路径）。
+
+`planRebalance()` 的约束：只搬 `active` 记录；目标盘必须**同层**、非源盘、**非同一块物理盘**、
+该 `fileKey` 在目标盘还没有副本（否则搬过去等于把两份挤在一块盘上）、写完不越目标盘水位
+（含本次计划已预定字节）；按体积降序搬到达标 `needBytes` 为止。
+页面上是「磁盘均衡」块（`data-tier-block="rebalance"`）：每块到/超水位的盘一行（盘 / 已用 / 上限 / 要腾 / 计划 / 操作），
+下面逐份清单（文件 / 体积 / 从→到 / 落点），每行能单独撤，行首能「搬这 N 份」或「只撤这 N 份」。
+两块盘同时告警时，搬不动的那些（同层只有一块盘，例如 `Hot` 只有 `C:`）老实写「这块盘上没有可搬的副本」，
+不给一个点了也没用的按钮。
 
 **配置：界面里看懂并改掉**
 
