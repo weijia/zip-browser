@@ -11,6 +11,7 @@ import { listBundleYears, listBundles, readBundle } from './ufs-store.js';
 import { readUfsTags } from './tags-sharded.js';
 import { readAllCopyRecords, buildCopyIndex } from './copy-store.js';
 import { hostDisksCachedDoc } from './host-disks-panel.js';
+import { createDeviceRegistryStore } from './device-registry-store.js';
 import { composeTierView, resolveNodeTags, fileKeyForNode } from './tier-model.js';
 import { renderTierHtml, tierSidebarHtml, when, TIER_CONFIG_PATH } from './tier-view.js';
 
@@ -140,7 +141,22 @@ async function loadSnapshot() {
     }
   }
 
-  return { rawConfig, files, bundles, copyIndex, hostInfo, degraded };
+  // 身份注册表：谁是谁、哪块盘属于哪台机。读合并后的全部分片，只读不写。
+  let identity = null;
+  if (fs) {
+    try {
+      const store = createDeviceRegistryStore({ readFs: () => getDataGroupFs() });
+      const loaded = await store.init();
+      identity = loaded?.data || null;
+      if (!(identity?.devices || []).length) {
+        degraded.push('身份注册表还是空的：主机与盘的归属暂时只能靠本机遥测推断，跑一次主机磁盘面板即可自动登记');
+      }
+    } catch (error) {
+      degraded.push(`读身份注册表失败：${error?.message || error}`);
+    }
+  }
+
+  return { rawConfig, files, bundles, copyIndex, hostInfo, identity, degraded };
 }
 
 export async function renderTierDashboard() {

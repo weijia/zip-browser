@@ -25,6 +25,24 @@ function str(value) {
   return value == null ? '' : String(value);
 }
 
+/** 字节数要么是真实数字，要么是 null（未知）。Number(null)===0，不能用 num() 兜底。 */
+function bytesOrNull(value) {
+  if (value == null || value === '') return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * 单卷容量上限：1 PiB。超过它只可能是虚拟盘/占位值
+ * （实测本机 U: 报 2^50 字节、已用 0，Windows 对这种未就绪的虚拟盘就是给个哨兵值）。
+ * 这种卷仍然列出来，但不计入总容量——否则一块虚拟盘就能把「总容量」顶到 1 PB。
+ */
+const IMPLAUSIBLE_VOLUME_BYTES = 2 ** 50;
+
+function suspectVolumeSize(sizeBytes) {
+  return sizeBytes != null && sizeBytes >= IMPLAUSIBLE_VOLUME_BYTES;
+}
+
 function formatSize(bytes) {
   const value = num(bytes, 0);
   if (value >= 1024 ** 3) return `${(value / 1024 ** 3).toFixed(2)} GiB`;
@@ -499,8 +517,9 @@ export function composeTierView(input = {}) {
   const degraded = [...asArray(input.degraded)];
   const bundles = asArray(input.bundles);
   const files = asArray(input.files);
+  const fleet = buildFleet({ identity: input.identity, hostInfo: input.hostInfo });
   if (!input.rawConfig) {
-    return { missingConfig: true, degraded, bundles, files };
+    return { missingConfig: true, degraded, bundles, files, fleet };
   }
   const config = normalizeConfig(input.rawConfig);
   const index = input.copyIndex || { byFileKey: new Map(), byId: new Map() };
@@ -514,11 +533,261 @@ export function composeTierView(input = {}) {
   for (const file of files) {
     diffs.push(diffSpec(resolveSpec(file, config), index, config, { onlineDiskIds }));
   }
-  const view = dashboardView({ config, diffs, hostInfo: input.hostInfo, copyIndex: index, generatedAt: input.generatedAt });
+  const view = dashboardView({ config, diffs, hostInfo: input.hostInfo, copyIndex: index, generatedAt: input.generatedAt, fleet });
   view.degraded = [...new Set([...degraded, ...view.degraded])];
   view.bundles = bundles;
   view.configErrors = config.errors;
+  view.fleet = fleet;
   return view;
+}
+
+/**
+ * 全系统存储总览：主机 → 盘 → 卷，本机带实时空间。
+ *
+ * 两路数据：身份注册表说「谁是谁、谁属于谁」，/api/hostinfo 说「本机每个卷还剩多少」。
+ * 远端主机拿不到空间就留 null，渲染层显示「未知」——绝不用 0 冒充「用满了」或「空着」。
+ * 本机以 hostinfo 为准（那是实时值），注册表里本机多出来的卷（例如已经拔掉的盘）再补进来。
+ */
+export function buildFleet({ identity, hostInfo } = {}) {
+  // 空间要么是真实数字，要么是 null（未知）。Number(null) === 0，不能用 num() 兜底。
+  const bytesOf = bytesOrNull;
+  const devices = asArray(identity?.devices);
+  const ofType = (type) => devices.filter((d) => d?.type === type);
+  const aliasValue = (device, kind) => asArray(device?.aliases).find((a) => a?.kind === kind)?.value || '';
+  const hostnameOf = (device) => aliasValue(device, 'hostname') || asArray(device?.links?.hostnames)[0] || '';
+
+  const localName = str(hostInfo?.host).toLowerCase();
+  const localMachine = str(hostInfo?.machineId).toLowerCase();
+  const usage = hostInfo?.volumeUsage || {};
+  const letterByVolume = new Map();
+  for (const [letter, volumeId] of Object.entries(hostInfo?.volumes || {})) {
+    if (volumeId) letterByVolume.set(str(volumeId).toLowerCase(), letter);
+  }
+
+  const groups = new Map();
+  const ensureGroup = (key, seed = {}) => {
+    if (!groups.has(key)) {
+      groups.set(key, {
+        key,
+        name: seed.name || key,
+        machineId: seed.machineId || '',
+        isLocal: false,
+        volumes: [],
+        disks: [],
+      });
+    }
+    return groups.get(key);
+  };
+
+  // 主机实体：名字优先主机名（规范 ID 往往是 UUID，给人看没意义）
+  const groupByHostname = new Map();
+  for (const host of ofType('host')) {
+    const hostname = hostnameOf(host);
+    const id = str(host.id);
+    const group = ensureGroup(`id:${id.toLowerCase()}`, {
+      name: hostname || (host.primaryName && host.primaryName !== id ? host.primaryName : id),
+      machineId: id,
+    });
+    if (hostname) groupByHostname.set(hostname.toLowerCase(), group);
+    if (localMachine && id.toLowerCase() === localMachine) group.isLocal = true;
+    if (localName && hostname.toLowerCase() === localName) group.isLocal = true;
+  }
+
+  const volumeRows = [];
+  for (const volume of ofType('volume')) {
+    const volumeId = str(volume.id);
+    const hostname = hostnameOf(volume);
+    let group = hostname
+      ? (groupByHostname.get(hostname.toLowerCase()) || ensureGroup(`name:${hostname.toLowerCase()}`, { name: hostname }))
+      : null;
+    if (!group) group = ensureGroup('unknown', { name: '未归属主机' });
+    if (localName && hostname.toLowerCase() === localName) group.isLocal = true;
+
+    const letter = aliasValue(volume, 'driveLetter').replace(/:$/, '');
+    // 空间只有本机拿得到：按主机名或「卷 ID 出现在 hostinfo.volumes 里」判定
+    const isLocalVolume = (localName && hostname.toLowerCase() === localName)
+      || (!hostname && letterByVolume.has(volumeId.toLowerCase()));
+    // 在线与否只能对「本机」下结论：挂载了就是在线的，没挂载就是离线；远端一律未知。
+    const mounted = letterByVolume.has(volumeId.toLowerCase());
+    const row = isLocalVolume ? usage[letter || letterByVolume.get(volumeId.toLowerCase())] : null;
+
+    const diskIds = asArray(volume?.links?.diskIds).map(str).filter(Boolean);
+    const sizeBytes = row ? bytesOf(row.sizeBytes) : null;
+    volumeRows.push({
+      volumeId,
+      hostKey: group.key,
+      letter: letter || letterByVolume.get(volumeId.toLowerCase()) || '',
+      label: aliasValue(volume, 'volumeLabel'),
+      online: isLocalVolume ? mounted : null,
+      sizeBytes,
+      suspectSize: suspectVolumeSize(sizeBytes),
+      freeBytes: row ? bytesOf(row.freeBytes) : null,
+      usedPercent: row?.usedPercent == null ? null : num(row.usedPercent, 0) * 100,
+      diskId: diskIds[0] || '',
+    });
+    for (const id of diskIds) if (!group.disks.includes(id)) group.disks.push(id);
+  }
+
+  // 盘：优先跟着它上面的卷找主机；卷没了才退回盘自己的 hostname 别名
+  const diskRows = [];
+  for (const disk of ofType('disk')) {
+    const diskId = str(disk.id);
+    const volumeIds = asArray(disk?.links?.volumeIds).map(str).filter(Boolean);
+    let group = null;
+    for (const volumeId of volumeIds) {
+      const owner = volumeRows.find((row) => row.volumeId.toLowerCase() === volumeId.toLowerCase());
+      if (owner) { group = groups.get(owner.hostKey); break; }
+    }
+    if (!group) {
+      const hostname = hostnameOf(disk);
+      group = hostname
+        ? (groupByHostname.get(hostname.toLowerCase()) || ensureGroup(`name:${hostname.toLowerCase()}`, { name: hostname }))
+        : ensureGroup('unknown', { name: '未归属主机' });
+    }
+    const online = volumeIds.some((volumeId) => letterByVolume.has(volumeId.toLowerCase()));
+    diskRows.push({
+      diskId,
+      hostKey: group.key,
+      model: disk.primaryName && disk.primaryName !== diskId ? disk.primaryName : '',
+      serial: '',
+      letters: [],
+      volumeIds,
+      sizeBytes: null,
+      suspectSize: false,
+      usedPercent: null,
+      online: volumeIds.length ? online : null,
+    });
+    if (!group.disks.includes(diskId)) group.disks.push(diskId);
+  }
+
+  const hosts = [...groups.values()].map((group) => {
+    const volumes = volumeRows.filter((row) => row.hostKey === group.key);
+    const known = volumes.filter((row) => row.sizeBytes != null && row.freeBytes != null && !row.suspectSize);
+    return {
+      key: group.key,
+      name: group.name,
+      machineId: group.machineId,
+      isLocal: group.isLocal,
+      disks: diskRows.filter((row) => row.hostKey === group.key),
+      volumes,
+      diskCount: diskRows.filter((row) => row.hostKey === group.key).length,
+      volumeCount: volumes.length,
+      sizeBytes: known.length ? known.reduce((sum, row) => sum + num(row.sizeBytes, 0), 0) : null,
+      freeBytes: known.length ? known.reduce((sum, row) => sum + num(row.freeBytes, 0), 0) : null,
+      spaceKnownVolumes: known.length,
+    };
+  });
+
+  // 本机兜底：注册表还没登记本机时，hostinfo 本身就足够画出这台机器的卷
+  let localHost = hosts.find((host) => host.isLocal) || null;
+  if (localName && !localHost) {
+    localHost = {
+      key: 'local', name: hostInfo?.host || '本机', machineId: hostInfo?.machineId || '',
+      isLocal: true, disks: [], volumes: [], diskCount: 0, volumeCount: 0,
+      sizeBytes: null, freeBytes: null, spaceKnownVolumes: 0,
+    };
+    hosts.unshift(localHost);
+  }
+  if (localHost) {
+    const seen = new Set(localHost.volumes.map((row) => (row.volumeId || row.letter).toLowerCase()));
+    for (const [letter, volumeId] of Object.entries(hostInfo?.volumes || {})) {
+      const id = str(volumeId);
+      if (id && seen.has(id.toLowerCase())) continue;
+      if (!id && seen.has(String(letter).toLowerCase())) continue;
+      const row = usage[letter];
+      const sizeBytes = row ? bytesOf(row.sizeBytes) : null;
+      localHost.volumes.push({
+        volumeId: id,
+        hostKey: localHost.key,
+        letter,
+        label: '',
+        online: true,
+        sizeBytes,
+        suspectSize: suspectVolumeSize(sizeBytes),
+        freeBytes: row ? bytesOf(row.freeBytes) : null,
+        usedPercent: row?.usedPercent == null ? null : num(row.usedPercent, 0) * 100,
+        diskId: '',
+      });
+      seen.add((id || String(letter)).toLowerCase());
+    }
+    // 注册表里有、但此刻没挂载的卷：空间补不上就留空，不用 0 冒充
+    for (const row of localHost.volumes) {
+      if (!letterByVolume.has(row.volumeId.toLowerCase())) continue;
+      row.online = true;
+      if (row.sizeBytes == null) {
+        const usageRow = usage[row.letter];
+        if (usageRow) {
+          row.sizeBytes = bytesOf(usageRow.sizeBytes);
+          row.freeBytes = bytesOf(usageRow.freeBytes);
+          row.suspectSize = suspectVolumeSize(row.sizeBytes);
+          row.usedPercent = usageRow.usedPercent == null ? null : num(usageRow.usedPercent, 0) * 100;
+        }
+      }
+    }
+    const known = localHost.volumes.filter((row) => row.sizeBytes != null && row.freeBytes != null && !row.suspectSize);
+    localHost.volumeCount = localHost.volumes.length;
+    localHost.spaceKnownVolumes = known.length;
+    localHost.sizeBytes = known.length ? known.reduce((sum, row) => sum + num(row.sizeBytes, 0), 0) : null;
+    localHost.freeBytes = known.length ? known.reduce((sum, row) => sum + num(row.freeBytes, 0), 0) : null;
+
+    // 本机物理盘以 hostinfo 为准：注册表里登记过的补上型号/容量/盘符，
+    // 没登记过的（刚插上的 USB、新换的盘）也要立刻出现在看板上，等下一轮自动登记补身份。
+    // hostinfo.physicalDisks 是「盘号 → 盘」的对象，不是数组
+    const physicalDisks = Array.isArray(hostInfo?.physicalDisks)
+      ? hostInfo.physicalDisks
+      : Object.values(hostInfo?.physicalDisks || {});
+    for (const physical of physicalDisks) {
+      const serial = str(physical?.serial);
+      const letters = asArray(physical?.letters).map(str).filter(Boolean);
+      const volumeIds = asArray(physical?.volumeIds).map(str).filter(Boolean);
+      const sizeBytes = bytesOrNull(physical?.sizeBytes);
+      const patch = {
+        model: str(physical?.model) || '',
+        serial,
+        letters,
+        volumeIds,
+        busType: str(physical?.busType),
+        sizeBytes,
+        suspectSize: suspectVolumeSize(sizeBytes),
+        usedPercent: physical?.usedPercent == null ? null : num(physical.usedPercent, 0) * 100,
+        online: letters.length > 0,
+      };
+      const match = diskRows.find((row) => row.hostKey === localHost.key && (
+        (serial && row.diskId.toLowerCase() === serial.toLowerCase())
+        || (volumeIds.length && row.volumeIds.some((id) => volumeIds.some((vid) => vid.toLowerCase() === id.toLowerCase())))
+      ));
+      if (match) {
+        Object.assign(match, patch, { diskId: match.diskId, fromHostInfo: true });
+      } else {
+        diskRows.push({ diskId: serial || `disk-${str(physical?.diskNumber) || diskRows.length}`, hostKey: localHost.key, fromHostInfo: true, ...patch });
+      }
+    }
+    localHost.disks = diskRows.filter((row) => row.hostKey === localHost.key);
+    localHost.diskCount = localHost.disks.length;
+  }
+
+  hosts.sort((a, b) => (Number(b.isLocal) - Number(a.isLocal)) || String(a.name).localeCompare(String(b.name)));
+
+  const allVolumes = hosts.flatMap((host) => host.volumes);
+  const knownAll = allVolumes.filter((row) => row.sizeBytes != null && row.freeBytes != null && !row.suspectSize);
+  const suspectVolumes = allVolumes.filter((row) => row.suspectSize).length;
+  const onlineVolumes = allVolumes.filter((row) => row.online === true).length;
+  const offlineVolumes = allVolumes.filter((row) => row.online === false).length;
+  return {
+    hosts,
+    totals: {
+      hosts: hosts.length,
+      disks: diskRows.length,
+      volumes: allVolumes.length,
+      onlineVolumes,
+      offlineVolumes,
+      unknownVolumes: allVolumes.length - onlineVolumes - offlineVolumes,
+      spaceKnownVolumes: knownAll.length,
+      suspectVolumes,
+      sizeBytes: knownAll.length ? knownAll.reduce((sum, row) => sum + num(row.sizeBytes, 0), 0) : null,
+      freeBytes: knownAll.length ? knownAll.reduce((sum, row) => sum + num(row.freeBytes, 0), 0) : null,
+    },
+  };
 }
 
 /**
@@ -531,6 +800,15 @@ export function dashboardView(input = {}) {
   const summary = summarizeSpecs(diffs);
   const hostInfo = input.hostInfo || null;
   const copyIndex = input.copyIndex || null;
+  const fleet = input.fleet || null;
+  // 卷 → 主机名：盘与层表要显示「这块盘在哪台机器上」
+  const hostOfVolume = new Map();
+  for (const host of fleet?.hosts || []) {
+    for (const row of host.volumes || []) {
+      if (row.volumeId) hostOfVolume.set(row.volumeId.toLowerCase(), host.name);
+    }
+  }
+  const copiesOf = (fileKey) => (copyIndex?.byFileKey instanceof Map ? (copyIndex.byFileKey.get(fileKey) || []).length : null);
   const alerts = [];
   const degraded = [];
 
@@ -598,11 +876,13 @@ export function dashboardView(input = {}) {
         tier: tier.id,
         letter,
         online,
+        hostname: hostOfVolume.get(bareDiskId(diskId).toLowerCase()) || '',
         isSyncDisk: props.isSyncDisk,
         offsite: props.offsite,
         trust: mediaTrustOf(diskId, cfg),
         usedPercent: usageRow ? num(usageRow.usedPercent, 0) * 100 : null,
-        freeBytes: usageRow ? num(usageRow.freeBytes, 0) : null,
+        sizeBytes: usageRow ? bytesOrNull(usageRow.sizeBytes) : null,
+        freeBytes: usageRow ? bytesOrNull(usageRow.freeBytes) : null,
         lastSeenAt: num(input.deviceSeen?.[diskId], 0) || null,
       });
     }
@@ -624,6 +904,7 @@ export function dashboardView(input = {}) {
         offlineTarget: action.offlineTarget === true,
         status: 'waiting',
         reason: (item.spec?.rulePath || []).join(' → '),
+        copies: copiesOf(item.fileKey),
       });
     }
   }
@@ -674,9 +955,11 @@ export function dashboardView(input = {}) {
         online: devices.filter((device) => device.online === true).length,
       },
       verify: { anomalies: verifyAnomalies },
+      fleet: fleet?.totals || null,
     },
     alerts,
     degraded,
+    fleet,
     devices,
     queue,
     files,
