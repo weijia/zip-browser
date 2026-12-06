@@ -1087,6 +1087,17 @@ button.sel-pill:hover { filter: brightness(.92); }
 .tier-run[disabled] { opacity: .6; cursor: progress; }
 .tier-blocked { color: var(--text-3); font-size: 11px; border-bottom: 1px dotted currentColor; cursor: help; }
 .tier-hint-inline { color: var(--text-3); font-size: 11px; margin-left: 8px; }
+/* 搬迁行里的绝对路径：太长，单独一行并截断，完整值放 title */
+.tier-path-mini {
+  display: block;
+  max-width: 34em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-3);
+  font-size: 11px;
+  font-weight: 400;
+}
 /* 目标盘剩余空间：正常灰，越水位红——「为什么不再往这块盘写」一眼可见。 */
 .tier-cap { color: var(--text-3); font-size: 11px; margin-left: 8px; white-space: nowrap; }
 .tier-cap.over { color: var(--danger, #d4553d); font-weight: 600; }

@@ -604,11 +604,21 @@ function rebalanceHtml(view) {
   const moveRows = moves.map((move, index) => {
     const files = Array.isArray(move.files) ? move.files : [];
     const sample = files.slice(0, 3).map((file) => file.name || String(file.remotePath).split('/').pop()).join('、');
+    // 只写盘符太抽象：到底动的是哪两个目录，得能照着去资源管理器里核对。
+    const absOf = (letter, rel) => (letter && rel
+      ? `${String(letter).replace(/:$/, '').toUpperCase()}:\\${TIER_ROOT_DIRNAME}\\${String(rel).replace(/\//g, '\\')}`
+      : '');
+    const fromAbs = absOf(move.fromLetter, move.dirRel);
+    const toAbs = move.dropOnly ? '' : absOf(move.toLetter, move.dirRel);
     return `<tr>
       <td class="tier-file tier-dest mono" title="${esc(move.dirRel)}">${esc(move.dirRel)}</td>
       <td class="num">${files.length}</td>
       <td class="num">${esc(formatBytes(move.totalBytes ?? move.size))}</td>
-      <td class="mono">${move.fromLetter ? `${esc(move.fromLetter)}:` : esc(move.fromDiskId)} → ${move.dropOnly ? '（不搬，只撤）' : (move.toLetter ? `${esc(move.toLetter)}:` : esc(move.toDiskId))}</td>
+      <td class="mono">${move.fromLetter ? `${esc(move.fromLetter)}:` : esc(move.fromDiskId)} → ${move.dropOnly ? '（不搬，只撤）' : (move.toLetter ? `${esc(move.toLetter)}:` : esc(move.toDiskId))}
+        <span class="tier-path-mini" title="${esc(fromAbs)}">${esc(fromAbs)}</span>
+        ${toAbs
+          ? `<span class="tier-path-mini" title="${esc(toAbs)}">→ ${esc(toAbs)}</span>`
+          : '<span class="tier-path-mini">→ 没有目标盘（这块盘没有层归属，只能撤）</span>'}</td>
       <td class="tier-reason" title="${esc(files.map((file) => file.remotePath).join('\n'))}">${esc(files.length > 3 ? `${sample} 等 ${files.length} 份` : sample)}</td>
       <td class="tier-action"><button type="button" class="tv-mini" data-action="tier-drop-dir"
         data-move-index="${index}" data-dir-rel="${esc(move.dirRel)}" data-from-disk-id="${esc(move.fromDiskId)}"

@@ -162,7 +162,7 @@ test('磁盘均衡：没登记在任何层的满盘要成行，并写明「不�
     },
     copyIndex: {
       byFileKey: new Map(),
-      byId: new Map([['cp_g', { id: 'cp_g', fileKey: 'vol:x/a.bin', targetId: 'vol:g', status: 'active', remotePath: 'ufs/Archive/2026/vol_x/a.bin', size: 2048 }]]),
+      byId: new Map([['cp_g', { id: 'cp_g', fileKey: 'vol:x/a.bin', targetId: 'vol:g', status: 'active', remotePath: 'Archive/2026/vol_x/a.bin', size: 2048 }]]),
     },
     generatedAt: 1700000000000,
   });
@@ -172,6 +172,11 @@ test('磁盘均衡：没登记在任何层的满盘要成行，并写明「不�
   assert.ok(html.includes('其中 1 块没登记在任何层'), '标题要点出这一类盘');
   assert.ok(html.includes('不属于任何层'), '计划列要说明它不归任何层管');
   assert.ok(html.includes('只撤这 1 个目录'), '只给「撤」，不给「搬」');
+  // 只写盘符太抽象：得能照着去资源管理器核对到底动的是哪个目录。
+  assert.ok(html.includes('G:\\ufs\\Archive\\2026'), '要给出源目录的绝对路径');
+  assert.ok(html.includes('没有目标盘'), '没有层归属就没有「到哪」，要写明');
   assert.ok(!html.includes('tier-rebalance" data-disk-id="vol:g'), '未登记盘不能出现「搬这 N 个目录」按钮');
 });
+
+
 
