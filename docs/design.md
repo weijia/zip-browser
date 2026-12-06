@@ -202,10 +202,21 @@
 父目录自己没有待写文件时不会有组，但页面上仍给它「搬这棵子树 N 组」：`subtreeGroups()` 只认整段目录前缀，
 `docs-sub` 不会被当成 `docs` 的子孙。
 
-落点固定为 `<盘符>:\ufs\<层>\<年>\<bundleKey>\<原相对路径>`：一个卷上的分层目录自带说明书，
+落点固定为 `<盘符>:\ufs\<层>\<年>\vol_<volumeId>\<bundle 内部层级…>\<原相对路径>`：一个卷上的分层目录自带说明书，
 不依赖任何外部索引就能看出「这是什么、从哪来」。**只复制、不删源**；跨机搬运要等目标机在线再点，
-离线盘的动作永远只排队。`bundleKey` 是 `ufsTagKey(bundleId)`（`vol:`、`/` 全部净化成 `_` 再挂短哈希），
-页面上给人看的路径也走同一个 `destPreview()`——直接拿 `bundleId` 拼会出现 `vol:BEDE-7CA6/...` 这种带冒号的假路径。
+离线盘的动作永远只排队。
+
+bundle 这一段**按原本的层级铺开**，不是压成一个 key：`vol:BEDE-7CA6/codes/AllBackup` 落成
+`J:\ufs\Cold\2026\vol_BEDE-7CA6\codes\AllBackup\…`。`ufsTagKey(bundleId)` 是**标签片的键**（一个键，
+所以必须拍平），挪来当落点骨架就把整棵树压成了一串下划线，中文目录还会全变 `_`。落点用
+`bundleDestSegments()`：只把 `vol:` 换成 `vol_`、只洗 Windows 非法字符（`<>:"\|?*` 与控制字符），
+中文原样保留；洗干净（与原文不一致）就挂一段短哈希，免得 `a?b` 与 `a*b` 撞成同一目录。
+
+页面上给人看的路径走同一个 `destPreview()`，与 `server/tier-copy.js:destRelFor` 逐字一致——
+直接拿 `bundleId` 拼会出现 `vol:BEDE-7CA6/...` 这种带冒号的假路径，既不是真落点也不是合法路径。
+
+旧形状（压平成一串）的目录不会自动搬：`copies` 里存的是实际 `destRel`/`remotePath`，记账不受影响，
+但盘上已经按旧形状建出来的目录要人工清。
 
 **副本按物理盘算，不按卷算**
 

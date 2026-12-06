@@ -103,11 +103,12 @@ test('CSS 侧前提：stage-scroll 靠 list-mode 拿到受限高度，且带 ove
   assert.match(scrollRule[0], /overscroll-behavior:\s*contain/);
 });
 
-test('destPreview：与执行器同口径，bundle 段是净化的 key，不带 vol: 冒号', () => {
-  const dest = destPreview('Cold', '2026', 'vol:vol-stage/x', 'docs/a.txt');
-  assert.ok(dest.startsWith('ufs\\Cold\\2026\\vol_vol-stage_x-'), `落点第一段应是 ufsTagKey，实际：${dest}`);
-  assert.ok(!dest.includes(':'), 'Windows 落点里不能出现冒号（除了盘符）');
-  assert.ok(dest.endsWith('\\docs\\a.txt'), '原相对路径要保留层级');
+test('destPreview：与执行器同口径，bundle 按层级铺开、不带 vol: 冒号', () => {
+  const dest = destPreview('Cold', '2026', 'vol:BEDE-7CA6/codes/AllBackup', 'NewBackup/a.jpg');
+  assert.equal(dest, 'ufs\\Cold\\2026\\vol_BEDE-7CA6\\codes\\AllBackup\\NewBackup\\a.jpg');
+  assert.ok(!dest.includes(':'), '落点里不能出现冒号');
+  // 中文目录原样保留，不被洗成一串下划线
+  assert.equal(destPreview('Cold', '2026', 'vol:A401/铁北职高精装修图审版电子图', 'a.dwg'), 'ufs\\Cold\\2026\\vol_A401\\铁北职高精装修图审版电子图\\a.dwg');
 });
 
 test('按目录搬的行：目标路径是真落点、目标盘带物理盘号', async () => {

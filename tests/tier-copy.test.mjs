@@ -47,7 +47,7 @@ test('sanitizeTierName / sanitizeYear：只放行安全形状', () => {
   assert.throws(() => sanitizeYear('../'), /年份不合法/);
 });
 
-test('buildDestPath：落点在 root 下，层级为 层/年/bundleKey/rel', () => {
+test('buildDestPath：落点在 root 下，bundle 段按原层级铺开', () => {
   const root = path.resolve(os.tmpdir(), 'probe-root');
   const dest = buildDestPath({ destRoot: root, tier: 'archive', year: '2026', bundleId: 'vol:A401/stuff', rel: 'docs/a.txt' });
   const inside = path.relative(root, dest);
@@ -55,18 +55,35 @@ test('buildDestPath：落点在 root 下，层级为 层/年/bundleKey/rel', () 
   const parts = inside.split(path.sep);
   assert.equal(parts[0], 'archive');
   assert.equal(parts[1], '2026');
-  assert.match(parts[2], /^vol_A401_stuff-[0-9a-z]+$/);
-  assert.equal(parts.slice(3).join('/'), 'docs/a.txt');
+  // bundle 段是 vol_<卷>/<内部路径...>，不是压成一个 key。
+  assert.equal(parts[2], 'vol_A401');
+  assert.equal(parts[3], 'stuff');
+  assert.equal(parts.slice(4).join('/'), 'docs/a.txt');
+});
+
+test('buildDestPath：中文目录不被洗成下划线，非法字符才换', () => {
+  const root = path.resolve(os.tmpdir(), 'probe-root');
+  const dest = buildDestPath({ destRoot: root, tier: 'cold', year: '2026', bundleId: 'vol:A401/铁北职高精装修图审版电子图/1甲供', rel: '图纸 a.dwg' });
+  const inside = path.relative(root, dest).split(path.sep);
+  assert.deepEqual(inside.slice(2, 5), ['vol_A401', '铁北职高精装修图审版电子图', '1甲供']);
+  assert.equal(inside.slice(5).join('/'), '图纸 a.dwg');
+  const bad = buildDestPath({ destRoot: root, tier: 'cold', year: '2026', bundleId: 'vol:A401/a:b', rel: 'x.txt' });
+  assert.match(path.relative(root, bad), /a_b-/, '洗过就挂短哈希，免得两个目录撞名');
 });
 
 test('buildDestPath：destRoot 必须是绝对路径', () => {
   assert.throws(() => buildDestPath({ destRoot: 'relative/root', tier: 'a', year: '2026', bundleId: 'b', rel: 'c.txt' }), /绝对路径|absolute|invalid windows path/);
 });
 
-test('destRelFor 与 tierPathFor 口径一致', () => {
-  const a = destRelFor({ tier: 'cold', year: '2026', bundleId: 'vol:X', rel: 'a/b.txt' });
-  const key = a.split('/')[2];
-  assert.equal(a, tierPathFor('cold', '2026', key, 'a/b.txt'));
+test('destRelFor：层/年/bundle 层级/rel，bundle 不拍平', () => {
+  assert.equal(
+    destRelFor({ tier: 'cold', year: '2026', bundleId: 'vol:X', rel: 'a/b.txt' }),
+    tierPathFor('cold', '2026', 'vol_X', 'a/b.txt'),
+  );
+  assert.equal(
+    destRelFor({ tier: 'Cold', year: '2026', bundleId: 'vol:BEDE-7CA6/codes/AllBackup', rel: 'NewBackup/a.jpg' }),
+    'Cold/2026/vol_BEDE-7CA6/codes/AllBackup/NewBackup/a.jpg',
+  );
 });
 
 test('copyInto：复制 + 校验通过，重跑幂等返回 exists', async () => {
@@ -779,7 +796,7 @@ test('copyMany：一个请求搬一批，逐文件校验，遇错即停并报告
   assert.equal(batch.total, 3);
   assert.equal(batch.stopped.rel, 'docs/gone.txt', '停在第一个失败的文件上');
   assert.match(batch.stopped.reason, /源文件不存在/);
-  assert.equal(await fs.readFile(path.join(dst, 'cold', '2026', batch.results[0].destRel.split('/')[2], 'docs/a.txt'), 'utf8'), 'aaa');
+  assert.equal(await fs.readFile(path.join(dst, ...batch.results[0].destRel.split('/')), 'utf8'), 'aaa');
 
   const again = await copyMany({ destRoot: dst, tier: 'cold', year: '2026', bundleId: 'vol:A401/stuff', items: items.slice(0, 2) });
   assert.equal(again.ok, true);

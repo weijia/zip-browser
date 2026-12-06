@@ -27,18 +27,17 @@ export function when(ms) {
 
 // 路径常量与写入侧共用一份，避免「页面说要写这儿、执行器写到那儿」。
 // 注意必须 import 进来再用：直接 `export {} from` 不会在本模块留下局部绑定。
-import { TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH, TIER_ROOT_DIRNAME } from './copy-store.js';
-import { ufsTagKey } from './tags-sharded.js';
+import { TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH, TIER_ROOT_DIRNAME, bundleDestSegments } from './copy-store.js';
 
 export { TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH };
 
 /**
  * 页面上给人看的落点：必须和 server/tier-copy.js 的 destRelFor 逐字一致。
- * bundle 段是 `ufsTagKey(bundleId)`，不是 bundleId 本身——直接拼 bundleId 会
- * 拼出 `vol:BEDE-7CA6/codes/AllBackup` 这种东西，既不是真落点，还是个非法路径。
+ * bundle 段按原层级铺开（`vol_BEDE-7CA6/codes/AllBackup`），不压成一个 key——
+ * 盘上看到的是一棵树，中文目录也还是中文。
  */
 export function destPreview(tier, year, bundleId, rel = '') {
-  const parts = [`${TIER_ROOT_DIRNAME}`, tier || '?', year || '?', ufsTagKey(bundleId)];
+  const parts = [`${TIER_ROOT_DIRNAME}`, tier || '?', year || '?', ...bundleDestSegments(bundleId)];
   const rest = String(rel || '').replace(/\\/g, '/').split('/').filter(Boolean);
   return [...parts, ...rest].join('\\');
 }

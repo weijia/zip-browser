@@ -13,8 +13,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { HttpError } from './util.js';
 import { normalizeLocalPath, isPathAllowed } from './fs-service.js';
-import { ufsTagKey } from '../web/tags-sharded.js';
-import { TIER_ROOT_DIRNAME } from '../web/copy-store.js';
+import { bundleDestSegments, TIER_ROOT_DIRNAME } from '../web/copy-store.js';
 
 /** 目标卷上的落脚目录名：一个层级一个子目录，不散落在盘根。 */
 export { TIER_ROOT_DIRNAME };
@@ -58,7 +57,7 @@ export function buildDestPath({ destRoot, tier, year, bundleId, rel }) {
     root,
     sanitizeTierName(tier),
     sanitizeYear(year),
-    ufsTagKey(bundleId),
+    ...bundleDestSegments(bundleId),
     ...segments,
   );
   const inside = path.relative(root, dest);
@@ -70,7 +69,7 @@ export function buildDestPath({ destRoot, tier, year, bundleId, rel }) {
 
 /** 目标相对路径（相对目标卷上 ufs 根），写 /copies 记录时用同一形状。 */
 export function destRelFor({ tier, year, bundleId, rel }) {
-  return [sanitizeTierName(tier), sanitizeYear(year), ufsTagKey(bundleId), ...sanitizeRel(rel)].join('/');
+  return [sanitizeTierName(tier), sanitizeYear(year), ...bundleDestSegments(bundleId), ...sanitizeRel(rel)].join('/');
 }
 
 async function sha256File(abs) {

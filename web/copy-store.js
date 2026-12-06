@@ -6,7 +6,7 @@
 //
 // 这里只放纯数据逻辑与自己算出来的派生值（url、本机可读路径），不碰 DOM。
 
-import { appendShard, listShards, safeKey, stamp, ufsTagKey } from './tags-sharded.js';
+import { appendShard, listShards, safeKey, shortHash, stamp, ufsTagKey } from './tags-sharded.js';
 
 export const COPIES_ROOT = 'copies';
 
@@ -68,6 +68,35 @@ export const TIER_ROOT_DIRNAME = 'ufs';
  */
 export const TIER_CONFIG_PATH = 'tier/config/tier-config.json';
 export const TIER_CONFIG_LEGACY_PATH = 'app_data/tier/config/tier-config.json';
+
+/**
+ * 落点里的一段路径：只洗掉 Windows 不允许的字符，其余（含中文）原样保留。
+ * 洗过就挂一段短哈希，免得 `a?b` 与 `a*b` 洗成同一个目录互相覆盖。
+ */
+export function sanitizePathSegment(segment) {
+  const raw = String(segment ?? '');
+  let value = raw
+    .replace(/[<>:"\\|?*\u0000-\u001f]/g, '_')
+    .replace(/[. ]+$/, '')
+    .trim();
+  if (!value) return `_${shortHash(raw)}`;
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(value)) value = `${value}_`;
+  if (value !== raw) value = `${value}-${shortHash(raw)}`;
+  return value.slice(0, 120);
+}
+
+/**
+ * 落点里的 bundle 段：按 bundleId 原本的层级铺开，不是压成一个 key。
+ * `vol:BEDE-7CA6/codes/AllBackup` → `vol_BEDE-7CA6/codes/AllBackup`，
+ * 这样盘上还是一棵树，中文目录也还叫中文；只把非法的 `:` 换成 `_`。
+ * （标签片的 `ufsTagKey` 是「一个键」，压平是对的；落点是「一棵树」，不能压平。）
+ */
+export function bundleDestSegments(bundleId) {
+  const raw = normalizeRel(String(bundleId ?? '')).replace(/^vol:/, 'vol_');
+  const parts = raw.split('/').filter(Boolean);
+  if (!parts.length) return ['bundle'];
+  return parts.map((part) => sanitizePathSegment(part));
+}
 
 /** 分层落点相对路径：`<层>/<年>/<bundleKey>/<rel>`（相对 ufs 根）。 */
 export function tierPathFor(tier, year, bundleKey, rel) {
