@@ -623,7 +623,32 @@ test('renderTierHtml：按目录搬按目录层级铺成树，组挂在所属目
   assert.match(html, /class="tier-dir-row tier-dir-root" data-dir-key="g:vol:A401\/stuff" data-parent-key=""/);
   assert.match(html, /class="tier-dir-row" data-dir-key="g:vol:A401\/stuff\/docs" data-parent-key="g:vol:A401\/stuff"/);
   assert.match(html, /<tr data-parent-key="g:vol:A401\/stuff\/docs">[\s\S]*?data-action="tier-copy-group"/);
-  assert.match(html, /3 个文件 · [^<]* · 1 组/, '目录行上是整棵子树的合计');
+  assert.match(html, /<span class="tier-dir-meta">1 组 · 可执行 1 组（2 个文件）<\/span>/, '小字说清几组、其中几个可执行');
+});
+
+test('按目录搬：目录行自己就把文件 / 体积 / 落点 / 目标盘填上，不用去数下面的组', () => {
+  const rows = [
+    qrow({ rel: 'docs/a.txt', size: 10 }),
+    qrow({ rel: 'docs/b.txt', fileKey: 'k2', size: 20 }),
+  ];
+  const html = renderTierHtml(viewFor(rows, { groups: groupActions(rows) }));
+  // 顶层 bundle 行（也就是「搬这棵子树 N 组」那一行）四列都要有值。
+  const rootRow = html.match(/<tr class="tier-dir-row tier-dir-root"[\s\S]*?<\/tr>/)[0];
+  assert.match(rootRow, /<td class="num">2<\/td>/, '文件列是整棵子树的合计');
+  assert.match(rootRow, /<td class="num">30 (B|字节)/, '体积列同样是合计');
+  assert.match(rootRow, /class="mono tier-dest"[^>]*>\\ufs\\cold\\2026\\vol_A401\\stuff</, '顶层行写 bundle 根的落点，不是空着');
+  assert.match(rootRow, /<td class="mono">J:/, '目标盘写盘符');
+  // 子树里组多、落点/盘不一致时不能只写一个，免得看着像只有一个目标。
+  const mixed = renderTierHtml(viewFor([
+    qrow({ rel: 'docs/a.txt' }),
+    qrow({ rel: 'docs/c.txt', fileKey: 'k3', to: 'hot', diskId: 'vol:A401-6B8F', targetLetter: 'C' }),
+  ], { groups: groupActions([
+    qrow({ rel: 'docs/a.txt' }),
+    qrow({ rel: 'docs/c.txt', fileKey: 'k3', to: 'hot', diskId: 'vol:A401-6B8F', targetLetter: 'C' }),
+  ]) }));
+  const docsRow = mixed.match(/<tr class="tier-dir-row" data-dir-key="g:vol:A401\/stuff\/docs"[\s\S]*?<\/tr>/)[0];
+  assert.match(docsRow, /2 个不同落点/);
+  assert.match(docsRow, /C: \/ J:/, '两个盘符都写出来');
 });
 
 test('按目录搬：父子目录各有一组时缩进成两层，父行合计整棵子树', () => {
@@ -655,7 +680,7 @@ test('按目录搬：父子目录各有一组时缩进成两层，父行合计�
   });
   const html = `<div>${renderTierHtml(blankView({ queue: rows, groups: groupActions(rows) }))}</div>`;
   // 父目录 docs 的合计 = 自己 1 个 + 子目录 1 个。
-  assert.match(html, /data-dir-key="g:vol:A401\/stuff\/docs"[\s\S]*?2 个文件 · [^<]* · 2 组/);
+  assert.match(html, /data-dir-key="g:vol:A401\/stuff\/docs"[\s\S]*?<span class="tier-dir-meta">2 组 · 可执行 2 组（2 个文件）<\/span>/);
   assert.match(html, /class="tier-dir-row" data-dir-key="g:vol:A401\/stuff\/docs\/sub" data-parent-key="g:vol:A401\/stuff\/docs"/);
   assert.match(html, /<tr data-parent-key="g:vol:A401\/stuff\/docs\/sub">[\s\S]*?tier-copy-group/);
   assert.match(html, /padding-left:26px/, '子目录比父目录再进一层');
@@ -670,7 +695,7 @@ test('按目录搬：父目录自己没有待写文件，子目录有，父行�
   const groups = groupActions(rows);
   const html = renderTierHtml(viewFor(rows, { groups }));
   // docs 自己没有任何一组，但它下面是 sub 与 sub/deep 两组 → 必须给子树按钮。
-  assert.match(html, /data-dir-key="g:vol:A401\/stuff\/docs"[\s\S]{0,400}data-action="tier-copy-subtree"/);
+  assert.match(html, /<tr class="tier-dir-row" data-dir-key="g:vol:A401\/stuff\/docs"[\s\S]{0,1200}data-action="tier-copy-subtree"/);
   assert.match(html, /data-action="tier-copy-subtree" data-subtree-path="vol:A401\/stuff\/docs"/);
   assert.match(html, /搬这棵子树 2 组/);
   // docs/sub 下面还有 sub/deep，所以它自己也有 2 组；只有一组的叶子目录不再重复给按钮。

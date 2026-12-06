@@ -240,42 +240,78 @@ function groupsHtml(view) {
       <td class="tier-action">${action}</td>
     </tr>`);
   };
-  const emitNode = (node, depth, hidden, parentKey) => {
+  const emitNode = (node, depth, hidden, parentKey, bundleId, relDir) => {
     const key = parentKey ? `${parentKey}/${node.name}` : `g:${node.name}`;
     const collapsed = !hidden && depth > 0 && node.files >= AUTO_COLLAPSE_FILES;
     const full = node.isBundle ? (String(node.name).replace(/^vol:[^/]+\//, '') || '（bundle 根目录）') : node.name;
     const parts = String(full).split('/').filter(Boolean);
     const label = parts.length > 3 ? `…/${parts.slice(-2).join('/')}` : full;
-    const meta = `${node.files} 个文件 · ${esc(formatBytes(node.sizeBytes))} · ${node.groupCount} 组`;
+    // 目录行是整棵子树的合计，不是「这一层自己的待写」——不然上面写着 0 个文件、
+    // 下面却挂着一串组，看着就像页面算错了。
+    const meta = `${node.groupCount} 组 · 可执行 ${node.execGroups} 组${node.execGroups ? `（${node.execFiles} 个文件）` : ''}`;
+    // 这一行自己的落点只有「层 / 年」两种可能：子树里的组全都收敛到本目录这一个路径上，
+    // 不是每组各算一个落点（那会把 16 个子目录数成 16 个不同落点，纯属误导）。
+    const dests = uniqueSorted(node.allGroups.map((group) => `\\${destPreview(group.tier, group.year, bundleId, relDir)}`));
+    const runnable = node.allGroups.filter((group) => group.executable);
+    const letters = uniqueSorted(runnable.map((group) => group.targetLetter).filter(Boolean));
+    const disks = new Map();
+    for (const group of runnable) {
+      if (group.physicalDisk) disks.set(physicalLabel(group.physicalDisk), group.physicalDisk);
+    }
+    const sameDisk = runnable.filter((group) => group.samePhysicalDisk).length;
+    const destCell = !dests.length
+      ? '—'
+      : dests.length === 1
+        ? esc(dests[0])
+        : `<span title="${esc(dests.join('\n'))}">${dests.length} 个不同落点（层 / 年不同）</span>`;
+    const destTitle = dests.length === 1 ? dests[0] : dests.join('\n');
+    const diskBits = [];
+    if (letters.length) diskBits.push(letters.map((letter) => `${esc(letter)}:`).join(' / '));
+    for (const disk of disks.values()) {
+      diskBits.push(`<span class="tier-hint-inline" title="${esc(disk.model || '')}">${esc(physicalLabel(disk))}</span>`);
+    }
+    if (sameDisk) {
+      diskBits.push(`<span class="tier-hint-inline" title="其中 ${sameDisk} 组和已有副本在同一块物理盘上，坏了会一起丢">同盘 ${sameDisk} 组</span>`);
+    }
+    const diskCell = diskBits.length ? diskBits.join(' ') : '—';
     // 子树里可执行的组 ≥2 才给「搬这棵子树」：只有自己一组时，叶子行上的按钮已经够了。
     const subtreePath = key.slice(2);
     const subtreeAction = node.execGroups >= 2
       ? `<button type="button" class="tv-mini tier-run" data-action="tier-copy-subtree" data-subtree-path="${esc(subtreePath)}"
           title="按组串行搬这棵子树：共 ${node.execGroups} 组 / ${node.execFiles} 个文件，遇到第一组失败就停">搬这棵子树 ${node.execGroups} 组</button>`
-      : '';
+      : (node.execGroups === 1 && !node.groups.length
+        ? `<span class="tier-hint-inline" title="整棵子树只有 1 个可执行组，在下面的组行上点「搬这个目录」就行">1 组 · 见下方组行</span>`
+        : '');
     body.push(`<tr class="tier-dir-row${node.isBundle ? ' tier-dir-root' : ''}" data-dir-key="${esc(key)}" data-parent-key="${esc(parentKey || '')}"${hidden ? ' hidden' : ''}>
-      <td colspan="6" style="padding-left:${8 + depth * 18}px">
+      <td class="tier-file" title="${esc(node.name)}" style="padding-left:${8 + depth * 18}px">
         <button type="button" class="tier-dir-toggle${collapsed ? ' collapsed' : ''}" data-action="tier-dir-toggle" data-dir-key="${esc(key)}"
           data-collapsed="${collapsed ? '1' : '0'}" aria-expanded="${collapsed ? 'false' : 'true'}" title="展开 / 折叠">▾</button>
-        <b title="${esc(node.name)}">${esc(label)}</b>
+        <b>${esc(label)}</b>
         <span class="tier-dir-meta">${meta}</span>
-        ${subtreeAction}
       </td>
+      <td class="num">${node.files}</td>
+      <td class="num">${esc(formatBytes(node.sizeBytes))}</td>
+      <td class="mono tier-dest" title="${esc(destTitle)}">${destCell}</td>
+      <td class="mono">${diskCell}</td>
+      <td class="tier-action">${subtreeAction}</td>
     </tr>`);
     const childHidden = hidden || collapsed;
     // 这一层目录自己的组排在最前（也就是最接近目录行），子目录再往下。
     for (const group of [...node.groups].sort((a, b) => String(a.tier).localeCompare(String(b.tier)))) {
       emitGroup(group, depth + 1, childHidden, key);
     }
+    const childRel = relDir;
     for (const child of [...node.children.values()].sort(bySizeThenName)) {
-      emitNode(child, depth + 1, childHidden, key);
+      emitNode(child, depth + 1, childHidden, key, bundleId, childRel ? `${childRel}/${child.name}` : child.name);
     }
   };
-  for (const root of [...roots.values()].sort(bySizeThenName)) emitNode(root, 0, false, '');
+  for (const root of [...roots.values()].sort(bySizeThenName)) emitNode(root, 0, false, '', String(root.name), '');
   const runnable = groups.filter((group) => group.executable).length;
   return `<div class="tier-block" data-tier-block="groups">
     <div class="tier-block-title">按目录搬 <span class="tier-count">${groups.length} 组 · 可点执行 ${runnable} · 共 ${view.queue.length} 个文件</span></div>
-    <p class="tier-note">按目录层级铺开：bundle → 子目录 → 这一层要搬的组，目录行上是整棵子树的文件数与组数，点三角可折叠。
+    <p class="tier-note">按目录层级铺开：bundle → 子目录 → 这一层要搬的组，点三角可折叠。
+    目录行上的「文件 / 体积」是整棵子树的合计（含不可执行文件），小字写「几组、其中几组可执行」；
+    「目标路径 / 目标盘」只有子树里全部一致时才写具体值，混了层或盘就写「N 个不同落点」，具体清单在鼠标悬停。
     父目录自己就算没有待写文件，只要子目录里有，也能点这一行上的「搬这棵子树」——一次串行跑完它下面的所有组，
     遇到第一组失败就停并说清停在哪。单条「搬这个目录」只搬这一组：逐文件校验 hash、逐文件记副本账。
     一个目录里混了两个目标层，这个目录下面就会有两个叶子。</p>
@@ -304,11 +340,12 @@ function groupTree(groups) {
 }
 
 function newGroupNode(name) {
-  return { name, isBundle: false, children: new Map(), groups: [], files: 0, sizeBytes: 0, groupCount: 0, execGroups: 0, execFiles: 0 };
+  return { name, isBundle: false, children: new Map(), groups: [], allGroups: [], files: 0, sizeBytes: 0, groupCount: 0, execGroups: 0, execFiles: 0 };
 }
 
 /** 子树合计：组里的 fileCount 已经按文件算过，这里直接相加，不重复去重。 */
 function rollupGroupNode(node) {
+  node.allGroups = [...node.groups];
   for (const group of node.groups) {
     node.files += group.fileCount || 0;
     node.sizeBytes += Number(group.sizeBytes) || 0;
@@ -325,7 +362,13 @@ function rollupGroupNode(node) {
     node.groupCount += child.groupCount;
     node.execGroups += child.execGroups;
     node.execFiles += child.execFiles;
+    node.allGroups.push(...child.allGroups);
   }
+}
+
+/** 去重后按字面排序：页面上一行写多个落点 / 多个盘符时，顺序每次都一样。 */
+function uniqueSorted(values) {
+  return [...new Set(values)].sort();
 }
 
 /**
