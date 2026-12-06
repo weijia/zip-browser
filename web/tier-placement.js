@@ -269,6 +269,10 @@ function dirUnits(records) {
  */
 export function planRebalance({
   devices = [],
+  // 没登记在任何层里的盘：有水位、可能还压着副本，但不属于任何 tier。
+  // 它们搬不了（没有「同层别的盘」可去），却必须出现在 over 里——
+  // 否则一块 95% 的盘会从「磁盘均衡」里彻底消失，用户只看到它在「卷」表里静静躺着。
+  unassigned = [],
   records = [],
   policyOf,
   tierOf,
@@ -316,11 +320,75 @@ export function planRebalance({
       needBytes,
     });
   }
+  // 没登记进任何层的盘：单独算一行，明确写「不属于任何层」，而不是默默省略。
+  for (const device of unassigned) {
+    const usedPercent = device.usedPercent == null ? null : num(device.usedPercent, NaN);
+    if (!Number.isFinite(usedPercent)) continue;
+    const p = policy(device.diskId);
+    const limitPercent = p.maxPercent * 100;
+    if (usedPercent < limitPercent - overBandPercent) continue;
+    if (over.some((row) => row.diskId === device.diskId)) continue;
+    const sizeBytes = num(device.sizeBytes, 0);
+    const held = active.filter((record) => bareId(record.targetId).toLowerCase() === bareId(device.diskId).toLowerCase());
+    over.push({
+      diskId: str(device.diskId),
+      letter: str(device.letter),
+      tier: '',
+      unassigned: true,
+      usedPercent,
+      limitPercent,
+      sizeBytes,
+      freeBytes: device.freeBytes ?? null,
+      needBytes: Math.max(0, Math.round(((usedPercent - limitPercent) / 100) * sizeBytes)),
+      // 这块盘上还压着多少副本：搬不动也得让人知道「腾不出空间是因为这里有东西」。
+      heldFiles: held.length,
+      heldBytes: held.reduce((sum, record) => sum + num(record.size, 0), 0),
+      plannedBytes: 0,
+      plannedDirs: 0,
+      plannedFiles: 0,
+      heldUnits: dirUnits(held),
+    });
+  }
   over.sort((a, b) => (b.usedPercent - b.limitPercent) - (a.usedPercent - a.limitPercent));
 
   const reserved = new Map();
   const moves = [];
+  const fileRow = (record) => ({
+    fileKey: record.fileKey,
+    remotePath: record.remotePath,
+    name: record.remoteName || str(record.fileKey).split('/').pop() || '',
+    size: num(record.size, 0),
+    contentHash: record.contentHash || '',
+  });
   for (const source of over) {
+    // 没有层归属的盘没有「同层别的盘」可去，硬算会把它搬到同样没归属的盘上，等于没搬。
+    // 但上面压着的副本得能一键撤，否则用户只能自己去资源管理器删（账还对不上）。
+    if (source.unassigned) {
+      // 只撤不搬：一个目录整棵撤一次就够，别把父目录和子目录都列成「要撤的目录」。
+      // 保留最上层那个（没人再包含它），整棵撤下去；子目录不再单独列。
+      const all = source.heldUnits || [];
+      const units = all.filter((unit) => !all.some((other) => other !== unit && unit.dir.startsWith(`${other.dir}/`)));
+      for (const unit of units) {
+        moves.push({
+          dirRel: unit.dir,
+          dropOnly: true,
+          tier: '',
+          fromDiskId: source.diskId,
+          fromLetter: source.letter,
+          toDiskId: '',
+          toLetter: '',
+          files: unit.files.map(fileRow),
+          count: unit.files.length,
+          totalBytes: unit.totalBytes,
+          size: unit.totalBytes,
+          reason: '这块盘没有层归属，只能撤',
+        });
+      }
+      source.plannedBytes = 0;
+      source.plannedDirs = units.length;
+      source.plannedFiles = source.heldFiles;
+      continue;
+    }
     const sourceKey = physical(source.diskId);
     const candidates = (devicesByTier.get(source.tier) || [])
       .filter((device) => device.diskId !== source.diskId)
@@ -388,13 +456,7 @@ export function planRebalance({
         fromLetter: source.letter,
         toDiskId: target.diskId,
         toLetter: target.capacity?.letter || '',
-        files: unit.files.map((record) => ({
-          fileKey: record.fileKey,
-          remotePath: record.remotePath,
-          name: record.remoteName || str(record.fileKey).split('/').pop() || '',
-          size: num(record.size, 0),
-          contentHash: record.contentHash || '',
-        })),
+        files: unit.files.map(fileRow),
         count: unit.files.length,
         totalBytes: unit.totalBytes,
         size: unit.totalBytes,

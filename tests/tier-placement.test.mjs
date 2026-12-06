@@ -539,3 +539,50 @@ test('copyTargetsOfConfig：层的挂盘 + 磁盘字典的键都要补进副本�
   assert.deepEqual([...targets].sort(), ['vol:1EFA-B734', 'vol:A401-6B8F', 'vol:A47A-8033', 'vol:58D0-CCB4'].sort());
   assert.deepEqual(copyTargetsOfConfig(null), []);
 });
+
+// —— 满盘但没登记进任何层 ——
+// 真实事故：G: 已用 95.9%，却不在任何 tier 的 disks 里，于是「磁盘均衡」整个区块只有 C: 一行。
+// 这类盘必须单独成行：既不能被当成「无可搬项」，也不能被搬到另一块同样没归属的盘上。
+test('planRebalance：没登记进层的满盘单独成行，只给「撤」不给「搬」', async () => {
+  const { planRebalance } = await import('../web/tier-placement.js');
+  const record = (targetId, remotePath, size = 1024) => ({
+    fileKey: `vol:f1/${remotePath}`, targetId, status: 'active', remotePath, size,
+  });
+  const plan = planRebalance({
+    devices: [
+      { diskId: 'vol:vd', letter: 'D', usedPercent: 23.2, sizeBytes: 195 * 1024 ** 3, freeBytes: 150 * 1024 ** 3 },
+    ],
+    // G: 既不是任何层里的盘，也没人认领它上面的副本。
+    unassigned: [
+      { diskId: 'vol:vg', letter: 'G', usedPercent: 95.9, sizeBytes: 39 * 1024 ** 3, freeBytes: 1.6 * 1024 ** 3 },
+      { diskId: 'vol:vf', letter: 'F', usedPercent: 49.2, sizeBytes: 39 * 1024 ** 3, freeBytes: 19 * 1024 ** 3 },
+    ],
+    records: [
+      record('vol:vg', 'ufs/Archive/2026/vol_a/x/a.bin'),
+      record('vol:vg', 'ufs/Archive/2026/vol_a/x/b.bin'),
+    ],
+    tierOf: (diskId) => (diskId === 'vol:vd' ? 'Archive' : null),
+    physicalKeyOf: (diskId) => diskId,
+    letterByVolume: new Map([['vd', 'D'], ['vg', 'G'], ['vf', 'F']]),
+    volumeUsage: {
+      D: { usedPercent: 0.232, sizeBytes: 195 * 1024 ** 3, freeBytes: 150 * 1024 ** 3 },
+      G: { usedPercent: 0.959, sizeBytes: 39 * 1024 ** 3, freeBytes: 1.6 * 1024 ** 3 },
+      F: { usedPercent: 0.492, sizeBytes: 39 * 1024 ** 3, freeBytes: 19 * 1024 ** 3 },
+    },
+  });
+  const g = plan.over.find((row) => row.diskId === 'vol:vg');
+  assert.ok(g, 'G 必须在 over 里');
+  assert.equal(g.unassigned, true);
+  assert.equal(g.heldFiles, 2);
+  assert.equal(plan.over.some((row) => row.diskId === 'vol:vf'), false, '没超水位的未登记盘不该冒出来');
+  // 一条「搬」都不许有：没有层就没有目标盘。
+  assert.equal(plan.moves.filter((move) => !move.dropOnly).length, 0);
+  const drops = plan.moves.filter((move) => move.fromDiskId === 'vol:vg');
+  assert.equal(drops.length, 1, '父子目录不该重复列成两个要撤的目录');
+  assert.equal(drops[0].dirRel, 'ufs/Archive/2026');
+  assert.equal(drops[0].count, 2);
+  assert.equal(drops[0].toDiskId, '');
+  // 「可腾」把撤掉的份也算进去：撤完这块盘确实松了 2 KiB，只是哪儿都没多一份。
+  assert.equal(plan.totalBytes, 2048);
+});
+

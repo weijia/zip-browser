@@ -138,3 +138,40 @@ test('按目录搬的行：目标路径是真落点、目标盘带物理盘号',
   assert.ok(!/ufs\\[A-Za-z]+\\\d{4}\\vol:/.test(html), '目标路径里不能原样拼 bundleId（会出现 vol: 冒号）');
   assert.ok(html.includes('盘#1'), '目标盘旁边要标物理盘号');
 });
+
+test('磁盘均衡：没登记在任何层的满盘要成行，并写明「不归任何层管」', async () => {
+  const v = composeTierView({
+    rawConfig: {
+      ...(await config()),
+      tiers: [
+        { id: 'Stage', alwaysOnline: true, disks: ['vol-stage'] },
+        { id: 'Hot', alwaysOnline: true, disks: ['vol-hot'] },
+        { id: 'Cold', alwaysOnline: false, disks: ['vol-cold'] },
+        { id: 'Archive', alwaysOnline: false, offsite: true, disks: ['vol-warm'] },
+      ],
+    },
+    files: [],
+    bundles: [],
+    hostInfo: {
+      volumes: { C: 'vol-hot', G: 'g', W: 'vol-warm' },
+      volumeUsage: {
+        C: { usedPercent: 0.3, sizeBytes: 475 * 1024 ** 3, freeBytes: 300 * 1024 ** 3 },
+        W: { usedPercent: 0.4, sizeBytes: 195 * 1024 ** 3, freeBytes: 120 * 1024 ** 3 },
+        G: { usedPercent: 0.959, sizeBytes: 39 * 1024 ** 3, freeBytes: 1.6 * 1024 ** 3 },
+      },
+    },
+    copyIndex: {
+      byFileKey: new Map(),
+      byId: new Map([['cp_g', { id: 'cp_g', fileKey: 'vol:x/a.bin', targetId: 'vol:g', status: 'active', remotePath: 'ufs/Archive/2026/vol_x/a.bin', size: 2048 }]]),
+    },
+    generatedAt: 1700000000000,
+  });
+  const html = renderTierHtml(v);
+  assert.ok(html.includes('92.4%') || html.includes('95.9%'), 'G 的水位要出现在页面上');
+  assert.ok(html.includes('G:'), 'G 这一行要有盘符');
+  assert.ok(html.includes('其中 1 块没登记在任何层'), '标题要点出这一类盘');
+  assert.ok(html.includes('不属于任何层'), '计划列要说明它不归任何层管');
+  assert.ok(html.includes('只撤这 1 个目录'), '只给「撤」，不给「搬」');
+  assert.ok(!html.includes('tier-rebalance" data-disk-id="vol:g'), '未登记盘不能出现「搬这 N 个目录」按钮');
+});
+

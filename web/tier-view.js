@@ -559,13 +559,34 @@ function rebalanceHtml(view) {
   const moves = plan.moves || [];
   const rowHtml = (disk) => {
     const own = moves.filter((move) => move.fromDiskId === disk.diskId);
+    const droppable = own.filter((move) => !move.dropOnly);
     const bytes = own.reduce((sum, move) => sum + Number(move.totalBytes ?? move.size ?? 0), 0);
     const files = own.reduce((sum, move) => sum + Number(move.count ?? (move.files || []).length), 0);
-    const toLetters = uniqueSorted(own.map((move) => move.toLetter).filter(Boolean));
+    const toLetters = uniqueSorted(droppable.map((move) => move.toLetter).filter(Boolean));
+    const runText = disk.letter ? `${esc(disk.letter)}:` : esc(disk.diskId);
+    const tierText = disk.unassigned ? '未登记' : (disk.tier || '');
+    // 没登记在任何层里的盘：它不进选盘、不进告警，也不会被再平衡碰到——必须明说，
+    // 否则用户只会看到一块 95% 的盘在「卷」表里静静地躺着，不知道为什么没人管。
+    if (disk.unassigned) {
+      const held = Number(disk.heldFiles || 0);
+      const planText = held
+        ? `不属于任何层：这块盘上还压着 ${held} 份副本（${formatBytes(disk.heldBytes || 0)}），但没有任何层认领它——不会再往这里写，也不会自动搬走。先把它登记进一个层，或者直接撤掉这些副本。`
+        : '不属于任何层：它不进选盘也不进再平衡，所以不会被写入；要让它参与均衡，先把它登记进一个层。';
+      return `<tr>
+      <td class="mono">${runText}<span class="tier-hint-inline">${esc(tierText)}</span></td>
+      <td class="num">${disk.usedPercent == null ? '—' : `${disk.usedPercent.toFixed(1)}%`}</td>
+      <td class="num">${disk.limitPercent == null ? '—' : `${disk.limitPercent.toFixed(0)}%`}</td>
+      <td class="num">${disk.needBytes ? esc(formatBytes(disk.needBytes)) : '—'}</td>
+      <td>${esc(planText)}</td>
+      <td class="tier-action">${held
+        ? `<button type="button" class="tv-mini" data-action="tier-drop-disk" data-disk-id="${esc(disk.diskId)}"
+            title="不找新落点，直接把这 ${own.length} 个目录（${held} 份）撤掉（进回收站，并把记录标 deleted）">只撤这 ${own.length} 个目录</button>`
+        : '<span class="tier-hint-inline">没有副本</span>'}</td>
+    </tr>`;
+    }
     const planText = own.length
       ? `搬 ${own.length} 个目录（${files} 份，${formatBytes(bytes)}）→ ${toLetters.map((letter) => `${esc(letter)}:`).join(' / ')}`
       : '这块盘上没有可搬的副本（同层没有别的盘，或别的盘也放不下）';
-    const runText = disk.letter ? `${esc(disk.letter)}:` : esc(disk.diskId);
     return `<tr>
       <td class="mono">${runText}<span class="tier-hint-inline">${esc(disk.tier || '')}</span></td>
       <td class="num">${disk.usedPercent == null ? '—' : `${disk.usedPercent.toFixed(1)}%`}</td>
@@ -587,7 +608,7 @@ function rebalanceHtml(view) {
       <td class="tier-file tier-dest mono" title="${esc(move.dirRel)}">${esc(move.dirRel)}</td>
       <td class="num">${files.length}</td>
       <td class="num">${esc(formatBytes(move.totalBytes ?? move.size))}</td>
-      <td class="mono">${move.fromLetter ? `${esc(move.fromLetter)}:` : esc(move.fromDiskId)} → ${move.toLetter ? `${esc(move.toLetter)}:` : esc(move.toDiskId)}</td>
+      <td class="mono">${move.fromLetter ? `${esc(move.fromLetter)}:` : esc(move.fromDiskId)} → ${move.dropOnly ? '（不搬，只撤）' : (move.toLetter ? `${esc(move.toLetter)}:` : esc(move.toDiskId))}</td>
       <td class="tier-reason" title="${esc(files.map((file) => file.remotePath).join('\n'))}">${esc(files.length > 3 ? `${sample} 等 ${files.length} 份` : sample)}</td>
       <td class="tier-action"><button type="button" class="tv-mini" data-action="tier-drop-dir"
         data-move-index="${index}" data-dir-rel="${esc(move.dirRel)}" data-from-disk-id="${esc(move.fromDiskId)}"
@@ -596,9 +617,11 @@ function rebalanceHtml(view) {
   });
   const totalBytes = plan.totalBytes || 0;
   const totalFiles = plan.totalFiles || moves.reduce((sum, move) => sum + Number(move.count ?? (move.files || []).length), 0);
+  const unassignedCount = plan.over.filter((disk) => disk.unassigned).length;
   return `<div class="tier-block" data-tier-block="rebalance">
-    <div class="tier-block-title">磁盘均衡 <span class="tier-count">${plan.over.length} 块盘到/超水位${totalBytes ? ` · 可腾 ${esc(formatBytes(totalBytes))} / ${totalFiles} 份` : ''}</span></div>
-    <p class="tier-note">到/超水位的盘不再往新副本里写（除非同层没有更合适的盘，那时行上会标「勉强」）。
+    <div class="tier-block-title">磁盘均衡 <span class="tier-count">${plan.over.length} 块盘到/超水位${unassignedCount ? `（其中 ${unassignedCount} 块没登记在任何层）` : ''}${totalBytes ? ` · 可腾 ${esc(formatBytes(totalBytes))} / ${totalFiles} 份` : ''}</span></div>
+    <p class="tier-note">只统计<b>登记在层里的盘</b>加上「有水位但没登记进任何层」的盘；没登记进任何层的盘不会被写入，也不会被自动搬走，行上会写明。
+    到/超水位的盘不再往新副本里写（除非同层没有更合适的盘，那时行上会标「勉强」）。
     搬的单位是<b>目录</b>：能整棵搬就整棵搬，整棵放不下才拆到子目录，同一个目录里不会只挑几个文件搬走。
     执行是「先在新盘复制并校验、写好新记录 → 再删旧文件、写 deleted」——中途断掉最多多一份，不会少；
     落点相对路径与源一致（同一个 remotePath 换块盘），所以盘上的目录形状不变。</p>

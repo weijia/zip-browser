@@ -476,3 +476,91 @@ test('tierOfDisk / mediaTrustOf：net 目标永不 trusted', async () => {
   assert.equal(mediaTrustOf('vol-hot', config), 'trusted');
   assert.equal(mediaTrustOf('vol-unknown', config), 'untrusted');
 });
+
+test('看板：满盘没登记在任何层里，也要出现在「磁盘均衡」并说明它不归谁管', async () => {
+  // 真实场景：G:（vol:58D0-CCB4）已用 95.9%，却不在任何 tier 的 disks 里（Archive 只剩 D:/H:）。
+  // 旧代码的 devices 只来自 tier.disks，于是这块盘既不进「磁盘均衡」、也不进告警——
+  // 页面上一块 95% 的盘就这么静静地躺着，用户只能问「为什么没有它」。
+  const config = await loadConfig({
+    tiers: [
+      { id: 'Stage', alwaysOnline: true, disks: ['vol:vs'] },
+      { id: 'Hot', alwaysOnline: true, disks: ['vol:vh'] },
+      { id: 'Warm', alwaysOnline: true, disks: ['vol:vw'] },
+      { id: 'Cold', alwaysOnline: false, disks: ['vol:vc'] },
+      { id: 'Archive', alwaysOnline: false, offsite: true, disks: ['vol:vd'] },
+    ],
+  });
+  const gRecord = {
+    id: 'cp_g',
+    fileKey: 'vol:vol-x/Photos/a.jpg',
+    contentHash: 'sha256:aa',
+    targetId: 'vol:vg',
+    status: 'active',
+    remotePath: 'ufs/Archive/2026/vol_x/Photos/a.jpg',
+    size: 10 * 1024 * 1024,
+  };
+  const view = composeTierView({
+    rawConfig: config.raw,
+    files: [file()],
+    bundles: [],
+    hostInfo: {
+      volumes: { S: 'vs', D: 'vd', G: 'vg' },
+      volumeUsage: {
+        S: { usedPercent: 0.3, sizeBytes: 100 * 1024 ** 3, freeBytes: 70 * 1024 ** 3 },
+        D: { usedPercent: 0.23, sizeBytes: 195 * 1024 ** 3, freeBytes: 150 * 1024 ** 3 },
+        G: { usedPercent: 0.959, sizeBytes: 39 * 1024 ** 3, freeBytes: 1.6 * 1024 ** 3 },
+      },
+    },
+    copyIndex: { byFileKey: new Map([[gRecord.fileKey, [gRecord]]]), byId: new Map([[gRecord.id, gRecord]]) },
+    generatedAt: 1700000000000,
+  });
+
+  const row = view.rebalance.over.find((item) => item.diskId === 'vol:vg');
+  assert.ok(row, `G 应该有均衡行，实际：${view.rebalance.over.map((r) => r.diskId).join(',')}`);
+  assert.equal(row.unassigned, true);
+  assert.equal(row.letter, 'G');
+  assert.equal(row.tier, '');
+  assert.ok(Math.abs(row.usedPercent - 95.9) < 0.01);
+  assert.equal(row.heldFiles, 1, '要说出它上面压着几份副本');
+  // 没有层归属 → 搬不了，只能撤；不能算成「搬去另一块同样没登记的盘」。
+  assert.equal(view.rebalance.moves.filter((move) => !move.dropOnly).length, 0);
+  const drop = view.rebalance.moves.filter((move) => move.fromDiskId === 'vol:vg');
+  assert.equal(drop.length, 1);
+  assert.equal(drop[0].dropOnly, true);
+  assert.equal(drop[0].fromLetter, 'G');
+
+  const alert = view.alerts.find((item) => item.code === 'disk.unassigned-watermark');
+  assert.ok(alert, `应该有 disk.unassigned-watermark 告警，实际：${view.alerts.map((a) => a.code).join(',')}`);
+  assert.match(alert.message, /vol:vg/);
+  assert.match(alert.message, /没登记在任何层/);
+});
+
+test('看板：登记在层里的满盘不标 unassigned（两种满盘不能混成一种）', async () => {
+  const config = await loadConfig({
+    tiers: [
+      { id: 'Stage', alwaysOnline: true, disks: ['vol:vs'] },
+      { id: 'Hot', alwaysOnline: true, disks: ['vol:vh'] },
+      { id: 'Warm', alwaysOnline: true, disks: ['vol:vw'] },
+      { id: 'Cold', alwaysOnline: false, disks: ['vol:vc'] },
+      { id: 'Archive', alwaysOnline: false, offsite: true, disks: ['vol:vd'] },
+    ],
+  });
+  const view = composeTierView({
+    rawConfig: config.raw,
+    files: [file()],
+    bundles: [],
+    hostInfo: {
+      volumes: { S: 'vs', D: 'vd' },
+      volumeUsage: {
+        S: { usedPercent: 0.3, sizeBytes: 100 * 1024 ** 3, freeBytes: 70 * 1024 ** 3 },
+        D: { usedPercent: 0.95, sizeBytes: 195 * 1024 ** 3, freeBytes: 10 * 1024 ** 3 },
+      },
+    },
+    copyIndex: { byFileKey: new Map(), byId: new Map() },
+    generatedAt: 1700000000000,
+  });
+  const row = view.rebalance.over.find((item) => item.diskId === 'vol:vd');
+  assert.ok(row);
+  assert.notEqual(row.unassigned, true);
+  assert.equal(view.alerts.some((item) => item.code === 'disk.unassigned-watermark'), false);
+});

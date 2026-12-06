@@ -289,6 +289,16 @@ bundle 这一段**按原本的层级铺开**，不是压成一个 key：`vol:BED
 两块盘同时告警时，搬不动的那些（同层只有一块盘，例如 `Hot` 只有 `C:`）老实写「这块盘上没有可搬的副本」，
 不给一个点了也没用的按钮。
 
+**没登记进任何层的盘也要算进来**（2026-12-06 修）：`planRebalance` 的 `over` 原来只来自
+`devices`，而 `devices` 由 `tiers[].disks` 展开——一块被移出层（或从没登记过）的盘，
+哪怕已经 95.9%，也既不出现在「磁盘均衡」、也不触发 `disk.over-watermark`。
+真实例子：`G:`（`vol:58D0-CCB4`）95.9%、上面还压着 3 份 2.32 GiB 的 Archive 副本，
+配置里 Archive 只剩 `D:/E:/I:/F:/H:`，于是整块盘从这套规则里消失了。
+现在 `dashboardView` 把「有容量遥测、不是虚拟盘、没有层归属」的卷作为 `unassigned` 传进
+`planRebalance`，单列一行：`tier` 为空、标 `unassigned`，计划列写「不属于任何层 + 还压着几份副本」，
+操作只给「只撤这 N 个目录」（这类 move 带 `dropOnly: true`、`toDiskId` 为空，绝不搬去另一块同样没归属的盘），
+并额外报一条 `disk.unassigned-watermark`。要让它重新参与均衡，得先在盘位编辑里把它登记回某个层。
+
 **配置：界面里看懂并改掉**
 
 配置本身只有两样东西：`tiers[].disks`（哪层落在哪些卷）与 `ruleEngine`（规则）。规则由模板给定，

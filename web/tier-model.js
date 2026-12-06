@@ -1437,6 +1437,35 @@ export function dashboardView(input = {}) {
     }
   }
 
+  // 没登记在任何层里的盘：上面的 devices 只来自 tier.disks，所以这种盘既不出现在
+  // 「磁盘均衡」，也不出现在告警里——一块 95% 的盘就这么被整套放置规则无视了。
+  // 本机能看到的卷，凡是有容量遥测、又不是虚拟盘、又没有层归属的，都单独列出来。
+  const unassigned = [];
+  {
+    const assigned = new Set();
+    for (const tier of cfg.tiers) {
+      for (const diskId of tier.disks) assigned.add(bareDiskId(diskId).toLowerCase());
+    }
+    for (const [letter, volumeId] of Object.entries(hostInfo?.volumes || {})) {
+      const bare = str(volumeId);
+      if (!bare || assigned.has(bare.toLowerCase())) continue;
+      const row = usage[letter];
+      if (!row || suspectVolumeSize(bytesOrNull(row.sizeBytes))) continue;
+      const sizeBytes = bytesOrNull(row.sizeBytes);
+      const freeBytes = bytesOrNull(row.freeBytes);
+      unassigned.push({
+        diskId: `vol:${bare}`,
+        letter,
+        tier: '',
+        unassigned: true,
+        usedPercent: row.usedPercent == null ? null : num(row.usedPercent, 0) * 100,
+        sizeBytes,
+        freeBytes,
+        physicalDisk: physicalOf(`vol:${bare}`),
+      });
+    }
+  }
+
   // 再平衡：某块盘到/超水位时，把它上面还能搬的副本列出来（只出计划，不执行）。
   // 执行侧必须「先在新盘复制并校验、写好新记录，再删旧盘文件、写 deleted」；
   // 顺序反了就会出现「账本说没了、其实也没了别处」。
@@ -1445,6 +1474,7 @@ export function dashboardView(input = {}) {
     try {
       rebalance = planRebalance({
         devices,
+        unassigned,
         records: [...copyIndex.byId.values()],
         policyOf: (diskId) => placementPolicy(diskId, cfg),
         tierOf: (diskId) => tierOfDisk(diskId, cfg),
@@ -1455,6 +1485,16 @@ export function dashboardView(input = {}) {
     } catch (error) {
       degraded.push(`再平衡计划算不出来：${error?.message || error}`);
     }
+  }
+  // 没登记层又到/超水位的盘要把话说明白：不是「无可搬项」，是「它压根不归任何层管」。
+  for (const row of rebalance.over || []) {
+    if (!row.unassigned) continue;
+    alerts.push({
+      level: 'warn',
+      code: 'disk.unassigned-watermark',
+      message: `${row.diskId}（${row.letter}:）已用 ${row.usedPercent.toFixed(1)}%，到/超上限 ${row.limitPercent.toFixed(0)}%，但它没登记在任何层里`
+        + `——不会被写入，上面的 ${row.heldFiles} 份副本也不会被自动搬走；先把它登记进某个层，或直接撤掉那些副本`,
+    });
   }
 
   const files = diffs.map((item) => ({
