@@ -637,6 +637,56 @@ export function copyAbsolutePath(letter, remotePath) {
   return `${drive}:\\${TIER_ROOT_DIRNAME}\\${rel.split('/').join('\\')}`;
 }
 
+/**
+ * 把一批文件送进回收站：服务端要求每个 path 都是 dir 的**直接子项**，
+ * 所以先按文件各自的父目录分组（同一父目录再按 10 个一批），逐个目录调用。
+ * 返回成功/失败明细——失败必须能落到提示里，不能默默当成删掉了。
+ */
+async function trashFilesUnder(api, letter, items = []) {
+  const groups = new Map();
+  for (const item of items) {
+    const remotePath = String(item?.remotePath || '').replace(/\\/g, '/');
+    const abs = copyAbsolutePath(letter, remotePath);
+    if (!abs) continue;
+    const cut = abs.lastIndexOf('\\');
+    const dirAbs = cut > 2 ? abs.slice(0, cut) : abs;
+    const groupKey = dirAbs.toLowerCase();
+    if (!groups.has(groupKey)) groups.set(groupKey, { dir: dirAbs, items: [] });
+    groups.get(groupKey).items.push({ ...item, abs });
+  }
+  const trashed = [];
+  const failures = [];
+  if (!groups.size) return { trashed, failures };
+
+  // 这些目录未必在本次会话里「打开」过，先统一放行；服务端仍会逐个校验子项关系。
+  await api('/api/fs/allow', {
+    method: 'POST',
+    body: JSON.stringify({ paths: [...new Set([...groups.values()].map((group) => group.dir))] }),
+  });
+
+  for (const group of groups.values()) {
+    for (let index = 0; index < group.items.length; index += TRASH_BATCH_SIZE) {
+      const chunk = group.items.slice(index, index + TRASH_BATCH_SIZE);
+      let rows = [];
+      try {
+        const trash = await api('/api/trash', {
+          method: 'POST',
+          body: JSON.stringify({ dir: group.dir, paths: chunk.map((item) => item.abs) }),
+        });
+        rows = Array.isArray(trash?.results) ? trash.results : [];
+      } catch (error) {
+        for (const item of chunk) failures.push({ ...item, error: error?.message || String(error) });
+        continue;
+      }
+      for (const [offset, item] of chunk.entries()) {
+        if (rows[offset]?.ok === true) trashed.push(item);
+        else failures.push({ ...item, error: rows[offset]?.error || '回收站没有接受' });
+      }
+    }
+  }
+  return { trashed, failures };
+}
+
 /** 一句话概括回收站结果：成功多少、第一个失败原因。 */
 function describeTrash(trash, paths) {
   const results = Array.isArray(trash?.results) ? trash.results : [];
@@ -879,24 +929,19 @@ export async function runMigrateDir(move = {}, deps = {}) {
   }
 
   // 到这里新盘已有实体 + 记录，才允许动旧盘。
-  await api('/api/fs/allow', { method: 'POST', body: JSON.stringify({ paths: [sourceDir] }) });
-  const oldPaths = copied.map((row) => copyAbsolutePath(fromLetter, row.destRel || row.file.remotePath));
-  const trashed = [];
-  const trashFailures = [];
-  for (let index = 0; index < oldPaths.length; index += TRASH_BATCH_SIZE) {
-    const chunk = oldPaths.slice(index, index + TRASH_BATCH_SIZE);
-    const trash = await api('/api/trash', { method: 'POST', body: JSON.stringify({ dir: sourceDir, paths: chunk }) });
-    const rows = Array.isArray(trash?.results) ? trash.results : [];
-    for (const [offset, path] of chunk.entries()) {
-      const row = rows[offset];
-      if (row?.ok === true) trashed.push(path);
-      else trashFailures.push({ path, error: row?.error || '回收站没有接受' });
-    }
-  }
+  // 回收站接口只收「dir 的直接子项」，而再平衡的单位是 <层>/<年>/<vol_卷>，
+  // 里面的文件通常是嵌套的（Users\vivia\Documents\…）。直接把根目录 + 嵌套文件发过去，
+  // 服务端会以「只能删除当前目录下的直接子项」整批拒掉——旧文件留在盘上、账也没标 deleted，
+  // 页面上就还是两份 active。所以按文件各自的父目录分组再删。
+  const { trashed, failures: trashFailures } = await trashFilesUnder(api, fromLetter, copied.map((row) => ({
+    row,
+    remotePath: row.destRel || row.file?.remotePath,
+  })));
 
+  const trashedKeys = new Set(trashed.map((item) => String(item.remotePath).toLowerCase()));
   const removed = trashed.length
     ? await writeRecords(
-      copied.filter((row) => trashed.includes(copyAbsolutePath(fromLetter, row.destRel || row.file.remotePath))),
+      copied.filter((row) => trashedKeys.has(String(row.destRel || row.file?.remotePath).toLowerCase())),
       fromDiskId,
       'deleted',
     )
@@ -931,23 +976,10 @@ export async function runDropDir(move = {}, deps = {}) {
   if (!dirRel || !files.length) throw new Error('这条撤销计划缺目录或文件清单');
   if (!fromDiskId || !fromLetter) throw new Error('不知道这块盘和盘符，撤不了');
 
-  const dir = copyAbsolutePath(fromLetter, dirRel);
-  await api('/api/fs/allow', { method: 'POST', body: JSON.stringify({ paths: [dir] }) });
-  const trashed = [];
-  const failures = [];
-  for (let index = 0; index < files.length; index += TRASH_BATCH_SIZE) {
-    const chunk = files.slice(index, index + TRASH_BATCH_SIZE);
-    const paths = chunk.map((file) => copyAbsolutePath(fromLetter, file.remotePath));
-    const trash = await api('/api/trash', { method: 'POST', body: JSON.stringify({ dir, paths }) });
-    const rows = Array.isArray(trash?.results) ? trash.results : [];
-    for (const [offset, file] of chunk.entries()) {
-      if (rows[offset]?.ok === true) trashed.push(file);
-      else failures.push({ file, error: rows[offset]?.error || '回收站没有接受' });
-    }
-  }
-
   const dirName = dirRel.split('/').pop() || dirRel;
   const conn = connected || getConnectedFs();
+  // 同一条纪律：回收站只收「dir 的直接子项」，嵌套文件按各自父目录分组删。
+  const { trashed, failures } = await trashFilesUnder(api, fromLetter, files);
   if (!trashed.length) {
     const message = `撤目录 ${dirName} 失败：${failures[0]?.error || '回收站没有接受任何一项'}`;
     if (typeof status === 'function') status(message, true);
@@ -957,13 +989,13 @@ export async function runDropDir(move = {}, deps = {}) {
     return { ok: false, records: [], message: `${dirName} 已有 ${trashed.length} 份进回收站，但数据组未就绪，没有记账` };
   }
   const records = trashed
-    .map((file) => makeCopyRecord({
-      fileKey: file.fileKey,
-      contentHash: file.contentHash,
-      size: file.size,
+    .map((item) => makeCopyRecord({
+      fileKey: item.file?.fileKey || item.fileKey,
+      contentHash: item.file?.contentHash || item.contentHash,
+      size: item.file?.size ?? item.size,
       targetId: fromDiskId,
       targetKind: 'volume',
-      remotePath: file.remotePath,
+      remotePath: item.remotePath || item.file?.remotePath,
       status: 'deleted',
     }))
     .filter(Boolean);
