@@ -77,7 +77,8 @@ export function focusKey(root) {
   const cell = active.closest?.('.tier-rule-cell');
   if (cell) parts.push(`.tier-rule-cell[data-ret="${cell.dataset.ret}"][data-use="${cell.dataset.use}"]`);
   parts.push(`[data-action="${action}"]`);
-  for (const field of ['idx', 'dim', 'alias', 'tier', 'volume']) {
+  // dirKey 一定要带上：页面上有两棵树（组树与明细树），不带的话换块后焦点会落到另一棵树的第一行。
+  for (const field of ['idx', 'dim', 'alias', 'tier', 'volume', 'dirKey']) {
     if (active.dataset[field]) parts.push(`[data-${field}="${active.dataset[field]}"]`);
   }
   return parts.join(' ');
@@ -135,7 +136,9 @@ export function patchTierStage({ stage, html, order = TIER_BLOCK_ORDER, dirState
     scroll.insertBefore(node, anchor);
   }
 
-  syncDirRows(stage.querySelector('[data-tier-block="queue"] table'), dirState);
+  // 页面上有两棵树（按目录搬的组树、逐文件明细树），折叠状态共用一张 dirState。
+  // 键有前缀（组树是 `g:`，明细是 bundle 路径），同一张表里不会撞。
+  for (const table of stage.querySelectorAll('.tier-table')) syncDirRows(table, dirState);
   syncRuleCells(stage, openCells);
   // 内容高度可能变了，先把滚动位置放回去，再把焦点放回原来那个控件。
   scroll.scrollTop = scrollTop;

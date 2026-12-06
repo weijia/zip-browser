@@ -563,7 +563,7 @@ test('层位面板渲染：已挂的按钮带 on，点上去能看出是哪一�
   assert.match(html, /data-tier="Stage" data-volume="8281-15CC"[^>]*disabled/, '空间见底的 K: 按钮要置灰');
 });
 
-test('renderTierHtml：按目录一层渲染成一组一行，可整组点执行', () => {
+test('renderTierHtml：按目录搬按目录层级铺成树，组挂在所属目录下可整组点执行', () => {
   const rows = [
     qrow({ rel: 'docs/a.txt' }),
     qrow({ rel: 'docs/b.txt', fileKey: 'k2' }),
@@ -594,6 +594,46 @@ test('renderTierHtml：按目录一层渲染成一组一行，可整组点执行
   assert.match(html, /data-action="tier-copy-group"/);
   assert.match(html, /1 个不可执行，留在明细里/, '组内被扣下的文件要说出来');
   assert.match(html, /共 3 个文件/);
+  // bundle → docs 两层节点，组是挂在 docs 下面的叶子，不是平铺一行。
+  assert.match(html, /class="tier-dir-row tier-dir-root" data-dir-key="g:vol:A401\/stuff" data-parent-key=""/);
+  assert.match(html, /class="tier-dir-row" data-dir-key="g:vol:A401\/stuff\/docs" data-parent-key="g:vol:A401\/stuff"/);
+  assert.match(html, /<tr data-parent-key="g:vol:A401\/stuff\/docs">[\s\S]*?data-action="tier-copy-group"/);
+  assert.match(html, /3 个文件 · [^<]* · 1 组/, '目录行上是整棵子树的合计');
+});
+
+test('按目录搬：父子目录各有一组时缩进成两层，父行合计整棵子树', () => {
+  const rows = [
+    qrow({ rel: 'docs/a.txt', size: 100 }),
+    qrow({ rel: 'docs/sub/b.txt', fileKey: 'k2', size: 50 }),
+    qrow({ rel: 'other/c.txt', fileKey: 'k3', size: 20 }),
+  ];
+  const blankView = (over = {}) => ({
+    generatedAt: Date.now(),
+    missingConfig: false,
+    degraded: [],
+    bundles: [],
+    summary: { files: rows.length },
+    queue: [],
+    groups: [],
+    cards: {
+      stage: { tier: 'hot', disks: [], worstPercent: -1, warnPercent: 90 },
+      queue: { total: rows.length, executable: rows.length, groups: 0, overdue: 0, pendingLanded: false },
+      online: { total: 0, online: 0 },
+      verify: { anomalies: 0 },
+      fleet: null,
+    },
+    alerts: [],
+    devices: [],
+    files: [],
+    fleet: null,
+    ...over,
+  });
+  const html = `<div>${renderTierHtml(blankView({ queue: rows, groups: groupActions(rows) }))}</div>`;
+  // 父目录 docs 的合计 = 自己 1 个 + 子目录 1 个。
+  assert.match(html, /data-dir-key="g:vol:A401\/stuff\/docs"[\s\S]*?2 个文件 · [^<]* · 2 组/);
+  assert.match(html, /class="tier-dir-row" data-dir-key="g:vol:A401\/stuff\/docs\/sub" data-parent-key="g:vol:A401\/stuff\/docs"/);
+  assert.match(html, /<tr data-parent-key="g:vol:A401\/stuff\/docs\/sub">[\s\S]*?tier-copy-group/);
+  assert.match(html, /padding-left:26px/, '子目录比父目录再进一层');
 });
 import { copyMany } from '../server/tier-copy.js';
 import { groupActions } from '../web/tier-model.js';

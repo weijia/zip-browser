@@ -822,7 +822,8 @@ function paint(view) {
   // 不进 list-mode 时 stage-scroll 没有受限高度、自身滚不动，而它的 overscroll-behavior: contain
   // 会把滚轮吞掉、也不交给父层 .stage —— 表现就是滚动条在、滚轮无效。
   stage.classList.add('list-mode');
-  syncDirRows(stage.querySelector('[data-tier-block="queue"] table'));
+  // 按目录搬的组树和逐文件明细树都要套一遍折叠状态。
+  for (const table of stage.querySelectorAll('.tier-table')) syncDirRows(table);
   syncRuleCells(stage);
 }
 

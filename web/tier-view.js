@@ -189,11 +189,20 @@ function alertsHtml(view) {
   return `<div class="tier-block" data-tier-block="alerts"><div class="tier-block-title">告警与降级</div><ul class="tier-alerts">${rows.join('')}</ul></div>`;
 }
 
-/** 按目录：人按目录想事，标签也是打在目录上的，所以默认给这一层。 */
+/**
+ * 按目录搬：人按目录想事，标签也是打在目录上的，所以默认给这一层。
+ *
+ * 组本身是「一个目录 + 一个目标层」，但目录之间是有父子关系的：bundle 下三层目录
+ * 各有一组待写，平铺成三行看不出它们是一棵树，也看不出上面那层还压着多少东西。
+ * 所以这里跟明细用同一套路径键铺成树：父目录行上是整棵子树的文件数与组数，
+ * 组作为叶子挂在它所属的目录下面；一个目录混了两个目标层，就是这个目录下有两个叶子。
+ */
 function groupsHtml(view) {
   const groups = view.groups || [];
   if (!groups.length) return '';
-  const body = groups.map((group) => {
+  const roots = groupTree(groups);
+  const body = [];
+  const emitGroup = (group, depth, hidden, parentKey) => {
     const title = group.executable
       ? `${group.sourceDir} → ${group.targetLetter || '?'}:\\zip-tiers\\${group.tier}\\${group.year || '?'}\\${group.bundleId}`
       : '没有可执行的文件';
@@ -204,25 +213,89 @@ function groupsHtml(view) {
       ? `<button type="button" class="tv-mini tier-run" data-action="tier-copy-group" data-group-key="${esc(group.key)}"
         data-disk-id="${esc(group.diskId)}" data-tier="${esc(group.tier)}" title="${esc(title)}">搬这个目录</button>`
       : `<span class="tier-blocked" title="这一组没有可执行的文件">不可执行</span>`;
-    return `<tr>
-      <td class="tier-file mono" title="${esc(group.sourceDir || group.path)}">${esc(group.path)}${blockedNote}</td>
+    const year = group.year ? ` · ${esc(group.year)}` : '';
+    const targetPath = `\\zip-tiers\\${group.tier}\\${group.year || '?'}`;
+    body.push(`<tr data-parent-key="${esc(parentKey)}"${hidden ? ' hidden' : ''}>
+      <td class="tier-file" title="${esc(group.sourceDir || group.path)}" style="padding-left:${8 + depth * 18}px">搬去 <b>${esc(group.tier)}</b>${year}${blockedNote}</td>
       <td class="num">${group.fileCount}</td>
       <td class="num">${esc(formatBytes(group.sizeBytes))}</td>
-      <td>${esc(group.volumeId || '—')} → <b>${esc(group.tier)}</b></td>
+      <td class="mono">${esc(targetPath)}</td>
       <td class="mono">${group.targetLetter ? `${esc(group.targetLetter)}:` : '—'}</td>
       <td class="tier-action">${action}</td>
-    </tr>`;
-  }).join('');
+    </tr>`);
+  };
+  const emitNode = (node, depth, hidden, parentKey) => {
+    const key = parentKey ? `${parentKey}/${node.name}` : `g:${node.name}`;
+    const collapsed = !hidden && depth > 0 && node.files >= AUTO_COLLAPSE_FILES;
+    const full = node.isBundle ? (String(node.name).replace(/^vol:[^/]+\//, '') || '（bundle 根目录）') : node.name;
+    const parts = String(full).split('/').filter(Boolean);
+    const label = parts.length > 3 ? `…/${parts.slice(-2).join('/')}` : full;
+    const meta = `${node.files} 个文件 · ${esc(formatBytes(node.sizeBytes))} · ${node.groupCount} 组`;
+    body.push(`<tr class="tier-dir-row${node.isBundle ? ' tier-dir-root' : ''}" data-dir-key="${esc(key)}" data-parent-key="${esc(parentKey || '')}"${hidden ? ' hidden' : ''}>
+      <td colspan="6" style="padding-left:${8 + depth * 18}px">
+        <button type="button" class="tier-dir-toggle${collapsed ? ' collapsed' : ''}" data-action="tier-dir-toggle" data-dir-key="${esc(key)}"
+          data-collapsed="${collapsed ? '1' : '0'}" aria-expanded="${collapsed ? 'false' : 'true'}" title="展开 / 折叠">▾</button>
+        <b title="${esc(node.name)}">${esc(label)}</b>
+        <span class="tier-dir-meta">${meta}</span>
+      </td>
+    </tr>`);
+    const childHidden = hidden || collapsed;
+    // 这一层目录自己的组排在最前（也就是最接近目录行），子目录再往下。
+    for (const group of [...node.groups].sort((a, b) => String(a.tier).localeCompare(String(b.tier)))) {
+      emitGroup(group, depth + 1, childHidden, key);
+    }
+    for (const child of [...node.children.values()].sort(bySizeThenName)) {
+      emitNode(child, depth + 1, childHidden, key);
+    }
+  };
+  for (const root of [...roots.values()].sort(bySizeThenName)) emitNode(root, 0, false, '');
   const runnable = groups.filter((group) => group.executable).length;
   return `<div class="tier-block" data-tier-block="groups">
     <div class="tier-block-title">按目录搬 <span class="tier-count">${groups.length} 组 · 可点执行 ${runnable} · 共 ${view.queue.length} 个文件</span></div>
-    <p class="tier-note">一个目录 + 一个目标层 = 一行。点一次把这一组的文件全搬过去：逐文件校验 hash、逐文件记副本账，
-    遇到第一个失败就停并告诉你停在哪。一个目录里混了两个目标层，就会拆成两行。</p>
+    <p class="tier-note">按目录层级铺开：bundle → 子目录 → 这一层要搬的组，目录行上是整棵子树的文件数与组数，点三角可折叠。
+    点一次「搬这个目录」把这一组的文件全搬过去：逐文件校验 hash、逐文件记副本账，遇到第一个失败就停并告诉你停在哪。
+    一个目录里混了两个目标层，这个目录下面就会有两个叶子。</p>
     <div class="tier-table-wrap"><table class="tier-table">
-      <thead><tr><th>目录</th><th class="num">文件</th><th class="num">体积</th><th>迁往</th><th>目标盘</th><th class="tier-action-head">操作</th></tr></thead>
-      <tbody>${body}</tbody>
+      <thead><tr><th>目录与组</th><th class="num">文件</th><th class="num">体积</th><th>目标路径</th><th>目标盘</th><th class="tier-action-head">操作</th></tr></thead>
+      <tbody>${body.join('')}</tbody>
     </table></div>
   </div>`;
+}
+
+/** 把「目录 + 目标层」的组按目录路径挂成一棵树：组是叶子，目录是中间节点。 */
+function groupTree(groups) {
+  const roots = new Map();
+  for (const group of groups) {
+    const bundle = String(group.bundleId || '（未知 bundle）');
+    if (!roots.has(bundle)) roots.set(bundle, { ...newGroupNode(bundle), isBundle: true });
+    let node = roots.get(bundle);
+    for (const segment of String(group.dir || '').split('/').filter(Boolean)) {
+      if (!node.children.has(segment)) node.children.set(segment, newGroupNode(segment));
+      node = node.children.get(segment);
+    }
+    node.groups.push(group);
+  }
+  for (const root of roots.values()) rollupGroupNode(root);
+  return roots;
+}
+
+function newGroupNode(name) {
+  return { name, isBundle: false, children: new Map(), groups: [], files: 0, sizeBytes: 0, groupCount: 0 };
+}
+
+/** 子树合计：组里的 fileCount 已经按文件算过，这里直接相加，不重复去重。 */
+function rollupGroupNode(node) {
+  for (const group of node.groups) {
+    node.files += group.fileCount || 0;
+    node.sizeBytes += Number(group.sizeBytes) || 0;
+    node.groupCount += 1;
+  }
+  for (const child of node.children.values()) {
+    rollupGroupNode(child);
+    node.files += child.files;
+    node.sizeBytes += child.sizeBytes;
+    node.groupCount += child.groupCount;
+  }
 }
 
 /**
