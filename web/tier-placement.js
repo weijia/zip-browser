@@ -475,3 +475,70 @@ export function planRebalance({
     totalFiles: moves.reduce((sum, move) => sum + num(move.count, 0), 0),
   };
 }
+
+function letterOf(letter) {
+  return str(letter).replace(/:$/, '').toUpperCase();
+}
+
+function absOfDir(letter, dirRel, root) {
+  const drive = letterOf(letter);
+  const rel = str(dirRel).replace(/\\/g, '/');
+  if (!drive || !rel) return '';
+  return `${drive}:\\${root}\\${rel.split('/').join('\\')}`;
+}
+
+/**
+ * 一条搬迁计划的可读明细，用在「搬这个目录 / 撤这个目录」点下去的那一问里。
+ *
+ * 只写「用户此刻要确认的东西」：搬的话是两头绝对路径；撤（或没有落点）只有被删的那一头。
+ * 文件名按目录内的相对路径列出（多数情况下一目了然），超过 maxFiles 就截断，
+ * 免得一个上千份的目录把确认框撑成一屏代码。
+ */
+export function describeMove(move = {}, { maxFiles = 8, root = 'ufs' } = {}) {
+  const dirRel = str(move.dirRel).replace(/\\/g, '/');
+  const name = dirRel.split('/').pop() || dirRel;
+  const fromAbs = absOfDir(move.fromLetter, dirRel, root);
+  const toAbs = absOfDir(move.toLetter, dirRel, root);
+  const files = Array.isArray(move.files) ? move.files : [];
+  const bytes = num(move.totalBytes ?? move.size, files.reduce((sum, file) => sum + num(file?.size, 0), 0));
+  const dropOnly = Boolean(move.dropOnly) || !toAbs;
+
+  const lines = [];
+  if (dropOnly) {
+    lines.push(`${name}（${files.length} 份 · ${formatSize(bytes)}）只撤，不找新落点`);
+    if (fromAbs) lines.push(`删：${fromAbs}`);
+  } else {
+    lines.push(`${name}（${files.length} 份 · ${formatSize(bytes)}）`);
+    if (fromAbs) lines.push(`从：${fromAbs}`);
+    lines.push(`到：${toAbs}`);
+  }
+  const inner = (file) => {
+    const path = str(file?.remotePath).replace(/\\/g, '/');
+    const rel = path.startsWith(`${dirRel}/`) ? path.slice(dirRel.length + 1) : str(file?.name);
+    return rel.split('/').join('\\');
+  };
+  for (const file of files.slice(0, Math.max(0, num(maxFiles, 0)))) {
+    lines.push(`  · ${inner(file)}  ${formatSize(file?.size)}`);
+  }
+  if (files.length > maxFiles) lines.push(`  …还有 ${files.length - maxFiles} 份`);
+  return lines.join('\n');
+}
+
+/** 一个目录一行：盘级「搬这 N 个目录 / 只撤这 N 个目录」的确认框用。 */
+export function moveSummaryLine(move = {}) {
+  const dirRel = str(move.dirRel).replace(/\\/g, '/');
+  const files = Array.isArray(move.files) ? move.files : [];
+  const bytes = num(move.totalBytes ?? move.size, files.reduce((sum, file) => sum + num(file?.size, 0), 0));
+  const from = letterOf(move.fromLetter);
+  const to = letterOf(move.toLetter);
+  const where = move.dropOnly || !to ? `${from || '?'}: 上只撤` : `${from || '?'}: → ${to}:`;
+  return `· ${dirRel || '（没有目录）'}　${files.length} 份 · ${formatSize(bytes)}　${where}`;
+}
+
+export function describeMoves(moves = [], { maxDirs = 6 } = {}) {
+  const list = Array.isArray(moves) ? moves : [];
+  const limit = Math.max(0, num(maxDirs, 0));
+  const lines = list.slice(0, limit).map(moveSummaryLine);
+  if (list.length > limit) lines.push(`…还有 ${list.length - limit} 个目录`);
+  return lines.join('\n');
+}

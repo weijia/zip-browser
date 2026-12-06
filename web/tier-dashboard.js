@@ -35,6 +35,7 @@ import {
   runMigrateDir,
 } from './tier-actions.js';
 import { renderTierHtml, tierSidebarHtml, tierBlocks, when, formatBytes, TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH } from './tier-view.js';
+import { describeMove, describeMoves } from './tier-placement.js';
 import {
   patchTierStage,
   syncDirRows as applyDirRows,
@@ -405,7 +406,8 @@ async function runDiskRebalance(button) {
   }
   const bytes = moves.reduce((sum, move) => sum + (Number(move.totalBytes ?? move.size) || 0), 0);
   const files = moves.reduce((sum, move) => sum + Number(move.count ?? (move.files || []).length), 0);
-  if (!confirmDestructive(`把 ${moves.length} 个目录（${files} 份，${formatBytes(bytes)}）搬到别的盘？\n先复制并校验、写好新记录，再删这块盘上的旧文件（进回收站，可还原）。`)) return;
+  const fromLetter = String(moves[0]?.fromLetter || '').replace(/:$/, '').toUpperCase();
+  if (!confirmDestructive(`把 ${fromLetter}: 上这 ${moves.length} 个目录（${files} 份，${formatBytes(bytes)}）搬到别的盘？\n\n${describeMoves(moves)}\n\n先复制并校验、写好新记录，再删这块盘上的旧文件（进回收站，可还原）。`)) return;
   button.dataset.running = '1';
   button.disabled = true;
   const label = button.textContent;
@@ -440,7 +442,8 @@ async function runDiskDrop(button) {
   }
   const bytes = moves.reduce((sum, move) => sum + (Number(move.totalBytes ?? move.size) || 0), 0);
   const files = moves.reduce((sum, move) => sum + Number(move.count ?? (move.files || []).length), 0);
-  if (!confirmDestructive(`只撤掉这 ${moves.length} 个目录（${files} 份，${formatBytes(bytes)}）？\n不会找新落点，这些副本会少掉；整个目录的文件进回收站，可还原。`)) return;
+  const fromLetter2 = String(moves[0]?.fromLetter || '').replace(/:$/, '').toUpperCase();
+  if (!confirmDestructive(`只撤掉 ${fromLetter2}: 上这 ${moves.length} 个目录（${files} 份，${formatBytes(bytes)}）？\n\n${describeMoves(moves)}\n\n不会找新落点，这些副本会少掉；整个目录的文件进回收站，可还原。`)) return;
   button.dataset.running = '1';
   button.disabled = true;
   const label = button.textContent;
@@ -480,8 +483,7 @@ async function runSingleMigrate(button) {
   }
   const files = Array.isArray(move.files) ? move.files.length : 0;
   const name = String(move.dirRel || '').split('/').pop() || move.dirRel;
-  const bytes = formatBytes(move.totalBytes ?? move.size ?? 0);
-  if (!confirmDestructive(`把目录 ${name}（${files} 份，${bytes}）从 ${move.fromLetter}: 搬到 ${move.toLetter}:？\n先复制并校验、写好新记录，再删旧盘上的文件（进回收站，可还原）。`)) return;
+  if (!confirmDestructive(`把目录 ${name}（${files} 份）搬到 ${move.toLetter}:？\n\n${describeMove(move)}\n\n先复制并校验、写好新记录，再删旧盘上的文件（进回收站，可还原）。`)) return;
   button.dataset.running = '1';
   button.disabled = true;
   const label = button.textContent;
@@ -513,7 +515,7 @@ async function runSingleDrop(button) {
   }
   const files = Array.isArray(move.files) ? move.files.length : 0;
   const name = String(move.dirRel || '').split('/').pop() || move.dirRel;
-  if (!confirmDestructive(`撤掉目录 ${name}（${files} 份）？\n整个目录的文件进回收站（可还原），副本记录会标成 deleted。`)) return;
+  if (!confirmDestructive(`撤掉目录 ${name}（${files} 份）？\n\n${describeMove(move)}\n\n整个目录的文件进回收站（可还原），副本记录会标成 deleted。`)) return;
   button.dataset.running = '1';
   button.disabled = true;
   const label = button.textContent;

@@ -15,6 +15,8 @@ import { allowPaths } from '../server/fs-service.js';
 import {
   assessDisk,
   capacityOf,
+  describeMove,
+  describeMoves,
   pickPlacement,
   placementPolicy,
   planRebalance,
@@ -586,3 +588,67 @@ test('planRebalance：没登记进层的满盘单独成行，只给「撤」不�
   assert.equal(plan.totalBytes, 2048);
 });
 
+
+// 点下去之前得能看清「搬哪一个目录、从哪到哪、里面是什么」——
+// 之前确认框只有一句「撤掉目录 vol_xxx（3 份）」，用户在弹窗里根本对不上是哪个目录。
+test('搬/撤的确认明细：写出两头绝对路径、份数体积和目录里的文件', () => {
+  const move = {
+    dirRel: 'Archive/2026/vol_A401-6B8F',
+    fromDiskId: 'vol:58D0-CCB4',
+    fromLetter: 'G',
+    toDiskId: 'vol:1EFA-B734',
+    toLetter: 'I',
+    dropOnly: false,
+    totalBytes: 2490663932,
+    count: 3,
+    files: [
+      { remotePath: 'Archive/2026/vol_A401-6B8F/Users/vivia/Documents/WIN系统专用/WIN安装教程.doc', name: 'WIN安装教程.doc', size: 1635328 },
+      { remotePath: 'Archive/2026/vol_A401-6B8F/Users/vivia/Documents/WIN系统专用/2019版本/通用安装教程.mp4', name: '通用安装教程.mp4', size: 69553843 },
+      { remotePath: 'Archive/2026/vol_A401-6B8F/Users/vivia/Documents/WIN系统专用/2021版本/PS 2021.zip', name: 'PS 2021.zip', size: 2419474761 },
+    ],
+  };
+  const text = describeMove(move);
+  const lines = text.split('\n');
+  assert.match(lines[0], /vol_A401-6B8F/, '第一行要点名目录');
+  assert.match(lines[0], /3 份/);
+  assert.match(lines[0], /2\.32 GiB/);
+  assert.ok(lines.includes('从：G:\\ufs\\Archive\\2026\\vol_A401-6B8F'), text);
+  assert.ok(lines.includes('到：I:\\ufs\\Archive\\2026\\vol_A401-6B8F'), text);
+  assert.ok(text.includes('Users\\vivia\\Documents\\WIN系统专用\\2019版本\\通用安装教程.mp4'), '文件名要按目录内相对路径列出来');
+  assert.ok(text.includes('66.3 MiB'), '每份都带体积');
+});
+
+test('撤的确认明细只写被删的那一头，不编一个落点出来', () => {
+  const move = {
+    dirRel: 'Archive/2026/vol_A401-6B8F',
+    fromDiskId: 'vol:58D0-CCB4',
+    fromLetter: 'G',
+    toLetter: '',
+    toDiskId: '',
+    dropOnly: true,
+    totalBytes: 2048,
+    files: [{ remotePath: 'Archive/2026/vol_A401-6B8F/a.bin', name: 'a.bin', size: 2048 }],
+  };
+  const lines = describeMove(move).split('\n');
+  assert.match(lines[0], /只撤/);
+  assert.equal(lines[1], '删：G:\\ufs\\Archive\\2026\\vol_A401-6B8F');
+  assert.equal(lines.some((line) => line.startsWith('到：')), false, '没有落点就不许出现「到：」');
+});
+
+test('取消节点/细节太多时截断，不把确认框撑成一屏', () => {
+  const files = Array.from({ length: 12 }, (_, i) => ({
+    remotePath: `Cold/2026/vol_V/f${i}.bin`,
+    name: `f${i}.bin`,
+    size: 1024 * (i + 1),
+  }));
+  const move = { dirRel: 'Cold/2026/vol_V', fromLetter: 'E', toLetter: 'I', files, totalBytes: 12 * 1024 };
+  const text = describeMove(move, { maxFiles: 3 });
+  assert.equal(text.split('\n').filter((line) => line.startsWith('  · ')).length, 3);
+  assert.ok(text.includes('…还有 9 份'), text);
+  // 盘级确认：一个目录一行，超过上限写「还有 N 个目录」。
+  const many = Array.from({ length: 8 }, (_, i) => ({ ...move, dirRel: `Cold/2026/vol_V${i}` }));
+  const summary = describeMoves(many, { maxDirs: 5 }).split('\n');
+  assert.equal(summary.length, 6);
+  assert.equal(summary.at(-1), '…还有 3 个目录');
+  assert.match(summary[0], /E: → I:/);
+});
