@@ -7,9 +7,12 @@ import http from 'node:http';
 import { ufsTagKey } from '../web/tags-sharded.js';
 import { checkWebdavQuota, probeWebdav, uploadWebdav, remoteRoot, remoteFileUrl } from '../server/webdav-upload.js';
 
-function fakeDav() {
+function fakeDav(options = {}) {
   const files = new Map();
   const dirs = new Set();
+  const mkcolCalls = [];
+  // 可选：前 N 次 MKCOL 返回 503，用于验证限流重试。
+  let mkcol503Left = Number(options.mkcol503 || 0);
   const server = http.createServer(async (req, res) => {
     const expected = `Basic ${Buffer.from('davuser:davpass').toString('base64')}`;
     if (req.headers.authorization !== expected) {
@@ -17,7 +20,21 @@ function fakeDav() {
       return;
     }
     const url = decodeURIComponent(req.url);
+    if (req.method === 'PROPFIND') {
+      // 与真 WebDAV 一致：目录存在回 207，不存在回 404。
+      const parent = url.replace(/\/$/, '');
+      const exists = [...dirs].some((d) => d === parent || d.startsWith(`${parent}/`))
+        || [...files.keys()].some((f) => f.startsWith(`${parent}/`));
+      res.writeHead(exists ? 207 : 404).end();
+      return;
+    }
     if (req.method === 'MKCOL') {
+      mkcolCalls.push(url);
+      if (mkcol503Left > 0) {
+        mkcol503Left -= 1;
+        res.writeHead(503).end('throttled');
+        return;
+      }
       dirs.add(url);
       res.writeHead(201).end();
       return;
@@ -42,7 +59,7 @@ function fakeDav() {
     }
     res.writeHead(405).end();
   });
-  return { server, files, dirs };
+  return { server, files, dirs, mkcolCalls };
 }
 
 test('WebDAV 路径拼接：不重复 remotePath，也不重复 public 层', () => {
@@ -52,6 +69,86 @@ test('WebDAV 路径拼接：不重复 remotePath，也不重复 public 层', () 
     remoteFileUrl({ url: 'https://dav.example.com', remotePath: '/public' }, '2026/abc/a b.txt'),
     'https://dav.example.com/public/2026/abc/a%20b.txt',
   );
+});
+
+test('远端目录已存在时跳过 MKCOL，避免坚果云对重复建目录返回 503', async () => {
+  const dav = fakeDav();
+  await new Promise((resolve) => dav.server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${dav.server.address().port}`;
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'zb-webdav-'));
+  const key = ufsTagKey('bundle-1');
+  const destRel = `2026/${key}/dir/file.txt`;
+  const stagedDir = path.join(root, 'WebDav-1', 'data', 'public', '2026', key, 'dir');
+  await fs.mkdir(stagedDir, { recursive: true });
+  await fs.writeFile(path.join(stagedDir, 'file.txt'), Buffer.from('hello'));
+
+  // 远端 public 及整条目录链都已存在。
+  dav.dirs.add('/dav/public');
+  dav.dirs.add('/dav/public/2026');
+  dav.dirs.add(`/dav/public/2026/${key}`);
+  dav.dirs.add(`/dav/public/2026/${key}/dir`);
+
+  const options = {
+    readCache: async () => ({
+      cacheRoot: root,
+      entries: [{
+        dir: 'WebDav-1', backend: 'WebDav', url: base, username: 'davuser',
+        keepassId: 'kp-1', remotePath: '/dav', upRemaining: '1 GB', quotaResetDay: 5,
+      }],
+    }),
+    getPassword: () => 'davpass',
+  };
+  const request = {
+    target: 'WebDav-1',
+    files: [{ key: `bundle-1|dir/file.txt|WebDav-1`, bundleId: 'bundle-1', year: '2026', destRel }],
+    vaultSessionId: 'test-session',
+  };
+
+  try {
+    const result = await uploadWebdav(request, options);
+    assert.equal(result.results[0].action, 'uploaded', result.results[0].reason);
+    assert.equal(dav.mkcolCalls.length, 0, '目录已存在时不应再发 MKCOL');
+  } finally {
+    dav.server.close();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('MKCOL 遇到 503 会退避重试成功', async () => {
+  const dav = fakeDav({ mkcol503: 1 });
+  await new Promise((resolve) => dav.server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${dav.server.address().port}`;
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'zb-webdav-'));
+  const key = ufsTagKey('bundle-1');
+  const destRel = `2026/${key}/file.txt`;
+  const stagedDir = path.join(root, 'WebDav-1', 'data', 'public', '2026', key);
+  await fs.mkdir(stagedDir, { recursive: true });
+  await fs.writeFile(path.join(stagedDir, 'file.txt'), Buffer.from('hello'));
+
+  const options = {
+    readCache: async () => ({
+      cacheRoot: root,
+      entries: [{
+        dir: 'WebDav-1', backend: 'WebDav', url: base, username: 'davuser',
+        keepassId: 'kp-1', remotePath: '/dav', upRemaining: '1 GB', quotaResetDay: 5,
+      }],
+    }),
+    getPassword: () => 'davpass',
+  };
+  const request = {
+    target: 'WebDav-1',
+    files: [{ key: `bundle-1|file.txt|WebDav-1`, bundleId: 'bundle-1', year: '2026', destRel }],
+    vaultSessionId: 'test-session',
+  };
+
+  try {
+    const result = await uploadWebdav(request, options);
+    assert.equal(result.results[0].action, 'uploaded', result.results[0].reason);
+    assert.ok(dav.mkcolCalls.length >= 2, '503 后应重试 MKCOL');
+  } finally {
+    dav.server.close();
+    await fs.rm(root, { recursive: true, force: true });
+  }
 });
 
 test('WebDAV 上传到中转站文件，HEAD 幂等跳过，配额记账与超额拒绝', async () => {

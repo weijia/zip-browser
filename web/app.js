@@ -4124,9 +4124,9 @@ document.addEventListener('click', async (event) => {
     event.preventDefault();
     event.stopPropagation();
     try {
-      const result = await runPublicPublish();
-      if (result.ok) status(`发布完成：${result.results.length} 条结果（目标 ${result.targets.join('、')}）`);
-      else if (result.reason !== 'cancelled') status(`发布未执行：${result.reason}`, true);
+      const result = await runPublicPublish({ onProgress: status });
+      // 进度回调已覆盖各阶段（含完成/失败）；这里只在取消时兜底一次，避免重复刷状态。
+      if (result.reason === 'cancelled') status('已取消发布');
       if ((result.ok || result.runId) && publishHistoryState.open) await refreshPublishHistory();
     } catch (err) {
       showError(err);

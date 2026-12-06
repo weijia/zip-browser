@@ -226,6 +226,8 @@ input[type="password"] { width: 100%; padding: 8px 10px; }
 .vault-entry-actions { flex: 0 0 auto; display: flex; gap: 6px; }
 .vault-use { border-color: var(--accent); color: var(--accent); }
 .vault-use:hover:not(:disabled) { background: var(--accent-soft); }
+.vault-edit { color: var(--text-2); padding: 5px 10px; }
+.vault-edit:hover:not(:disabled) { color: var(--accent); }
 .vault-del { color: var(--text-2); padding: 5px 10px; }
 .vault-empty { padding: 18px 10px; text-align: center; color: var(--text-3); font-size: 12px; }
 .vault-add { border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 10px; margin-top: 12px; }

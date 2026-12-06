@@ -528,6 +528,8 @@ export async function executePublish(plan, options = {}) {
 
 /** 命令入口：预检 → 确认 → 执行。UI 按钮也走这里，保证逻辑同源。 */
 export async function runPublicPublish(options = {}) {
+  const progress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
+  progress('正在准备发布（扫描 UFS 与网盘登记）…');
   const plan = await preparePublish();
   const summary = {
     targets: plan.targets,
@@ -555,8 +557,10 @@ export async function runPublicPublish(options = {}) {
     } catch {
       // 历史写入失败不能挡住用户看到原因；状态栏仍然显示。
     }
+    progress(`发布未执行：${reason}`, true);
     return { ok: false, reason, summary, runId };
   }
+  progress(`已扫描 ${plan.files.length} 个文件，正在检查网盘额度…`);
   // WebDAV 目标：发布前先按「账期初剩余 - 本期已用」估算，避免白传后才发现超额。
   const webdavTargets = plan.targets.filter(isWebDav);
   const estimatedBytes = plan.files.reduce((sum, file) => sum + (Number(file.size) || 0), 0);
@@ -592,6 +596,7 @@ export async function runPublicPublish(options = {}) {
       }),
       '确认继续？',
     ];
+    progress('等待确认发布…');
     if (typeof window !== 'undefined') {
       // 内嵌预览里 window.confirm 不渲染，优先用页面内确认框（由 app.js 注册）。
       const ask = typeof options.confirm === 'function'
@@ -600,20 +605,39 @@ export async function runPublicPublish(options = {}) {
       const approved = ask
         ? await ask(lines.join('\n'), { title: '发布 public 文件' })
         : window.confirm(lines.join('\n'));
-      if (!approved) return { ok: false, reason: 'cancelled', summary };
+      if (!approved) {
+        progress('已取消发布');
+        return { ok: false, reason: 'cancelled', summary };
+      }
     }
   }
 
   let executeOptions = options;
   if (webdavTargets.length && !options.vaultSessionId) {
+    progress('等待密码库解锁…');
     try {
       const { ensureVaultSession } = await import('./vault.js');
       executeOptions = { ...options, vaultSessionId: await ensureVaultSession() };
     } catch (err) {
-      return { ok: false, reason: String(err?.message || err), summary };
+      const reason = String(err?.message || err);
+      progress(`发布未执行：${reason}`, true);
+      return { ok: false, reason, summary };
     }
   }
-  const result = await executePublish(plan, executeOptions);
+  progress(`正在发布 ${plan.files.length} 个文件到 ${plan.targets.length} 个网盘…`);
+  let result;
+  try {
+    result = await executePublish(plan, executeOptions);
+  } catch (err) {
+    progress(`发布失败：${String(err?.message || err)}`, true);
+    throw err;
+  }
+  if (result.ok) {
+    const okCount = (result.results || []).filter((r) => ['linked', 'uploaded', 'copied', 'skipped'].includes(r.action)).length;
+    progress(`发布完成：${okCount} 个成功，${(result.results || []).length} 条结果（目标 ${plan.targets.map((t) => t.name).join('、')}）`);
+  } else {
+    progress(`发布未完成：${result.reason || '未知原因'}`, true);
+  }
   return { ...result, summary };
 }
 

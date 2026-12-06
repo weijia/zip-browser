@@ -31,6 +31,9 @@ let pickerKind = 'password'; // 'password' 返回密码字符串；'entry' 返�
 let pickerPrefill = null;    // 从网盘登记带过来的账号/URL，预填「新增账号」表单
 let pickerFocusAdd = false;  // 从「新增」入口进来时直接聚焦新增表单
 let vaultAddFlash = '';      // 新增成功后的提示（renderVault 重建 DOM 前写入）
+let vaultEditingId = null;   // 正在编辑的条目 id；null = 新增模式
+let vaultEditingPrefill = null;
+let vaultSessionOnly = false; // ensureVaultSession 借用会话：解锁成功即关闭面板
 let defaultPassword = null;  // 缺省解压密码（明文，本地）
 
 function apiUrlOf(url) {
@@ -214,6 +217,7 @@ function collectEntries() {
       title: fieldText(entry, 'Title'),
       username: fieldText(entry, 'UserName'),
       url: fieldText(entry, 'URL'),
+      notes: fieldText(entry, 'Notes'),
       ref: entry,
     });
   }
@@ -236,16 +240,19 @@ function snapshot() {
   return {
     hasVault: !!vaultData,
     locked: BROWSER_MODE ? !db : !sessionId,
-    entries: entries.map((e) => ({ id: e.id, title: e.title, username: e.username, url: e.url })),
+    entries: entries.map((e) => ({ id: e.id, title: e.title, username: e.username, url: e.url, notes: e.notes || '' })),
   };
 }
 function resolveUnlockWaiters() {
-  if (!(BROWSER_MODE ? db : sessionId)) return;
+  if (!(BROWSER_MODE ? db : sessionId)) return false;
+  let consumed = false;
   for (const waiter of [...unlockWaiters]) {
     unlockWaiters.delete(waiter);
     clearTimeout(waiter.timer);
     waiter.resolve(getVaultSessionId());
+    consumed = true;
   }
+  return consumed;
 }
 function rejectUnlockWaiters(reason) {
   for (const waiter of [...unlockWaiters]) {
@@ -256,7 +263,14 @@ function rejectUnlockWaiters(reason) {
 }
 function notify() {
   if (stateCb) stateCb(snapshot());
-  resolveUnlockWaiters();
+  const consumed = resolveUnlockWaiters();
+  // 发布等后台任务只是借用会话：解锁成功后直接关闭面板，不渲染整库内容。
+  if (consumed && vaultSessionOnly) {
+    vaultSessionOnly = false;
+    closeVaultModal();
+    return;
+  }
+  if (consumed) vaultSessionOnly = false;
   renderVault();
 }
 
@@ -480,6 +494,40 @@ export async function addVaultEntry(info) {
   return res.id;
 }
 
+// 编辑已有条目。密码留空表示保留原值（前端不回显密码）。
+export async function updateVaultEntry(id, info) {
+  const unlocked = BROWSER_MODE ? db : sessionId;
+  if (!unlocked) throw new Error('密码库未解锁');
+  touchVault();
+  const entry = {
+    title: String(info?.title || '').trim(),
+    username: String(info?.username || '').trim(),
+    url: String(info?.url || '').trim(),
+    notes: String(info?.notes || '').trim(),
+  };
+  if (!entry.title && !entry.username) throw new Error('至少填写标题或账号');
+  if (BROWSER_MODE) {
+    const lib = await ensureKdbx();
+    setupArgon2(lib);
+    const hit = db.groups[0].entries.find((item) => entryId(item) === id);
+    if (!hit) throw new Error('条目不存在');
+    if (info?.password) hit.fields.set('Password', lib.ProtectedValue.fromString(String(info.password)));
+    hit.fields.set('Title', entry.title);
+    hit.fields.set('UserName', entry.username);
+    hit.fields.set('URL', entry.url);
+    hit.fields.set('Notes', entry.notes);
+    await saveDb();
+    collectEntries();
+    notify();
+    return id;
+  }
+  const res = await callApi('/api/vault/update', { sessionId, entryId: id, entry: { ...entry, password: info?.password || '' } });
+  vaultData = res.data;
+  persist();
+  await refreshEntries();
+  return id;
+}
+
 async function removeEntry(id) {
   if (!BROWSER_MODE || !db) return;
   touchVault();
@@ -531,6 +579,7 @@ export function ensureVaultSession() {
       reject(new Error('等待密码库解锁超时'));
     }, 5 * 60 * 1000);
     unlockWaiters.add(waiter);
+    vaultSessionOnly = true;
     openVault();
   });
 }
@@ -614,6 +663,8 @@ function showVaultModal(picker = false, prefill = null, focusAdd = false) {
   pickerPrefill = prefill;
   pickerFocusAdd = focusAdd;
   vaultAddFlash = '';
+  vaultEditingId = null;
+  vaultEditingPrefill = null;
   modalEl.classList.remove('hidden');
   renderVault();
 }
@@ -623,6 +674,9 @@ function closeVaultModal() {
   pickerPrefill = null;
   pickerFocusAdd = false;
   vaultAddFlash = '';
+  vaultEditingId = null;
+  vaultEditingPrefill = null;
+  vaultSessionOnly = false;
   if (pickerResolve) { pickerResolve = null; }
   rejectUnlockWaiters('已取消密码库解锁');
 }
@@ -736,27 +790,30 @@ function renderVault() {
         </div>
         <div class="vault-entry-actions">
           ${pickerMode ? `<button type="button" class="vault-use" data-id="${esc(e.id)}">使用</button>` : ''}
+          ${!pickerMode ? `<button type="button" class="vault-edit" data-id="${esc(e.id)}" title="编辑">编辑</button>` : ''}
           <button type="button" class="vault-del" data-id="${esc(e.id)}" title="删除">✕</button>
         </div>
       </div>`).join('')
     : '<div class="vault-empty">还没有任何记录。可在下方「新增账号」手工添加，解密 zip 成功后也会自动保存。</div>';
-  const pref = pickerPrefill || {};
+  const pref = vaultEditingPrefill || pickerPrefill || {};
+  const editing = !!vaultEditingId;
   const flash = vaultAddFlash;
   vaultAddFlash = '';
   bodyEl.innerHTML = `
     <div class="vault-list">${rows}</div>
     <details class="vault-add" open>
-      <summary>＋ 新增账号条目${pickerMode && pickerKind === 'entry' ? '（保存后自动引用）' : ''}</summary>
+      <summary>${editing ? '✎ 编辑账号条目' : '＋ 新增账号条目'}${pickerMode && pickerKind === 'entry' && !editing ? '（保存后自动引用）' : ''}</summary>
       <div class="vault-add-grid">
         <input id="vaultAddTitle" type="text" placeholder="标题（如：WebDav-2）" value="${esc(pref.title || '')}">
         <input id="vaultAddUser" type="text" placeholder="账号" value="${esc(pref.username || '')}">
         <input id="vaultAddUrl" type="text" placeholder="URL（可选）" value="${esc(pref.url || '')}">
-        <input id="vaultAddPassword" type="password" placeholder="密码" autocomplete="new-password">
-        <input id="vaultAddNotes" type="text" placeholder="备注（可选）">
+        <input id="vaultAddPassword" type="password" placeholder="${editing ? '新密码（留空保留原密码）' : '密码'}" autocomplete="new-password">
+        <input id="vaultAddNotes" type="text" placeholder="备注（可选）" value="${esc(pref.notes || '')}">
       </div>
       <div id="vaultAddError" class="modal-error">${esc(flash)}</div>
       <div class="modal-actions inline">
-        <button id="vaultAddSave" type="button" class="primary">保存到密码库</button>
+        <button id="vaultAddSave" type="button" class="primary">${editing ? '保存修改' : '保存到密码库'}</button>
+        ${editing ? '<button id="vaultAddCancel" type="button">取消编辑</button>' : ''}
       </div>
     </details>
     <div class="modal-actions inline">
@@ -769,33 +826,43 @@ function renderVault() {
     const title = value('vaultAddTitle').trim();
     const username = value('vaultAddUser').trim();
     const password = value('vaultAddPassword');
-    if ((!title && !username) || !password) {
-      err.textContent = '请填写标题或账号，并填写密码';
+    if ((!title && !username) || (!editing && !password)) {
+      err.textContent = editing ? '请至少填写标题或账号' : '请填写标题或账号，并填写密码';
       return;
     }
     err.textContent = '正在保存…';
     try {
-      const id = await addVaultEntry({
+      const payload = {
         title,
         username,
         password,
         url: value('vaultAddUrl'),
         notes: value('vaultAddNotes'),
-      });
+      };
+      const id = editing
+        ? await updateVaultEntry(vaultEditingId, payload)
+        : await addVaultEntry(payload);
       const resolve = pickerResolve;
       const kind = pickerKind;
-      if (pickerMode) {
+      if (pickerMode && !editing) {
         // 新增后立即引用刚建的条目；entry 模式只回传 id，password 模式才读密码。
         const result = kind === 'entry' ? id : await getPassword(id);
         closeVaultModal();
         if (resolve) resolve(result);
       } else {
-        vaultAddFlash = `已新增「${title || username}」`;
+        vaultEditingId = null;
+        vaultEditingPrefill = null;
+        vaultAddFlash = editing ? `已更新「${title || username}」` : `已新增「${title || username}」`;
         renderVault();
       }
     } catch (e) {
       err.textContent = `保存失败：${e.message}`;
     }
+  });
+  document.getElementById('vaultAddCancel')?.addEventListener('click', () => {
+    vaultEditingId = null;
+    vaultEditingPrefill = null;
+    renderVault();
   });
   bodyEl.querySelectorAll('.vault-use').forEach((btn) => {
     btn.addEventListener('click', async () => {
@@ -808,6 +875,16 @@ function renderVault() {
         closeVaultModal();
         if (resolve) resolve(value);
       } catch (e) { /* 忽略 */ }
+    });
+  });
+  bodyEl.querySelectorAll('.vault-edit').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const hit = st.entries.find((e) => e.id === btn.dataset.id);
+      if (!hit) return;
+      vaultEditingId = hit.id;
+      vaultEditingPrefill = { title: hit.title, username: hit.username, url: hit.url, notes: hit.notes };
+      renderVault();
+      document.getElementById('vaultAddTitle')?.focus();
     });
   });
   bodyEl.querySelectorAll('.vault-del').forEach((btn) => {

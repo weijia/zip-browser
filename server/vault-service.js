@@ -168,6 +168,22 @@ export async function addEntry(sessionId, info) {
   return { data: toBase64(saved), id: entryId(entry), entries: listEntries(db) };
 }
 
+// 编辑已有条目：按 id 找条目并覆盖字段。密码留空（undefined/null/''）时保留原密码，
+// 因为前端为安全默认不回显密码；其余字段整包覆盖。
+export async function updateEntry(sessionId, targetId, info) {
+  const { db } = getSession(sessionId);
+  const entry = findEntry(db, String(targetId || ''));
+  if (!entry) throw new Error('条目不存在');
+  const title = String(info?.title || '').trim();
+  const username = String(info?.username || '').trim();
+  if (!title && !username) throw new Error('至少填写标题或账号');
+  const oldPassword = entry.fields.get('Password')?.getText?.() || '';
+  const password = info?.password == null || info.password === '' ? oldPassword : String(info.password);
+  applyEntryFields(entry, { ...(info || {}), title, username, password });
+  const saved = await db.save();
+  return { data: toBase64(saved), id: entryId(entry), entries: listEntries(db) };
+}
+
 export async function deleteEntry(sessionId, targetId) {
   const { db } = getSession(sessionId);
   let removed = false;

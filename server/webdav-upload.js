@@ -98,7 +98,11 @@ function basicAuth(sessionId, entry, options = {}) {
   return `Basic ${Buffer.from(`${entry.username}:${password}`).toString('base64')}`;
 }
 
-async function dav(url, method, headers, bodyFactory) {
+// 坚果云对短时间内的连续建目录/上传会限流返回 503。写请求用较长的指数退避给它恢复窗口；
+// PUT 的 bodyFactory 每次重试都重新创建流，重试是安全的。
+const DAV_RETRY_DELAYS = [400, 1000, 2500, 5000, 8000];
+
+async function dav(url, method, headers, bodyFactory, delays = DAV_RETRY_DELAYS) {
   const send = () => fetch(url, {
     method,
     headers,
@@ -107,12 +111,27 @@ async function dav(url, method, headers, bodyFactory) {
     signal: AbortSignal.timeout(TIMEOUT_MS),
   }).catch((err) => ({ retryable: true, status: 0, error: err }));
   let response = await send();
-  for (let attempt = 0; attempt < 2 && (response.status === 429 || response.status >= 500 || response.retryable); attempt += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 300 * (attempt + 1)));
+  for (const delay of delays) {
+    if (!(response.status === 429 || response.status >= 500 || response.retryable)) break;
+    await new Promise((resolve) => setTimeout(resolve, delay));
     response = await send();
   }
   if (response.retryable) throw new Error(`WebDAV 请求失败：${response.error?.message || '网络错误'}`);
   return response;
+}
+
+/**
+ * 目录是否已存在：PROPFIND Depth:0 → 207 存在、404 不存在；
+ * 405/501（服务端不支持）或限流未恢复时返回 null，让调用方回退到 MKCOL 判定。
+ * 探测用短退避，避免服务端持续 503 时每个目录都卡很久。
+ */
+async function remoteDirExists(url, headers) {
+  const response = await dav(url, 'PROPFIND', { ...headers, Depth: '0' }, () =>
+    '<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>',
+    [200, 600]);
+  if (response.status === 404) return false;
+  if (response.status === 207) return true;
+  return null;
 }
 
 async function ensureDirs(root, dirs, headers) {
@@ -121,6 +140,12 @@ async function ensureDirs(root, dirs, headers) {
   for (const dir of sorted) {
     if (!dir || made.has(dir)) continue;
     const url = `${root}/${encodeRel(dir)}`;
+    // 坚果云对已存在的目录再发 MKCOL 会限流返回 503；先探测，存在就跳过。
+    const exists = await remoteDirExists(url, headers);
+    if (exists === true) {
+      made.add(dir);
+      continue;
+    }
     const response = await dav(url, 'MKCOL', headers);
     // 405/409 = 目录已存在（不同服务端实现不同），409 也可能是父目录尚未建好，按下一轮顺序继续。
     if (!response.ok && ![405, 409].includes(response.status)) {
