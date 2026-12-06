@@ -9,7 +9,9 @@ import {
   makeCopyRecord,
   manifestDigest,
   normalizeRel,
+  readAllCopyRecords,
   readCopyRecords,
+  readCopyRecordsFromGroups,
   remotePathFor,
   remoteUrlFor,
   sha1Hex,
@@ -163,6 +165,99 @@ test('fileKey → 本机可读路径，只依赖卷映射', () => {
   assert.equal(hostPathForFileKey('vol:vol-1/Photos/a.jpg', letters), 'D:\\Photos\\a.jpg');
   assert.equal(hostPathForFileKey('vol:missing/a.jpg', letters), '');
   assert.equal(hostPathForFileKey('local:pc:D:\\Photos/a.jpg', letters), 'D:\\Photos/a.jpg');
+});
+
+test('副本记录逐组读取后合并：账写在另一个组也要看得见', async () => {
+  // 真实踩过的坑：搬完文件、账也写了，但写回落在另一个 app-data 组，
+  // 页面只读选中组 → 「副本数没增加」，于是把已经搬过的文件又列成待办。
+  const fsA = memoryFs();
+  const fsB = memoryFs();
+  const groupA = { id: 'default', ...connected(fsA) };
+  const groupB = { id: '31e86366', ...connected(fsB) };
+
+  const inA = makeCopyRecord({
+    fileKey: 'vol:v1/WIN安装教程.doc', contentHash: 'h1', targetId: 'vol:T1',
+    remotePath: 'Archive/2026/vol_v1/WIN安装教程.doc', status: 'active', publishedAt: 1000,
+  });
+  const inB = makeCopyRecord({
+    fileKey: 'vol:v1/PS2021.zip', contentHash: 'h2', targetId: 'vol:T2',
+    remotePath: 'Archive/2026/vol_v1/PS2021.zip', status: 'active', publishedAt: 2000,
+  });
+  await appendCopyRecords(groupA, { targetId: 'vol:T1', records: [inA], at: 1000 });
+  await appendCopyRecords(groupB, { targetId: 'vol:T2', records: [inB], at: 2000 });
+
+  // 只读 A 是旧行为，作为对照：B 的那份看不见。
+  assert.equal(buildCopyIndex(await readCopyRecords(groupA, 'vol:T1')).byFileKey.size, 1);
+
+  const merged = await readCopyRecordsFromGroups([groupA, groupB]);
+  assert.equal(merged.errors.length, 0);
+  assert.deepEqual(merged.sources.map((source) => source.id), ['default', '31e86366']);
+  const index = buildCopyIndex(merged.records);
+  assert.equal(index.byFileKey.get('vol:v1/WIN安装教程.doc')?.length, 1);
+  assert.equal(index.byFileKey.get('vol:v1/PS2021.zip')?.length, 1, '另一个组的副本也要算进来');
+});
+
+test('跨组同 id：publishedAt 新的覆盖旧的（撤副本不能被旧组翻回来）', async () => {
+  const fsA = memoryFs();
+  const fsB = memoryFs();
+  const base = {
+    fileKey: 'vol:v1/a.jpg', contentHash: 'h1', targetId: 'vol:T1', remotePath: 'Archive/2026/vol_v1/a.jpg',
+  };
+  const active = makeCopyRecord({ ...base, status: 'active', publishedAt: 1000 });
+  const deleted = makeCopyRecord({ ...base, status: 'deleted', publishedAt: 3000 });
+  await appendCopyRecords({ id: 'a', ...connected(fsA) }, { targetId: 'vol:T1', records: [active], at: 1000 });
+  await appendCopyRecords({ id: 'b', ...connected(fsB) }, { targetId: 'vol:T1', records: [deleted], at: 3000 });
+
+  const merged = await readCopyRecordsFromGroups([
+    { id: 'a', ...connected(fsA) },
+    { id: 'b', ...connected(fsB) },
+  ]);
+  assert.equal(merged.records.length, 2);
+  assert.equal(buildCopyIndex(merged.records).byId.get(active.id).status, 'deleted');
+});
+
+test('一个组读崩了不影响其它组：错误单独报出来', async () => {
+  const good = memoryFs();
+  const record = makeCopyRecord({
+    fileKey: 'vol:v1/b.jpg', contentHash: 'h1', targetId: 'vol:T1', remotePath: 'Archive/2026/vol_v1/b.jpg', publishedAt: 5,
+  });
+  await appendCopyRecords({ ...connected(good) }, { targetId: 'vol:T1', records: [record], at: 5 });
+  const broken = { id: 'broken', fp: { readdir: async () => { throw new Error('403 无权限'); } }, pathFor: (p) => p };
+
+  const merged = await readCopyRecordsFromGroups([broken, { id: 'good', ...connected(good) }]);
+  assert.equal(merged.records.length, 1, '好组的记录照收');
+  assert.equal(merged.errors.length, 1);
+  assert.match(merged.errors[0].message, /403/);
+  assert.deepEqual(merged.sources.map((source) => source.id), ['good']);
+  // 没给组时返回空，而不是抛
+  assert.deepEqual((await readCopyRecordsFromGroups([])).records, []);
+});
+
+test('copies 目录列表落后时，配置里已知的目标按路径直接读', async () => {
+  // 真实症状：新建的目标目录（第一次往这块盘写）在 `copies/` 的列表里看不到，
+  // 只按列表遍历就会整个目标都漏掉 —— 「搬完了，副本数没增加」。
+  const base = memoryFs();
+  const record = makeCopyRecord({
+    fileKey: 'vol:v1/WIN安装教程.doc', contentHash: 'h1', targetId: 'vol:T1',
+    remotePath: 'Archive/2026/vol_v1/WIN安装教程.doc', publishedAt: 1,
+  });
+  await appendCopyRecords(connected(base), { targetId: 'vol:T1', records: [record], at: 1 });
+
+  const stale = {
+    ...base,
+    async readdir(p) {
+      if (p === 'copies') return ['WebDav-2']; // 列表里没有 vol:T1
+      return base.readdir(p);
+    },
+  };
+  const conn = connected(stale);
+  assert.equal([...(await readAllCopyRecords(conn)).values()].flat().length, 0, '按列表读：漏掉整个目标');
+
+  const withExtra = await readAllCopyRecords(conn, { extraTargets: ['vol:T1'] });
+  assert.equal([...(withExtra.values())].flat().length, 1, '已知目标按路径读：账还在');
+  // 已经在列表里的目标不重复读
+  const dedupe = await readAllCopyRecords(conn, { extraTargets: ['vol:T1', 'vol:T1'] });
+  assert.equal(dedupe.size, 2, 'WebDav-2 + vol:T1，各一次');
 });
 
 test('remoteUrlFor 不重复拼 public 前缀', () => {

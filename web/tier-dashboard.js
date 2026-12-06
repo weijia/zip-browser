@@ -6,10 +6,10 @@
 //
 // 分工：tier-model 负责算（纯函数），tier-view 负责拼 HTML（纯字符串），本文件只负责取数与挂载。
 
-import { getDataGroupFs, getConnectedFs } from './manifest-sync.js';
+import { getDataGroupFs, getConnectedFs, listDataGroupFs } from './manifest-sync.js';
 import { listBundleYears, listBundles, readBundle } from './ufs-store.js';
 import { readUfsTags } from './tags-sharded.js';
-import { readAllCopyRecords, buildCopyIndex } from './copy-store.js';
+import { readCopyRecordsFromGroups, buildCopyIndex } from './copy-store.js';
 import { hostDisksCachedDoc } from './host-disks-panel.js';
 import { createDeviceRegistryStore } from './device-registry-store.js';
 import { composeTierView, resolveNodeTags, fileKeyForNode, matrixModel, subtreeGroups } from './tier-model.js';
@@ -828,6 +828,43 @@ function findQueueRow(fileKey, diskId, tier) {
 }
 
 /**
+ * 副本记录：把「所有已加载的数据组」都读一遍再合并。
+ *
+ * 写回与读回可能不在同一个组（同步面板换过组、default 组重建过、两个实例并存），
+ * 只读选中组就会让已经发生的搬运在页面上变成「副本数没增加」。合并安全：
+ * `buildCopyIndex` 按 id 去重，同 id 以 publishedAt 新的为准。
+ */
+async function readCopiesEverywhere(connected, rawConfig = null) {
+  let groups = [];
+  try {
+    groups = await listDataGroupFs();
+  } catch {
+    groups = [];
+  }
+  if (!Array.isArray(groups) || !groups.length) {
+    groups = connected?.fp ? [{ id: '', fp: connected.fp, pathFor: connected.pathFor }] : [];
+  }
+  return readCopyRecordsFromGroups(groups, { extraTargets: knownCopyTargets(rawConfig) });
+}
+
+/**
+ * 配置里已经点名的副本目标（层的挂盘 + 磁盘字典的键）。
+ * `copies/` 那层的目录列表可能落后：新建的目标目录第一次出现时不一定列得到，
+ * 只按列表遍历就会整个目标都漏掉，看上去就是「副本数没增加」。
+ * 已知目标按路径直接读，不依赖父目录列举。
+ */
+function knownCopyTargets(rawConfig) {
+  const out = new Set();
+  for (const tier of Array.isArray(rawConfig?.tiers) ? rawConfig.tiers : []) {
+    for (const disk of Array.isArray(tier?.disks) ? tier.disks : []) {
+      if (disk) out.add(String(disk));
+    }
+  }
+  for (const id of Object.keys(rawConfig?.disks || {})) out.add(String(id));
+  return [...out];
+}
+
+/**
  * 拉一份现状快照：配置 + 文件事实 + 标签 + 副本 + 主机遥测。
  * `configOverride` 用于「刚写完配置、马上要重绘」的场景：数据组 fs 对同一路径的
  * 读可能落后于写（本地副本缓存），读回来是旧的就会看着像没生效、非刷新页面不可。
@@ -900,9 +937,20 @@ async function loadSnapshot({ configOverride = null } = {}) {
   }
 
   let copyIndex = null;
+  // 完全没连上数据组时保持 null（视图会显示「副本事实缺失」），
+  // 不要退化成「空账本」——那等于对外宣称「一个副本都没有」。
   if (connected?.fp) {
     try {
-      copyIndex = buildCopyIndex(await readAllCopyRecords(connected));
+      const copies = await readCopiesEverywhere(connected, rawConfig);
+      copyIndex = buildCopyIndex(copies.records);
+      const used = copies.sources.filter((source) => source.count > 0);
+      if (used.length > 1) {
+        const detail = used.map((source) => `${source.id || '当前组'} ${source.count} 条`).join('、');
+        degraded.push(`副本记录来自 ${used.length} 个数据组，已合并：${detail}`);
+      }
+      for (const error of copies.errors) {
+        degraded.push(`读副本记录失败（组 ${error.id || '当前组'}）：${error.message}`);
+      }
     } catch (error) {
       degraded.push(`读副本记录失败：${error?.message || error}`);
     }
@@ -1047,10 +1095,15 @@ async function refreshInPlace({ config = null, message = '', rereadFacts = false
     const fresh = (Array.isArray(records) ? records : []).filter(Boolean);
     if (connected?.fp) {
       try {
-        const reread = await readAllCopyRecords(connected);
-        // 刚写成功的记录优先：数据组对同一路径的读可能落后于写（缓存），
+        const copies = await readCopiesEverywhere(connected, snapshot.rawConfig);
+        // 刚写成功的记录优先：数据组对同一路径的读可能落后于写（缓存或换组），
         // 只信重读会让页面显示「搬完了但副本数没增加」。同一 id 以 publishedAt 新的为准。
-        snapshot = { ...snapshot, copyIndex: buildCopyIndex([...fresh, ...[...reread.values()].flat()]) };
+        snapshot = { ...snapshot, copyIndex: buildCopyIndex([...fresh, ...copies.records]) };
+        const used = copies.sources.filter((source) => source.count > 0);
+        if (used.length > 1) {
+          const detail = used.map((source) => `${source.id || '当前组'} ${source.count} 条`).join('、');
+          if (typeof hooks.status === 'function') hooks.status(`副本记录来自 ${used.length} 个数据组，已合并：${detail}`);
+        }
       } catch (error) {
         if (typeof hooks.status === 'function') hooks.status(`重读副本记录失败：${error?.message || error}`, true);
         if (fresh.length) snapshot = { ...snapshot, copyIndex: buildCopyIndex(fresh) };

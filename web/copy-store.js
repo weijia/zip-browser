@@ -256,7 +256,16 @@ export async function appendCopyRecords(connected, { targetId, records, runId = 
 
 export async function listCopyTargets(connected) {
   if (!connected?.fp) return [];
-  const names = await connected.fp.readdir(connected.pathFor(COPIES_ROOT)).catch(() => []);
+  let names;
+  try {
+    names = await connected.fp.readdir(connected.pathFor(COPIES_ROOT));
+  } catch (error) {
+    // 没有 copies 目录 = 还没有任何副本，算正常空；
+    // 权限/网络这类错误必须冒出来——否则「账读不到」被当成「没搬过」，
+    // 页面会把已经搬完的文件重新列成待办，且不给任何提示。
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR' || Number(error?.status) === 404) return [];
+    throw error;
+  }
   return names.map(String).filter((name) => !name.startsWith('.'));
 }
 
@@ -272,13 +281,62 @@ export async function readCopyRecords(connected, targetId) {
   return out;
 }
 
-/** 读所有目标的副本记录，按目标分组。 */
-export async function readAllCopyRecords(connected) {
+/**
+ * 读所有目标的副本记录，按目标分组。
+ *
+ * `extraTargets`：配置里已知的目标（磁盘卷、公共出口等）。
+ * 为什么需要它：`copies/` 这层的目录列表可能落后（新建的目标目录第一次出现时
+ * `readdir` 不一定看得到），只按列表遍历就会漏掉一整个目标——
+ * 表现正是「搬完了、副本数没增加」。已知目标直接按路径去读，不依赖父目录列举。
+ */
+export async function readAllCopyRecords(connected, { extraTargets = [] } = {}) {
+  const extra = (Array.isArray(extraTargets) ? extraTargets : []).map((id) => String(id || '')).filter(Boolean);
+  let listed = [];
+  try {
+    listed = await listCopyTargets(connected);
+  } catch (error) {
+    // 连父目录都列不出来：只有手上还有已知目标时才继续，否则如实抛出。
+    if (!extra.length) throw error;
+  }
+  const targets = [];
+  const seen = new Set();
+  for (const name of [...listed, ...extra]) {
+    const key = safeKey(name);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    targets.push(name);
+  }
   const map = new Map();
-  for (const target of await listCopyTargets(connected)) {
+  for (const target of targets) {
     map.set(target, await readCopyRecords(connected, target));
   }
   return map;
+}
+
+/**
+ * 从多个数据组里读副本记录再合并。
+ *
+ * 为什么需要逐组兜底：写回与读回可能落在**不同的 app-data 组**（同步面板换过组、default 组重建过，
+ * 或同时存在两个实例），只读当前选中的那个，就会出现「搬完了、副本数没增加」——
+ * 文件与账都在，页面却按空账本重算，于是把已经发生的事又列一遍待办。
+ * 合并是安全的：`buildCopyIndex` 按 `id` 去重、同 id 以 `publishedAt` 新的为准。
+ */
+export async function readCopyRecordsFromGroups(groups = [], options = {}) {
+  const records = [];
+  const sources = [];
+  const errors = [];
+  for (const group of Array.isArray(groups) ? groups : []) {
+    if (!group?.fp) continue;
+    try {
+      const map = await readAllCopyRecords(group, options);
+      const rows = [...map.values()].flat();
+      sources.push({ id: String(group.id || ''), count: rows.length });
+      records.push(...rows);
+    } catch (error) {
+      errors.push({ id: String(group.id || ''), message: error?.message || String(error) });
+    }
+  }
+  return { records, sources, errors };
 }
 
 /**
