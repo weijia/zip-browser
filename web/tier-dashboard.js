@@ -40,6 +40,12 @@ export function initTierDashboard(options = {}) {
       });
       return;
     }
+    const dirToggle = event.target?.closest?.('[data-action="tier-dir-toggle"]');
+    if (dirToggle) {
+      event.preventDefault();
+      toggleDirRow(dirToggle);
+      return;
+    }
     const genButton = event.target?.closest?.('[data-action="tier-gen-config"]');
     if (genButton) {
       event.preventDefault();
@@ -72,6 +78,30 @@ export function initTierDashboard(options = {}) {
       });
     }
   });
+}
+
+/**
+ * 点目录行的三角：折叠 / 展开这棵子树。纯 DOM 操作，不重算、不发请求——
+ * 一万行明细重绘一次要几秒，折叠这种事必须立刻有反馈。
+ */
+function toggleDirRow(button) {
+  const id = button.dataset.dirId;
+  const table = button.closest('table');
+  if (!id || !table) return;
+  const collapsed = button.dataset.collapsed === '1';
+  const next = !collapsed;
+  button.dataset.collapsed = next ? '1' : '0';
+  button.classList.toggle('collapsed', next);
+  button.setAttribute('aria-expanded', collapsed ? 'true' : 'false');
+  // 一行该不该露，只看它所有祖先（含刚点的这一层）是不是都开着；
+  // 这样展开子目录不会把折叠的父级内容顶出来。
+  const isOpen = (ancestor) => table.querySelector(`tr[data-dir-id="${ancestor}"]`)
+    ?.querySelector('[data-action="tier-dir-toggle"]')?.dataset.collapsed !== '1';
+  for (const row of table.querySelectorAll('tr[data-ancestry]')) {
+    const ancestors = String(row.dataset.ancestry || '').split(' ').filter(Boolean);
+    if (!ancestors.includes(id)) continue;
+    row.hidden = !ancestors.every(isOpen);
+  }
 }
 
 /** 页面上的一条动作被点中：执行 → 重读快照，让这条从「待写」里消失。 */

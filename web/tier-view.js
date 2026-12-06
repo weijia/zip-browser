@@ -226,33 +226,95 @@ function groupsHtml(view) {
 }
 
 /**
- * 逐文件明细的行：按目录分组。
- * 判定必须逐文件（一个目录可以混层、副本记录按 fileKey 记），但人看和实际搬运都
- * 是以目录为单位，所以明细里每个目录先给一行标题（文件数 + 合计体积），下面是它的文件。
+ * 逐文件明细：按真实目录层级展开，不是一个目录一段平铺列表。
+ *
+ * 判定必须逐文件（同一目录可以混层、副本记录按 fileKey 记），但人想事和实际搬运都是
+ * 按目录的，所以这里铺成 bundle → 一层目录 → 二层目录 → 文件的树；目录行上的文件数
+ * 与体积是整棵子树的合计，点目录行可以折叠，只动 DOM 不发请求。
  */
 function queueBodyHtml(rows) {
-  const buckets = new Map();
+  const roots = new Map();
   for (const row of rows) {
-    const key = `${row.bundleId || ''}\u0000${row.dir || ''}`;
-    if (!buckets.has(key)) buckets.set(key, { dir: row.dir || '', rows: [], keys: new Set(), sizeBytes: 0 });
-    const bucket = buckets.get(key);
-    bucket.rows.push(row);
-    // 同一文件可能因为要两份副本而出现两行，文件数按 fileKey 去重，别把 1 个文件说成 2 个。
-    if (!bucket.keys.has(row.fileKey)) {
-      bucket.keys.add(row.fileKey);
-      bucket.sizeBytes += Number(row.size) || 0;
+    const bundleId = row.bundleId || '';
+    if (!roots.has(bundleId)) roots.set(bundleId, newQueueNode(bundleId, true));
+    let node = roots.get(bundleId);
+    for (const segment of String(row.dir || '').split('/').filter(Boolean)) {
+      if (!node.children.has(segment)) node.children.set(segment, newQueueNode(segment, false));
+      node = node.children.get(segment);
     }
+    node.rows.push(row);
   }
-  const ordered = [...buckets.values()].sort((a, b) => b.sizeBytes - a.sizeBytes || a.dir.localeCompare(b.dir));
-  return ordered.map((bucket) => {
-    bucket.rows.sort((a, b) => String(a.name).localeCompare(String(b.name)) || String(a.to).localeCompare(String(b.to)));
-    const head = `<tr class="tier-dir-row"><td colspan="8"><b>${esc(bucket.dir || '（bundle 根目录）')}</b>
-      <span class="tier-dir-meta">${bucket.keys.size} 个文件 · ${esc(formatBytes(bucket.sizeBytes))}</span></td></tr>`;
-    return head + bucket.rows.map((row) => queueRowHtml(row)).join('');
-  }).join('');
+
+  const out = [];
+  let seq = 0;
+  const emitFiles = (node, depth, ancestors, hidden) => {
+    const sorted = [...node.rows].sort((a, b) => String(a.name).localeCompare(String(b.name))
+      || String(a.to).localeCompare(String(b.to)));
+    for (const row of sorted) out.push(queueRowHtml(row, { depth, ancestors, hidden }));
+  };
+  const emitNode = (node, depth, ancestors, hidden) => {
+    node.id = `d${++seq}`;
+    // 大目录默认收起来：1500 行一次铺满屏幕，人反而找不到自己那几行。
+    // 最外层的 bundle 不收，否则一进来只剩几行标题，像数据没了。
+    const collapsed = !hidden && depth > 0 && node.files >= AUTO_COLLAPSE_FILES;
+    out.push(dirRowHtml(node, depth, ancestors, hidden, collapsed));
+    const lineage = [...ancestors, node.id];
+    const childHidden = hidden || collapsed;
+    emitFiles(node, depth + 1, lineage, childHidden);
+    for (const child of [...node.children.values()].sort(bySizeThenName)) {
+      emitNode(child, depth + 1, lineage, childHidden);
+    }
+  };
+
+  for (const root of [...roots.values()].sort(bySizeThenName)) {
+    rollupQueueNode(root);
+    emitNode(root, 0, [], false);
+  }
+  return out.join('');
 }
 
-function queueRowHtml(row) {
+/** 子树文件数到这个量级就默认折叠，单看着数字决定要不要展开。 */
+const AUTO_COLLAPSE_FILES = 100;
+
+function newQueueNode(name, isBundle) {
+  return { name, isBundle, children: new Map(), rows: [], fileKeys: new Set(), files: 0, sizeBytes: 0, id: '' };
+}
+
+/** 子树合计：文件数按 fileKey 去重，同一文件两份副本不会算成 2 个文件。 */
+function rollupQueueNode(node) {
+  for (const row of node.rows) {
+    if (node.fileKeys.has(row.fileKey)) continue;
+    node.fileKeys.add(row.fileKey);
+    node.files += 1;
+    node.sizeBytes += Number(row.size) || 0;
+  }
+  for (const child of node.children.values()) {
+    rollupQueueNode(child);
+    node.files += child.files;
+    node.sizeBytes += child.sizeBytes;
+  }
+}
+
+function bySizeThenName(a, b) {
+  return (b.sizeBytes || 0) - (a.sizeBytes || 0) || String(a.name).localeCompare(String(b.name));
+}
+
+function dirRowHtml(node, depth, ancestors, hidden, collapsed) {
+  // bundle 这一级就是「一个目录」，路径很长时只留尾巴，完整 id 放 title。
+  const full = node.isBundle ? (String(node.name).replace(/^vol:[^/]+\//, '') || '（bundle 根目录）') : node.name;
+  const parts = String(full).split('/').filter(Boolean);
+  const label = parts.length > 3 ? `…/${parts.slice(-2).join('/')}` : full;
+  return `<tr class="tier-dir-row${node.isBundle ? ' tier-dir-root' : ''}" data-dir-id="${node.id}" data-ancestry="${ancestors.join(' ')}"${hidden ? ' hidden' : ''}>
+      <td colspan="8" style="padding-left:${8 + depth * 18}px">
+        <button type="button" class="tier-dir-toggle${collapsed ? ' collapsed' : ''}" data-action="tier-dir-toggle" data-dir-id="${node.id}"
+          data-collapsed="${collapsed ? '1' : '0'}" aria-expanded="${collapsed ? 'false' : 'true'}" title="展开 / 折叠">▾</button>
+        <b title="${esc(node.name)}">${esc(label)}</b>
+        <span class="tier-dir-meta">${node.files} 个文件 · ${esc(formatBytes(node.sizeBytes))}</span>
+      </td>
+    </tr>`;
+}
+
+function queueRowHtml(row, { depth = 0, ancestors = [], hidden = false } = {}) {
   const title = row.executable
     ? `${row.sourcePath || '源路径未知'} → ${row.targetLetter || '?'}:\\zip-tiers\\${row.to}\\${row.year || '?'}\\${row.rel || ''}`
     : (row.blockers || []).join('；');
@@ -261,8 +323,8 @@ function queueRowHtml(row) {
     : `<span class="tier-blocked" title="${esc(title)}">不可执行</span>`;
   // 同一份规则的多个副本会各占一行，行上标「第 k/n 份」，否则「同一依据出现两次」会被当成重复。
   const slot = row.copySlots > 1 && row.copySeq ? ` · 第 ${row.copySeq}/${row.copySlots} 份` : '';
-  return `<tr>
-      <td class="tier-file" title="${esc(row.fileKey)}">${esc(row.name)}</td>
+  return `<tr data-ancestry="${ancestors.join(' ')}"${hidden ? ' hidden' : ''}>
+      <td class="tier-file" title="${esc(row.fileKey)}" style="padding-left:${8 + depth * 18}px">${esc(row.name)}</td>
       <td class="num">${esc(formatBytes(row.size))}</td>
       <td>${esc(row.from)} → <b>${esc(row.to)}</b></td>
       <td class="mono">${esc(row.diskId.replace(/^vol:/, ''))}</td>
@@ -283,9 +345,8 @@ function queueHtml(view) {
   const runnable = (view.queue || []).filter((row) => row.executable).length;
   return `<div class="tier-block">
     <div class="tier-block-title">待写动作 <span class="tier-count">${view.queue.length} 条${view.queue.length > rows.length ? `，显示前 ${rows.length}` : ''} · 可点执行 ${runnable}</span></div>
-    <p class="tier-note">逐文件明细：按目录分组（同一目录的文件摆在一起，和上面的「按目录搬」对应）。
-    点「复制」只搬这一个文件，到目标盘 <code>zip-tiers</code> 下、校验 hash、写一条副本记录。
-    不删源文件；同一目录的一批文件用上面的「按目录搬」更省事。</p>
+    <p class="tier-note">逐文件明细按真实目录层级展开：bundle → 子目录 → 文件，目录行上是整棵子树的文件数与体积，
+    点目录前的三角可以折叠。判定仍然逐文件（同一目录可能混层），但摆法和实际搬运一致。</p>
     <div class="tier-table-wrap"><table class="tier-table">
       <thead><tr><th>文件</th><th class="num">体积</th><th>迁往</th><th>目标盘</th><th>加密</th><th class="num">已有副本</th><th>依据</th><th class="tier-action-head">操作</th></tr></thead>
       <tbody>${body}</tbody>

@@ -240,56 +240,49 @@ test('renderTierHtml：可执行的行渲染出按钮，不可执行的行渲染
   assert.match(html, new RegExp(TIER_ROOT_DIRNAME));
 });
 
-test('renderTierHtml：逐文件明细按目录分组，并标出「第 k/n 份」', () => {
+test('renderTierHtml：逐文件明细铺成目录树，并标出「第 k/n 份」', () => {
+  const base = {
+    size: 1024,
+    from: '—',
+    encrypted: false,
+    copies: 2,
+    reason: 'base:normal.migration',
+    executable: true,
+    blockers: [],
+    sourcePath: 'C:\\stuff\\docs\\a.txt',
+    targetLetter: 'J',
+    bundleId: 'vol:BEDE-7CA6/AllBackup',
+    year: '2026',
+  };
+  const row = (over) => ({ ...base, ...over });
   const view = {
     generatedAt: Date.now(),
     missingConfig: false,
     degraded: [],
-    bundles: [{ id: 'vol:A401/stuff', files: 2 }],
-    summary: { files: 2 },
+    bundles: [{ id: 'vol:BEDE-7CA6/AllBackup', files: 3 }],
+    summary: { files: 3 },
     queue: [
-      {
-        fileKey: 'vol:A401/stuff/docs/a.txt',
-        name: 'a.txt',
-        rel: 'docs/a.txt',
-        dir: 'docs',
-        size: 1024,
-        from: '—',
-        to: 'Hot',
-        diskId: 'vol:A401-6B8F',
-        encrypted: false,
-        copies: 2,
-        copySeq: 1,
-        copySlots: 2,
-        reason: 'base:normal.migration',
-        executable: true,
-        blockers: [],
-        sourcePath: 'C:\\stuff\\docs\\a.txt',
-        targetLetter: 'C',
-      },
-      {
-        fileKey: 'vol:A401/stuff/docs/a.txt',
-        name: 'a.txt',
-        rel: 'docs/a.txt',
-        dir: 'docs',
-        size: 1024,
-        from: '—',
-        to: 'Cold',
-        diskId: 'vol:4E21-0000',
-        encrypted: false,
-        copies: 2,
-        copySeq: 2,
-        copySlots: 2,
-        reason: 'base:normal.migration',
-        executable: true,
-        blockers: [],
-        sourcePath: 'C:\\stuff\\docs\\a.txt',
-        targetLetter: 'J',
-      },
+      row({
+        fileKey: 'vol:BEDE-7CA6/AllBackup/docs/a.txt', name: 'a.txt', rel: 'docs/a.txt', dir: 'docs',
+        to: 'Hot', diskId: 'vol:A401-6B8F', copySeq: 1, copySlots: 2,
+      }),
+      row({
+        fileKey: 'vol:BEDE-7CA6/AllBackup/docs/a.txt', name: 'a.txt', rel: 'docs/a.txt', dir: 'docs',
+        to: 'Cold', diskId: 'vol:4E21-0000', copySeq: 2, copySlots: 2,
+      }),
+      row({
+        fileKey: 'vol:BEDE-7CA6/AllBackup/docs/sub/b.txt', name: 'b.txt', rel: 'docs/sub/b.txt', dir: 'docs/sub',
+        to: 'Cold', diskId: 'vol:4E21-0000', copySeq: 1, copySlots: 1, size: 2048,
+      }),
+      row({
+        fileKey: 'vol:BEDE-7CA6/AllBackup/docs/sub/c.txt', name: 'c.txt', rel: 'docs/sub/c.txt', dir: 'docs/sub',
+        to: 'Cold', diskId: 'vol:GONE-0001', copySeq: 1, copySlots: 1, size: 4096,
+        executable: false, blockers: ['目标盘不在本机'],
+      }),
     ],
     cards: {
       stage: { tier: 'hot', disks: [], worstPercent: -1, warnPercent: 90 },
-      queue: { total: 2, executable: 2, overdue: 0, pendingLanded: false },
+      queue: { total: 4, executable: 3, overdue: 0, pendingLanded: false },
       online: { total: 0, online: 0 },
       verify: { anomalies: 0 },
       fleet: null,
@@ -300,12 +293,71 @@ test('renderTierHtml：逐文件明细按目录分组，并标出「第 k/n 份�
     fleet: null,
   };
   const html = renderTierHtml(view);
-  // 目录只出现一次作为分组标题，文件行都挂在它下面。
-  assert.equal((html.match(/class="tier-dir-row"/g) || []).length, 1);
-  assert.match(html, /<b>docs<\/b>/);
-  assert.match(html, /1 个文件/);
+  // bundle 根 + docs + docs/sub：三层各一行，不是一个目录一段平铺列表。
+  assert.equal((html.match(/class="tier-dir-row/g) || []).length, 3);
+  assert.match(html, /<b[^>]*>AllBackup<\/b>/);
+  assert.match(html, /<b[^>]*>docs<\/b>/);
+  assert.match(html, /<b[^>]*>sub<\/b>/);
+  // 目录行上的数字是整棵子树的合计：docs 含 sub 里的两个文件。
+  assert.match(html, /<b[^>]*>docs<\/b>\s*<span class="tier-dir-meta">3 个文件/);
+  assert.match(html, /<b[^>]*>sub<\/b>\s*<span class="tier-dir-meta">2 个文件/);
+  // 缩进随层级递增，树形靠它表达。
+  assert.match(html, /padding-left:8px/);
+  assert.match(html, /padding-left:26px/);
+  assert.match(html, /padding-left:44px/);
+  // 折叠三角是可点的按钮，且每行都记了自己挂在谁下面。
+  assert.match(html, /data-action="tier-dir-toggle"/);
+  assert.match(html, /data-ancestry="d1 d2"/);
   assert.match(html, /第 1\/2 份/);
   assert.match(html, /第 2\/2 份/);
+});
+
+test('renderTierHtml：大目录默认折叠，文件行带 hidden，展开后能回到树上', () => {
+  const rows = Array.from({ length: 120 }, (_, i) => ({
+    fileKey: `vol:BEDE-7CA6/big/f${i}.bin`,
+    name: `f${i}.bin`,
+    rel: `big/f${i}.bin`,
+    dir: 'big',
+    bundleId: 'vol:BEDE-7CA6/big',
+    year: '2026',
+    size: 1024,
+    from: '—',
+    to: 'Cold',
+    diskId: 'vol:4E21-0000',
+    encrypted: false,
+    copies: 0,
+    copySeq: 1,
+    copySlots: 1,
+    reason: 'base:normal.migration',
+    executable: true,
+    blockers: [],
+    sourcePath: `V:\\big\\f${i}.bin`,
+    targetLetter: 'J',
+  }));
+  const view = {
+    generatedAt: Date.now(),
+    missingConfig: false,
+    degraded: [],
+    bundles: [{ id: 'vol:BEDE-7CA6/big', files: 120 }],
+    summary: { files: 120 },
+    queue: rows,
+    cards: {
+      stage: { tier: 'hot', disks: [], worstPercent: -1, warnPercent: 90 },
+      queue: { total: 120, executable: 120, overdue: 0, pendingLanded: false },
+      online: { total: 0, online: 0 },
+      verify: { anomalies: 0 },
+      fleet: null,
+    },
+    alerts: [],
+    devices: [],
+    files: [],
+    fleet: null,
+  };
+  const html = renderTierHtml(view);
+  // 120 个文件的目录默认收起：三角朝右、aria 说折叠、明细行先拿 hidden 藏住。
+  assert.match(html, /class="tier-dir-toggle collapsed"[^>]*data-collapsed="1" aria-expanded="false"/);
+  assert.match(html, /<tr data-ancestry="d1 d2" hidden>/);
+  assert.equal((html.match(/<tr data-ancestry="d1 d2" hidden>/g) || []).length, 120);
 });
 
 test('副本记录：targetId 用 vol:<卷ID>，remotePath 用落点相对路径', () => {
