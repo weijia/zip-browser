@@ -550,10 +550,11 @@ function rebalanceHtml(view) {
   const moves = plan.moves || [];
   const rowHtml = (disk) => {
     const own = moves.filter((move) => move.fromDiskId === disk.diskId);
-    const bytes = own.reduce((sum, move) => sum + Number(move.size || 0), 0);
+    const bytes = own.reduce((sum, move) => sum + Number(move.totalBytes ?? move.size ?? 0), 0);
+    const files = own.reduce((sum, move) => sum + Number(move.count ?? (move.files || []).length), 0);
     const toLetters = uniqueSorted(own.map((move) => move.toLetter).filter(Boolean));
     const planText = own.length
-      ? `搬 ${own.length} 份（${formatBytes(bytes)}）→ ${toLetters.map((letter) => `${esc(letter)}:`).join(' / ')}`
+      ? `搬 ${own.length} 个目录（${files} 份，${formatBytes(bytes)}）→ ${toLetters.map((letter) => `${esc(letter)}:`).join(' / ')}`
       : '这块盘上没有可搬的副本（同层没有别的盘，或别的盘也放不下）';
     const runText = disk.letter ? `${esc(disk.letter)}:` : esc(disk.diskId);
     return `<tr>
@@ -564,33 +565,40 @@ function rebalanceHtml(view) {
       <td>${esc(planText)}</td>
       <td class="tier-action">${own.length
         ? `<button type="button" class="tv-mini tier-run" data-action="tier-rebalance" data-disk-id="${esc(disk.diskId)}"
-            title="按计划把这 ${own.length} 份搬到别的盘：先复制校验并记账，再删这块盘上的旧文件">搬这 ${own.length} 份</button>
+            title="按计划把 ${own.length} 个目录（${files} 份）搬到别的盘：先复制校验并记账，再删这块盘上的旧文件">搬这 ${own.length} 个目录</button>
           <button type="button" class="tv-mini" data-action="tier-drop-disk" data-disk-id="${esc(disk.diskId)}"
-            title="不找新落点，直接把这 ${own.length} 份撤掉（进回收站，并把记录标 deleted）">只撤这 ${own.length} 份</button>`
+            title="不找新落点，直接把这 ${own.length} 个目录（${files} 份）撤掉（进回收站，并把记录标 deleted）">只撤这 ${own.length} 个目录</button>`
         : '<span class="tier-hint-inline">无可搬项</span>'}</td>
     </tr>`;
   };
-  const moveRows = moves.map((move) => `<tr data-parent-key="rebalance"${''}>
-      <td class="tier-file" title="${esc(move.fileKey)}">${esc(move.name)}</td>
-      <td class="num">${esc(formatBytes(move.size))}</td>
+  const moveRows = moves.map((move, index) => {
+    const files = Array.isArray(move.files) ? move.files : [];
+    const sample = files.slice(0, 3).map((file) => file.name || String(file.remotePath).split('/').pop()).join('、');
+    return `<tr>
+      <td class="tier-file tier-dest mono" title="${esc(move.dirRel)}">${esc(move.dirRel)}</td>
+      <td class="num">${files.length}</td>
+      <td class="num">${esc(formatBytes(move.totalBytes ?? move.size))}</td>
       <td class="mono">${move.fromLetter ? `${esc(move.fromLetter)}:` : esc(move.fromDiskId)} → ${move.toLetter ? `${esc(move.toLetter)}:` : esc(move.toDiskId)}</td>
-      <td class="mono tier-dest" title="${esc(move.remotePath)}">${esc(move.remotePath)}</td>
-      <td class="tier-action"><button type="button" class="tv-mini" data-action="tier-drop-copy"
-        data-target-id="${esc(move.targetId)}" data-remote-path="${esc(move.remotePath)}" data-hash="${esc(move.contentHash)}"
-        data-size="${esc(String(move.size || 0))}" data-file-key="${esc(move.fileKey)}" data-letter="${esc(move.fromLetter)}"
-        title="只撤这一份：进回收站并把记录标 deleted，不找新落点">撤这份</button></td>
-    </tr>`);
+      <td class="tier-reason" title="${esc(files.map((file) => file.remotePath).join('\n'))}">${esc(files.length > 3 ? `${sample} 等 ${files.length} 份` : sample)}</td>
+      <td class="tier-action"><button type="button" class="tv-mini" data-action="tier-drop-dir"
+        data-move-index="${index}" data-dir-rel="${esc(move.dirRel)}" data-from-disk-id="${esc(move.fromDiskId)}"
+        title="只撤这个目录：整个目录进回收站并把记录标 deleted，不找新落点">撤这个目录</button></td>
+    </tr>`;
+  });
   const totalBytes = plan.totalBytes || 0;
+  const totalFiles = plan.totalFiles || moves.reduce((sum, move) => sum + Number(move.count ?? (move.files || []).length), 0);
   return `<div class="tier-block" data-tier-block="rebalance">
-    <div class="tier-block-title">磁盘均衡 <span class="tier-count">${plan.over.length} 块盘到/超水位${totalBytes ? ` · 可腾 ${esc(formatBytes(totalBytes))}` : ''}</span></div>
+    <div class="tier-block-title">磁盘均衡 <span class="tier-count">${plan.over.length} 块盘到/超水位${totalBytes ? ` · 可腾 ${esc(formatBytes(totalBytes))} / ${totalFiles} 份` : ''}</span></div>
     <p class="tier-note">到/超水位的盘不再往新副本里写（除非同层没有更合适的盘，那时行上会标「勉强」）。
-    这里的计划只搬「这块盘上确实还有别的落点」的副本：先在新盘复制并校验、写好新记录，再删旧文件、写 deleted —— 中途断掉最多多一份，不会少。</p>
+    搬的单位是<b>目录</b>：能整棵搬就整棵搬，整棵放不下才拆到子目录，同一个目录里不会只挑几个文件搬走。
+    执行是「先在新盘复制并校验、写好新记录 → 再删旧文件、写 deleted」——中途断掉最多多一份，不会少；
+    落点相对路径与源一致（同一个 remotePath 换块盘），所以盘上的目录形状不变。</p>
     <div class="tier-table-wrap"><table class="tier-table">
       <thead><tr><th>盘</th><th class="num">已用</th><th class="num">上限</th><th class="num">要腾</th><th>计划</th><th class="tier-action-head">操作</th></tr></thead>
       <tbody>${plan.over.map(rowHtml).join('')}</tbody>
     </table></div>
     ${moveRows.length ? `<div class="tier-table-wrap" style="margin-top:8px"><table class="tier-table">
-      <thead><tr><th>要搬的文件</th><th class="num">体积</th><th>从 → 到</th><th>落点</th><th class="tier-action-head">操作</th></tr></thead>
+      <thead><tr><th>要搬的目录</th><th class="num">文件数</th><th class="num">体积</th><th>从 → 到</th><th>其中几份</th><th class="tier-action-head">操作</th></tr></thead>
       <tbody>${moveRows.join('')}</tbody>
     </table></div>` : ''}
   </div>`;

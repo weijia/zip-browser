@@ -21,7 +21,7 @@ import {
   rankDisks,
 } from '../web/tier-placement.js';
 import { normalizeConfig, diffSpec, composeTierView } from '../web/tier-model.js';
-import { runDropCopy, runMigrateCopy, copyAbsolutePath } from '../web/tier-actions.js';
+import { runDropCopy, runDropDir, runMigrateCopy, runMigrateDir, copyAbsolutePath } from '../web/tier-actions.js';
 import { copyInto, buildDestPathFromRel } from '../server/tier-copy.js';
 
 const GiB = 1024 ** 3;
@@ -148,9 +148,8 @@ test('diffSpec：不再按 tier.disks 顺序把副本塞进快满的小盘', () 
   for (const write of writes) assert.match(write.placementReason, /写完剩/);
 });
 
-test('planRebalance：从满盘搬，目标是同层更空的盘，且不落到已有同一份副本的盘', () => {
+test('planRebalance：以目录为单位搬，同目录的文件整批走，不会只挑大的', () => {
   const config = cfg();
-  const physicalOf = (diskId) => ({ key: `pd:${String(diskId).slice(-1)}`, label: diskId });
   const devices = [
     { diskId: 'vol:A47A', letter: 'D', tier: 'Archive', usedPercent: 23.2, sizeBytes: 195 * GiB, freeBytes: 150 * GiB },
     { diskId: 'vol:58D0', letter: 'G', tier: 'Archive', usedPercent: 95.9, sizeBytes: 39 * GiB, freeBytes: 1.6 * GiB },
@@ -166,20 +165,58 @@ test('planRebalance：从满盘搬，目标是同层更空的盘，且不落到�
     records,
     policyOf: (diskId) => placementPolicy(diskId, config),
     tierOf: (diskId) => (String(diskId).startsWith('vol:') ? 'Archive' : null),
-    physicalKeyOf: (diskId) => physicalOf(diskId).key,
+    physicalKeyOf: (diskId) => `pd:${diskId}`,
     letterByVolume: letters(),
     volumeUsage: HOST.volumeUsage,
   });
   assert.equal(plan.over.length, 1, '只有 G: 越水位');
   assert.equal(plan.over[0].diskId, 'vol:58D0');
-  assert.ok(plan.moves.length >= 1);
-  for (const move of plan.moves) {
-    assert.equal(move.fromDiskId, 'vol:58D0');
-    assert.notEqual(move.toDiskId, 'vol:58D0');
-    assert.ok(['vol:A47A', 'vol:1EFA'].includes(move.toDiskId));
-  }
-  // b.bin 只有 G: 上这一份，D:/I: 都能接；a.bin 也一样。搬够 needBytes 就停。
+  assert.equal(plan.moves.length, 1, '两块文件在同一个目录里 → 一条目录计划');
+  const [move] = plan.moves;
+  assert.equal(move.dirRel, 'Archive/2026/vol_A401', '滚到「层/年/卷」这一层就停，不再往上变成「整层搬走」');
+  assert.equal(move.count, 2);
+  assert.deepEqual(move.files.map((file) => file.name).sort(), ['a.bin', 'b.bin']);
+  assert.equal(move.totalBytes, 3 * GiB);
+  assert.equal(move.fromDiskId, 'vol:58D0');
+  assert.notEqual(move.toDiskId, 'vol:58D0');
+  assert.ok(['vol:A47A', 'vol:1EFA'].includes(move.toDiskId));
+  assert.equal(move.fromLetter, 'G');
+  assert.ok(['D', 'I'].includes(move.toLetter));
   assert.ok(plan.totalBytes >= plan.over[0].needBytes);
+});
+
+test('planRebalance：整棵目录放不下就拆到子目录，而不是在同一层里只挑几个文件', () => {
+  const config = cfg();
+  const devices = [
+    { diskId: 'vol:A47A', letter: 'D', tier: 'Archive', usedPercent: 62.5, sizeBytes: 4 * GiB, freeBytes: 1.5 * GiB },
+    { diskId: 'vol:58D0', letter: 'G', tier: 'Archive', usedPercent: 97, sizeBytes: 39 * GiB, freeBytes: 1 * GiB },
+  ];
+  const records = [
+    { fileKey: 'vol:A401/p/big.bin', targetId: 'vol:58D0', remotePath: 'Archive/2026/vol_A401/p/big.bin', size: 0.9 * GiB, status: 'active' },
+    { fileKey: 'vol:A401/p/small.bin', targetId: 'vol:58D0', remotePath: 'Archive/2026/vol_A401/p/small.bin', size: 0.1 * GiB, status: 'active' },
+    { fileKey: 'vol:A401/q/one.bin', targetId: 'vol:58D0', remotePath: 'Archive/2026/vol_A401/q/one.bin', size: 0.6 * GiB, status: 'active' },
+  ];
+  // D: 只剩 1.5 GiB（这一层用遥测算容量，所以连遥测一起给）。
+  const volumeUsage = { ...HOST.volumeUsage, D: { sizeBytes: 4 * GiB, freeBytes: 1.5 * GiB, usedPercent: 0.625 } };
+  const plan = planRebalance({
+    devices,
+    records,
+    policyOf: (diskId) => placementPolicy(diskId, config),
+    tierOf: () => 'Archive',
+    physicalKeyOf: (diskId) => `pd:${diskId}`,
+    letterByVolume: letters(),
+    volumeUsage,
+  });
+  // 这一卷在这块盘上共 2.1 GiB，D: 只剩 2 GiB → 整棵搬不过去，往下拆成 p（1.7 GiB）与 q（0.4 GiB）。
+  for (const move of plan.moves) {
+    assert.notEqual(move.dirRel, 'Archive/2026/vol_A401', '整棵放不下就不该报整棵');
+    assert.equal(move.count, move.files.length);
+    assert.equal(move.totalBytes, move.files.reduce((sum, file) => sum + file.size, 0));
+  }
+  assert.ok(plan.moves.length >= 1);
+  assert.equal(plan.moves[0].dirRel, 'Archive/2026/vol_A401/p', '体积大的子目录先算');
+  assert.equal(plan.moves[0].count, 2, '子目录里的两份一起走，不会只挑大的那份');
+  assert.equal(plan.moves.at(-1).dirRel, 'Archive/2026/vol_A401/p', 'q 放不下就别硬塞');
 });
 
 test('planRebalance：目标盘已经有同一文件的另一份时跳过它（否则两份挤在一块盘上）', () => {
@@ -320,6 +357,133 @@ test('runMigrateCopy：复制失败时既不动旧文件也不记账', async () 
   assert.equal(result.ok, false);
   assert.match(result.message, /磁盘已满/);
   assert.ok(!calls.some((call) => call.url === '/api/trash'));
+  assert.equal(writes.length, 0);
+});
+
+test('runMigrateDir：一个目录只发一次 copy-batch；先记账新盘，再删旧、记 deleted', async () => {
+  const { writes, connected } = fakeConnected();
+  const files = [
+    { fileKey: 'vol:A401/x/p/a.bin', remotePath: 'Archive/x/p/a.bin', name: 'a.bin', size: 120, contentHash: 'a'.repeat(64) },
+    { fileKey: 'vol:A401/x/p/b.bin', remotePath: 'Archive/x/p/b.bin', name: 'b.bin', size: 80, contentHash: 'b'.repeat(64) },
+  ];
+  const { api, calls } = fakeApi({
+    '/api/fs/allow': {},
+    '/api/tier/copy-batch': (body) => ({
+      ok: true,
+      total: body.items.length,
+      copied: body.items.length,
+      existed: 0,
+      failed: 0,
+      results: body.items.map((item) => ({ ok: true, action: 'copied', destRel: item.destRel, size: 100, hash: 'c'.repeat(64) })),
+    }),
+    '/api/trash': (body) => ({ ok: true, trashed: body.paths.length, results: body.paths.map((path) => ({ path, ok: true })) }),
+  });
+  const result = await runMigrateDir({
+    dirRel: 'Archive/x/p',
+    fromDiskId: 'vol:58D0',
+    fromLetter: 'G',
+    toDiskId: 'vol:1EFA',
+    toLetter: 'I',
+    totalBytes: 200,
+    files,
+  }, { api, connected });
+  assert.equal(result.ok, true);
+
+  const batches = calls.filter((call) => call.url === '/api/tier/copy-batch');
+  assert.equal(batches.length, 1, '整个目录一次请求，不是逐文件');
+  assert.equal(calls.filter((call) => call.url === '/api/tier/copy').length, 0);
+  assert.equal(batches[0].body.destRoot, 'I:\\ufs');
+  assert.equal(batches[0].body.items.length, 2);
+  assert.ok(batches[0].body.items.every((item) => item.destRel.startsWith('Archive/x/p/')));
+
+  const batchIndex = calls.findIndex((call) => call.url === '/api/tier/copy-batch');
+  const trashIndex = calls.findIndex((call) => call.url === '/api/trash');
+  assert.ok(batchIndex < trashIndex, '必须先复制成功，才允许删旧文件');
+
+  assert.equal(writes.length, 2, '一片记新盘、一片记旧盘');
+  assert.equal(writes[0].doc.records.length, 2);
+  assert.ok(writes[0].doc.records.every((record) => record.status === 'active' && record.targetId === 'vol:1EFA'));
+  assert.equal(writes[1].doc.records.length, 2);
+  assert.ok(writes[1].doc.records.every((record) => record.status === 'deleted' && record.targetId === 'vol:58D0'));
+});
+
+test('runMigrateDir：目录里有一份复制失败，就一个旧文件都不删（只把成功的记成 active）', async () => {
+  const { writes, connected } = fakeConnected();
+  const files = [
+    { fileKey: 'vol:A401/x/p/a.bin', remotePath: 'Archive/x/p/a.bin', name: 'a.bin', size: 120, contentHash: 'a'.repeat(64) },
+    { fileKey: 'vol:A401/x/p/b.bin', remotePath: 'Archive/x/p/b.bin', name: 'b.bin', size: 80, contentHash: 'b'.repeat(64) },
+  ];
+  const { api, calls } = fakeApi({
+    '/api/fs/allow': {},
+    '/api/tier/copy-batch': (body) => ({
+      ok: false,
+      total: body.items.length,
+      copied: 1,
+      failed: 1,
+      results: [
+        { ok: true, action: 'copied', destRel: body.items[0].destRel, size: 120, hash: 'a'.repeat(64) },
+        { ok: false, action: 'copy-failed', reason: '磁盘已满' },
+      ],
+    }),
+  });
+  const result = await runMigrateDir({
+    dirRel: 'Archive/x/p',
+    fromDiskId: 'vol:58D0',
+    fromLetter: 'G',
+    toDiskId: 'vol:1EFA',
+    toLetter: 'I',
+    files,
+  }, { api, connected });
+  assert.equal(result.ok, false);
+  assert.match(result.message, /1\/2 份已复制/);
+  assert.match(result.message, /磁盘已满/);
+  assert.ok(!calls.some((call) => call.url === '/api/trash'), '整目录没搬完就不删旧文件');
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].doc.records.length, 1);
+  assert.equal(writes[0].doc.records[0].status, 'active');
+  assert.equal(writes[0].doc.records[0].targetId, 'vol:1EFA');
+});
+
+test('runDropDir：整目录进回收站，成功几份记几条 deleted', async () => {
+  const { writes, connected } = fakeConnected();
+  const files = [
+    { fileKey: 'vol:A401/x/p/a.bin', remotePath: 'Archive/x/p/a.bin', name: 'a.bin', size: 120, contentHash: 'a'.repeat(64) },
+    { fileKey: 'vol:A401/x/p/b.bin', remotePath: 'Archive/x/p/b.bin', name: 'b.bin', size: 80, contentHash: 'b'.repeat(64) },
+  ];
+  const { api, calls } = fakeApi({
+    '/api/fs/allow': {},
+    '/api/trash': (body) => ({
+      ok: true,
+      trashed: body.paths.length,
+      results: body.paths.map((path) => ({ path, ok: true })),
+    }),
+  });
+  const result = await runDropDir({
+    dirRel: 'Archive/x/p',
+    fromDiskId: 'vol:58D0',
+    fromLetter: 'G',
+    files,
+  }, { api, connected });
+  assert.equal(result.ok, true);
+  const trashCalls = calls.filter((call) => call.url === '/api/trash');
+  assert.equal(trashCalls.length, 1);
+  assert.equal(trashCalls[0].body.dir, 'G:\\ufs\\Archive\\x\\p');
+  assert.equal(trashCalls[0].body.paths.length, 2);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].doc.records.length, 2);
+  assert.ok(writes[0].doc.records.every((record) => record.status === 'deleted' && record.targetId === 'vol:58D0'));
+});
+
+test('runDropDir：回收站一项都没接受时不动账本', async () => {
+  const { writes, connected } = fakeConnected();
+  const files = [{ fileKey: 'vol:A401/x/p/a.bin', remotePath: 'Archive/x/p/a.bin', name: 'a.bin', size: 120, contentHash: 'a'.repeat(64) }];
+  const { api } = fakeApi({
+    '/api/fs/allow': {},
+    '/api/trash': { ok: false, trashed: 0, results: [{ path: 'x', ok: false, error: '文件超过 1 GiB' }] },
+  });
+  const result = await runDropDir({ dirRel: 'Archive/x/p', fromDiskId: 'vol:58D0', fromLetter: 'G', files }, { api, connected });
+  assert.equal(result.ok, false);
+  assert.match(result.message, /超过 1 GiB/);
   assert.equal(writes.length, 0);
 });
 

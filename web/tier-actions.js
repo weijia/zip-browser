@@ -13,6 +13,10 @@ import { getConnectedFs, getDataGroupFs } from './manifest-sync.js';
 const IMPLAUSIBLE_BYTES = 2 ** 50;
 /** 剩余不到 1 GiB 的卷挂上去也放不下东西（本机 K: 只剩 1 MiB），按钮置灰。 */
 const MIN_USABLE_BYTES = 1024 ** 3;
+/** 一次 /api/tier/copy-batch 最多带多少个文件（与请求体限额相称）。 */
+const COPY_BATCH_SIZE = 200;
+/** /api/trash 一次最多 10 项，多的分批。 */
+const TRASH_BATCH_SIZE = 10;
 
 /**
  * 按本机盘的类型推荐层位：内置盘 → Stage/Hot，外接 USB 盘 → Cold。
@@ -786,6 +790,195 @@ export async function runMigrateCopy(move = {}, { api, status, connected } = {})
   return { ok: true, records, record: added, message };
 }
 
+/**
+ * 按目录搬：一个目录（含子树里的文件清单）一次请求搬到另一块盘的同一相对位置。
+ *
+ * 为什么以目录为单位：文件级搬运会把一个目录拆得七零八落——只搬走两三个大文件、
+ * 剩下的留在满盘上，既看不出「这个目录到底在哪儿」，中断以后也没法按目录复核。
+ * 顺序仍然是「先复制校验 → 记新盘 active → 删旧文件 → 记旧盘 deleted」，与单文件一致。
+ */
+export async function runMigrateDir(move = {}, deps = {}) {
+  const { api, status, connected } = deps;
+  if (typeof api !== 'function') throw new Error('缺少 api 通道，无法执行');
+  const dirRel = String(move.dirRel || '').replace(/\\/g, '/');
+  const files = (Array.isArray(move.files) ? move.files : [])
+    .filter((file) => file?.fileKey && file?.remotePath);
+  const fromDiskId = String(move.fromDiskId || '');
+  const toDiskId = String(move.toDiskId || '');
+  const fromLetter = String(move.fromLetter || '').replace(/:$/, '').toUpperCase();
+  const toLetter = String(move.toLetter || '').replace(/:$/, '').toUpperCase();
+  if (!dirRel || !files.length) throw new Error('这条搬迁计划缺目录或文件清单');
+  if (!fromDiskId || !toDiskId || fromDiskId === toDiskId) throw new Error('搬迁两端必须是两块不同的盘');
+  if (!fromLetter || !toLetter) throw new Error('搬迁两端都得有盘符');
+
+  const sourceDir = copyAbsolutePath(fromLetter, dirRel);
+  const destRoot = destRootFor(toLetter);
+  await api('/api/fs/allow', { method: 'POST', body: JSON.stringify({ paths: [sourceDir] }) });
+
+  const results = [];
+  for (let index = 0; index < files.length; index += COPY_BATCH_SIZE) {
+    const chunk = files.slice(index, index + COPY_BATCH_SIZE);
+    const batch = await api('/api/tier/copy-batch', {
+      method: 'POST',
+      body: JSON.stringify({
+        destRoot,
+        items: chunk.map((file) => ({
+          sourcePath: copyAbsolutePath(fromLetter, file.remotePath),
+          rel: String(file.remotePath).split('/').pop() || '',
+          destRel: file.remotePath,
+        })),
+      }),
+    });
+    const rows = Array.isArray(batch?.results) ? batch.results : [];
+    results.push(...rows.map((row, offset) => ({ ...row, file: chunk[offset] || null })));
+    if (batch?.ok !== true) break;
+  }
+
+  const copied = results.filter((row) => row.ok === true);
+  const failed = results.filter((row) => row.ok !== true);
+  const dirName = dirRel.split('/').pop() || dirRel;
+
+  const conn = connected || getConnectedFs();
+  const writeRecords = async (rows, targetId, statusOf) => {
+    if (!conn?.fp) return { written: [], error: '数据组未就绪' };
+    const records = rows
+      .map((row) => makeCopyRecord({
+        fileKey: row.file?.fileKey,
+        contentHash: row.hash || row.file?.contentHash,
+        size: Number(row.size) || Number(row.file?.size) || 0,
+        targetId,
+        targetKind: 'volume',
+        remotePath: row.destRel || row.file?.remotePath,
+        status: statusOf,
+      }))
+      .filter(Boolean);
+    if (!records.length) return { written: [], error: '记录缺 hash' };
+    try {
+      await appendCopyRecords(conn, { targetId, records });
+      return { written: records, error: '' };
+    } catch (error) {
+      return { written: [], error: error?.message || String(error) };
+    }
+  };
+
+  if (failed.length) {
+    // 以目录为单位搬，必须整目录成功才算成功；失败时旧文件一个都不删，只把已经复制过去的那部分记上账。
+    const active = await writeRecords(copied, toDiskId, 'active');
+    const message = `搬目录 ${dirName} 时停了：${copied.length}/${files.length} 份已复制到 ${toLetter}:，${failed.length} 份失败（${failed[0]?.reason || failed[0]?.action || '未知原因'}）；旧文件一个都没删${active.error ? `，新记录也没记上（${active.error}）` : ''}`;
+    if (typeof status === 'function') status(message, true);
+    return { ok: false, records: active.written, message };
+  }
+
+  const added = await writeRecords(copied, toDiskId, 'active');
+  if (added.error) {
+    return {
+      ok: false,
+      records: [],
+      message: `${dirName}（${copied.length} 份）已复制到 ${toLetter}:，但新记录写失败：${added.error}（两份都在，旧文件没删）`,
+    };
+  }
+
+  // 到这里新盘已有实体 + 记录，才允许动旧盘。
+  await api('/api/fs/allow', { method: 'POST', body: JSON.stringify({ paths: [sourceDir] }) });
+  const oldPaths = copied.map((row) => copyAbsolutePath(fromLetter, row.destRel || row.file.remotePath));
+  const trashed = [];
+  const trashFailures = [];
+  for (let index = 0; index < oldPaths.length; index += TRASH_BATCH_SIZE) {
+    const chunk = oldPaths.slice(index, index + TRASH_BATCH_SIZE);
+    const trash = await api('/api/trash', { method: 'POST', body: JSON.stringify({ dir: sourceDir, paths: chunk }) });
+    const rows = Array.isArray(trash?.results) ? trash.results : [];
+    for (const [offset, path] of chunk.entries()) {
+      const row = rows[offset];
+      if (row?.ok === true) trashed.push(path);
+      else trashFailures.push({ path, error: row?.error || '回收站没有接受' });
+    }
+  }
+
+  const removed = trashed.length
+    ? await writeRecords(
+      copied.filter((row) => trashed.includes(copyAbsolutePath(fromLetter, row.destRel || row.file.remotePath))),
+      fromDiskId,
+      'deleted',
+    )
+    : { written: [], error: '' };
+
+  const records = [...added.written, ...removed.written];
+  if (trashFailures.length) {
+    const message = `${dirName} 已在 ${toLetter}: 落地并记账，但旧盘还有 ${trashFailures.length}/${copied.length} 份没删掉（${trashFailures[0].error}）——两份都还在，可以再点一次`;
+    if (typeof status === 'function') status(message, true);
+    return { ok: false, records, message };
+  }
+  if (removed.error) {
+    return {
+      ok: false,
+      records,
+      message: `${dirName} 已搬到 ${toLetter}:，旧文件也已删除，但旧盘的 deleted 记账失败：${removed.error}`,
+    };
+  }
+  const message = `已把目录 ${dirName}（${files.length} 份，${formatMoved(move.totalBytes || move.size || 0)}）从 ${fromLetter}: 搬到 ${toLetter}:：先复制校验、再删旧`;
+  if (typeof status === 'function') status(message);
+  return { ok: true, records, message };
+}
+
+/** 按目录撤：整个目录里的文件一起进回收站，再逐份写 deleted 记录。 */
+export async function runDropDir(move = {}, deps = {}) {
+  const { api, status, connected } = deps;
+  if (typeof api !== 'function') throw new Error('缺少 api 通道，无法执行');
+  const dirRel = String(move.dirRel || '').replace(/\\/g, '/');
+  const files = (Array.isArray(move.files) ? move.files : []).filter((file) => file?.fileKey && file?.remotePath);
+  const fromDiskId = String(move.fromDiskId || '');
+  const fromLetter = String(move.fromLetter || '').replace(/:$/, '').toUpperCase();
+  if (!dirRel || !files.length) throw new Error('这条撤销计划缺目录或文件清单');
+  if (!fromDiskId || !fromLetter) throw new Error('不知道这块盘和盘符，撤不了');
+
+  const dir = copyAbsolutePath(fromLetter, dirRel);
+  await api('/api/fs/allow', { method: 'POST', body: JSON.stringify({ paths: [dir] }) });
+  const trashed = [];
+  const failures = [];
+  for (let index = 0; index < files.length; index += TRASH_BATCH_SIZE) {
+    const chunk = files.slice(index, index + TRASH_BATCH_SIZE);
+    const paths = chunk.map((file) => copyAbsolutePath(fromLetter, file.remotePath));
+    const trash = await api('/api/trash', { method: 'POST', body: JSON.stringify({ dir, paths }) });
+    const rows = Array.isArray(trash?.results) ? trash.results : [];
+    for (const [offset, file] of chunk.entries()) {
+      if (rows[offset]?.ok === true) trashed.push(file);
+      else failures.push({ file, error: rows[offset]?.error || '回收站没有接受' });
+    }
+  }
+
+  const dirName = dirRel.split('/').pop() || dirRel;
+  const conn = connected || getConnectedFs();
+  if (!trashed.length) {
+    const message = `撤目录 ${dirName} 失败：${failures[0]?.error || '回收站没有接受任何一项'}`;
+    if (typeof status === 'function') status(message, true);
+    return { ok: false, records: [], message };
+  }
+  if (!conn?.fp) {
+    return { ok: false, records: [], message: `${dirName} 已有 ${trashed.length} 份进回收站，但数据组未就绪，没有记账` };
+  }
+  const records = trashed
+    .map((file) => makeCopyRecord({
+      fileKey: file.fileKey,
+      contentHash: file.contentHash,
+      size: file.size,
+      targetId: fromDiskId,
+      targetKind: 'volume',
+      remotePath: file.remotePath,
+      status: 'deleted',
+    }))
+    .filter(Boolean);
+  try {
+    await appendCopyRecords(conn, { targetId: fromDiskId, records });
+  } catch (error) {
+    return { ok: false, records: [], message: `${dirName} 已进回收站，但记账失败：${error?.message || error}` };
+  }
+  const message = failures.length
+    ? `撤掉目录 ${dirName} 里的 ${trashed.length}/${files.length} 份，${failures.length} 份没删成（${failures[0].error}）`
+    : `已撤掉目录 ${dirName}（${trashed.length} 份），记录标 deleted，空间回到回收站之后才算真正释放`;
+  if (typeof status === 'function') status(message, failures.length > 0);
+  return { ok: failures.length === 0, records, message };
+}
+
 function formatMoved(bytes) {
   const value = Number(bytes) || 0;
   if (value >= 1024 ** 3) return `${(value / 1024 ** 3).toFixed(2)} GiB`;
@@ -793,56 +986,49 @@ function formatMoved(bytes) {
   return `${Math.max(1, Math.round(value / 1024))} KiB`;
 }
 
-/** 一块盘上的多份副本按计划串行搬走；遇到第一份失败就停，并说清停在哪。 */
+/** 一块盘上的计划按目录串行搬走；遇到第一个目录失败就停，并说清停在哪。 */
 export async function runRebalanceDisk(moves = [], deps = {}) {
   const list = Array.isArray(moves) ? moves : [];
   if (!list.length) return { ok: true, done: 0, failed: 0, records: [], message: '这块盘没有可搬的副本' };
   const records = [];
   let done = 0;
+  let files = 0;
   for (const move of list) {
     if (typeof deps.onProgress === 'function') deps.onProgress({ done, total: list.length, move });
-    const result = await runMigrateCopy(move, deps);
+    const result = await runMigrateDir(move, deps);
     records.push(...(result.records || []));
     if (!result.ok) {
-      return { ok: false, done, failed: 1, records, message: `搬到第 ${done + 1}/${list.length} 份时停了：${result.message}` };
+      return { ok: false, done, failed: 1, records, message: `搬到第 ${done + 1}/${list.length} 个目录时停了：${result.message}` };
     }
     done += 1;
+    files += Number(move.count) || (Array.isArray(move.files) ? move.files.length : 0);
   }
-  const bytes = list.reduce((sum, move) => sum + (Number(move.size) || 0), 0);
+  const bytes = list.reduce((sum, move) => sum + (Number(move.totalBytes ?? move.size) || 0), 0);
   return {
     ok: true,
     done,
     failed: 0,
     records,
-    message: `搬完 ${done} 份（${formatMoved(bytes)}）`,
+    message: `搬完 ${done} 个目录（${files} 份，${formatMoved(bytes)}）`,
   };
 }
 
-/** 一块盘上的多份副本直接撤掉（不找新落点）。 */
+/** 一块盘上计划里的目录直接撤掉（不找新落点）。 */
 export async function runDropDisk(moves = [], deps = {}) {
   const list = Array.isArray(moves) ? moves : [];
   if (!list.length) return { ok: true, done: 0, failed: 0, records: [], message: '这块盘没有可撤的副本' };
   const records = [];
   let done = 0;
+  let files = 0;
   for (const move of list) {
     if (typeof deps.onProgress === 'function') deps.onProgress({ done, total: list.length, move });
-    const result = await runDropCopy({
-      record: {
-        fileKey: move.fileKey,
-        targetId: move.fromDiskId || move.targetId,
-        remotePath: move.remotePath,
-        remoteName: move.name,
-        contentHash: move.contentHash,
-        size: move.size,
-        targetKind: 'volume',
-      },
-      letter: move.fromLetter,
-    }, deps);
+    const result = await runDropDir(move, deps);
     records.push(...(result.records || []));
     if (!result.ok) {
-      return { ok: false, done, failed: 1, records, message: `撤到第 ${done + 1}/${list.length} 份时停了：${result.message}` };
+      return { ok: false, done, failed: 1, records, message: `撤到第 ${done + 1}/${list.length} 个目录时停了：${result.message}` };
     }
     done += 1;
+    files += Number(move.count) || (Array.isArray(move.files) ? move.files.length : 0);
   }
-  return { ok: true, done, failed: 0, records, message: `撤掉 ${done} 份` };
+  return { ok: true, done, failed: 0, records, message: `撤掉 ${done} 个目录（${files} 份）` };
 }

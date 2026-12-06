@@ -28,7 +28,7 @@ import {
   setTierUnknownCell,
   setTierAlias,
   removeTierAlias,
-  runDropCopy,
+  runDropDir,
   runDropDisk,
   runRebalanceDisk,
 } from './tier-actions.js';
@@ -136,7 +136,7 @@ export function initTierDashboard(options = {}) {
       });
       return;
     }
-    const dropCopyButton = event.target?.closest?.('[data-action="tier-drop-copy"]');
+    const dropCopyButton = event.target?.closest?.('[data-action="tier-drop-dir"]');
     if (dropCopyButton) {
       event.preventDefault();
       runSingleDrop(dropCopyButton).catch((error) => {
@@ -393,8 +393,9 @@ async function runDiskRebalance(button) {
     if (typeof hooks.status === 'function') hooks.status('这块盘现在没有可搬的副本，刷新一下再看', true);
     return;
   }
-  const bytes = moves.reduce((sum, move) => sum + (Number(move.size) || 0), 0);
-  if (!confirmDestructive(`把 ${moves.length} 份（${formatBytes(bytes)}）搬到别的盘？\n先复制并校验、写好新记录，再删这块盘上的旧文件（进回收站，可还原）。`)) return;
+  const bytes = moves.reduce((sum, move) => sum + (Number(move.totalBytes ?? move.size) || 0), 0);
+  const files = moves.reduce((sum, move) => sum + Number(move.count ?? (move.files || []).length), 0);
+  if (!confirmDestructive(`把 ${moves.length} 个目录（${files} 份，${formatBytes(bytes)}）搬到别的盘？\n先复制并校验、写好新记录，再删这块盘上的旧文件（进回收站，可还原）。`)) return;
   button.dataset.running = '1';
   button.disabled = true;
   const label = button.textContent;
@@ -403,7 +404,7 @@ async function runDiskRebalance(button) {
     result = await runRebalanceDisk(moves, {
       api: hooks.api,
       status: hooks.status,
-      onProgress: ({ done, total }) => { button.textContent = `第 ${done + 1}/${total} 份…`; },
+      onProgress: ({ done, total }) => { button.textContent = `第 ${done + 1}/${total} 个目录…`; },
     });
   } finally {
     button.dataset.running = '';
@@ -418,7 +419,7 @@ async function runDiskRebalance(button) {
   if (!result.ok && typeof hooks.status === 'function') hooks.status(result.message, true);
 }
 
-/** 「只撤这 N 份」：不找新落点，直接腾空间。 */
+/** 「只撤这 N 个目录」：不找新落点，直接腾空间。 */
 async function runDiskDrop(button) {
   if (button.dataset.running === '1') return;
   const diskId = button.dataset.diskId || '';
@@ -427,8 +428,9 @@ async function runDiskDrop(button) {
     if (typeof hooks.status === 'function') hooks.status('这块盘现在没有可撤的副本，刷新一下再看', true);
     return;
   }
-  const bytes = moves.reduce((sum, move) => sum + (Number(move.size) || 0), 0);
-  if (!confirmDestructive(`只撤掉这 ${moves.length} 份（${formatBytes(bytes)}）？\n不会找新落点，这份副本会少掉；文件进回收站，可还原。`)) return;
+  const bytes = moves.reduce((sum, move) => sum + (Number(move.totalBytes ?? move.size) || 0), 0);
+  const files = moves.reduce((sum, move) => sum + Number(move.count ?? (move.files || []).length), 0);
+  if (!confirmDestructive(`只撤掉这 ${moves.length} 个目录（${files} 份，${formatBytes(bytes)}）？\n不会找新落点，这些副本会少掉；整个目录的文件进回收站，可还原。`)) return;
   button.dataset.running = '1';
   button.disabled = true;
   const label = button.textContent;
@@ -437,7 +439,7 @@ async function runDiskDrop(button) {
     result = await runDropDisk(moves, {
       api: hooks.api,
       status: hooks.status,
-      onProgress: ({ done, total }) => { button.textContent = `第 ${done + 1}/${total} 份…`; },
+      onProgress: ({ done, total }) => { button.textContent = `第 ${done + 1}/${total} 个目录…`; },
     });
   } finally {
     button.dataset.running = '';
@@ -452,29 +454,25 @@ async function runDiskDrop(button) {
   if (!result.ok && typeof hooks.status === 'function') hooks.status(result.message, true);
 }
 
-/** 计划表里单份「撤这份」。 */
+/** 计划表里单个目录「撤这个目录」。 */
 async function runSingleDrop(button) {
   if (button.dataset.running === '1') return;
   const data = button.dataset;
-  const name = String(data.remotePath || '').split('/').pop() || '这一份';
-  if (!confirmDestructive(`撤掉 ${name}？\n文件进回收站（可还原），副本记录会标成 deleted。`)) return;
+  const index = Number(data.moveIndex);
+  const move = Number.isInteger(index) ? (cache?.rebalance?.moves || [])[index] : null;
+  if (!move || move.dirRel !== data.dirRel) {
+    if (typeof hooks.status === 'function') hooks.status('计划已经变了，刷新一下再撤', true);
+    return;
+  }
+  const files = Array.isArray(move.files) ? move.files.length : 0;
+  const name = String(move.dirRel || '').split('/').pop() || move.dirRel;
+  if (!confirmDestructive(`撤掉目录 ${name}（${files} 份）？\n整个目录的文件进回收站（可还原），副本记录会标成 deleted。`)) return;
   button.dataset.running = '1';
   button.disabled = true;
   const label = button.textContent;
   let result;
   try {
-    result = await runDropCopy({
-      record: {
-        fileKey: data.fileKey,
-        targetId: data.targetId,
-        remotePath: data.remotePath,
-        remoteName: name,
-        contentHash: data.hash,
-        size: Number(data.size) || 0,
-        targetKind: 'volume',
-      },
-      letter: data.letter,
-    }, { api: hooks.api, status: hooks.status });
+    result = await runDropDir(move, { api: hooks.api, status: hooks.status });
   } finally {
     button.dataset.running = '';
     button.disabled = false;

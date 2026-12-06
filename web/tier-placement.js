@@ -209,6 +209,50 @@ export function pickPlacement(disks, ctx = {}) {
   };
 }
 
+/** 落点相对路径的所在目录（`Archive/2026/vol_x/a/b.bin` → `Archive/2026/vol_x/a`）。 */
+export function dirOfPath(remotePath) {
+  const value = str(remotePath).replace(/\\/g, '/');
+  const index = value.lastIndexOf('/');
+  return index > 0 ? value.slice(0, index) : '';
+}
+
+/**
+ * 把一份盘上的记录收成「目录单位」：每个目录带着它整棵子树里的文件，按体积降序。
+ *
+ * 搬东西的单位是目录而不是文件——只搬走一个目录里的两三个文件、把剩下的留在满盘上，
+ * 既不好解释也难复核；能整棵搬就整棵搬，搬不下才往下一层拆（调用方按体积降序试）。
+ */
+/**
+ * 目录单位的最低层：`<层>/<年>/vol_<卷>`。
+ *
+ * 再往上滚就等于「把整层从这块盘搬走」，既不现实也没法解释；所以滚到这一层就停，
+ * 把「这块盘上这一卷的全部落点」当成最大的一个单位。
+ */
+const UNIT_ROOT_SEGMENTS = 3;
+
+function dirUnits(records) {
+  const dirs = new Set();
+  for (const record of records) {
+    const segments = dirOfPath(record.remotePath).split('/').filter(Boolean);
+    const floor = Math.min(UNIT_ROOT_SEGMENTS, segments.length);
+    for (let depth = segments.length; depth >= floor; depth -= 1) {
+      dirs.add(segments.slice(0, depth).join('/'));
+    }
+  }
+  const units = [];
+  for (const dir of dirs) {
+    if (!dir) continue;
+    const prefix = `${dir}/`;
+    const files = records.filter((record) => str(record.remotePath).replace(/\\/g, '/').startsWith(prefix));
+    if (!files.length) continue;
+    const totalBytes = files.reduce((sum, record) => sum + num(record.size, 0), 0);
+    units.push({ dir, files, totalBytes, depth: dir.split('/').length });
+  }
+  // 体积大的先试：父目录一定比子目录大，所以「能整棵就整棵」自然排在前面。
+  units.sort((a, b) => (b.totalBytes - a.totalBytes) || a.dir.localeCompare(b.dir));
+  return units;
+}
+
 /**
  * 再平衡计划：把超水位的盘上的副本，搬到同层里「放得下、又不破坏冗余」的盘上。
  *
@@ -217,6 +261,9 @@ export function pickPlacement(disks, ctx = {}) {
  * 2. 目标盘不能是源盘本身，也不能和源盘同一块物理盘（那样腾不出空间）；
  * 3. 目标盘上不能已经有同一个文件的另一份（否则搬过去等于把两份挤在一块盘上）；
  * 4. 目标盘写入后不能越过它的水位（含本次计划里已经预定的字节）。
+ *
+ * 单位是目录：一个 move 带上整个目录（含子树）的文件清单，能整棵搬就整棵搬；
+ * 整棵放不下时才会拆到子目录，绝不在同一目录里只挑几个文件搬走。
  *
  * 只出计划，不执行；执行方（tier-actions）必须先复制校验、再删旧，顺序不能反。
  */
@@ -281,58 +328,88 @@ export function planRebalance({
         const key = physical(device.diskId);
         return !key || key !== sourceKey;
       });
-    if (!candidates.length) continue;
-    const own = active
-      .filter((record) => record.targetId === source.diskId)
-      .sort((a, b) => num(b.size, 0) - num(a.size, 0));
+    source.needBytes = source.needBytes || 0;
+    if (!candidates.length) {
+      source.plannedBytes = 0;
+      source.plannedDirs = 0;
+      source.plannedFiles = 0;
+      continue;
+    }
+
+    const own = active.filter((record) => record.targetId === source.diskId);
+    const units = dirUnits(own);
+    const taken = new Set();
     let freed = 0;
-    for (const record of own) {
-      if (freed >= source.needBytes) break;
-      if (moves.filter((move) => move.fromDiskId === source.diskId).length >= maxMoves) break;
-      const size = num(record.size, 0);
-      const holders = new Set((byFileKey.get(record.fileKey) || []).map((item) => item.targetId));
+    let dirCount = 0;
+    let fileCount = 0;
+
+    const chooseTarget = (unit) => {
+      const holders = new Set();
+      for (const record of unit.files) {
+        for (const item of byFileKey.get(record.fileKey) || []) holders.add(item.targetId);
+      }
       const ranked = rankDisks(
-        candidates
-          .filter((device) => !holders.has(device.diskId))
-          .map((device) => device.diskId),
+        candidates.filter((device) => !holders.has(device.diskId)).map((device) => device.diskId),
         {
-          needBytes: size,
+          needBytes: unit.totalBytes,
           letterByVolume,
           volumeUsage,
           policyOf: (diskId) => policy(diskId),
         },
       );
       // 把本次计划里已经预定出去的字节算进去，避免同一次计划把一块盘又排满。
-      const target = ranked.find((row) => {
+      return ranked.find((row) => {
         if (!row.ok) return false;
         const cap = row.capacity;
         if (cap?.freeBytes == null) return true;
         const extra = reserved.get(row.diskId) || 0;
-        const freeAfter = cap.freeBytes - extra - size;
+        const freeAfter = cap.freeBytes - extra - unit.totalBytes;
         const usedAfter = cap.sizeBytes ? 1 - freeAfter / cap.sizeBytes : 1;
         return freeAfter >= (row.policy?.keepFreeBytes || 0) && usedAfter <= (row.policy?.maxPercent ?? DEFAULT_MAX_PERCENT) + 1e-9;
       }) || null;
+    };
+
+    for (const unit of units) {
+      if (freed >= source.needBytes) break;
+      if (dirCount >= maxMoves) break;
+      // 子树里已经有文件被别的单位带走 → 这个目录就不完整了，整棵搬会漏件，跳过。
+      if (unit.files.some((record) => taken.has(record))) continue;
+      const target = chooseTarget(unit);
       if (!target) continue;
-      reserved.set(target.diskId, (reserved.get(target.diskId) || 0) + size);
-      freed += size;
+      reserved.set(target.diskId, (reserved.get(target.diskId) || 0) + unit.totalBytes);
+      for (const record of unit.files) taken.add(record);
+      freed += unit.totalBytes;
+      dirCount += 1;
+      fileCount += unit.files.length;
       moves.push({
-        fileKey: record.fileKey,
-        name: record.remoteName || str(record.fileKey).split('/').pop() || '',
-        size,
-        targetId: record.targetId,
-        contentHash: record.contentHash || '',
-        remotePath: record.remotePath,
+        dirRel: unit.dir,
         tier: source.tier,
         fromDiskId: source.diskId,
         fromLetter: source.letter,
         toDiskId: target.diskId,
         toLetter: target.capacity?.letter || '',
+        files: unit.files.map((record) => ({
+          fileKey: record.fileKey,
+          remotePath: record.remotePath,
+          name: record.remoteName || str(record.fileKey).split('/').pop() || '',
+          size: num(record.size, 0),
+          contentHash: record.contentHash || '',
+        })),
+        count: unit.files.length,
+        totalBytes: unit.totalBytes,
+        size: unit.totalBytes,
         reason: `搬到 ${target.capacity?.letter || target.diskId}：${target.reason}`,
       });
     }
     source.plannedBytes = freed;
-    source.plannedCount = moves.filter((move) => move.fromDiskId === source.diskId).length;
+    source.plannedDirs = dirCount;
+    source.plannedFiles = fileCount;
   }
 
-  return { over, moves, totalBytes: moves.reduce((sum, move) => sum + num(move.size, 0), 0) };
+  return {
+    over,
+    moves,
+    totalBytes: moves.reduce((sum, move) => sum + num(move.totalBytes, 0), 0),
+    totalFiles: moves.reduce((sum, move) => sum + num(move.count, 0), 0),
+  };
 }
