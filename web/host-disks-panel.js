@@ -8,6 +8,7 @@ import {
   createDeviceRegistryStore, mappingBySerial, listVolumeMappings,
   hostAliasIndex, listHostAliases, diskAliasIndex, listDiskAliases, listDiskIdentities,
 } from './device-registry-store.js';
+import { autoRegisterLocalIdentity } from './device-autoregister.js';
 import { invalidateHostDisksDoc, readHostDisksFrom, readHideNoDisk, writeHideNoDisk, HOST_DISKS_V2_PATH, HOST_DISKS_MIRROR_PATH, attachVolumeAliases } from './host-disks-browser.js';
 
 const $ = (id) => document.getElementById(id);
@@ -1071,7 +1072,50 @@ function open() {
 function close() { $('hostDiskModal')?.classList.add('hidden'); }
 
 export function initHostDisksPanel({ status } = {}) {
-  void registry.init().then(() => { renderMappings(); });
+  // 启动即自动登记本机盘与卷：插了盘、换了机都不用再点按钮。
+  // 幂等靠 device-autoregister 的计划比对（没变化就一个字节都不写）；
+  // 失败只提示，不阻断界面——身份缺失是降级，不是致命错误。
+  //
+  // 同步组晚于首屏建立：连上之前读写都是空的，所以先等它就绪再登记，
+  // 否则结果只落内存、连上后也不会补写进同步组。
+  let autoRegistered = false;
+  let waitingForGroup = false;
+
+  async function autoRegisterNow() {
+    if (autoRegistered) return;
+    if (!getDataGroupFs()) {
+      if (!waitingForGroup) {
+        waitingForGroup = true;
+        const retry = () => {
+          if (!getDataGroupFs()) return;
+          window.removeEventListener('zb:host-disks-change', retry);
+          waitingForGroup = false;
+          void autoRegisterNow();
+        };
+        window.addEventListener('zb:host-disks-change', retry);
+      }
+      return;
+    }
+    try {
+      // 必须先重读：连上之前读不到分片，拿空快照去写会覆盖掉自己已有的那一片。
+      await registry.reload();
+      const res = await autoRegisterLocalIdentity({ store: registry, fetchHostInfo: fetchLocalHostInfo });
+      autoRegistered = true;
+      if (res.changed) {
+        recompute();
+        const skipped = res.skipped.length ? `，跳过 ${res.skipped.length} 项` : '';
+        const where = res.shard ? ` → ${res.shard}` : '';
+        setStatus(`已自动登记本机身份：磁盘 ${res.disks} 块、卷 ${res.volumes} 个${skipped}${where}`, true);
+      }
+    } catch (err) {
+      setMapError(`自动登记本机身份失败：${err?.message || String(err)}`);
+    }
+  }
+
+  void registry.init().then(() => {
+    renderMappings();
+    void autoRegisterNow();
+  });
   $('hostDiskBtn')?.addEventListener('click', open);
   $('hdClose')?.addEventListener('click', close);
   $('hdRefresh')?.addEventListener('click', () => void reload({ force: true }));

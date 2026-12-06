@@ -537,7 +537,9 @@ local:<hostId>:<abs>                 # 未归属任何已登记卷的本机路�
 
 ### 6.4 实体定义
 
-#### A. `device-registry.json`（身份，保持外部 v1 兼容）
+#### A. `device-registry/<hostKey>.json`（身份，实体结构保持外部 v1 兼容）
+
+> 2026-12-06 起改为按主机分片：`/device-registry/<hostKey>.json`，每台机只写自己那片，读时合并。旧单文件 `/device-registry.json` 只作迁移来源、原地保留。实体结构不变，见本节。
 
 
 

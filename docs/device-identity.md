@@ -1,6 +1,6 @@
 # 设备身份域模块化（host / disk / volume）
 
-状态：方案待确认，未动代码。
+状态：第 1 步（领域层拆分）已落地；后续按主机分片也已落地（见文末「进展」）。
 范围：只抽领域层，`host-disks-browser.js` / `host-disks-panel.js` 两个 UI 文件本轮不改。
 命名：模块用 `device-*` 而不是 `disk-*`——主机本来就在同一个注册表里，只抽磁盘会把同一套规则切两半。
 
@@ -10,7 +10,7 @@
 
 非目标：
 
-- 不改 `/device-registry.json` 的数据结构与文件路径。
+- 不改实体结构（v1 结构不变）；文件位置后来改为按主机分片，见文末「进展」。
 - 不改 UI 行为与文案。
 - 不改 tier 的规则与报告（故障域约束留到本模块稳定之后单独做）。
 - 不动 `server/hostinfo.js` 的采集逻辑。
@@ -139,3 +139,15 @@ site（地点/机器组）            ← 由 host 推导，暂不落库
 - 不改 tier 规则与报告。
 - 不改 `volumes` / `copies` / `host-disks.v2.json` 的落盘格式。
 - 不动网络后端（`type: 'network'`）的实体语义。
+
+## 11. 进展（2026-12-06）
+
+| 项 | 状态 |
+|---|---|
+| 第 1 步：领域层拆分（schema / indexes / store，原文件转 re-export） | 已完成 |
+| 启动自动登记（`device-autoregister.js`，启动即登记本机盘与卷，幂等 / 只增不删 / 不猜） | 已完成 |
+| 连上同步组后再补跑一次（连上之前不落盘，避免空快照覆盖） | 已完成 |
+| 注册表按主机分片 `/device-registry/<hostKey>.json`，`hostKey = 主机名 + MachineGuid 前 8 位` | 已完成 |
+| `server/hostinfo.js` 提供 MachineGuid（Windows 注册表 / Linux machine-id），读不到只留主机名 | 已完成 |
+| 旧单文件 `/device-registry.json` 只读一次做迁移来源，之后原地保留不再读写 | 已完成 |
+| 第 2~5 步（device-sources / resolve / query / diskNumber） | 未开始 |

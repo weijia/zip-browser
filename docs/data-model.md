@@ -23,7 +23,7 @@
 
 ```
 <数据组根>
-  device-registry.json                  # 设备与卷身份（外部 v1 兼容）
+  device-registry/<hostKey>.json        # 设备与卷身份（按主机分片，实体结构外部 v1 兼容）
   drive-registry.json                   # 网盘目标配置（纯配置）
   annotations.json                      # 标签 + 路径描述符 + 书签（v1，待收口）
   selection.json                        # 选择草稿；copies 段只读兼容
@@ -211,9 +211,11 @@ bundleKey  = ufsTagKey(bundleId) + "-" + sha1(按 rel 排序的 "rel\0size\0mtim
 
 ## 8. 身份与配置
 
-### 8.1 `device-registry.json`
+### 8.1 `device-registry/<hostKey>.json`
 
-LWW 小文档，`{ v, updatedAt, devices[], volumes[] }`。`volumes[]` 含 `volumeId`、序列号、容量、以及 `aliases[]`（kind `volumeLabel`）。这是卷身份的**唯一所有者**；`host-disks`、`struct`、`file-list` 只引用。
+LWW 小文档，`{ v, updatedAt, devices[] }`。每个实体：`id`、`type`（`host` / `disk` / `volume` / `network`）、`primaryName`、`aliases[]`（kind 见 `device-schema.js`）、`links`（`volumeIds` / `diskIds` / `hostnames` / `deviceUuid`）。这是主机、磁盘、卷身份的**唯一所有者**；`host-disks`、`struct`、`file-list` 只引用。
+
+存储按主机分片：`/device-registry/<hostKey>.json`，`hostKey = 主机名规范化 + MachineGuid 前 8 位`。每台机只写自己那片，读时把全部片按 `id + type` 合并（新的 `updatedAt` 为准，别名与 links 取并集）。旧版单文件 `/device-registry.json` 只在分片目录不存在时读一次做迁移来源，之后原地保留、不再读写。
 
 ### 8.2 `drive-registry.json`
 

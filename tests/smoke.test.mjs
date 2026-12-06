@@ -1049,7 +1049,7 @@ test('hostinfo api and v2 sync assets are served', async () => {
     '/manifest-export.js', '/manifest-sync.js',
     '/drive-backends.js', '/drive-cache-store.js', '/drive-cache.js', '/manifest-volume-import.js',
     '/config-repo.js', '/vault-sync.js', '/drive-quota.js',
-    '/ufs-nodes-reader.js', '/host-disk-merge.js', '/host-disks-panel.js', '/host-disks-browser.js', '/device-registry-store.js', '/text-selection-guard.js',
+    '/ufs-nodes-reader.js', '/host-disk-merge.js', '/host-disks-panel.js', '/host-disks-browser.js', '/device-registry-store.js', '/device-schema.js', '/device-indexes.js', '/device-store.js', '/device-autoregister.js', '/text-selection-guard.js',
     '/vendor/zen-fs-config-ui.js',
     '/vendor/zen-rs-client.global.js',
     '/vendor/zen-fs-remotestoragejs.global.js',

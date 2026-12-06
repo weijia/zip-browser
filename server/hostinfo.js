@@ -272,6 +272,36 @@ export function listVolumeUsage() {
   return out;
 }
 
+/**
+ * 本机稳定标识（Windows 注册表 MachineGuid / Linux machine-id）。
+ *
+ * 身份注册表按主机分片，分片键 = 主机名 + 这个标识的短前缀。只用主机名不够：
+ * 镜像装出来的两台机同名，会写到同一片里互相覆盖。读不到就返回空串，
+ * 分片键退化成纯主机名——不猜、也不编一个假的。
+ */
+let machineIdCache = null;
+export function getMachineId() {
+  if (machineIdCache !== null) return machineIdCache;
+  machineIdCache = '';
+  try {
+    if (IS_POSIX) {
+      for (const candidate of ['/etc/machine-id', '/var/lib/dbus/machine-id']) {
+        try {
+          const value = String(fs.readFileSync(candidate, 'utf8')).trim();
+          if (value) { machineIdCache = value; break; }
+        } catch { /* 换下一个候选路径 */ }
+      }
+    } else {
+      const out = execFileSync('reg', ['query', 'HKLM\\SOFTWARE\\Microsoft\\Cryptography', '/v', 'MachineGuid'], {
+        windowsHide: true, timeout: 3000, encoding: 'utf8',
+      });
+      const hit = /MachineGuid\s+REG_SZ\s+([0-9A-Fa-f-]{8,})/.exec(String(out));
+      if (hit) machineIdCache = hit[1];
+    }
+  } catch { /* 读不到就退化为纯主机名 */ }
+  return machineIdCache;
+}
+
 /** 卷身份缓存：每盘一次 vol 调用，11 个盘串行要 10 秒上下，60 秒内复用。 */
 let volumesCache = { at: 0, value: null };
 
@@ -280,7 +310,7 @@ export async function getHostInfo() {
   try { host = os.hostname() || 'pc'; } catch { /* 保持兜底 */ }
 // POSIX（Android/Termux、Linux、macOS）没有盘符：卷身份只取存储根的 .dir-struct-id，
   // 由 listDrives() 直接挂在每个挂载项上，这里不再按字母索引。
-  if (IS_POSIX) return { host, pathStyle: 'posix', volumes: {} };
+  if (IS_POSIX) return { host, machineId: getMachineId(), pathStyle: 'posix', volumes: {} };
   const now = Date.now();
   let volumes = volumesCache.value;
   if (!volumes || now - volumesCache.at > 60000) {
@@ -295,6 +325,7 @@ export async function getHostInfo() {
   }
   return {
     host,
+    machineId: getMachineId(),
     pathStyle: 'windows',
     volumes,
     disks: listDiskSerials(),
