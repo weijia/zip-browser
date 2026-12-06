@@ -297,6 +297,51 @@ test('composeTierView：真实快照形状下五块数据都能算出来', async
   assert.ok(view.devices.some((device) => device.diskId === 'vol-stage' && device.online === true));
 });
 
+test('看板：某层没登记盘时，明说这部分副本不会进待写队列', async () => {
+  // 真实场景：Archive 是「异地归档」，还没插盘；hard.rare 要 Cold + Archive，
+  // 归档那一份没有落点 → 明细标 blocked、队列里根本没有它。不写一句告警的话，
+  // 页面上看起来就是「我打了标签、也配了规则，怎么一点待写动作都没有」。
+  const config = await loadConfig({
+    tiers: [
+      { id: 'Stage', alwaysOnline: true, disks: ['vol-stage'] },
+      { id: 'Hot', alwaysOnline: true, disks: ['vol-hot'] },
+      { id: 'Cold', alwaysOnline: false, disks: ['vol-cold'] },
+      { id: 'Archive', alwaysOnline: false, offsite: true, disks: [] },
+    ],
+  });
+  const diffs = [diffSpec(resolveSpec(file({ tags: ['ret:hard', 'use:rare'] }), config), indexWith(), config)];
+  const view = composeTierView({
+    rawConfig: config.raw,
+    files: [file({ tags: ['ret:hard', 'use:rare'] })],
+    bundles: [],
+    hostInfo: null,
+    copyIndex: indexWith(),
+    generatedAt: 1700000000000,
+  });
+  const alert = view.alerts.find((item) => item.code === 'tier.no-disk');
+  assert.ok(alert, `应该有 tier.no-disk 告警，实际：${view.alerts.map((a) => a.code).join(',')}`);
+  assert.equal(alert.level, 'error');
+  assert.match(alert.message, /Archive/);
+  assert.match(alert.message, /1 个文件/);
+  assert.match(alert.message, /待写队列/);
+  // 归档那一份确实没成为写动作，只剩冷层那一份在排队。
+  assert.deepEqual(view.queue.map((row) => row.to), ['Cold']);
+  assert.equal(diffs[0].status, 'blocked');
+});
+
+test('看板：所有层都挂了盘时不出这条告警（不制造假警报）', async () => {
+  const config = await loadConfig();
+  const view = composeTierView({
+    rawConfig: config.raw,
+    files: [file({ tags: ['ret:hard', 'use:rare'] })],
+    bundles: [],
+    hostInfo: null,
+    copyIndex: indexWith(),
+    generatedAt: 1700000000000,
+  });
+  assert.equal(view.alerts.some((item) => item.code === 'tier.no-disk'), false);
+});
+
 test('summarizeSpecs：状态分布与目标层计数', async () => {
   const config = await loadConfig();
   const diffs = [

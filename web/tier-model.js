@@ -1117,6 +1117,23 @@ export function dashboardView(input = {}) {
   // 违规与证据缺口
   const insufficient = diffs.filter((item) => item.status === 'insufficient').length;
   if (insufficient) alerts.push({ level: 'error', code: 'evidence.insufficient', message: `${insufficient} 个文件所在 bundle 不完整或缺少 hash，不能据此判断达标` });
+  // 「规则要这一层的副本，但这层一块盘都没登记」：这种要求没有落点，永远不会变成待写动作，
+  // 只会在明细里标 blocked。不单独说一句的话，页面上看起来就是「打了标签却毫无反应」。
+  const noDiskFiles = new Map();
+  for (const item of diffs) {
+    for (const action of asArray(item.actions)) {
+      if (action.op !== 'blocked' || !/未登记任何盘/.test(String(action.reason || ''))) continue;
+      if (!noDiskFiles.has(action.tier)) noDiskFiles.set(action.tier, new Set());
+      noDiskFiles.get(action.tier).add(item.fileKey);
+    }
+  }
+  for (const [tier, keys] of noDiskFiles) {
+    alerts.push({
+      level: 'error',
+      code: 'tier.no-disk',
+      message: `${keys.size} 个文件要求 ${tier} 副本，但 ${tier} 一块盘都没登记——这部分不会出现在待写队列，只在逐文件明细里标「不可执行」`,
+    });
+  }
   if (summary.violations) alerts.push({ level: 'warn', code: 'policy.violations', message: `${summary.violations} 条 hard 规则校验未通过（副本数/异地/离线）` });
   for (const error of cfg.errors) alerts.push({ level: 'error', code: error.code, message: error.message });
 

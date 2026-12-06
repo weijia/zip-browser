@@ -168,7 +168,11 @@ export function initTierDashboard(options = {}) {
 
 function guard(promise) {
   Promise.resolve(promise).catch((error) => {
-    if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
+    const text = error?.message || String(error);
+    if (typeof hooks.status === 'function') hooks.status(text, true);
+    // 失败必须写在眼睛所在的地方：状态栏在页面最底部，改完矩阵时根本看不到，
+    // 一次「以为存上了其实没存」的代价就是后面所有判断都基于旧配置。
+    flash(`没保存上：${text}`, true);
   });
 }
 
