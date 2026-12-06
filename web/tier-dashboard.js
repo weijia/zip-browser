@@ -28,7 +28,14 @@ import {
   setTierAlias,
   removeTierAlias,
 } from './tier-actions.js';
-import { renderTierHtml, tierSidebarHtml, when, formatBytes, TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH } from './tier-view.js';
+import { renderTierHtml, tierSidebarHtml, tierBlocks, when, formatBytes, TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH } from './tier-view.js';
+import {
+  patchTierStage,
+  syncDirRows as applyDirRows,
+  syncRuleCells as applyRuleCells,
+  createDirState,
+  TIER_BLOCK_ORDER,
+} from './tier-dom.js';
 
 const CONFIG_FALLBACKS = [TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH];
 
@@ -37,6 +44,15 @@ let cache = null;
 let loading = null;
 let lastHostInfo = null;
 let lastRawConfig = null;
+// 上一次读到的「事实」（ufs 快照、副本记录、主机遥测）。改规则只换配置，
+// 事实没变，直接用这份在内存里重算，不必再扫一遍盘。
+let lastSnapshot = null;
+// 目录折叠状态按「路径」记，不按 d1/d2 这种序号：规则一改行序就变，序号会串味。
+const dirState = createDirState();
+// 哪几格矩阵被展开着。重画后保持原样，不然改一下副本份数，格子自己收起来了。
+const openCells = new Set();
+// 页面上的块，按这个顺序决定「新出现的一块该插在哪」。
+const BLOCK_ORDER = TIER_BLOCK_ORDER;
 
 export function initTierDashboard(options = {}) {
   hooks = options;
@@ -156,6 +172,31 @@ function guard(promise) {
   });
 }
 
+let toastTimer = null;
+
+/**
+ * 一句轻提示：改了哪条、算成什么样。3 秒多自己消失，不占地方、不用点确定。
+ *
+ * 状态栏也会写同一句（那里能回看），但状态栏在页面最底部，改完规则眼睛还在矩阵那块，
+ * 所以这里再浮一个。
+ */
+function flash(text, bad = false) {
+  if (typeof document === 'undefined' || !text) return;
+  let box = document.querySelector('.tier-toast');
+  if (!box) {
+    box = document.createElement('div');
+    box.className = 'tier-toast';
+    box.setAttribute('role', 'status');
+    box.setAttribute('aria-live', 'polite');
+    document.body.append(box);
+  }
+  box.textContent = text;
+  box.classList.toggle('bad', bad === true);
+  box.classList.add('on');
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => box.classList.remove('on'), 3600);
+}
+
 /** 点格子的摘要行：就地展开/收起编辑区，纯 DOM，不发请求。 */
 function toggleRuleCell(button) {
   const cell = button.closest('.tier-rule-cell');
@@ -163,6 +204,14 @@ function toggleRuleCell(button) {
   if (!edit) return;
   edit.hidden = !edit.hidden;
   cell.classList.toggle('open', !edit.hidden);
+  const key = `${cell.dataset.ret}.${cell.dataset.use}`;
+  if (edit.hidden) openCells.delete(key);
+  else openCells.add(key);
+}
+
+/** 把「哪几格开着」套到当前的格子 DOM 上：整页重画和就地换块都走这一条。 */
+function syncRuleCells(root = document) {
+  applyRuleCells(root, openCells);
 }
 
 /**
@@ -170,23 +219,16 @@ function toggleRuleCell(button) {
  * 一万行明细重绘一次要几秒，折叠这种事必须立刻有反馈。
  */
 function toggleDirRow(button) {
-  const id = button.dataset.dirId;
+  const key = button.dataset.dirKey;
   const table = button.closest('table');
-  if (!id || !table) return;
-  const collapsed = button.dataset.collapsed === '1';
-  const next = !collapsed;
-  button.dataset.collapsed = next ? '1' : '0';
-  button.classList.toggle('collapsed', next);
-  button.setAttribute('aria-expanded', collapsed ? 'true' : 'false');
-  // 一行该不该露，只看它所有祖先（含刚点的这一层）是不是都开着；
-  // 这样展开子目录不会把折叠的父级内容顶出来。
-  const isOpen = (ancestor) => table.querySelector(`tr[data-dir-id="${ancestor}"]`)
-    ?.querySelector('[data-action="tier-dir-toggle"]')?.dataset.collapsed !== '1';
-  for (const row of table.querySelectorAll('tr[data-ancestry]')) {
-    const ancestors = String(row.dataset.ancestry || '').split(' ').filter(Boolean);
-    if (!ancestors.includes(id)) continue;
-    row.hidden = !ancestors.every(isOpen);
-  }
+  if (!key || !table) return;
+  dirState.set(key, button.dataset.collapsed !== '1');
+  syncDirRows(table);
+}
+
+/** 折叠状态按路径记（详见 tier-dom.js）：规则一改行序全变，序号对不上，路径能对上。 */
+function syncDirRows(table) {
+  applyDirRows(table, dirState);
 }
 
 /** 页面上的一条动作被点中：执行 → 重读快照，让这条从「待写」里消失。 */
@@ -204,9 +246,12 @@ async function runOneCopy(button) {
   try {
     const result = await runCopyAction(row, { api: hooks.api, status: hooks.status });
     if (result.ok) {
-      // 记账成功后重新评估：diffSpec 认到这份副本，本条自然从队列里消失。
-      cache = null;
-      await renderTierDashboard({ kind: 'tier', path: '/refresh' });
+      // 复制成功 = 新事实（多了一条副本记录）。只重读副本账与水位，就地把它从队列里摘掉。
+      const view = await refreshInPlace({ rereadFacts: true, message: result.message || '已复制并记账' });
+      if (!view) {
+        cache = null;
+        await renderTierDashboard({ kind: 'tier', path: '/refresh' });
+      }
       return;
     }
     if (typeof hooks.status === 'function') hooks.status(result.message, true);
@@ -232,8 +277,11 @@ async function runGroupCopy(button) {
   try {
     const result = await runCopyGroup(group, { api: hooks.api, status: hooks.status });
     if (result.ok) {
-      cache = null;
-      await renderTierDashboard({ kind: 'tier', path: '/refresh' });
+      const view = await refreshInPlace({ rereadFacts: true, message: result.message || '这一组已搬完' });
+      if (!view) {
+        cache = null;
+        await renderTierDashboard({ kind: 'tier', path: '/refresh' });
+      }
       return;
     }
     if (typeof hooks.status === 'function') hooks.status(result.message, true);
@@ -265,8 +313,11 @@ async function generateConfig(button) {
     if (typeof hooks.status === 'function') hooks.status(`已写入 ${written}：${notes.join('；')}`);
     // 写完立刻重算：能算出动作就直接列出来，算不出来（层位留空）也会说明原因。
     lastRawConfig = config;
-    cache = null;
-    await renderTierDashboard({ rawConfig: config });
+    const view = await refreshInPlace({ config });
+    if (!view) {
+      cache = null;
+      await renderTierDashboard({ rawConfig: config });
+    }
   } finally {
     button.dataset.running = '';
     button.disabled = false;
@@ -295,10 +346,12 @@ async function toggleDisk(chip) {
     await writeTierConfig(config);
     if (typeof hooks.status === 'function') hooks.status(`${tier} ${wantOn ? '挂上' : '摘掉'} ${volumeId}：已写回配置`);
     lastRawConfig = config;
-    cache = null;
-    // 把刚写进去的配置一起带回去重绘：不再依赖「写后立刻读回」，
-    // 数据组读回滞后时页面也不会看起来没生效。
-    await renderTierDashboard({ rawConfig: config });
+    // 层位只改配置，事实没变：就地重算，不重扫 ufs，也不重建整个页面。
+    const view = await refreshInPlace({ config, message: `${tier} ${wantOn ? '挂上' : '摘掉'} ${volumeId}，已写回配置` });
+    if (!view) {
+      cache = null;
+      await renderTierDashboard({ rawConfig: config });
+    }
   } finally {
     chip.dataset.running = '';
     chip.disabled = false;
@@ -345,12 +398,18 @@ async function persistRules(config, message) {
   const before = queueStats(cache);
   await writeTierConfig(config);
   lastRawConfig = config;
-  cache = null;
-  await renderTierDashboard({ rawConfig: config });
-  const after = queueStats(cache);
+  // 只换了配置：复用上次读到的事实重算，整页不动，改完只看见这一块和状态栏变了。
+  let view = await refreshInPlace({ config });
+  if (!view) {
+    cache = null;
+    await renderTierDashboard({ rawConfig: config });
+    view = cache;
+  }
+  const after = queueStats(view);
   if (typeof hooks.status === 'function') {
     hooks.status(`${message}：队列 ${before.rows} → ${after.rows} 条，待写 ${formatBytes(before.bytes)} → ${formatBytes(after.bytes)}`);
   }
+  flash(`已保存 · ${message} · 队列 ${before.rows} → ${after.rows} 条，待写 ${formatBytes(before.bytes)} → ${formatBytes(after.bytes)}`);
 }
 
 function describeCell(ret, use, copies) {
@@ -725,12 +784,8 @@ export async function renderTierDashboard(options = {}) {
   if (!loading) {
     loading = loadSnapshot({ configOverride: options.rawConfig })
       .then((snapshot) => {
-        const view = composeTierView({ ...snapshot, generatedAt: Date.now() });
-        // 层位编辑面板只依赖「已有配置 + 本机卷」，缺配置时不渲染。
-        view.editor = tierEditorModel({ rawConfig: snapshot.rawConfig, hostInfo: snapshot.hostInfo });
-        // 规则矩阵面板：行/列取自 labels，格子取自 baseMatrix，缺格要显式标出来。
-        view.matrix = snapshot.rawConfig ? matrixModel({ rawConfig: snapshot.rawConfig }) : null;
-        return view;
+        lastSnapshot = snapshot;
+        return buildView(snapshot);
       })
       .then((view) => {
         cache = view;
@@ -743,6 +798,16 @@ export async function renderTierDashboard(options = {}) {
   paint(await loading);
 }
 
+/** 用一份「事实 + 配置」算出整页视图。改规则时换掉配置、复用事实。 */
+function buildView(snapshot) {
+  const view = composeTierView({ ...snapshot, generatedAt: Date.now() });
+  // 层位编辑面板只依赖「已有配置 + 本机卷」，缺配置时不渲染。
+  view.editor = tierEditorModel({ rawConfig: snapshot.rawConfig, hostInfo: snapshot.hostInfo });
+  // 规则矩阵面板：行/列取自 labels，格子取自 baseMatrix，缺格要显式标出来。
+  view.matrix = snapshot.rawConfig ? matrixModel({ rawConfig: snapshot.rawConfig }) : null;
+  return view;
+}
+
 function paint(view) {
   const stage = document.getElementById('stage');
   if (!stage) return;
@@ -753,6 +818,73 @@ function paint(view) {
   // 不进 list-mode 时 stage-scroll 没有受限高度、自身滚不动，而它的 overscroll-behavior: contain
   // 会把滚轮吞掉、也不交给父层 .stage —— 表现就是滚动条在、滚轮无效。
   stage.classList.add('list-mode');
+  syncDirRows(stage.querySelector('[data-tier-block="queue"] table'));
+  syncRuleCells(stage);
+}
+
+/** 就地换块（实现在 tier-dom.js）。换完只留侧栏刷新与提示，页面本身不重建。 */
+function patchStage(view, names = BLOCK_ORDER) {
+  const stage = document.getElementById('stage');
+  if (!stage) return false;
+  const patched = patchTierStage({
+    stage,
+    html: tierBlocks(view),
+    order: BLOCK_ORDER,
+    dirState,
+    openCells,
+    names,
+  });
+  if (!patched) return false;
+  const sidebar = document.getElementById('sidebar');
+  if (sidebar) sidebar.innerHTML = tierSidebarHtml(view);
+  return true;
+}
+
+/**
+ * 不刷新页面地把新结论摆上去。
+ *
+ * - 只改配置时（规则/标签/别名/层位）：复用上次读到的事实，在内存里重算，不重扫 ufs。
+ * - 真的产生了新事实时（复制完成）：只重读副本记录与主机遥测，ufs 快照不动。
+ *
+ * 返回 null 表示页面还没有可复用的基础（第一次进页面、或本来缺配置），调用方退回整页渲染。
+ */
+async function refreshInPlace({ config = null, message = '', rereadFacts = false } = {}) {
+  // 上一次页面是「缺配置」状态时没有可复用的视图，也没地方就地换块——交回整页渲染。
+  if (!lastSnapshot || !lastSnapshot.rawConfig) return null;
+  let snapshot = lastSnapshot;
+  if (config) snapshot = { ...snapshot, rawConfig: config };
+  if (rereadFacts) {
+    const connected = getConnectedFs();
+    if (connected?.fp) {
+      try {
+        snapshot = { ...snapshot, copyIndex: buildCopyIndex(await readAllCopyRecords(connected)) };
+      } catch (error) {
+        if (typeof hooks.status === 'function') hooks.status(`重读副本记录失败：${error?.message || error}`, true);
+      }
+    }
+    if (typeof hooks.api === 'function') {
+      try {
+        const hostInfo = await hooks.api('/api/hostinfo');
+        if (hostInfo) {
+          snapshot = { ...snapshot, hostInfo };
+          lastHostInfo = hostInfo;
+        }
+      } catch {
+        // 拿不到水位就沿用旧值；这不影响「谁该搬到哪」的判断。
+      }
+    }
+  }
+  const view = buildView(snapshot);
+  lastSnapshot = snapshot;
+  cache = view;
+  if (!patchStage(view)) {
+    paint(view);
+  }
+  if (message) {
+    if (typeof hooks.status === 'function') hooks.status(message);
+    flash(message);
+  }
+  return view;
 }
 
 export function resetTierCache() {

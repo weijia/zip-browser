@@ -1072,6 +1072,18 @@ button.sel-pill:hover { filter: brightness(.92); }
 .tier-run[disabled] { opacity: .6; cursor: progress; }
 .tier-blocked { color: var(--text-3); font-size: 11px; border-bottom: 1px dotted currentColor; cursor: help; }
 .tier-hint-inline { color: var(--text-3); font-size: 11px; margin-left: 8px; }
+/* 改完就一句话：浮在底部中间，3 秒多自己消失，不挡内容、不用点。 */
+.tier-toast {
+  position: fixed; left: 50%; bottom: 48px; transform: translate(-50%, 12px);
+  max-width: min(88vw, 720px); padding: 9px 14px; border-radius: 10px;
+  background: var(--bg-2, #222); color: var(--text-1);
+  border: 1px solid var(--border-2, rgba(255, 255, 255, .16));
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .28);
+  font-size: 12px; line-height: 1.5; z-index: 90;
+  opacity: 0; pointer-events: none; transition: opacity .18s ease, transform .18s ease;
+}
+.tier-toast.on { opacity: 1; transform: translate(-50%, 0); }
+.tier-toast.bad { border-color: var(--danger, #d4553d); color: var(--danger, #d4553d); }
 /* 层位按钮：未挂的是描边，挂上的是实心，点一下即存。 */
 .tier-chip {
   font: inherit; font-size: 12px; line-height: 1.6;

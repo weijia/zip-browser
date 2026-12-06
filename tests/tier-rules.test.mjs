@@ -19,7 +19,7 @@ import {
   removeTierAlias,
   fillTierMatrix,
 } from '../web/tier-actions.js';
-import { renderTierHtml } from '../web/tier-view.js';
+import { renderTierHtml, tierBlocks } from '../web/tier-view.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -426,4 +426,96 @@ test('matrixModel / renderTierHtml：别名区能看能改，四个维度都有�
   assert.ok(html.includes('data-action="tier-alias-dim"'), '要能选映射');
   assert.ok(html.includes('ret:normal use:rare'), '映射结果要显出来');
   assert.ok(!html.includes('undefined'), '别名区出现了 undefined');
+});
+
+// ---- 就地换块：改配置后不整页重画 ----
+
+/** 一份最小可用视图：只测「块的边界」和「目录身份」，不关心具体数字。 */
+function blankView(over = {}) {
+  return {
+    missingConfig: false,
+    generatedAt: 1700000000000,
+    cards: {
+      stage: { tier: 'Stage', disks: [], worstPercent: -1, warnPercent: 80 },
+      queue: { total: 0, executable: 0, groups: 0, overdue: 0, pendingLanded: false },
+      online: { total: 0, online: 0 },
+      verify: { anomalies: 0 },
+      fleet: null,
+    },
+    alerts: [],
+    degraded: [],
+    fleet: null,
+    devices: [],
+    queue: [],
+    groups: [],
+    files: [],
+    summary: { files: 0, bytes: 0, byStatus: {}, byTier: {}, violations: 0 },
+    tiers: [],
+    editor: null,
+    matrix: null,
+    ...over,
+  };
+}
+
+test('tierBlocks：每块自带 data-tier-block，规则/标签/别名拆成三个能分别替换的块', async () => {
+  const model = matrixModel({ rawConfig: await rawConfig() });
+  const blocks = tierBlocks(blankView({ matrix: model }));
+  assert.deepEqual(Object.keys(blocks).sort(),
+    ['alerts', 'alias', 'cards', 'devices', 'editor', 'fleet', 'groups', 'labels', 'queue', 'rules']);
+
+  for (const [name, html] of Object.entries(blocks)) {
+    if (!html) continue;
+    assert.ok(html.includes(`data-tier-block="${name}"`), `${name} 块缺自己的标识`);
+    assert.ok(html.trimStart().startsWith('<div'), `${name} 必须是单根节点，否则替换时会带走邻居`);
+  }
+  // 三块各管一段：替换矩阵不能把标签取值和别名一起冲掉。
+  assert.ok(!blocks.rules.includes('标签取值'));
+  assert.ok(!blocks.rules.includes('标签别名'));
+  assert.ok(blocks.labels.includes('标签取值'));
+  assert.ok(blocks.alias.includes('标签别名'));
+});
+
+test('tierBlocks：告警消失时返回空串（页面据此把这一块摘掉）', () => {
+  const withAlert = blankView({ alerts: [{ level: 'error', message: '装不下' }] });
+  assert.ok(tierBlocks(withAlert).alerts.includes('装不下'));
+  assert.equal(tierBlocks(blankView()).alerts, '');
+});
+
+test('明细树的目录身份用路径：队列顺序变了，dir-key 与 parent-key 都不变', () => {
+  const row = (name, dir) => ({
+    fileKey: `vol:BEDE-7CA6/AllBackup/${dir}/${name}`,
+    name,
+    rel: `${dir}/${name}`,
+    dir,
+    bundleId: 'vol:BEDE-7CA6/AllBackup',
+    year: '2026',
+    size: 1024,
+    from: '—',
+    to: 'Cold',
+    diskId: 'vol:4E21-0000',
+    encrypted: false,
+    copies: 0,
+    copySeq: 1,
+    copySlots: 1,
+    reason: 'base:normal.rare',
+    executable: true,
+    blockers: [],
+    sourcePath: `V:\\${dir}\\${name}`,
+    targetLetter: 'J',
+  });
+  const keysOf = (html) => [...html.matchAll(/<tr class="tier-dir-row[^"]*" data-dir-key="([^"]+)"/g)]
+    .map((match) => match[1])
+    .sort();
+
+  const a = tierBlocks(blankView({ queue: [row('a.txt', 'docs'), row('b.txt', 'docs/sub')], summary: { files: 2 } }));
+  const b = tierBlocks(blankView({ queue: [row('b.txt', 'docs/sub'), row('a.txt', 'docs')], summary: { files: 2 } }));
+
+  assert.deepEqual(keysOf(a.queue), keysOf(b.queue), '顺序一变身份就变，折叠状态会串味');
+  assert.deepEqual(keysOf(a.queue), [
+    'vol:BEDE-7CA6/AllBackup',
+    'vol:BEDE-7CA6/AllBackup/docs',
+    'vol:BEDE-7CA6/AllBackup/docs/sub',
+  ]);
+  // 文件行只记父目录，可见性靠一路往上问。
+  assert.match(a.queue, /<tr data-parent-key="vol:BEDE-7CA6\/AllBackup\/docs\/sub"[^>]*>[\s\S]*?b\.txt/);
 });

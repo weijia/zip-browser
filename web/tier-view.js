@@ -65,7 +65,7 @@ function cardsHtml(view) {
     ? `${cardHtml('主机 / 盘 / 卷', `${fleet.hosts} / ${fleet.disks} / ${fleet.volumes}`, `在线卷 ${fleet.onlineVolumes}${fleet.offlineVolumes ? ` · 离线 ${fleet.offlineVolumes}` : ''}${fleet.unknownVolumes ? ` · 未知 ${fleet.unknownVolumes}` : ''}`, fleet.offlineVolumes ? 'warn' : '')}
     ${cardHtml('总容量', fleet.sizeBytes == null ? '—' : esc(formatBytes(fleet.sizeBytes)), fleet.sizeBytes == null ? '没有任何卷的容量数据' : `剩余 ${formatBytes(fleet.freeBytes)}（${((fleet.freeBytes / fleet.sizeBytes) * 100).toFixed(1)}%）${fleet.suspectVolumes ? ` · ${fleet.suspectVolumes} 卷未计入` : ''}`)}`
     : '';
-  return `<div class="tier-cards">
+  return `<div class="tier-cards" data-tier-block="cards">
     ${fleetCards}
     ${cardHtml('Stage 用水位', esc(stageValue), stageHint, worst >= stage.warnPercent ? 'warn' : '')}
     ${cardHtml('待写动作', String(view.cards.queue.total), view.cards.queue.pendingLanded ? '来自 pending 队列' : 'pending 未落地，为规则算出的差量')}
@@ -123,7 +123,7 @@ function diskTableHtml(host) {
 function fleetHtml(view) {
   const fleet = view.fleet;
   if (!fleet || !(fleet.hosts || []).length) {
-    return `<div class="tier-block"><div class="tier-block-title">主机与磁盘</div><p class="tier-note">还没读到任何主机或磁盘：连上数据同步组后会按本机自动登记。</p></div>`;
+    return `<div class="tier-block" data-tier-block="fleet"><div class="tier-block-title">主机与磁盘</div><p class="tier-note">还没读到任何主机或磁盘：连上数据同步组后会按本机自动登记。</p></div>`;
   }
   const totals = fleet.totals || {};
   const totalLine = [
@@ -171,7 +171,7 @@ function fleetHtml(view) {
     </div>`;
   }).join('');
 
-  return `<div class="tier-block">
+  return `<div class="tier-block" data-tier-block="fleet">
     <div class="tier-block-title">存储总览 <span class="tier-count">${esc(totalLine)}</span></div>
     ${blocks}
   </div>`;
@@ -186,7 +186,7 @@ function alertsHtml(view) {
     rows.push(`<li class="tier-alert degraded"><b>降级</b> ${esc(item)}</li>`);
   }
   if (!rows.length) return '';
-  return `<div class="tier-block"><div class="tier-block-title">告警与降级</div><ul class="tier-alerts">${rows.join('')}</ul></div>`;
+  return `<div class="tier-block" data-tier-block="alerts"><div class="tier-block-title">告警与降级</div><ul class="tier-alerts">${rows.join('')}</ul></div>`;
 }
 
 /** 按目录：人按目录想事，标签也是打在目录上的，所以默认给这一层。 */
@@ -214,7 +214,7 @@ function groupsHtml(view) {
     </tr>`;
   }).join('');
   const runnable = groups.filter((group) => group.executable).length;
-  return `<div class="tier-block">
+  return `<div class="tier-block" data-tier-block="groups">
     <div class="tier-block-title">按目录搬 <span class="tier-count">${groups.length} 组 · 可点执行 ${runnable} · 共 ${view.queue.length} 个文件</span></div>
     <p class="tier-note">一个目录 + 一个目标层 = 一行。点一次把这一组的文件全搬过去：逐文件校验 hash、逐文件记副本账，
     遇到第一个失败就停并告诉你停在哪。一个目录里混了两个目标层，就会拆成两行。</p>
@@ -246,29 +246,29 @@ function queueBodyHtml(rows) {
   }
 
   const out = [];
-  let seq = 0;
-  const emitFiles = (node, depth, ancestors, hidden) => {
+  const emitFiles = (node, depth, hidden, parentKey) => {
     const sorted = [...node.rows].sort((a, b) => String(a.name).localeCompare(String(b.name))
       || String(a.to).localeCompare(String(b.to)));
-    for (const row of sorted) out.push(queueRowHtml(row, { depth, ancestors, hidden }));
+    for (const row of sorted) out.push(queueRowHtml(row, { depth, hidden, parentKey }));
   };
-  const emitNode = (node, depth, ancestors, hidden) => {
-    node.id = `d${++seq}`;
+  const emitNode = (node, depth, hidden, parentKey) => {
+    // 「这一层目录是谁」用路径当身份，不用 d1/d2 这种序号：规则一改，行序和序号都会变，
+    // 而路径不会。折叠状态靠它才留得住。
+    const key = parentKey ? `${parentKey}/${node.name}` : String(node.name);
     // 大目录默认收起来：1500 行一次铺满屏幕，人反而找不到自己那几行。
     // 最外层的 bundle 不收，否则一进来只剩几行标题，像数据没了。
     const collapsed = !hidden && depth > 0 && node.files >= AUTO_COLLAPSE_FILES;
-    out.push(dirRowHtml(node, depth, ancestors, hidden, collapsed));
-    const lineage = [...ancestors, node.id];
+    out.push(dirRowHtml(node, depth, hidden, collapsed, key, parentKey));
     const childHidden = hidden || collapsed;
-    emitFiles(node, depth + 1, lineage, childHidden);
+    emitFiles(node, depth + 1, childHidden, key);
     for (const child of [...node.children.values()].sort(bySizeThenName)) {
-      emitNode(child, depth + 1, lineage, childHidden);
+      emitNode(child, depth + 1, childHidden, key);
     }
   };
 
   for (const root of [...roots.values()].sort(bySizeThenName)) {
     rollupQueueNode(root);
-    emitNode(root, 0, [], false);
+    emitNode(root, 0, false, '');
   }
   return out.join('');
 }
@@ -302,14 +302,14 @@ function bySizeThenName(a, b) {
   return (b.sizeBytes || 0) - (a.sizeBytes || 0) || String(a.name).localeCompare(String(b.name));
 }
 
-function dirRowHtml(node, depth, ancestors, hidden, collapsed) {
+function dirRowHtml(node, depth, hidden, collapsed, key, parentKey) {
   // bundle 这一级就是「一个目录」，路径很长时只留尾巴，完整 id 放 title。
   const full = node.isBundle ? (String(node.name).replace(/^vol:[^/]+\//, '') || '（bundle 根目录）') : node.name;
   const parts = String(full).split('/').filter(Boolean);
   const label = parts.length > 3 ? `…/${parts.slice(-2).join('/')}` : full;
-  return `<tr class="tier-dir-row${node.isBundle ? ' tier-dir-root' : ''}" data-dir-id="${node.id}" data-ancestry="${ancestors.join(' ')}"${hidden ? ' hidden' : ''}>
+  return `<tr class="tier-dir-row${node.isBundle ? ' tier-dir-root' : ''}" data-dir-key="${esc(key)}" data-parent-key="${esc(parentKey || '')}"${hidden ? ' hidden' : ''}>
       <td colspan="8" style="padding-left:${8 + depth * 18}px">
-        <button type="button" class="tier-dir-toggle${collapsed ? ' collapsed' : ''}" data-action="tier-dir-toggle" data-dir-id="${node.id}"
+        <button type="button" class="tier-dir-toggle${collapsed ? ' collapsed' : ''}" data-action="tier-dir-toggle" data-dir-key="${esc(key)}"
           data-collapsed="${collapsed ? '1' : '0'}" aria-expanded="${collapsed ? 'false' : 'true'}" title="展开 / 折叠">▾</button>
         <b title="${esc(node.name)}">${esc(label)}</b>
         <span class="tier-dir-meta">${node.files} 个文件 · ${esc(formatBytes(node.sizeBytes))}</span>
@@ -317,7 +317,7 @@ function dirRowHtml(node, depth, ancestors, hidden, collapsed) {
     </tr>`;
 }
 
-function queueRowHtml(row, { depth = 0, ancestors = [], hidden = false } = {}) {
+function queueRowHtml(row, { depth = 0, hidden = false, parentKey = '' } = {}) {
   const title = row.executable
     ? `${row.sourcePath || '源路径未知'} → ${row.targetLetter || '?'}:\\zip-tiers\\${row.to}\\${row.year || '?'}\\${row.rel || ''}`
     : (row.blockers || []).join('；');
@@ -326,7 +326,7 @@ function queueRowHtml(row, { depth = 0, ancestors = [], hidden = false } = {}) {
     : `<span class="tier-blocked" title="${esc(title)}">不可执行</span>`;
   // 同一份规则的多个副本会各占一行，行上标「第 k/n 份」，否则「同一依据出现两次」会被当成重复。
   const slot = row.copySlots > 1 && row.copySeq ? ` · 第 ${row.copySeq}/${row.copySlots} 份` : '';
-  return `<tr data-ancestry="${ancestors.join(' ')}"${hidden ? ' hidden' : ''}>
+  return `<tr data-parent-key="${esc(parentKey)}"${hidden ? ' hidden' : ''}>
       <td class="tier-file" title="${esc(row.fileKey)}" style="padding-left:${8 + depth * 18}px">${esc(row.name)}</td>
       <td class="num">${esc(formatBytes(row.size))}</td>
       <td>${esc(row.from)} → <b>${esc(row.to)}</b></td>
@@ -342,11 +342,11 @@ function queueHtml(view) {
   const QUEUE_RENDER_LIMIT = 2000;
   const rows = (view.queue || []).slice(0, QUEUE_RENDER_LIMIT);
   if (!rows.length) {
-    return `<div class="tier-block"><div class="tier-block-title">待写动作</div><p class="tier-note">${view.summary.files ? '当前布局已满足配置，没有待写动作。' : '没有可评估的文件（ufs 快照为空）。'}</p></div>`;
+    return `<div class="tier-block" data-tier-block="queue"><div class="tier-block-title">待写动作</div><p class="tier-note">${view.summary.files ? '当前布局已满足配置，没有待写动作。' : '没有可评估的文件（ufs 快照为空）。'}</p></div>`;
   }
   const body = queueBodyHtml(rows);
   const runnable = (view.queue || []).filter((row) => row.executable).length;
-  return `<div class="tier-block">
+  return `<div class="tier-block" data-tier-block="queue">
     <div class="tier-block-title">待写动作 <span class="tier-count">${view.queue.length} 条${view.queue.length > rows.length ? `，显示前 ${rows.length}` : ''} · 可点执行 ${runnable}</span></div>
     <p class="tier-note">逐文件明细按真实目录层级展开：bundle → 子目录 → 文件，目录行上是整棵子树的文件数与体积，
     点目录前的三角可以折叠。判定仍然逐文件（同一目录可能混层），但摆法和实际搬运一致。</p>
@@ -359,7 +359,7 @@ function queueHtml(view) {
 
 function devicesHtml(view) {
   if (!view.devices?.length) {
-    return `<div class="tier-block"><div class="tier-block-title">盘与层</div><p class="tier-note">配置里还没有登记任何盘。</p></div>`;
+    return `<div class="tier-block" data-tier-block="devices"><div class="tier-block-title">盘与层</div><p class="tier-note">配置里还没有登记任何盘。</p></div>`;
   }
   const body = view.devices.map((device) => `<tr>
       <td>${esc(device.tier)}</td>
@@ -372,7 +372,7 @@ function devicesHtml(view) {
       <td class="tier-col-opt">${device.isSyncDisk ? '同步盘' : ''}${device.offsite ? (device.isSyncDisk ? ' · 异地' : '异地') : ''}${!device.isSyncDisk && !device.offsite ? '—' : ''}</td>
       <td>${esc(device.trust)}</td>
     </tr>`).join('');
-  return `<div class="tier-block">
+  return `<div class="tier-block" data-tier-block="devices">
     <div class="tier-block-title">盘与层</div>
     <div class="tier-table-wrap"><table class="tier-table">
       <thead><tr><th>层</th><th>盘</th><th>主机</th><th>盘符</th><th>状态</th><th class="num">已用</th><th class="num tier-col-opt">容量</th><th class="tier-col-opt">属性</th><th>信任</th></tr></thead>
@@ -406,7 +406,7 @@ function tierEditorHtml(view) {
   const empty = editor.options.length
     ? ''
     : '<p class="tier-note">没有可选卷：本机只认到虚拟盘或拿不到容量，插上真盘再刷新。</p>';
-  return `<div class="tier-block">
+  return `<div class="tier-block" data-tier-block="editor">
     <div class="tier-block-title">层位设置 <span class="tier-count">点一下就保存</span></div>
     <p class="tier-note">这里改的就是配置里的 <code>tiers[].disks</code>（<code>${esc(editor.path)}</code>）。
     规则矩阵、加密策略那些不动——改层位不会顺手改规则。</p>
@@ -476,7 +476,7 @@ function rulesHtml(view) {
           <button type="button" class="tv-mini" data-action="tier-rule-add">＋ 加一份</button>
           <label class="tier-rule-flag"><input type="checkbox" data-action="tier-rule-keep"${cell.keep === 'index-only' ? ' checked' : ''}> 仅索引（不留实体）</label>
         </div>
-        <p class="tier-note">规则路径里会记成 <code>base:${esc(key)}</code>；改完立刻重算队列。</p>
+        <p class="tier-note">规则路径里会记成 <code>base:${esc(key)}</code>；改完就地重算，不刷新页面。</p>
       </div>
     </div>`;
   };
@@ -505,6 +505,20 @@ function rulesHtml(view) {
       <span class="tier-legend-item">没打标就是 <b>${esc(matrix.defaults?.ret || 'normal')}</b> · <b>${esc(matrix.defaults?.use || 'migration')}</b> · <b>${esc(matrix.defaults?.sec || 'normal')}</b></span></div>
   </div>`;
 
+  return `<div class="tier-block" data-tier-block="rules">
+    <div class="tier-block-title">规则矩阵 <span class="tier-count">点一格展开改</span></div>
+    <p class="tier-note">行是保留等级 <code>ret</code>，列是使用方式 <code>use</code>；每格写「要几份、放哪层」，
+    就是配置里的 <code>ruleEngine.baseMatrix</code>。
+    ${matrix.missingCount ? `<b>${matrix.missingCount} 格缺失</b>，缺格会静默按兜底行处理——建议补齐。` : '九格齐全。'}</p>
+    ${legendHtml}
+    <div class="tier-rules">${rows}</div>
+  </div>`;
+}
+
+/** 标签取值与未知格兜底：`labels` 认哪些值，以及认不出来时按哪一行走。 */
+function labelsHtml(view) {
+  const matrix = view.matrix;
+  if (!matrix) return '';
   const labelRow = (dim, hint) => {
     const values = matrix.labels[dim].values;
     const chips = values.map((value) => `<span class="tier-chip on">${esc(value)}
@@ -522,7 +536,27 @@ function rulesHtml(view) {
     `<option value="${esc(ret)}"${ret === unknown.to ? ' selected' : ''}>${esc(ret)}</option>`
   )).join('');
 
-  // 别名：普通标签 → 维度标签。四个下拉对应 ret/use/size/sec，留空就是不映射这一维。
+  return `<div class="tier-block" data-tier-block="labels">
+    <div class="tier-block-title">标签取值 <span class="tier-count">加值自动补矩阵</span></div>
+    <p class="tier-note">这里是 <code>labels</code> 认哪些值：<code>ret:xxx</code> / <code>use:xxx</code> 打在目录上会被整棵子树继承。
+    加一个新取值会自动按 <code>normal</code> 补齐矩阵缺格；删取值会连带删掉对应行列。</p>
+    ${labelRow('ret', '如 archive')}
+    ${labelRow('use', '如 archive')}
+    <p class="tier-note">标签里写了上面没有的值（例如 <code>ret:archive</code> 但 ret 没登记 <code>archive</code>），
+    这个值会被丢掉，再按下面选的那一行兜底——所以加完值记得核对这里。</p>
+    <div class="tier-label-row">
+      <span class="tier-label-dim">未知格</span>
+      <select data-action="tier-unknown-cell" title="标签值不在 labels 里时按哪一行兜底">${unknownOptions}</select>
+      <label class="tier-rule-flag"><input type="checkbox" data-action="tier-unknown-audit"${unknown.audit ? ' checked' : ''}> 审计告警</label>
+      ${unknown.legacy ? '<span class="tier-hint-inline">配置里还是旧的说明文字，代码不读它；改一下这里才会真正生效</span>' : ''}
+    </div>
+  </div>`;
+}
+
+/** 标签别名：普通标签 → 维度标签。 */
+function aliasHtml(view) {
+  const matrix = view.matrix;
+  if (!matrix) return '';
   const aliasDimSelect = (alias, dim) => {
     const values = matrix.dimValues?.[dim] || [];
     const current = alias.dims?.[dim] || '';
@@ -542,7 +576,7 @@ function rulesHtml(view) {
       <button type="button" class="tier-chip-x" data-action="tier-alias-del" data-alias="${esc(alias.alias)}" title="删掉这条别名">×</button>
     </div>`;
   }).join('');
-  const aliasHtml = `<div class="tier-block">
+  return `<div class="tier-block" data-tier-block="alias">
     <div class="tier-block-title">标签别名 <span class="tier-count">普通标签 → 维度标签</span></div>
     <p class="tier-note">ufs 里的普通标签（如 <code>ARCHIVE</code>、<code>备份</code>）在这里映射成维度标签。
     配成 <code>ARCHIVE → ret:normal + use:rare</code> 后，只打了 <code>ARCHIVE</code> 的文件就按 <code>normal.rare</code> 那格去落副本，
@@ -555,31 +589,6 @@ function rulesHtml(view) {
       <span class="tier-hint-inline">加完先点它右边四个下拉选映射；只加名字不选映射等于没生效</span>
     </div>
   </div>`;
-
-  return `<div class="tier-block">
-    <div class="tier-block-title">规则矩阵 <span class="tier-count">点一格展开改</span></div>
-    <p class="tier-note">行是保留等级 <code>ret</code>，列是使用方式 <code>use</code>；每格写「要几份、放哪层」，
-    就是配置里的 <code>ruleEngine.baseMatrix</code>。
-    ${matrix.missingCount ? `<b>${matrix.missingCount} 格缺失</b>，缺格会静默按兜底行处理——建议补齐。` : '九格齐全。'}</p>
-    ${legendHtml}
-    <div class="tier-rules">${rows}</div>
-  </div>
-  <div class="tier-block">
-    <div class="tier-block-title">标签取值 <span class="tier-count">加值自动补矩阵</span></div>
-    <p class="tier-note">这里是 <code>labels</code> 认哪些值：<code>ret:xxx</code> / <code>use:xxx</code> 打在目录上会被整棵子树继承。
-    加一个新取值会自动按 <code>normal</code> 补齐矩阵缺格；删取值会连带删掉对应行列。</p>
-    ${labelRow('ret', '如 archive')}
-    ${labelRow('use', '如 archive')}
-    <p class="tier-note">标签里写了上面没有的值（例如 <code>ret:archive</code> 但 ret 没登记 <code>archive</code>），
-    这个值会被丢掉，再按下面选的那一行兜底——所以加完值记得核对这里。</p>
-    <div class="tier-label-row">
-      <span class="tier-label-dim">未知格</span>
-      <select data-action="tier-unknown-cell" title="标签值不在 labels 里时按哪一行兜底">${unknownOptions}</select>
-      <label class="tier-rule-flag"><input type="checkbox" data-action="tier-unknown-audit"${unknown.audit ? ' checked' : ''}> 审计告警</label>
-      ${unknown.legacy ? '<span class="tier-hint-inline">配置里还是旧的说明文字，代码不读它；改一下这里才会真正生效</span>' : ''}
-    </div>
-  </div>
-  ${aliasHtml}`;
 }
 
 export function renderTierHtml(view) {
@@ -593,8 +602,29 @@ export function renderTierHtml(view) {
       ${fleetHtml(view)}
       ${view.missingConfig ? missingConfigHtml(view) : `${alertsHtml(view)}${groupsHtml(view)}${queueHtml(view)}${devicesHtml(view)}`}
       ${tierEditorHtml(view)}
-      ${view.missingConfig ? '' : rulesHtml(view)}
+      ${view.missingConfig ? '' : `${rulesHtml(view)}${labelsHtml(view)}${aliasHtml(view)}`}
     </div>`;
+}
+
+/**
+ * 按块给 HTML：改配置后只换该换的块，不整页重画。
+ *
+ * 每个块都是自包含的（不发请求、不依赖别块的 DOM），所以可以逐块 replace；
+ * 空串表示这块现在不该存在（例如没有告警），调用方据此把它摘掉。
+ */
+export function tierBlocks(view) {
+  return {
+    cards: view.missingConfig ? '' : cardsHtml(view),
+    fleet: fleetHtml(view),
+    alerts: view.missingConfig ? '' : alertsHtml(view),
+    groups: view.missingConfig ? '' : groupsHtml(view),
+    queue: view.missingConfig ? '' : queueHtml(view),
+    devices: view.missingConfig ? '' : devicesHtml(view),
+    editor: tierEditorHtml(view),
+    rules: view.missingConfig ? '' : rulesHtml(view),
+    labels: view.missingConfig ? '' : labelsHtml(view),
+    alias: view.missingConfig ? '' : aliasHtml(view),
+  };
 }
 
 export function tierSidebarHtml(view) {

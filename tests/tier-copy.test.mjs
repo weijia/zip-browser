@@ -307,7 +307,11 @@ test('renderTierHtml：逐文件明细铺成目录树，并标出「第 k/n 份�
   assert.match(html, /padding-left:44px/);
   // 折叠三角是可点的按钮，且每行都记了自己挂在谁下面。
   assert.match(html, /data-action="tier-dir-toggle"/);
-  assert.match(html, /data-ancestry="d1 d2"/);
+  // 身份用「路径」而不是 d1/d2 序号：规则一改行序全变，序号会串味，路径不会。
+  assert.match(html, /data-dir-key="vol:BEDE-7CA6\/AllBackup"/);
+  assert.match(html, /data-dir-key="vol:BEDE-7CA6\/AllBackup\/docs"/);
+  assert.match(html, /data-dir-key="vol:BEDE-7CA6\/AllBackup\/docs\/sub"/);
+  assert.match(html, /<tr data-parent-key="vol:BEDE-7CA6\/AllBackup\/docs"[^>]*>[\s\S]*?第 1\/2 份/);
   assert.match(html, /第 1\/2 份/);
   assert.match(html, /第 2\/2 份/);
 });
@@ -356,8 +360,8 @@ test('renderTierHtml：大目录默认折叠，文件行带 hidden，展开后�
   const html = renderTierHtml(view);
   // 120 个文件的目录默认收起：三角朝右、aria 说折叠、明细行先拿 hidden 藏住。
   assert.match(html, /class="tier-dir-toggle collapsed"[^>]*data-collapsed="1" aria-expanded="false"/);
-  assert.match(html, /<tr data-ancestry="d1 d2" hidden>/);
-  assert.equal((html.match(/<tr data-ancestry="d1 d2" hidden>/g) || []).length, 120);
+  assert.match(html, /<tr data-parent-key="vol:BEDE-7CA6\/big\/big" hidden>/);
+  assert.equal((html.match(/<tr data-parent-key="vol:BEDE-7CA6\/big\/big" hidden>/g) || []).length, 120);
 });
 
 test('副本记录：targetId 用 vol:<卷ID>，remotePath 用落点相对路径', () => {
