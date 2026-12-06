@@ -1,0 +1,330 @@
+// 分层存储规则内核单测：只测纯函数，不碰网络/磁盘/同步组。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  normalizeConfig,
+  parseTierTags,
+  classifySize,
+  resolveNodeTags,
+  resolveSpec,
+  diffSpec,
+  validateSpec,
+  summarizeSpecs,
+  dashboardView,
+  composeTierView,
+  tierOfDisk,
+  mediaTrustOf,
+  fileKeyForNode,
+} from '../web/tier-model.js';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+
+async function loadConfig(overrides = {}) {
+  const template = JSON.parse(await fs.readFile(path.join(here, '..', 'configs', 'tier-config.template.json'), 'utf8'));
+  const tiers = [
+    { id: 'Stage', alwaysOnline: true, isSyncDisk: false, role: 'pending-queue', disks: ['vol-stage'] },
+    { id: 'Hot', alwaysOnline: true, isSyncDisk: true, disks: ['vol-hot'] },
+    { id: 'Warm', alwaysOnline: true, isSyncDisk: false, disks: ['vol-warm'] },
+    { id: 'Cold', alwaysOnline: false, isSyncDisk: false, disks: ['vol-cold'] },
+    { id: 'Archive', alwaysOnline: false, isSyncDisk: false, offsite: true, disks: ['net:gitee:/remote'] },
+  ];
+  return normalizeConfig({
+    ...template,
+    tiers,
+    mediaTrust: { default: 'untrusted', trustedDisks: ['vol-stage', 'vol-hot', 'vol-warm', 'vol-cold'] },
+    ...overrides,
+  });
+}
+
+function file(overrides = {}) {
+  return {
+    fileKey: 'vol:vol-x/Photos/a.jpg',
+    name: 'a.jpg',
+    size: 10 * 1024 * 1024,
+    tags: [],
+    hash: 'sha256:aa',
+    ...overrides,
+  };
+}
+
+function indexWith(records = []) {
+  const byFileKey = new Map();
+  for (const record of records) {
+    const list = byFileKey.get(record.fileKey) || [];
+    list.push(record);
+    byFileKey.set(record.fileKey, list);
+  }
+  return { byFileKey };
+}
+
+test('normalizeConfig：空 tiers 报错，盘重复登记报冲突', () => {
+  const empty = normalizeConfig({ tiers: [] });
+  assert.equal(empty.errors[0].code, 'tiers.empty');
+
+  const dup = normalizeConfig({
+    tiers: [
+      { id: 'Hot', disks: ['vol-1'] },
+      { id: 'Cold', disks: ['vol-1'] },
+    ],
+  });
+  assert.ok(dup.errors.some((error) => error.code === 'disk.conflict'));
+});
+
+test('parseTierTags：未知取值与同维冲突都进 unknown，不静默覆盖', () => {
+  const parsed = parseTierTags(['ret:hard', 'ret:rare', 'sec:nope', 'public'], {
+    ret: { values: ['hard', 'normal', 'easy'] },
+    sec: { values: ['normal', 'private', 'license'] },
+  });
+  assert.equal(parsed.ret, 'hard');
+  assert.equal(parsed.sec, null);
+  assert.equal(parsed.unknown.length, 2);
+  assert.deepEqual(parsed.raw, ['ret:hard', 'ret:rare', 'sec:nope', 'public']);
+});
+
+test('classifySize：边界含等于', () => {
+  const thresholds = { small: 100, medium: 1024 };
+  assert.equal(classifySize(99 * 1024 * 1024, thresholds), 'small');
+  assert.equal(classifySize(100 * 1024 * 1024, thresholds), 'small');
+  assert.equal(classifySize(100.5 * 1024 * 1024, thresholds), 'medium');
+  assert.equal(classifySize(1024 * 1024 * 1024, thresholds), 'medium');
+  assert.equal(classifySize(1025 * 1024 * 1024, thresholds), 'large');
+});
+
+test('resolveNodeTags：根标签 + 各级祖先 + 自身标签并集', () => {
+  const tags = new Map([['', ['all']], ['Photos', ['dir']], ['Photos/a.jpg', ['file']]]);
+  assert.deepEqual(resolveNodeTags('Photos/a.jpg', tags).sort(), ['all', 'dir', 'file']);
+  assert.deepEqual(resolveNodeTags('Photos/b.jpg', tags).sort(), ['all', 'dir']);
+});
+
+test('fileKeyForNode：卷源拼 rootRel，本地源走 local:', () => {
+  assert.equal(
+    fileKeyForNode({ source: { kind: 'volume', volumeId: 'BEDE-7CA6', rel: 'codes/AllBackup' } }, 'a/b.apk'),
+    'vol:BEDE-7CA6/codes/AllBackup/a/b.apk',
+  );
+  assert.equal(
+    fileKeyForNode({ source: { kind: 'local', path: '/srv/data' } }, 'x.txt', 'box'),
+    'local:box:/srv/data/x.txt',
+  );
+});
+
+test('六条原规则组合逐条命中：R1/R2/R3/R4', async () => {
+  const config = await loadConfig();
+
+  const hardFrequent = resolveSpec(file({ tags: ['ret:hard', 'use:frequent'] }), config);
+  assert.deepEqual(hardFrequent.copies.map((copy) => `${copy.tier}x${copy.count}`), ['Hotx1', 'Coldx2']);
+  assert.match(hardFrequent.rulePath[0], /^base:hard\.frequent/);
+
+  const hardRare = resolveSpec(file({ tags: ['ret:hard', 'use:rare'] }), config);
+  assert.deepEqual(hardRare.copies.map((copy) => copy.tier), ['Cold', 'Archive']);
+  assert.deepEqual(hardRare.avoid, ['Hot']);
+
+  const easyFrequentLarge = resolveSpec(file({ tags: ['ret:easy', 'use:frequent'], size: 3 * 1024 ** 3 }), config);
+  assert.deepEqual(easyFrequentLarge.copies.map((copy) => copy.tier), ['Hot']);
+  assert.ok(easyFrequentLarge.rulePath.includes('base:size-large'));
+  assert.equal(easyFrequentLarge.keep, null);
+
+  const easyRare = resolveSpec(file({ tags: ['ret:easy', 'use:rare'] }), config);
+  assert.equal(easyRare.keep, 'index-only');
+  assert.deepEqual(easyRare.copies, []);
+});
+
+test('R6：migration + large 即使基线不在 Hot 也补 1 份 Hot', async () => {
+  const config = await loadConfig();
+  const spec = resolveSpec(file({ tags: ['ret:normal', 'use:migration'], size: 5 * 1024 ** 3 }), config);
+  assert.equal(spec.sizeClass, 'large');
+  assert.ok(spec.rulePath.includes('ensure:E1'));
+  assert.ok(spec.copies.some((copy) => copy.tier === 'Hot' && copy.count === 1));
+});
+
+test('R5：license 护栏覆盖基线（含 easy+rare+license 冲突裁决）', async () => {
+  const config = await loadConfig();
+  const spec = resolveSpec(file({ tags: ['ret:easy', 'use:rare', 'sec:license'] }), config);
+  assert.equal(spec.keep, null, 'license 不能被 easy+rare 的只留索引覆盖');
+  assert.equal(spec.forbidSyncDisk, true);
+  assert.equal(spec.encryptPolicy, 'always');
+  assert.deepEqual(spec.copies.map((copy) => copy.tier), ['Cold', 'Archive']);
+  assert.ok(spec.rulePath.includes('guardrail:G1:replace'));
+});
+
+test('G2：private 只在 untrusted 目标上加密，trusted 本地盘不加密', async () => {
+  const config = await loadConfig();
+  const spec = resolveSpec(file({ tags: ['sec:private'] }), config);
+  assert.equal(spec.encryptPolicy, 'if-untrusted');
+
+  const toHot = diffSpec(spec, indexWith(), config);
+  const hotWrite = toHot.actions.find((action) => action.op === 'write' && action.diskId === 'vol-hot');
+  assert.equal(hotWrite.encrypted, false, 'vol-hot 在 trustedDisks 里，不强制加密');
+
+  const cloud = await loadConfig({
+    tiers: [
+      { id: 'Stage', alwaysOnline: true, disks: ['vol-stage'] },
+      { id: 'Hot', alwaysOnline: true, isSyncDisk: false, disks: ['net:gitee:/remote'] },
+      { id: 'Cold', alwaysOnline: false, disks: ['vol-cold'] },
+      { id: 'Archive', alwaysOnline: false, offsite: true, disks: ['net:gitee:/remote'] },
+    ],
+    mediaTrust: { default: 'untrusted', trustedDisks: ['vol-stage', 'vol-cold'] },
+  });
+  const toCloud = diffSpec(resolveSpec(file({ tags: ['sec:private'] }), cloud), indexWith(), cloud);
+  const cloudWrite = toCloud.actions.find((action) => action.op === 'write');
+  assert.equal(cloudWrite.encrypted, true, '未登记盘按 untrusted 处理（fail-closed）');
+});
+
+test('license 禁止写入同步盘 tier：给 blocked 而不是悄悄写', async () => {
+  const config = await loadConfig({
+    tiers: [
+      { id: 'Stage', alwaysOnline: true, isSyncDisk: false, disks: ['vol-stage'] },
+      { id: 'Hot', alwaysOnline: true, isSyncDisk: true, disks: ['vol-hot'] },
+      { id: 'Cold', alwaysOnline: true, isSyncDisk: true, disks: ['vol-hot'] },
+      { id: 'Archive', alwaysOnline: false, offsite: true, disks: ['net:gitee:/remote'] },
+    ],
+    ruleEngine: {
+      baseMatrix: { normal: { migration: { copies: [{ tier: 'Hot', count: 1 }] } } },
+      guardrails: [{
+        id: 'G1', when: { sec: 'license' }, mode: 'replace',
+        then: { encrypt: 'zip+aes', copies: [{ tier: 'Cold', count: 1 }], forbidTierProperty: 'isSyncDisk' },
+      }],
+      validate: { hardMinCopies: 3, offsiteMin: 1, offlineMin: 1 },
+    },
+  });
+  const diff = diffSpec(resolveSpec(file({ tags: ['sec:license'] }), config), indexWith(), config);
+  assert.equal(diff.status, 'blocked');
+  assert.ok(diff.actions.some((action) => action.op === 'blocked' && /同步盘/.test(action.reason)));
+});
+
+test('validateSpec：hard 只有 2 份时报警，不静默通过', async () => {
+  const config = await loadConfig();
+  const spec = resolveSpec(file({ tags: ['ret:hard', 'use:frequent'] }), config);
+  spec.copies = [{ tier: 'Hot', count: 1 }, { tier: 'Cold', count: 1 }];
+  const violations = validateSpec(spec, config);
+  assert.ok(violations.some((violation) => violation.code === 'hard.copies'));
+  assert.ok(violations.some((violation) => violation.code === 'hard.offline') === false, 'Cold 是离线层，不报 offline');
+  assert.ok(violations.some((violation) => violation.code === 'hard.offsite'));
+});
+
+test('diffSpec：已有副本算 keep，缺的才算 write', async () => {
+  const config = await loadConfig();
+  const spec = resolveSpec(file({ tags: ['ret:normal', 'use:migration'] }), config);
+  const index = indexWith([
+    { fileKey: spec.fileKey, targetId: 'vol-hot', status: 'active' },
+    { fileKey: spec.fileKey, targetId: 'vol-cold', status: 'active' },
+  ]);
+  const diff = diffSpec(spec, index, config);
+  assert.equal(diff.status, 'satisfied');
+  assert.ok(diff.actions.every((action) => action.op === 'keep'));
+});
+
+test('diffSpec：源所在盘算作一份在场，不重复复制回同一层', async () => {
+  const config = await loadConfig();
+  const spec = resolveSpec(file({ tags: ['ret:normal', 'use:migration'], sourceVolumeId: 'vol-hot' }), config);
+  const diff = diffSpec(spec, indexWith(), config, { onlineDiskIds: new Set(['vol-hot']) });
+  assert.ok(diff.placed.some((item) => item.source && item.tier === 'Hot'));
+  assert.equal(diff.actions.filter((action) => action.op === 'write' && action.tier === 'Hot').length, 0);
+  assert.equal(diff.actions.filter((action) => action.op === 'write').length, 1, '只差 Cold 一份');
+});
+
+test('diffSpec：目标盘离线时状态是 waiting-offline，不是 satisfied', async () => {
+  const config = await loadConfig();
+  const spec = resolveSpec(file({ tags: ['ret:normal', 'use:migration'] }), config);
+  const diff = diffSpec(spec, indexWith(), config, { onlineDiskIds: new Set(['vol-stage', 'vol-hot']) });
+  assert.equal(diff.status, 'waiting-offline');
+});
+
+test('diffSpec：证据不足（bundle partial/无 hash）优先判 insufficient', async () => {
+  const config = await loadConfig();
+  const diff = diffSpec(resolveSpec(file({ incomplete: true }), config), indexWith(), config);
+  assert.equal(diff.status, 'insufficient');
+});
+
+test('unknownCell：未知组合退回 normal 同 use，并留审计告警', async () => {
+  const template = JSON.parse(await fs.readFile(path.join(here, '..', 'configs', 'tier-config.template.json'), 'utf8'));
+  delete template.ruleEngine.baseMatrix.hard.frequent;
+  const config = await loadConfig({ ruleEngine: template.ruleEngine });
+  const odd = resolveSpec(file({ tags: ['ret:hard', 'use:frequent'] }), config);
+  assert.ok(odd.notes.some((note) => note.code === 'unknownCell'));
+  assert.ok(odd.rulePath.some((step) => step.startsWith('unknownCell:')));
+  assert.deepEqual(odd.copies.map((copy) => copy.tier), ['Hot', 'Cold'], '退回 normal.frequent，而不是空布局');
+});
+
+test('看板：水位超阈值出告警，缺 hostinfo 明确降级', async () => {
+  const config = await loadConfig();
+  const diffs = [diffSpec(resolveSpec(file({ tags: ['ret:hard', 'use:frequent'] }), config), indexWith(), config)];
+  const view = dashboardView({
+    config,
+    diffs,
+    hostInfo: { volumes: { D: 'vol-stage' }, volumeUsage: { D: { usedPercent: 0.91, freeBytes: 1 } } },
+    copyIndex: { byId: new Map() },
+  });
+  assert.equal(view.cards.stage.disks[0].usedPercent, 91);
+  assert.ok(view.alerts.some((alert) => alert.code === 'stage.watermark'));
+
+  const bare = dashboardView({ config, diffs, hostInfo: null, copyIndex: null });
+  assert.ok(bare.degraded.length >= 2);
+  assert.equal(bare.cards.stage.worstPercent, -1);
+  assert.ok(bare.alerts.some((alert) => alert.code === 'stage.watermark') === false);
+});
+
+test('composeTierView：缺配置时只报缺配置，不编造数字', async () => {
+  const view = composeTierView({ rawConfig: null, files: [{ fileKey: 'vol:x/a', size: 1 }], bundles: [], degraded: ['数据同步组未就绪'] });
+  assert.equal(view.missingConfig, true);
+  assert.equal(view.degraded[0], '数据同步组未就绪');
+  assert.equal(view.files.length, 1);
+  assert.equal(view.cards, undefined);
+});
+
+test('composeTierView：真实快照形状下五块数据都能算出来', async () => {
+  const config = await loadConfig();
+  const files = [
+    { fileKey: 'vol:vol-stage/x/a.apk', name: 'a.apk', size: 5 * 1024 * 1024, tags: ['ret:hard', 'use:frequent'], hash: 'sha256:a', sourceVolumeId: 'vol-stage' },
+    { fileKey: 'vol:vol-stage/x/b.zip', name: 'b.zip', size: 900 * 1024 * 1024, tags: [], hash: '', incomplete: true, sourceVolumeId: 'vol-stage' },
+  ];
+  const view = composeTierView({
+    rawConfig: config.raw,
+    files,
+    bundles: [{ id: 'vol:vol-stage/x', files: 2, partial: false }],
+    hostInfo: { volumes: { D: 'vol-stage' }, volumeUsage: { D: { usedPercent: 0.85, freeBytes: 10 * 1024 ** 3 } } },
+    copyIndex: indexWith([{ fileKey: 'vol:vol-stage/x/a.apk', targetId: 'vol-warm', status: 'active' }]),
+    generatedAt: 1700000000000,
+  });
+  assert.equal(view.summary.files, 2);
+  assert.equal(view.cards.stage.worstPercent, 85);
+  assert.ok(view.alerts.some((alert) => alert.code === 'stage.watermark'));
+  assert.ok(view.alerts.some((alert) => alert.code === 'evidence.insufficient'));
+  assert.equal(view.summary.byStatus.insufficient, 1);
+  assert.ok(view.files.find((file) => file.name === 'a.apk').targets.length > 0);
+  assert.ok(view.devices.some((device) => device.diskId === 'vol-stage' && device.online === true));
+});
+
+test('summarizeSpecs：状态分布与目标层计数', async () => {
+  const config = await loadConfig();
+  const diffs = [
+    diffSpec(resolveSpec(file({ fileKey: 'vol:x/1', tags: ['ret:normal', 'use:migration'] }), config), indexWith(), config, { onlineDiskIds: new Set(['vol-hot', 'vol-cold']) }),
+    diffSpec(resolveSpec(file({ fileKey: 'vol:x/2', incomplete: true }), config), indexWith(), config),
+  ];
+  const summary = summarizeSpecs(diffs);
+  assert.equal(summary.files, 2);
+  assert.equal(summary.byStatus['needs-copy'], 1);
+  assert.equal(summary.byStatus.insufficient, 1);
+  assert.equal(summary.byTier.Hot + summary.byTier.Cold, 2, '证据不足的文件不出写动作');
+});
+
+test('mediaTrustOf：trustedDisks 写裸卷号也能命中 vol: 形式', async () => {
+  const config = await loadConfig({ mediaTrust: { default: 'untrusted', trustedDisks: ['vol-hot'] } });
+  assert.equal(mediaTrustOf('vol:vol-hot', config), 'trusted');
+  assert.equal(mediaTrustOf('vol-hot', config), 'trusted');
+  // 盘级 trust 字段优先于全局名单
+  const withDisk = await loadConfig({ mediaTrust: { default: 'untrusted', trustedDisks: [] }, disks: { 'vol-hot': { trust: 'trusted' } } });
+  assert.equal(mediaTrustOf('vol:vol-hot', withDisk), 'trusted');
+  assert.equal(mediaTrustOf('vol-cold', withDisk), 'untrusted');
+});
+
+test('tierOfDisk / mediaTrustOf：net 目标永不 trusted', async () => {
+  const config = await loadConfig({ mediaTrust: { default: 'untrusted', trustedDisks: ['vol-hot', 'net:gitee:/remote'] } });
+  assert.equal(tierOfDisk('vol-hot', config), 'Hot');
+  assert.equal(tierOfDisk('vol-unknown', config), null);
+  assert.equal(mediaTrustOf('net:gitee:/remote', config), 'untrusted');
+  assert.equal(mediaTrustOf('vol-hot', config), 'trusted');
+  assert.equal(mediaTrustOf('vol-unknown', config), 'untrusted');
+});

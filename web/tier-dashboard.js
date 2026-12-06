@@ -1,0 +1,181 @@
+// 分层存储状态看板（只读）的 IO 与挂载层。
+//
+// 所有数字都从「已经在同步组里的结构」现算：ufs 节点快照 + ufs-tags + copies + /api/hostinfo。
+// 不写任何新文件、不发写请求、不缓存结论 —— 刷新一次就是一次重新评估。
+// 算不出来就明说「降级」，绝不用 0 冒充「一切正常」。
+//
+// 分工：tier-model 负责算（纯函数），tier-view 负责拼 HTML（纯字符串），本文件只负责取数与挂载。
+
+import { getDataGroupFs, getConnectedFs } from './manifest-sync.js';
+import { listBundleYears, listBundles, readBundle } from './ufs-store.js';
+import { readUfsTags } from './tags-sharded.js';
+import { readAllCopyRecords, buildCopyIndex } from './copy-store.js';
+import { hostDisksCachedDoc } from './host-disks-panel.js';
+import { composeTierView, resolveNodeTags, fileKeyForNode } from './tier-model.js';
+import { renderTierHtml, tierSidebarHtml, when, TIER_CONFIG_PATH } from './tier-view.js';
+
+const CONFIG_FALLBACKS = [TIER_CONFIG_PATH, 'tier/config/tier-config.json'];
+
+let hooks = {};
+let cache = null;
+let loading = null;
+
+export function initTierDashboard(options = {}) {
+  hooks = options;
+  document.getElementById('tierBtn')?.addEventListener('click', () => {
+    if (typeof hooks.navigate === 'function') hooks.navigate({ kind: 'tier', path: '/' });
+  });
+  // 一次性委托：stage 每次渲染都会换内容，但 stage 元素本身不变。
+  document.addEventListener('click', (event) => {
+    const button = event.target?.closest?.('[data-action="tier-refresh"]');
+    if (!button) return;
+    event.preventDefault();
+    cache = null;
+    renderTierDashboard({ kind: 'tier', path: '/refresh' }).catch((error) => {
+      if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
+    });
+  });
+}
+
+/** 拉一份现状快照：配置 + 文件事实 + 标签 + 副本 + 主机遥测。 */
+async function loadSnapshot() {
+  const degraded = [];
+  const connected = getConnectedFs();
+  const fs = getDataGroupFs();
+
+  let rawConfig = null;
+  if (!connected?.fp) {
+    degraded.push('数据同步组未就绪，读不到配置与副本事实');
+  } else {
+    for (const candidate of CONFIG_FALLBACKS) {
+      try {
+        rawConfig = JSON.parse(await connected.fp.readFile(candidate, 'utf8'));
+        break;
+      } catch (error) {
+        if (error?.code && error.code !== 'ENOENT') degraded.push(`读配置失败：${candidate}（${error.code}）`);
+      }
+    }
+  }
+
+  const files = [];
+  const bundles = [];
+  if (!fs) {
+    degraded.push('数据同步组文件系统未就绪，读不到 ufs 快照');
+  } else {
+    try {
+      for (const row of await listBundleYears(fs)) {
+        const listed = await listBundles(fs, row.year);
+        for (const bundle of listed.bundles || []) {
+          const read = await readBundle(fs, bundle.bundlePath).catch(() => null);
+          if (!read?.meta) {
+            degraded.push(`bundle 读不出来：${bundle.bundlePath || bundle.id}`);
+            continue;
+          }
+          const tags = connected?.fp ? await readUfsTags(connected, read.meta.id).catch(() => new Map()) : new Map();
+          let count = 0;
+          for (const node of read.nodes || []) {
+            if (node?.type !== 'file') continue;
+            count += 1;
+            const rel = String(node.rel || '');
+            const fileKey = fileKeyForNode(read.meta, rel);
+            if (!fileKey) continue;
+            const hash = String(node.hash || '');
+            files.push({
+              fileKey,
+              name: rel.split('/').pop() || rel,
+              size: Number(node.size) || 0,
+              mtime: Number(node.mtime) || 0,
+              hash,
+              incomplete: !hash,
+              bundleId: read.meta.id,
+              sourceVolumeId: read.meta?.source?.volumeId || '',
+              tags: resolveNodeTags(rel, tags),
+            });
+          }
+          bundles.push({ id: read.meta.id, files: count, partial: read.meta?.summary?.partial === true });
+        }
+      }
+    } catch (error) {
+      degraded.push(`扫描 ufs 快照失败：${error?.message || error}`);
+    }
+  }
+
+  let copyIndex = null;
+  if (connected?.fp) {
+    try {
+      copyIndex = buildCopyIndex(await readAllCopyRecords(connected));
+    } catch (error) {
+      degraded.push(`读副本记录失败：${error?.message || error}`);
+    }
+  }
+
+  let hostInfo = null;
+  if (typeof hooks.api === 'function') {
+    try {
+      hostInfo = await hooks.api('/api/hostinfo');
+    } catch (error) {
+      degraded.push(`取 /api/hostinfo 失败：${error?.message || error}`);
+    }
+  }
+  if (!hostInfo) {
+    const cached = hostDisksCachedDoc();
+    const doc = cached?.doc;
+    if (doc?.localHost?.volumes) {
+      const volumes = { ...doc.localHost.volumes };
+      const byId = new Map((doc.volumes || []).map((volume) => [volume.volumeId, volume]));
+      const volumeUsage = {};
+      for (const [letter, volumeId] of Object.entries(volumes)) {
+        const telemetry = byId.get(volumeId)?.telemetry || {};
+        // Number(null) === 0：先挡掉 null/空串，避免「没有遥测」被显示成「用了 0%」。
+        const use = telemetry.usagePercent == null || telemetry.usagePercent === '' ? NaN : Number(telemetry.usagePercent);
+        if (!Number.isFinite(use)) continue;
+        const freeGB = telemetry.freeSpaceGB == null || telemetry.freeSpaceGB === '' ? NaN : Number(telemetry.freeSpaceGB);
+        volumeUsage[letter] = {
+          usedPercent: use / 100,
+          freeBytes: Number.isFinite(freeGB) ? freeGB * 1024 ** 3 : 0,
+        };
+      }
+      hostInfo = { volumes, volumeUsage, source: '主机磁盘面板缓存' };
+      degraded.push(`/api/hostinfo 不可用，水位与在线状态取自 ${when(cached.at)} 的面板缓存`);
+    }
+  }
+
+  return { rawConfig, files, bundles, copyIndex, hostInfo, degraded };
+}
+
+export async function renderTierDashboard() {
+  const stage = document.getElementById('stage');
+  if (cache) {
+    paint(cache);
+    return;
+  }
+  if (stage) {
+    stage.innerHTML = `<div class="stage-tools tier-tools"><span class="tier-tools-title">分层存储</span><span class="tier-tools-sub">正在读取同步组…</span></div>
+      <div class="stage-scroll tier-scroll"><div class="tier-block"><p class="tier-note">正在读 ufs 快照、标签、副本记录与主机遥测。</p></div></div>`;
+  }
+  if (!loading) {
+    loading = loadSnapshot()
+      .then((snapshot) => composeTierView({ ...snapshot, generatedAt: Date.now() }))
+      .then((view) => {
+        cache = view;
+        return view;
+      })
+      .finally(() => {
+        loading = null;
+      });
+  }
+  paint(await loading);
+}
+
+function paint(view) {
+  const stage = document.getElementById('stage');
+  if (!stage) return;
+  const sidebar = document.getElementById('sidebar');
+  if (sidebar) sidebar.innerHTML = tierSidebarHtml(view);
+  stage.innerHTML = renderTierHtml(view);
+  stage.classList.remove('list-mode');
+}
+
+export function resetTierCache() {
+  cache = null;
+}

@@ -14,6 +14,7 @@ import { initManifestSync, scheduleSync, fetchLocalHostInfo, getDataGroupFs, get
 import { readUfsTags, setUfsNodeTags, setUfsNodesTags, readNetDriveTags, setNetDriveTag, setNetDriveTags, readVolumeTags, setVolumeTags } from './tags-sharded.js';
 import { installPublisherCommand, runPublicPublish, readPublishHistory, setPublicTarget, resolveSource as ufsResolveSource, volumeLetters as ufsVolumeLetters } from './ufs-public-publisher.js';
 import { initDriveCache } from './drive-cache.js';
+import { initTierDashboard, renderTierDashboard } from './tier-dashboard.js';
 import { initManifestVolumeImport } from './manifest-volume-import.js';
 import { initHostDisksPanel, hostDisksCacheInfo, hostDisksCachedDoc, cacheHostDisksDoc, restoreHostDisksFromCache, writeHostDisksDoc, rememberManualSerial } from './host-disks-panel.js';
 import { loadHostDisksDoc, describeVirtual, describeTreePath, treePath, probeVolumeSources, readHideNoDisk, writeHideNoDisk, invalidateHostDisksDoc, volumeAliasesFor, setLocalVolumeAlias, applyManualDiskSerial, readPendingSerials, addPendingSerial, clearPendingSerial, applyDerivedSerials, attachVolumeAliases, partitionAliasesFor, setLocalPartitionAlias } from './host-disks-browser.js';
@@ -1248,6 +1249,8 @@ function renderCrumbs(target) {
     for (const part of hdCrumbParts) parts.push({ label: part.label, target: { kind: 'hd', path: part.path } });
   } else if (target.kind === 'tags') {
     parts.push({ label: '标签视图' });
+  } else if (target.kind === 'tier') {
+    parts.push({ label: '分层存储' });
   } else if (target.kind === 'ufs') {
     parts.push({ label: 'UFS 虚拟网盘', target: { kind: 'ufs', path: UFS_ROOT } });
     const year = /^\/ufs\/(\d{4})/.exec(target.path || '')?.[1];
@@ -1286,6 +1289,7 @@ function renderCrumbs(target) {
     'file-detail': '文件详情',
     hd: '数据组视图',
     tags: '标签视图',
+    tier: '分层存储',
   };
   $('mode').textContent = modeLabels[target.kind]
     || ((target.kind === 'ufs' || target.kind === 'ufs-tree') ? 'UFS 虚拟网盘' : (LABELS.mode || '本地磁盘'));
@@ -3837,6 +3841,7 @@ async function render(target) {
     else if (target.kind === 'ufs') await renderUfs(target);
     else if (target.kind === 'ufs-tree') await renderUfsTree(target);
     else if (target.kind === 'tags') renderTagView(target);
+    else if (target.kind === 'tier') await renderTierDashboard(target);
     else if (target.kind === 'hd') await renderHostDisks(target);
     else if (target.kind === 'dir') await renderDir(target.path, seq);
     else if (target.kind === 'zip') renderZip(target);
@@ -4644,6 +4649,9 @@ initAnnotations({
 }).catch((err) => {
   console.warn('annotations store unavailable', err);
 });
+
+// 分层存储看板：只读，点顶部「分层」进入；不自带定时器，必须人工刷新。
+initTierDashboard({ navigate, status, api });
 
 initManifestSync({
   getSnapshot: () => getAnnotationStore()?.snapshot() || null,

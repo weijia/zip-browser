@@ -1,0 +1,93 @@
+{
+  "schemaVersion": 2,
+  "storage": {
+    "config": "app_data/tier/config/tier-config.json",
+    "note": "运行时只读同步组里的这份配置；本文件只是模板，改它是为了让新机器有初值，不会自动生效。"
+  },
+
+  "tiers": [
+    { "id": "Stage",   "alwaysOnline": true,  "isSyncDisk": false, "role": "pending-queue", "disks": [] },
+    { "id": "Hot",     "alwaysOnline": true,  "isSyncDisk": false, "disks": [] },
+    { "id": "Warm",    "alwaysOnline": true,  "isSyncDisk": false, "disks": [] },
+    { "id": "Cold",    "alwaysOnline": false, "isSyncDisk": false, "disks": [] },
+    { "id": "Archive", "alwaysOnline": false, "isSyncDisk": false, "offsite": true, "disks": [] }
+  ],
+
+  "disks": {
+    "_note": "盘级属性覆盖 tier 默认值。同一个 tier 里既有同步盘又有本地盘时，必须在这里按盘登记 isSyncDisk，否则 license 的禁同步盘护栏会误判或漏判。"
+  },
+
+  "labels": {
+    "ret":  { "prefix": "ret:",  "values": ["hard", "normal", "easy"], "default": "normal" },
+    "use":  { "prefix": "use:",  "values": ["frequent", "migration", "rare"], "default": "migration" },
+    "size": { "prefix": "size:", "values": ["small", "medium", "large"],
+              "thresholdsMB": { "small": 100, "medium": 1024 } },
+    "sec":  { "prefix": "sec:",  "values": ["normal", "private", "license"], "default": "normal",
+              "note": "private=私有文件（按目标介质触发加密）；license=许可证（无条件加密+禁同步盘）" }
+  },
+
+  "mediaTrust": {
+    "default": "untrusted",
+    "trustedDisks": [],
+    "note": "云盘/同步盘/任何未显式列出的盘 = untrusted。默认 untrusted 是 fail-closed：宁可多加密不可漏加密。"
+  },
+
+  "ruleEngine": {
+    "mergeOrder": ["base", "ensure", "guardrail", "validate"],
+    "unknownCell": "fallback-to-normal + 审计告警",
+
+    "baseMatrix": {
+      "hard": {
+        "frequent":  { "copies": [{ "tier": "Hot", "count": 1 }, { "tier": "Cold", "count": 2, "offsite": true }], "hash": "sha256" },
+        "migration": { "copies": [{ "tier": "Hot", "count": 1 }, { "tier": "Cold", "count": 2, "offsite": true }], "hash": "sha256" },
+        "rare":      { "copies": [{ "tier": "Cold", "count": 1 }, { "tier": "Archive", "count": 1, "offsite": true }], "avoid": ["Hot"] }
+      },
+      "normal": {
+        "frequent":  { "copies": [{ "tier": "Hot", "count": 1 }, { "tier": "Cold", "count": 1 }], "hash": "sha256" },
+        "migration": { "copies": [{ "tier": "Hot", "count": 1 }, { "tier": "Cold", "count": 1 }] },
+        "rare":      { "copies": [{ "tier": "Cold", "count": 1 }, { "tier": "Archive", "count": 1, "offsite": true }] }
+      },
+      "easy": {
+        "frequent":  { "copies": [{ "tier": "Hot", "count": 1 }], "extraBackups": false,
+                       "sizeExceptions": { "large": { "copies": [{ "tier": "Hot", "count": 1 }], "extraBackups": false } } },
+        "migration": { "copies": [{ "tier": "Hot", "count": 1 }] },
+        "rare":      { "keep": "index-only", "indexFields": ["sourceUrl", "version", "sha256"] }
+      }
+    },
+
+    "ensureRules": [
+      { "id": "E1", "when": { "use": "migration", "size": "large" }, "ensure": { "tier": "Hot", "count": 1 },
+        "note": "即使基线不在 Hot 也必须补 1 份，对应原 R6" }
+    ],
+
+    "guardrails": [
+      { "id": "G1", "when": { "sec": "license" }, "mode": "replace",
+        "then": { "encrypt": "zip+aes", "secretRef": "keepass://license",
+                  "copies": [{ "tier": "Cold", "count": 2 }, { "tier": "Archive", "count": 1, "offsite": true }],
+                  "forbidTierProperty": "isSyncDisk", "hash": "sha256", "audit": "license-audit" },
+        "note": "license 覆盖基线，含 easy+rare+license 冲突裁决；对应原 R5" },
+      { "id": "G2", "when": { "sec": "private" }, "mode": "augment",
+        "then": { "encrypt": "zip+aes", "secretRef": "keepass://private", "hash": "sha256",
+                  "encryptWhen": "targetMediaTrust == untrusted", "audit": "private-upload-audit" },
+        "note": "私有文件上传 untrusted 介质（云盘/同步盘/未登记盘）前必须先加密；trusted 本地盘不强制。" }
+    ],
+
+    "validate": {
+      "policy": "3-2-1-1-0",
+      "hardMinCopies": 3,
+      "offsiteMin": 1,
+      "offlineMin": 1,
+      "onViolation": "report-alert",
+      "exempt": [{ "when": { "ret": "easy", "use": "rare" }, "reason": "只留索引，不适用副本数" }]
+    }
+  },
+
+  "watermark": {
+    "stageTier": "Stage",
+    "stageWarnPercent": 80,
+    "overdueDays": 30,
+    "evalCron": "0 3 * * *",
+    "scanIntervalMs": 300000,
+    "note": "首期全手动：evalCron / scanIntervalMs 只占位不生效，接口与页面都由人点。"
+  }
+}
