@@ -89,7 +89,7 @@ export async function writeTierConfig(config, { fp, path = TIER_CONFIG_PATH } = 
   return path;
 }
 
-/** 目标卷上的落脚根：`<盘符>:\zip-tiers`。 */
+/** 目标卷上的落脚根：`<盘符>:\UFS`（根目录名见 copy-store 的 TIER_ROOT_DIRNAME）。 */
 export function destRootFor(letter) {
   const drive = String(letter || '').replace(/:$/, '').toUpperCase();
   return drive ? `${drive}:\\${TIER_ROOT_DIRNAME}` : '';

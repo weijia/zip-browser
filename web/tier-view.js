@@ -27,7 +27,7 @@ export function when(ms) {
 
 // 路径常量与写入侧共用一份，避免「页面说要写这儿、执行器写到那儿」。
 // 注意必须 import 进来再用：直接 `export {} from` 不会在本模块留下局部绑定。
-import { TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH } from './copy-store.js';
+import { TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH, TIER_ROOT_DIRNAME } from './copy-store.js';
 
 export { TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH };
 
@@ -204,7 +204,7 @@ function groupsHtml(view) {
   const body = [];
   const emitGroup = (group, depth, hidden, parentKey) => {
     const title = group.executable
-      ? `${group.sourceDir} → ${group.targetLetter || '?'}:\\zip-tiers\\${group.tier}\\${group.year || '?'}\\${group.bundleId}`
+      ? `${group.sourceDir} → ${group.targetLetter || '?'}:\\${TIER_ROOT_DIRNAME}\\${group.tier}\\${group.year || '?'}\\${group.bundleId}`
       : '没有可执行的文件';
     const blockedNote = group.blockedCount
       ? `<span class="tier-hint-inline">${group.blockedCount} 个不可执行，留在明细里</span>`
@@ -214,7 +214,7 @@ function groupsHtml(view) {
         data-disk-id="${esc(group.diskId)}" data-tier="${esc(group.tier)}" title="${esc(title)}">搬这个目录</button>`
       : `<span class="tier-blocked" title="这一组没有可执行的文件">不可执行</span>`;
     const year = group.year ? ` · ${esc(group.year)}` : '';
-    const targetPath = `\\zip-tiers\\${group.tier}\\${group.year || '?'}`;
+    const targetPath = `\\${TIER_ROOT_DIRNAME}\\${group.tier}\\${group.year || '?'}`;
     body.push(`<tr data-parent-key="${esc(parentKey)}"${hidden ? ' hidden' : ''}>
       <td class="tier-file" title="${esc(group.sourceDir || group.path)}" style="padding-left:${8 + depth * 18}px">搬去 <b>${esc(group.tier)}</b>${year}${blockedNote}</td>
       <td class="num">${group.fileCount}</td>
@@ -392,7 +392,7 @@ function dirRowHtml(node, depth, hidden, collapsed, key, parentKey) {
 
 function queueRowHtml(row, { depth = 0, hidden = false, parentKey = '' } = {}) {
   const title = row.executable
-    ? `${row.sourcePath || '源路径未知'} → ${row.targetLetter || '?'}:\\zip-tiers\\${row.to}\\${row.year || '?'}\\${row.rel || ''}`
+    ? `${row.sourcePath || '源路径未知'} → ${row.targetLetter || '?'}:\\${TIER_ROOT_DIRNAME}\\${row.to}\\${row.year || '?'}\\${row.rel || ''}`
     : (row.blockers || []).join('；');
   const action = row.executable
     ? `<button type="button" class="tv-mini tier-run" data-action="tier-copy" data-file-key="${esc(row.fileKey)}" data-disk-id="${esc(row.diskId)}" data-tier="${esc(row.to)}" title="${esc(title)}">复制</button>`
@@ -483,7 +483,7 @@ function tierEditorHtml(view) {
     <div class="tier-block-title">层位设置 <span class="tier-count">点一下就保存</span></div>
     <p class="tier-note">这里改的就是配置里的 <code>tiers[].disks</code>（<code>${esc(editor.path)}</code>）。
     规则矩阵、加密策略那些不动——改层位不会顺手改规则。</p>
-    <p class="tier-note">层只是一个名字：决定落点目录 <code>&lt;盘&gt;:\\zip-tiers\\&lt;层&gt;\\…</code>，以及它的属性
+    <p class="tier-note">层只是一个名字：决定落点目录 <code>&lt;盘&gt;:\\${esc(TIER_ROOT_DIRNAME)}\\&lt;层&gt;\\…</code>，以及它的属性
     （<b>常在线</b>、<b>要求异地</b>）。同一个卷可以同时挂在多层上，一个层也可以挂多个卷；层与层之间没有先后，
     系统不会因为放久了就把文件从一层挪到另一层。</p>
     <div class="tier-table-wrap"><table class="tier-table">
