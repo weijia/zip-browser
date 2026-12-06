@@ -1098,8 +1098,15 @@ button.sel-pill:hover { filter: brightness(.92); }
 /* 规则矩阵：一条 ret 一行，行内三格（frequent / migration / rare）竖排。
    窄屏不横向滚：格子的摘要行本身会折行，展开后是竖向表单。 */
 .tier-rules { display: flex; flex-direction: column; gap: 8px; }
+/* 四维释义：一行一维，值用粗体，说明跟在后头，窄屏自然折行。 */
+.tier-legend { border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; margin-bottom: 8px; background: rgba(127, 127, 127, .04); }
+.tier-legend-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: 11.5px; line-height: 1.7; color: var(--text-2); }
+.tier-legend-dim { font-weight: 600; color: var(--text-1); min-width: 44px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+.tier-legend-title { color: var(--text-3); }
+.tier-legend-item b { color: var(--text-1); font-weight: 600; }
 .tier-rule-row { border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; }
 .tier-rule-ret { font-size: 12px; font-weight: 600; margin-bottom: 4px; }
+.tier-rule-ret-meaning { font-weight: 400; color: var(--text-3); font-size: 11px; margin-left: 8px; }
 .tier-rule-cell { border-bottom: 1px dashed var(--line); }
 .tier-rule-cell:last-child { border-bottom: 0; }
 .tier-rule-cell.missing { background: rgba(180, 35, 24, .06); }

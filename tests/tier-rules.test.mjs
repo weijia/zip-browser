@@ -8,7 +8,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { matrixModel, normalizeConfig, resolveSpec, unknownCellPolicy } from '../web/tier-model.js';
+import { matrixModel, normalizeConfig, resolveSpec, unknownCellPolicy, labelMeaning } from '../web/tier-model.js';
 import {
   setTierCellCopies,
   setTierCellKeep,
@@ -63,6 +63,34 @@ test('matrixModel：配置里没有 labels 时退回三档默认，不至于渲�
   assert.deepEqual(model.cols, ['frequent', 'migration', 'rare']);
   assert.equal(model.missingCount, 9);
   assert.equal(model.labels.ret.fallback, true);
+});
+
+test('释义：ret/use/size/sec 每个值都有一句人话，阈值与默认值也给出来', async () => {
+  const model = matrixModel({ rawConfig: await rawConfig() });
+  assert.match(model.meanings.ret.hard, /最高保留/);
+  assert.match(model.meanings.ret.easy, /可弃/);
+  assert.match(model.meanings.use.frequent, /日常在用/);
+  assert.match(model.meanings.use.rare, /冷存/);
+  assert.match(model.meanings.size.large, /超过/);
+  assert.match(model.meanings.sec.license, /审计/);
+  assert.deepEqual(model.sizeThresholds, { small: 100, medium: 1024 });
+  assert.equal(model.defaults.use, 'migration');
+
+  // 每个进矩阵的值都必须有释义，不能出现「有值但没人解释」的空档
+  for (const [dim, values] of [['ret', model.rows], ['use', model.cols]]) {
+    for (const value of values) {
+      assert.ok(model.meanings[dim][value], `${dim}:${value} 缺释义`);
+    }
+  }
+});
+
+test('labelMeaning：配置里写了 meanings 就以配置为准，没写就用内置默认', async () => {
+  const before = await rawConfig();
+  before.labels.ret = { ...before.labels.ret, meanings: { hard: '这条是我自己写的说明' } };
+  const model = matrixModel({ rawConfig: before });
+  assert.equal(model.meanings.ret.hard, '这条是我自己写的说明');
+  assert.match(model.meanings.ret.normal, /普通/, '没覆盖的值仍走默认');
+  assert.equal(labelMeaning('ret', 'unknown-value', before), '');
 });
 
 test('setTierCellCopies：只改目标格，其他格与同格其他字段原样保留', async () => {
@@ -253,6 +281,12 @@ test('renderTierHtml：矩阵面板可展开编辑，并提示缺格', async () 
   });
 
   assert.ok(html.includes('规则矩阵'), '缺矩阵区块');
+  assert.ok(html.includes('保留等级'), '缺 ret 维度的释义标题');
+  assert.ok(html.includes('使用方式'), '缺 use 维度的释义标题');
+  assert.ok(html.includes('最高保留'), '缺 hard 的释义');
+  assert.ok(html.includes('日常在用'), '缺 frequent 的释义');
+  assert.ok(html.includes('冷存'), '缺 rare 的释义');
+  assert.ok(html.includes('100 MB'), '体积档要给阈值');
   assert.ok(html.includes('data-action="tier-rule-open"'), '格子要能点开');
   assert.ok(html.includes('data-action="tier-rule-add"'), '要能加一份副本');
   assert.ok(html.includes('data-action="tier-label-add"'), '标签要能加取值');

@@ -265,6 +265,40 @@ export function resolveNodeTags(rel, tagMap) {
 }
 
 /**
+ * 四个标签维度的默认释义：页面要能自解释，不然 `ret:hard` 这种值没人懂。
+ * 配置里写了 `labels.<dim>.meanings[值]` 就以配置为准（覆盖默认），没写就用这里。
+ */
+const LABEL_MEANINGS = {
+  ret: {
+    hard: '最高保留：不能丢，给 3 份以上并校验哈希',
+    normal: '普通：常规文件，一般 2 份（热 + 冷）',
+    easy: '可弃：随时能重下或重建，1 份，或只留索引',
+  },
+  use: {
+    frequent: '日常在用：必须有热层那一份，打开要快',
+    migration: '搬运 / 中转中：按标准配置即可',
+    rare: '冷存：很少打开，只放冷层与归档，不进热层',
+  },
+  size: {
+    small: '小文件：小于第一档阈值',
+    medium: '中等：介于两档阈值之间',
+    large: '大文件：超过第二档阈值，会触发体积例外与补热层规则',
+  },
+  sec: {
+    normal: '普通内容：不额外处理',
+    private: '私有文件：目标介质不可信时加密',
+    license: '许可证 / 授权：强制加密、禁写同步盘、留审计',
+  },
+};
+
+/** 某维度某个值的释义：配置覆盖优先，其次内置默认，最后空串（页面自行省略）。 */
+export function labelMeaning(dim, value, rawConfig) {
+  const override = rawConfig?.labels?.[dim]?.meanings?.[value];
+  if (typeof override === 'string' && override.trim()) return override.trim();
+  return LABEL_MEANINGS[dim]?.[value] || '';
+}
+
+/**
  * `ruleEngine.unknownCell` 归一。
  *
  * 旧配置里它是一句中文说明（`"fallback-to-normal + 审计告警"`），代码从来没读过这段文字，
@@ -1181,6 +1215,14 @@ export function matrixModel({ rawConfig } = {}) {
       });
     }
   }
+  const texts = (label) => asArray(label?.values).map(str).filter(Boolean);
+  const sizeValues = texts(labels?.size).length ? texts(labels?.size) : ['small', 'medium', 'large'];
+  const secValues = texts(labels?.sec).length ? texts(labels?.sec) : ['normal', 'private', 'license'];
+  const meanings = {};
+  for (const [dim, values] of [['ret', rows], ['use', cols], ['size', sizeValues], ['sec', secValues]]) {
+    meanings[dim] = Object.fromEntries(values.map((value) => [value, labelMeaning(dim, value, rawConfig)]));
+  }
+  const thresholds = labels?.size?.thresholdsMB || {};
   return {
     rows,
     cols,
@@ -1189,6 +1231,14 @@ export function matrixModel({ rawConfig } = {}) {
     labels: {
       ret: { values: rows, fallback: asArray(labels?.ret?.values).length === 0 },
       use: { values: cols, fallback: asArray(labels?.use?.values).length === 0 },
+    },
+    meanings,
+    // 体积档的阈值：页面上说明「大文件」到底多大，不能只写个好听的词。
+    sizeThresholds: { small: num(thresholds.small, 100), medium: num(thresholds.medium, 1024) },
+    defaults: {
+      ret: str(labels?.ret?.default),
+      use: str(labels?.use?.default),
+      sec: str(labels?.sec?.default),
     },
     unknownCell: unknownCellPolicy(rawConfig?.ruleEngine),
     tiers: asArray(rawConfig?.tiers).map((tier) => str(tier?.id)).filter(Boolean),

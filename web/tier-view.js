@@ -407,6 +407,9 @@ function tierEditorHtml(view) {
     <div class="tier-block-title">层位设置 <span class="tier-count">点一下就保存</span></div>
     <p class="tier-note">这里改的就是配置里的 <code>tiers[].disks</code>（<code>${esc(editor.path)}</code>）。
     规则矩阵、加密策略那些不动——改层位不会顺手改规则。</p>
+    <p class="tier-note">层只是一个名字：决定落点目录 <code>&lt;盘&gt;:\\zip-tiers\\&lt;层&gt;\\…</code>，以及它的属性
+    （<b>常在线</b>、<b>要求异地</b>）。同一个卷可以同时挂在多层上，一个层也可以挂多个卷；层与层之间没有先后，
+    系统不会因为放久了就把文件从一层挪到另一层。</p>
     <div class="tier-table-wrap"><table class="tier-table">
       <thead><tr><th>层</th><th>当前挂载</th><th>可选卷</th></tr></thead>
       <tbody>${rows}</tbody>
@@ -458,7 +461,8 @@ function rulesHtml(view) {
     const key = `${cell.ret}.${cell.use}`;
     const slots = cell.copies.map((copy, index) => slotHtml(cell, copy, index)).join('');
     return `<div class="tier-rule-cell${cell.missing ? ' missing' : ''}" data-ret="${esc(cell.ret)}" data-use="${esc(cell.use)}">
-      <button type="button" class="tier-rule-sum" data-action="tier-rule-open">
+      <button type="button" class="tier-rule-sum" data-action="tier-rule-open"
+        title="${esc(`${cell.use}：${matrix.meanings?.use?.[cell.use] || ''}`)}">
         <span class="tier-rule-use">${esc(cell.use)}</span>
         <span class="tier-rule-copies">${esc(summaryOf(cell))}</span>
         ${badgesOf(cell)}
@@ -475,9 +479,28 @@ function rulesHtml(view) {
   };
 
   const rows = matrix.rows.map((ret) => `<div class="tier-rule-row">
-    <div class="tier-rule-ret">${esc(ret)}</div>
+    <div class="tier-rule-ret">${esc(ret)}<span class="tier-rule-ret-meaning">${esc(matrix.meanings?.ret?.[ret] || '')}</span></div>
     ${matrix.cells.filter((cell) => cell.ret === ret).map(cellHtml).join('')}
   </div>`).join('');
+
+  // 四维释义：`ret:hard` 这种值没人看得懂，页面必须自己解释清楚。
+  const legend = (dim, title) => {
+    const items = Object.entries(matrix.meanings?.[dim] || {})
+      .map(([value, text]) => `<span class="tier-legend-item"><b>${esc(value)}</b>${text ? ` ${esc(text)}` : ''}</span>`)
+      .join('');
+    return items
+      ? `<div class="tier-legend-row"><span class="tier-legend-dim">${esc(dim)}</span><span class="tier-legend-title">${esc(title)}</span>${items}</div>`
+      : '';
+  };
+  const thresholds = matrix.sizeThresholds || { small: 100, medium: 1024 };
+  const legendHtml = `<div class="tier-legend">
+    ${legend('ret', '保留等级（这个文件值不值得留）')}
+    ${legend('use', '使用方式（平时怎么用它）')}
+    ${legend('size', `体积档（按字节自动判：< ${esc(thresholds.small)} MB / ${esc(thresholds.small)}–${esc(thresholds.medium)} MB / > ${esc(thresholds.medium)} MB，打 size: 标签可覆盖）`)}
+    ${legend('sec', '敏感度（不参与矩阵，只触发护栏）')}
+    <div class="tier-legend-row"><span class="tier-legend-dim">默认值</span>
+      <span class="tier-legend-item">没打标就是 <b>${esc(matrix.defaults?.ret || 'normal')}</b> · <b>${esc(matrix.defaults?.use || 'migration')}</b> · <b>${esc(matrix.defaults?.sec || 'normal')}</b></span></div>
+  </div>`;
 
   const labelRow = (dim, hint) => {
     const values = matrix.labels[dim].values;
@@ -501,6 +524,7 @@ function rulesHtml(view) {
     <p class="tier-note">行是保留等级 <code>ret</code>，列是使用方式 <code>use</code>；每格写「要几份、放哪层」，
     就是配置里的 <code>ruleEngine.baseMatrix</code>。
     ${matrix.missingCount ? `<b>${matrix.missingCount} 格缺失</b>，缺格会静默按兜底行处理——建议补齐。` : '九格齐全。'}</p>
+    ${legendHtml}
     <div class="tier-rules">${rows}</div>
   </div>
   <div class="tier-block">
@@ -509,6 +533,8 @@ function rulesHtml(view) {
     加一个新取值会自动按 <code>normal</code> 补齐矩阵缺格；删取值会连带删掉对应行列。</p>
     ${labelRow('ret', '如 archive')}
     ${labelRow('use', '如 archive')}
+    <p class="tier-note">标签里写了上面没有的值（例如 <code>ret:archive</code> 但 ret 没登记 <code>archive</code>），
+    这个值会被丢掉，再按下面选的那一行兜底——所以加完值记得核对这里。</p>
     <div class="tier-label-row">
       <span class="tier-label-dim">未知格</span>
       <select data-action="tier-unknown-cell" title="标签值不在 labels 里时按哪一行兜底">${unknownOptions}</select>
