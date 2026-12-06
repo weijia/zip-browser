@@ -1,0 +1,279 @@
+# zip-browser 设计文档（as-built）
+
+版本：0.1.3 ｜ 核对日期：2026-12-06 ｜ 配套：`requirements.md`（做什么）、`data-model.md`（字段权威）
+
+## 1. 总体形状
+
+三层：浏览器页面（无构建、原生 ESM）→ 本机 Node 服务（唯一能碰本地文件的进程）→ zen-fs-config 数据组（跨机共享的云端文档）。
+
+```
+┌──────────────────────────────────────────────┐
+│ 浏览器  web/*.js（42 个 ESM 模块，无打包）      │
+│  列表/树/标签/清单/发布/密码库/分层 全部在这里    │
+└───────────────┬──────────────────────────────┘
+                │ 同源 fetch + X-Local-Token
+┌───────────────▼──────────────────────────────┐
+│ 本机 Node  server/index.js（27 个模块）        │
+│  唯一能读盘、能起 7z、能算 hash、能上传的进程     │
+└───────────────┬──────────────────────────────┘
+                │ zen-fs-config repo（浏览器侧直连）
+┌───────────────▼──────────────────────────────┐
+│ 数据同步组（appId=dir-struct-gen）             │
+│  /struct /file-list /ufs /copies /tags         │
+│  /selection.json /host-disks /device-registry  │
+└──────────────────────────────────────────────┘
+```
+
+关键约束：数据组由**浏览器**连（不是 server），所以 server 不持有任何云端凭据；server 只做「本机事实 + 重活」。这条约束决定了几乎所有模块的边界。
+
+## 2. 模块清单
+
+### 2.1 壳层与状态
+
+| 模块 | 职责 |
+|---|---|
+| `web/app.js` | 路由与视图分派、顶部按钮绑定、左树与列表协调、各 store 的 init 时序 |
+| `web/location.js` | 位置快照（盘符 / 归档内 / 卷树 / 分层），地址栏与后退前进的依据 |
+| `web/index.html` | 全部 DOM 骨架与弹窗；顶部按钮即入口清单（14 个能力入口 + 更多菜单） |
+
+### 2.2 本机浏览
+
+| 模块 | 职责 |
+|---|---|
+| `server/fs-service.js` | 列目录、盘符枚举、目录自动标签探测、WMI 元数据 5 分钟缓存 |
+| `server/platform.js` | Windows 盘符 vs POSIX 绝对路径；路径合法性与拼接的唯一判断点 |
+| `server/mime.js` | 扩展名 → 类型 → 处理引擎（zip / 7z / 直出） |
+| `server/content.js` / `image-viewer.js` / `markdown.js` | 单文件内容响应、图片查看器外壳、Markdown 渲染 |
+| `server/thumb.js` | 缩略图与归档封面；`sharp` 可选，缺模块退占位图 |
+| `server/explorer-service.js` | 调起系统资源管理器；只调外壳、不拼命令行 |
+| `server/trash-service.js` | 删除到回收站；系统目录整棵禁删 |
+
+### 2.3 归档
+
+| 模块 | 职责 |
+|---|---|
+| `server/archive.js` | 会话统一分发：同一套 `/api/zip/*` 按引擎路由到 zip.js 或 7z；另提供「临时打开不注册会话」给封面与嵌套探测 |
+| `server/zip-service.js` | zip.js 引擎适配、会话表、临时打开 |
+| `server/seven-service.js` | 7z 二进制定位（7z → 7za → 7zr）、`-slt` 输出解析、始终显式 `-p` |
+| `server/archive-flags.js` | 识别 7z AES-256 coder，判断「加密」而不必真解压 |
+| `web/zip-writer.js` | 前端新建 / 写入归档 |
+
+### 2.4 标签与书签
+
+| 模块 | 职责 |
+|---|---|
+| `web/tags-sharded.js` | 标签分片读写（目录 / 卷 / 网络盘各自命名空间） |
+| `web/tag-filter.js` | 按标签筛选与计数 |
+| `web/annotations-store.js` / `annotations-ui.js` | 书签与标注的存取与面板（`/annotations`） |
+| `server/tag-rules.js` | 目录自动标签规则表（移植 dir-struct-gen，同口径） |
+| `web/text-selection-guard.js` | 防止拖选文本触发误操作 |
+
+### 2.5 扫描与长任务
+
+| 模块 | 职责 |
+|---|---|
+| `server/scan-jobs.js` | 目录体积/树扫描任务，NDJSON 进度流，结果写本机缓存（不进同步组） |
+
+### 2.6 网盘登记与配额
+
+| 模块 | 职责 |
+|---|---|
+| `web/drive-cache.js` | 登记 UI + 写数据组根 `/drive-registry.json`（跨机唯一来源） |
+| `web/drive-cache-store.js` | 登记数据的 store 层 |
+| `web/drive-backends.js` | 后端类型枚举（与 OpenList 后端名共用命名空间） |
+| `web/drive-quota.js` | 月度上下行配额计算与顺延 |
+| `server/drive-cache.js` | 本机落地副本 `codes/cached/<后端>-<序号>/info.json` 的读写、编号分配、从清单导入卷 |
+| `server/webdav-upload.js` | WebDAV PUT；凭据按 vault 会话现取 |
+
+### 2.7 主机、磁盘、卷身份
+
+| 模块 | 职责 |
+|---|---|
+| `server/hostinfo.js` | 只读探测主机名、各盘 volumeId、物理盘表（diskNumber/model/serial/volumeIds/letters） |
+| `web/device-registry-store.js` | 身份注册表：14 种别名 kind、host/disk 分域去重、canonical 选择、volume↔disk 归属 |
+| `web/host-disk-merge.js` | 遥测与卷清单归并、别名套用、主机树与文档构建 |
+| `web/host-disks-browser.js` | 主机磁盘浏览视图 |
+| `web/host-disks-panel.js` | 主机磁盘面板（含手工补录序列号） |
+| `web/host.js` | 主机信息展示 |
+| `web/manifest-volume-import.js` | 从清单导入卷、创建本地 Cache |
+
+### 2.8 目录结构清单 v2
+
+| 模块 | 职责 |
+|---|---|
+| `server/manifest-scan.js` | 物理扫描层：一次扫描产出 tree / files / summaries 三种结果；带环检测、深度上限、总超时 |
+| `web/manifest-selection.js` | 选择集（勾了哪些目录） |
+| `web/manifest-payload.js` | 组装 v2 文档与分片命名；`payloadSignature` 用于判「内容真变了没」 |
+| `web/manifest-sync.js` | 收藏 → 清单的自动同步链路与节流 |
+| `web/manifest-builder.js` | 手动「清单生成」面板：预览 → 上传到同步组 |
+| `web/manifest-export.js` / `file-list-export.js` | struct 文档导出、file-list 分片导出 |
+
+### 2.9 UFS 与副本
+
+| 模块 | 职责 |
+|---|---|
+| `web/ufs-store.js` | `/ufs` 虚拟网盘数据层：一份 .jsonl 一个目录根，首行摘要 + 扁平节点 |
+| `web/ufs-nodes-reader.js` | .jsonl → 内存树 |
+| `server/ufs-scan.js` | 目录采集：递归 + 流式 SHA-256 + NDJSON 推节点 |
+| `web/ufs-public-publisher.js` | 发布编排：选目标 → 落地 → 上传 → 记账 |
+| `server/ufs-publish.js` | 受控写入：同卷硬链接、跨卷复制，逐文件返回 |
+| `web/copy-store.js` | 副本事实读写与查询（`copyRefsFor`） |
+| `web/copy-view.js` | 副本徽标与远端目录树 |
+| `web/copies-backfill.js` | 历史发布 → `/copies` 的一次性回填工具 |
+| `web/file-copy-ui.js` | 文件复制/发布交互 |
+
+### 2.10 密码库
+
+| 模块 | 职责 |
+|---|---|
+| `web/vault.js` | 密码库前端；server 模式走 `/api/vault/*`，browser 模式本地加解密；旧组 `/vault` 一次性迁移 |
+| `web/vault-sync.js` | 库文件与同步组的对账计划 |
+| `server/vault-service.js` | KDBX4 创建/解锁/列举/取密/增删；Argon2id；24h 滑动会话；路径指纹 |
+
+### 2.11 分层存储
+
+| 模块 | 职责 |
+|---|---|
+| `web/tier-model.js` | 规则内核：解析副本规格、合并规则链、校验、算差集、产出 write 队列、容量预检 |
+| `web/tier-view.js` | 渲染（纯函数，输入快照输出 HTML 片段） |
+| `web/tier-dashboard.js` | 只读看板挂载与数据装配 |
+| `scripts/tier-plan.mjs` | 离线评估 CLI，输出 md + json 报告 |
+
+### 2.12 基础设施
+
+| 模块 | 职责 |
+|---|---|
+| `server/index.js` | HTTP 入口、路由表、静态白名单、请求体限额、POSIX 服务注入 |
+| `server/config.js` | 环境变量：HOST / PORT / TOKEN / ACCESS_CODE |
+| `server/access.js` | 本机 token 与对外 Basic Auth 的校验 |
+| `server/util.js` | 通用小工具 |
+| `server/version.js` | 版本指纹与 revision 串行写（防自引用循环） |
+| `web/update-checker.js` | 轮询版本、提示更新 |
+| `web/config-repo.js` | 数据组 repo 的单一连接点，单向发布给各 store（避免循环依赖） |
+| `web/data-group-fs.js` | 数据组 readFile 返回值归一解码（string / Uint8Array / Buffer / Blob） |
+| `web/volume-tree.js` | 非本机卷只读浏览：/struct 主机索引 + 卷分片合成树，/file-list 逐目录 |
+
+## 3. 数据放置
+
+四类数据，写入权限严格分开：
+
+| 类别 | 例子 | 谁写 | 能否丢 |
+|---|---|---|---|
+| 业务事实 | `/ufs/*.jsonl` 节点、`/selection.json`、`/drive-registry.json`、`/device-registry.json` | 用户操作触发 | 不能 |
+| 投影 | `/struct/*`、`/file-list/*` | 由事实派生（含扫描） | 可重建 |
+| 审计 | `/copies/*.json`、`ufs-public-state/*` | 只追加 | 不能（丢了就无法回答「副本在哪」） |
+| 缓存 | `codes/cached/`、`LOCALAPPDATA` 扫描缓存、WMI 缓存 | 本机进程 | 可丢 |
+
+铁律：**投影不可反写事实**。struct 里出现的目录不等于选择集里有它。
+
+同步组布局：
+
+```
+/ufs/<加入年份>/ufs-*.jsonl              一份 bundle 一个目录根
+/struct/<host>.json                      主机索引（v2）
+/struct/<volumeKey>.<时间戳>.json        卷分片（children 树）
+/struct/zip-browser.<host>.<volumeKey>.bookmarks.json   书签（固定名覆盖）
+/file-list/<volumeKey>/<盘符>/<层级>/files.json
+/copies/<targetKey>/<年>/copies-<stamp>.json
+/selection.json
+/drive-registry.json
+/device-registry.json
+/host-disks/host-disks.v2.json
+/vault                                   共享配置组的 KDBX
+```
+
+## 4. 关键流程
+
+### 4.1 打开一个归档
+
+```
+点击 zip → /api/zip/open（引擎判定 mime.js）
+  ├ zip.js：注册会话，直接读中央目录
+  └ 7z：execFile 7z l -slt -p""
+失败(加密) → 试缺省密码 → 试 vault 路径指纹密码 → /api/zip/unlock
+成功 → /api/zip/tree 拿树 → 前端渲染；读单文件走 /zip/<id>/<内部路径>
+```
+
+### 4.2 发布到 N 个目标
+
+```
+勾选文件 → 每个 public_target：
+  ufs-publish：同卷硬链接 / 跨卷复制 → codes/cached/<t>/data/public/<年>/<bundle>/
+  算 hash → webdav-upload：PUT <url+remotePath>/public/<年>/<bundle>/<rel>
+  成功 → copy-store 追加 /copies/<targetKey>/<年>/copies-*.json
+  失败 → 只进发布历史，不影响其它目标与其它文件
+```
+
+配额不足的按时段顺延，任务不丢。
+
+### 4.3 清单生成
+
+```
+勾选目录 → /api/mft/scan（manifest-scan：一次扫出 tree/files/summaries）
+→ manifest-payload 组装（主机索引 + 卷分片）
+→ 预览 → 上传到同步组（与「同步收藏」共用同一落盘函数）
+```
+
+### 4.4 分层评估
+
+```
+数据集（卷映射 + 信任磁盘 + 卷树）
+→ 每个文件算副本规格（baseMatrix 按 保留需求 × 使用频度）
+→ ensureRules 追加（只增不减）
+→ guardrails 改写（G1 许可证、G2 隐私加密）
+→ validate 检查（3-2-1-1-0）
+→ diffSpec 与现状比 → write 队列 + violations + 容量预检
+```
+
+## 5. 关键算法与约定
+
+**volumeId 解析链**：盘根 `.dir-struct-id` → 卷序列号 → null（前端回退 `<host>::<盘符>`）。只读，绝不写标记文件（`server/hostinfo.js:1-9`）。
+
+**canonical 选择**：主机 `deviceUuid || hostname || deviceName || 'unknown'`；盘 `diskId || serial || uuid`。冲突 fail-closed，不做静默合并。
+
+**copyId 派生**：`fileKey + contentHash + targetId` 哈希。同内容同目标同路径 → 幂等；内容变 → 新 copyId。
+
+**hash 归一**：UFS 带 `sha256:` 前缀，副本记录是裸 hex，比较前统一 `normalizeHash()`。
+
+**扫描安全**：根路径必须 `normalizeLocalPath` + `isPathAllowed`；递归跳过符号链接与 junction，用 realpath 链检测环；深度上限 + 总超时；读不到的分支标 `incomplete`，绝不记 0。
+
+**规则链顺序固定**：base → ensure → guardrail → validate。ensure 只增不减（用 `Math.max` 合并），guardrail 可改写（替换式复制、加密增补），validate 只判不改。
+
+**WMI 缓存**：`Get-CimInstance` 一次 2.8–3.0 秒，是「进此电脑要等」的全部成本；只缓存卷标/DriveType/总容量，TTL 5 分钟，过期后台刷新，缺的盘符当场补一次。
+
+## 6. 接口契约
+
+HTTP 分三组（共 39 条路由）：
+
+| 组 | 路由 |
+|---|---|
+| 浏览与内容 | `/api/drives`、`/api/hostinfo`、`/api/list`、`/api/fs/allow`、`/api/tags`、`/api/download`、`/api/explorer/open`、`/api/trash` |
+| 归档 | `/api/zip/open|unlock|tree|close` |
+| 内容直出（非 `/api`） | `/fs/<路径>`、`/zip/<会话id>/<包内路径>`、`/thumb/<路径>`、`/vendor/<固定映射>` |
+| 数据与发布 | `/api/drive-cache/{info,save,update,delete,import}`、`/api/mft/{tree,scan,mtimes}`、`/api/ufs/{scan,hash,publish}`、`/api/drive/webdav/{quota,probe,upload}`、`/api/local/state`、`/api/scan/jobs`（GET/POST）、`/api/vault/{create,unlock,entries,password,save,add,delete,lock}` |
+
+约定：
+
+- 大量数据的入口单独放宽请求体（UFS 批量发布可能上千条），其它接口保持 64 KiB 默认上限。
+- 静态文件白名单是**根级文件名数组**，新增 `web/*.js` 必须各加一条，否则 404。
+- 所有写接口先过 `access`（token / Basic Auth），再过度「路径是否已浏览」。
+
+## 7. 为什么这样选（取舍记录）
+
+1. **一个目录根一份 .jsonl，而不是一个大 JSON**：追加与按需读取可控，单目录损坏不牵连整年数据；年份只做物理分桶，避免同目录被 mtime 拆散。
+2. **卷分片带时间戳、主机索引固定名**：分片只增（历史可回溯），索引覆盖写（永远指向当前有效分片）。`zip-browser.` 前缀是为了不覆盖 dir-struct-gen 自己的 `<host>.json`。
+3. **投影独立目录、不可反写**：清单是可重建的派生视图，混进事实会让「用户选了什么」不可考。
+4. **/copies 只追加**：副本记录是审计事实，改动会破坏「旧 bundle URL 不变」的承诺。
+5. **7z 走二进制、zip 走 JS**：7z 能读 rar/tar.gz 等，但只有二进制全支持；zip 走 zip.js 可流式、可写、不落临时文件。
+6. **WMI 结果只缓存不阻塞**：见 §5。
+7. **分层先只读**：规则争议最大（份数、磁盘独立性、加密触发），先把评估做准、让报告可复算，再谈自动搬动。
+8. **数据组由浏览器连、server 只管本机**：server 出问题不会污染云端，云端凭据也不必落到 server 磁盘。
+
+## 8. 已知设计债
+
+- 物理盘信息有此采集但未进身份注册表，tier 也未读 → 「不同磁盘两份」无法判定。
+- `sameVolume()` 只比 `path.parse().root`（盘符），判的是硬链接合法性，不是副本独立性。
+- `sanitizeRegistry` 会丢弃没有对应 kind 的标识（如 `\\.\PHYSICALDRIVEn`），物理盘无法成为一等身份。
+- 主机 canonical 优先级在两处实现不一致。
+- `host-disks.v2.json` 的 `telemetry.diskId` 被填成卷 ID，而归并逻辑把它当归并键。
+- 清单同步的幂等修复未合入主干。

@@ -1,0 +1,230 @@
+# zip-browser 需求文档（as-built）
+
+版本：0.1.3 ｜ 核对日期：2026-12-06 ｜ 性质：**现状能力清单**，不是待办计划
+
+## 0. 本文与其它文档的关系
+
+| 文档 | 覆盖范围 |
+|---|---|
+| 本文 | 全部已实现能力的需求口径：谁用、做什么、怎么算做到 |
+| `system-requirements.md` | 2026-12-02 的子集口径，只写纳入 / 备份 / 副本 / 双前端一致（对应本文 FR-08、FR-09） |
+| `data-model.md` | 数据结构 as-built 权威（字段、路径、样例） |
+| `data-model-v2.md` | 数据放置的设计取舍与理由 |
+| `device-identity.md` | 主机 / 磁盘 / 卷身份域方案（尚未实现，属未来） |
+| `design.md` / `testing.md` | 本文的架构实现侧与验证侧 |
+
+编号约定：本文 FR 编号**重新编排**，不复用 `system-requirements.md` 的 FR-01~05；旧编号在 §7 给出映射。
+
+## 1. 使用者与场景
+
+只有一类使用者：在一台本机（Windows / Android-Termux / Linux / macOS）上浏览磁盘、勾选目录、把结果推到云端的同一个人。系统没有多角色权限模型，也没有多人协同编辑。
+
+三个真实场景：
+
+1. **找东西**：本机几块盘、几千个目录里，按标签 / 体积 / 压缩包内容快速定位。
+2. **纳管**：把挑中的目录变成云端可检索的元数据（清单、文件列表、UFS 节点），换台机器也能看到。
+3. **备份与查证**：把文件发布到多个网盘，之后任何时刻能回答「这份文件在哪些网盘、哪个路径、什么 hash」。
+
+## 2. 能力总览
+
+| # | 能力 | 入口 | 主要实现 | 状态 |
+|---|---|---|---|---|
+| FR-01 | 本机磁盘浏览 | 地址栏 / 侧栏目录树 | `server/fs-service.js`、`server/platform.js`、`web/app.js` | 已实现 |
+| FR-02 | 归档内浏览与解密 | 双击 zip/7z/rar | `server/archive.js`、`zip-service.js`、`seven-service.js`、`web/zip-writer.js` | 已实现 |
+| FR-03 | 标签与书签 | 顶部「标签」「书签」 | `web/tags-sharded.js`、`tag-filter.js`、`annotations-store.js`、`server/tag-rules.js` | 已实现 |
+| FR-04 | 目录体积 / 树扫描 | 目录行「统计」 | `server/scan-jobs.js` | 已实现 |
+| FR-05 | 网盘登记与配额 | 顶部「网盘信息」 | `web/drive-cache.js`、`drive-quota.js`、`drive-backends.js`、`server/drive-cache.js` | 已实现 |
+| FR-06 | 主机 / 磁盘身份 | 顶部「主机磁盘」「导入清单卷」 | `server/hostinfo.js`、`web/device-registry-store.js`、`host-disk-merge.js`、`host-disks-*` | 已实现（含已知债） |
+| FR-07 | 目录结构清单 v2 | 顶部「同步收藏」「清单生成」 | `web/manifest-sync.js`、`manifest-builder.js`、`manifest-payload.js`、`server/manifest-scan.js` | 已实现 |
+| FR-08 | UFS 虚拟网盘（元数据纳入） | UFS 视图 | `web/ufs-store.js`、`ufs-nodes-reader.js`、`server/ufs-scan.js` | 已实现 |
+| FR-09 | 副本发布与定位 | 勾选文件 → 发布 | `web/ufs-public-publisher.js`、`copy-store.js`、`copy-view.js`、`server/ufs-publish.js`、`webdav-upload.js` | 已实现（差一步，见 §6） |
+| FR-10 | 密码库 | 顶部「密码库」「缺省密码」 | `web/vault.js`、`vault-sync.js`、`server/vault-service.js` | 已实现 |
+| FR-11 | 对外访问与鉴权 | 启动参数 | `server/config.js`、`server/access.js`、`server/index.js` | 已实现 |
+| FR-12 | 分层存储 | 顶部「分层」 | `web/tier-model.js`、`tier-view.js`、`tier-dashboard.js`、`scripts/tier-plan.mjs` | 只读评估（阶段 0/1） |
+| FR-13 | 非本机卷只读浏览 | 侧栏卷树 | `web/volume-tree.js`、`data-group-fs.js` | 已实现 |
+| FR-14 | 杂项工具 | 更多菜单 | `server/thumb.js`、`image-viewer.js`、`markdown.js`、`trash-service.js`、`explorer-service.js`、`version.js`、`web/update-checker.js` | 已实现 |
+
+## 3. 功能需求
+
+### FR-01 本机磁盘浏览（P0）
+
+在浏览器里浏览本机所有盘符（POSIX 下是允许的存储根），支持返回 / 前进 / 地址栏输入 / 侧栏树 / 搜索。
+
+- 一个目录里同时展示子目录、文件、可进入的归档；压缩包在列表里可「进入」，不是下载。
+- 列目录要快：WMI 只用来补卷标、DriveType、总容量，结果缓存 5 分钟，过期后台刷新不阻塞（`server/fs-service.js:162-169`）。
+- 路径安全：任何写入类接口只接受「本次会话已浏览过的路径」；`/api/fs/allow` 显式登记，之后才可读写（`server/index.js:196`、`server/manifest-scan.js:9`）。
+- 跨平台：Windows 用盘符，POSIX 用绝对路径 + 挂载点；判断全部收敛在 `server/platform.js`，前端靠 `window.ZB_HOST.pathStyle` 分流。
+
+**验收**：冷启动进入「此电脑」不需要等 PowerShell 探测；插 U 盘后该盘当场出现；目录顺序稳定；超长路径与符号链接不卡死。
+
+### FR-02 归档内浏览与解密（P0）
+
+zip 走 `@zip.js/zip.js`，其余（7z / rar / tar.gz 等）走本机 7z 二进制，对前端是同一套 `/api/zip/*` 契约（`server/archive.js:29`）。
+
+- 加密包：先试缺省密码 → 再试密码库里按路径指纹存的密码 → 都不行弹框要密码（`server/vault-service.js:192`、`/api/zip/unlock`）。
+- 7z 一律显式传 `-p`（无密码传空串），避免交互式等待把请求挂死（`server/seven-service.js:66-67`）。
+- 嵌套归档与封面探测走「临时打开不注册会话」的通道（`server/archive.js:119-120`、`zip-service.js:100`）。
+- 归档可以新建 / 写入（`web/zip-writer.js`）。
+
+**验收**：进入加密 zip 只输一次密码即可浏览和取单个文件；密码错误有明确提示而非白屏；关闭归档释放句柄。
+
+### FR-03 标签与书签（P1）
+
+- 标签分命名空间：目录标签、卷标签、网络盘标签各自成片，不互相覆盖（`web/tags-sharded.js`、`tag-filter.js`）。
+- 目录标签两来源：用户手动打的，和按「直接子项名」自动推断的（有 `.git` → git、有 `package.json` → node）。自动标签写 struct 节点，手动标签只写 file-tags（`server/tag-rules.js:1-3`）。
+- 书签按主机 + 卷分片存放，跟目录清单共用同一套分片命名。
+
+**验收**：给一个目录打标签后，另一台机器连同一数据组能看到；标签筛选结果与树一致；自动标签不覆盖手动标签。
+
+### FR-04 目录体积 / 树扫描（P2）
+
+大目录不靠一个 HTTP 请求扫完：任务在后台跑，前端用 NDJSON 流拿进度，目录记录按批追加到本机缓存。缓存固定在本机 `LOCALAPPDATA`（或 XDG cache），**不写同步组**（`server/scan-jobs.js:2-7`）。
+
+**验收**：扫一个十万文件的目录，页面不假死、可中断；中断后已完成部分仍可看。
+
+### FR-05 网盘登记与配额（P1）
+
+- 登记项：后端类型、容量、月度上下行配额与剩余流量，写在数据组根 `/drive-registry.json`（跨机唯一来源），本机 `codes/cached/<后端>-<序号>/info.json` 只是落地副本（`web/drive-cache.js:1-4`）。
+- 数据组未连接时明确提示「只保存在本机」，不谎报已同步。
+- 每个后端独立编号，条目可原地编辑（目录名不变）、可删除。
+- 支持从清单导入的卷：backend 用清单里的 volumeId。
+
+**验收**：登记一个新的 WebDAV 目标后，发布面板立刻可选；配额超限时按账期顺延而不是整体拒绝。
+
+### FR-06 主机与磁盘身份（P1）
+
+- 卷身份 `volumeId`：优先读盘根 `.dir-struct-id`，回退卷序列号，都取不到返回 null，前端回退 `<host>::<盘符>`。本程序**只读，绝不写** `.dir-struct-id`（`server/hostinfo.js:1-9`）。
+- 物理盘：`listPhysicalDisks()` 输出 `diskNumber / model / serial / volumeIds[] / letters[]`（`server/hostinfo.js:179-249`）。
+- 身份注册表：14 种别名 kind，按 host / disk / volume 分域去重，未知 kind 直接过滤（`web/device-registry-store.js`）。
+- 主机磁盘面板：读 RemoteStorage 遥测 → 与本机卷清单归并 → 写回同步组（`web/host-disk-merge.js`、`host-disks-panel.js`）。
+
+**验收**：同一个物理盘的两块分区能被识别为「同一块盘」；识别不出来的必须显式提示待人工分组，不许静默合并。
+
+### FR-07 目录结构清单 v2（P0）
+
+把「勾选了哪些目录」变成云端可读的目录树投影，两套入口共用同一套落盘：
+
+- **同步收藏**（自动线）：收藏即同步，`manifest-sync.js` 监听收藏变化 → `manifest-payload.js` 组装 → 写 `struct/`。
+- **清单生成**（手动线）：勾选目录 → `manifest-builder.js` 生成 v2 清单与文件列表 → 可先预览、再「上传到同步组」（`manifest-builder.js:1038/1081`）。
+
+落盘形状：
+
+- `struct/<host>.json`：主机索引（`version:2 / generator / source / generatedAt / mounts[{volumeId,letter,files[]}]`）。
+- `struct/<volumeKey>.<时间戳>.json`：卷分片（`children[]` 树，节点带 mtime / fileCount / totalSize / tags）。
+- `zip-browser.<host>.<volumeKey>.bookmarks.json`：书签分片，固定名覆盖写。
+- 每份 JSON 旁边 13 字节 `.mtime` 伴生文件，供读取侧判新旧。
+- `file-list/<volumeKey>/<盘符>/<层级>/files.json`：逐目录文件列表。
+
+算法移植自独立应用 `dir-struct-gen`（`server/manifest-scan.js:4`、`server/tag-rules.js:1`），**主索引不叫 `<host>.json`**，那是 dir-struct-gen 自己的索引，同名会互相覆盖（`web/manifest-payload.js:9`）。
+
+**验收**：勾选一个目录 → 生成 → 另一台机器在卷树里看到同一棵树；重复生成不产生无意义的新分片。
+
+### FR-08 UFS 虚拟网盘（P0，= 旧 FR-01）
+
+把目录「加入 UFS」= 云端有它的元数据，本地原始文件可以不在。
+
+- 一次加入一个目录根，只写一份自包含 `.jsonl`，放 `/ufs/<加入年份>/`：首行根摘要（名称、来源、文件数、总大小、是否部分不可读），后续每行一个扁平节点，用 `rel` 推导父子（`web/ufs-store.js:1-7`）。
+- 年份只做物理分桶，不再按文件 mtime 把同一目录拆到多个年份。
+- 文件内容 hash 流式 SHA-256，并发固定，NDJSON 一条响应推完（`server/ufs-scan.js:2-7`）。
+- UFS 视图支持树浏览、按标签筛、看副本徽标。
+
+**验收**：新加入一个目录后另一台设备能看到文件列表与 hash；原始文件删掉不影响元数据可读。
+
+### FR-09 副本发布与定位（P0，= 旧 FR-02/03/04/05）
+
+一次发布到所有标记为 `public_target` 的目标，三步：落地本机缓存 → 上传 → 删本地副本。
+
+- 中转：`codes/cached/<目标>/data/public/<年>/<bundleKey>/<相对路径>`；远端：`<登记 url + remotePath>/public/<年>/<bundleKey>/<相对路径>`。
+- 同卷硬链接、跨卷复制，逐文件返回，单文件失败不影响整批（`server/ufs-publish.js:1-3`）。
+- WebDAV 上传凭据按当前 vault 会话现取，不落盘、不写日志（`server/webdav-upload.js:2`）；按月配额，超出顺延。
+- 副本事实源 `/copies/<targetKey>/<年>/copies-*.json`，只追加不改写；`copyId` 由 fileKey + contentHash + targetId 派生。
+- 同一远端路径只写一次：内容变了发到新 bundle，旧记录保留、URL 不变。
+- hash 与目录链互查：hash → 副本位置扫 `/copies`，hash → 本机目录链扫 `/ufs`；两处 hash 格式不同（UFS 带 `sha256:` 前缀），比较前统一 `normalizeHash()`。
+- 显示层与 oneNAV 读同一套字段：文件行副本徽标（目标数 / 状态），点开看远端目录树 + 每条 remotePath / 状态 / 发布时刻 / 现拼 URL；oneNAV 只读，`/copies` 缺失只少徽标不报错。
+
+**验收**：一次发布 N 个目标可分别看结果；重新发布相同内容不重复上传；旧 bundle 副本记录与 URL 不变；oneNAV 与 zip-browser 显示一致。
+
+### FR-10 密码库（P1）
+
+- KDBX4（kdbxweb + hash-wasm Argon2id），两种模式：server 模式由本机 Node 解密（主密码只发给本机服务，不持久化）；browser 模式在浏览器内加解密（`web/vault.js:1-5`）。
+- 库文件放共享配置同步组 `/vault`，随组同步；旧版本在独立组的 `/vault` 启动时一次性迁移。
+- 24 小时滑动会话，用过就续期（`server/vault-service.js:22`）。
+- 保存 zip 密码按「路径指纹」作 username 覆盖；手工新增账号条目总是新建，绝不覆盖（`vault-service.js:148/159`）；指纹公式前后端必须一致（`:192-193`）。
+
+**验收**：解锁一次后 24 小时内不再问密码；锁屏后会话立即失效；同名条目不会被误覆盖。
+
+### FR-11 对外访问与鉴权（P0）
+
+- 默认只绑回环 `127.0.0.1`；要对局域网开放必须显式设 `ZIP_BROWSER_HOST=0.0.0.0` 或指定网卡 IP（`server/config.js:4-6`）。
+- 端口 `PORT`，默认 4173；`ZIP_BROWSER_TOKEN` 用于本机接口鉴权，未设则每次启动随机生成；`ZIP_BROWSER_ACCESS_CODE` 为对外 Basic Auth 口令（`config.js:6-11`）。
+- 静态文件走白名单：只暴露根级已知文件名，新增 `web/*.js` 必须同步加白名单（`server/index.js:445`）。
+- 第三方浏览器 bundle 走固定映射表，不接受任意路径（`server/index.js:68`）。
+
+**验收**：非白名单路径 404；无 token 的写接口被拒；局域网访问必须带口令。
+
+### FR-12 分层存储（只读评估，P2）
+
+- 5 个 tier：Stage / Hot / Warm / Cold / Archive；Cold 与 Archive 不允许常在线，Archive 额外要求异地。
+- 规则链固定顺序 base → ensure → guardrail → validate；guardrail 有 G1（许可证文件必须替换式复制到 Cold 2 份 + Archive 1 份、禁止放在同步盘）、G2（隐私文件加密后增补）。
+- 输出：每个文件给出「应放几份、放哪些 tier、缺什么」，`violations` 标违规，`waiting-offline` 标等离机，容量预检超水位给警告。
+- 面板只读：不复制、不删除。离线脚本 `scripts/tier-plan.mjs` 用真实数据出报告。
+
+**验收**：给定数据集，评估结果可复算；同一输入两次跑结果一致；面板明确写「只读」。
+
+**边界**：写入器、pending、加密实际执行、事件触发与定时均未实现。"不同物理磁盘上的两份"目前判定不了（见 §6）。
+
+### FR-13 非本机卷只读浏览（P1）
+
+不在本机的卷，从数据组读：
+
+- `/struct` 的主机索引 + 卷分片合成一棵树（同 volumeId 多分片取并集，文件属性按 updatedAt 取新）。
+- `/file-list/<volumeKey>/<盘符>/<层级>/files.json` 提供逐目录文件列表（`web/volume-tree.js:1-9`）。
+- 读取统一走 `web/data-group-fs.js` 的解码小工具，避免后端返回 string / Uint8Array / Blob 差异导致「解析失败」。
+
+**验收**：清空本机缓存后仍能浏览远端卷的目录树与文件列表；后端返回类型不同也不报错。
+
+### FR-14 杂项工具（P2）
+
+- 缩略图与归档封面（`server/thumb.js`，`sharp` 可选，装不上退占位图，主流程不受影响）。
+- 图片查看器、Markdown 预览（独立内嵌样式与 CSP，不依赖主页面）。
+- 回收站删除（系统目录整棵子树禁删，用户目录只禁删目录本身，里面的文件可删）。
+- 在资源管理器中打开（只调系统外壳，绝不拼 shell 命令行，路径必须已浏览过）。
+- 版本指纹与更新提示（`server/version.js` 只把参与文件算进指纹，避免自引用循环；`web/update-checker.js` 轮询）。
+
+## 4. 非功能需求
+
+- **幂等**：相同内容 hash + 相同目标 + 相同远端路径，不重复上传、不重复记账；清单重复生成不产生无意义分片。
+- **安全边界**：读写都限「已浏览路径 + 已登记目标」；凭据只从 vault 会话现取，不落盘不进日志；主密码不写配置组。
+- **性能**：列目录无 WMI 阻塞；大目录扫描不占请求；hash 计算并发固定。
+- **可靠**：副本记录串行写、失败可见；发布历史只追加，失败也留片；单文件失败不影响整批。
+- **跨平台**：Windows / Android-Termux / Linux / macOS 同一套接口，差异收敛在 `server/platform.js`。
+- **易用**：进度可见，确认操作用页面内弹窗，不用浏览器原生 confirm。
+
+## 5. 明确不做
+
+- 不做多用户 / 角色权限；能发布到哪个目标由数据组该目标的 `public_target` 标签决定。
+- 不做网盘文件内容的本地镜像缓存（`codes/cached` 只存信息与发布中转）。
+- 不改 iot 或其它项目的存储结构。
+- 不让投影类数据（struct / file-list / copies）反写回业务事实。
+
+## 6. 已知差距
+
+| 需求 | 差距 |
+|---|---|
+| FR-09 | 上传成功后删除本地中转副本 **未实现**，同一份文件长期占两份空间 |
+| FR-09 | FR-04 的「目录链 hash」（目录本身算 hash）未定义、未实现；hash 反查只有读时现算，无落盘索引与专用界面 |
+| FR-12 | 只有只读评估；写入器 / pending / 加密执行 / 事件与定时全部未实现 |
+| FR-12 | 「两份必须在不同物理磁盘」判定不了：`sameVolume()` 只比盘符根，tier 身份只有 volumeId，物理盘信息有采集但没进注册表也没被 tier 读 |
+| FR-06 | `host-disks.v2.json` 的 `telemetry.diskId` 填的是卷 ID；`sanitizeRegistry` 会丢掉 `\\.\PHYSICALDRIVEn` 这种 kind；主机 key 优先级在 `host-disks-browser.js:383` 与 `host-disk-merge.js:581` 不一致 |
+| FR-12 | unknown 卷当前策略未落配置：应为「不当作独立域（fail-closed）+ 提示用户人工分组」 |
+| FR-07 | 同步收藏的幂等修复（`payloadSignature` 抹掉 generatedAt/revision，revision 只在真正落盘后推进）仍在 stash 未提交 |
+
+## 7. 旧编号映射
+
+| 旧 `system-requirements.md` | 本文 |
+|---|---|
+| FR-01 元数据纳入 | FR-08 |
+| FR-02 备份到多网盘 | FR-09 |
+| FR-03 查询副本位置 | FR-09 |
+| FR-04 hash 与目录链 | FR-09 |
+| FR-05 双前端同数据 | FR-09 的一条验收 |
