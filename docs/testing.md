@@ -1,6 +1,6 @@
 # zip-browser 测试文档（as-built）
 
-版本：0.1.3 ｜ 核对日期：2026-12-06 ｜ 最近一次实跑：**29 个测试文件 / 347 个用例 / 0 失败 / 1 跳过**
+版本：0.1.3 ｜ 核对日期：2026-12-06 ｜ 最近一次实跑：**33 个测试文件 / 374 个用例 / 0 失败 / 1 跳过**
 
 ## 1. 怎么跑
 
@@ -24,6 +24,9 @@ npm run dist                          # 构建 web 包，产物在 build/
 | `tier-model.test.mjs` | 22 | 分层规则内核（规格解析、规则链合并、校验、差集、容量预检） |
 | `ufs-public-publish.test.mjs` | 20 | 发布编排（多目标、同卷硬链接/跨卷复制、失败隔离） |
 | `device-registry.test.mjs` | 18 | 身份注册表（别名 kind、分域去重、canonical、volume↔disk 归属） |
+| `device-schema.test.mjs` | 5 | 身份域分层边界：兼容层与三层同源、未知 kind 被丢弃、卷↔盘归属查询 |
+| `device-autoregister.test.mjs` | 6 | 启动自动登记：幂等零写、只增不删、读不到标识就跳过、插新盘、同盘只挂一条 SN |
+| `device-shard.test.mjs` | 6 | 注册表分片：分片命名、跨片合并、本片归属、双机互不覆盖、旧单文件迁移、坏片隔离 |
 | `copies-backfill.test.mjs` | 15 | 历史发布回填 `/copies` 的计划生成 |
 | `copy-store.test.mjs` | 11 | 副本事实读写、`copyId` 派生、幂等 |
 | `host-disk-merge.test.mjs` | 11 | 遥测与卷清单归并、别名套用、主机树构建 |
@@ -36,6 +39,7 @@ npm run dist                          # 构建 web 包，产物在 build/
 | `volume-tags.test.mjs` | 7 | 卷级标签分片 |
 | `net-drive-tags.test.mjs` | 6 | 网络盘标签分片 |
 | `tier-view.test.mjs` | 6 | 分层看板渲染（纯函数输入输出） |
+| `tier-fleet.test.mjs` | 10 | 存储总览：主机→盘→卷归属、本机物理盘补全、远端空间留空、1 PiB 虚拟盘不计入总容量、缺配置也显示 |
 | `vault-sync.test.mjs` | 6 | 密码库与同步组对账、旧组迁移计划 |
 | `drive-quota.test.mjs` | 5 | 月度配额计算与顺延 |
 | `text-selection-guard.test.mjs` | 5 | 文本选择守卫 |
@@ -84,6 +88,7 @@ npm run dist                          # 构建 web 包，产物在 build/
 5. **环境相关分支**：7z 缺失、`sharp` 缺失、POSIX 与 Windows 差异，部分只能靠人工验证。
 6. **无 UI 端到端**：所有交互层只测状态机与纯函数，真实点击流靠手工清单（§6）。
 7. **密码库加解密**：只覆盖增删与锁，没有错误主密码、损坏 KDBX、Argon2 参数边界。
+8. **回收站探测超时偏紧**：`server/trash-service.js` 用 8s 超时跑 `Get-CimInstance Win32_LogicalDisk`，WMI 冷启动（首次加载 CimCmdlets，约等于 "Preparing modules for first use"）时偶发超时，表现为 `trash validation` 一条失败；单独跑或模块热了之后通过。属环境时序问题，不是功能缺陷，调大超时或缓存失败态可解。
 
 ## 6. 手工验收清单
 

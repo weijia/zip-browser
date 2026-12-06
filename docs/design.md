@@ -89,13 +89,30 @@
 
 | 模块 | 职责 |
 |---|---|
-| `server/hostinfo.js` | 只读探测主机名、各盘 volumeId、物理盘表（diskNumber/model/serial/volumeIds/letters） |
-| `web/device-registry-store.js` | 身份注册表：14 种别名 kind、host/disk 分域去重、canonical 选择、volume↔disk 归属 |
+| `server/hostinfo.js` | 只读探测主机名、机器标识 MachineGuid、各盘 volumeId、物理盘表（diskNumber/model/serial/volumeIds/letters） |
+| `web/device-schema.js` | 数据形状：实体类型、别名 kind 表、身份型/属性型区分、`sanitizeRegistry` 结构校验 |
+| `web/device-indexes.js` | 只读索引：SN→卷、别名→规范 ID、卷↔盘归属（`diskOfVolume` / `volumesOfDisk`） |
+| `web/device-store.js` | 写入：五个 upsert / remove + 唯一 IO 壳（读全部分片合并，只写本机那一片） |
+| `web/device-autoregister.js` | 启动即登记本机盘与卷：算计划 → 比对现状 → 只写有差异的部分 |
+| `web/device-registry-store.js` | 兼容层，只做 re-export，调用方迁完再删 |
 | `web/host-disk-merge.js` | 遥测与卷清单归并、别名套用、主机树与文档构建 |
 | `web/host-disks-browser.js` | 主机磁盘浏览视图 |
-| `web/host-disks-panel.js` | 主机磁盘面板（含手工补录序列号） |
+| `web/host-disks-panel.js` | 主机磁盘面板（含手工补录序列号）；启动时等同步组就绪后自动登记 |
 | `web/host.js` | 主机信息展示 |
 | `web/manifest-volume-import.js` | 从清单导入卷、创建本地 Cache |
+
+**注册表按主机分片**（多机同时自动登记不再互相覆盖）：
+
+| 问题 | 做法 |
+|---|---|
+| 布局 | `/device-registry/<hostKey>.json`，`hostKey = 主机名规范化 + MachineGuid 前 8 位`；拿不到标识就只用主机名，不编后缀 |
+| 每片内容 | 仍是完整 v1 结构 `{v, updatedAt, devices[]}`，外部格式不变，只把「一个文件」变成「一组文件」 |
+| 读 | 列目录读全部片 → 按 `id + type` 归并（新的 `updatedAt` 为准，别名与 links 取并集）→ 上层看到的还是同一个 `devices[]` |
+| 写 | 只写自己那片，且只写「属于本机」和「判不出归属」的实体；别人的实体留在别人的片里，不复制 |
+| 归属判定 | host 看 deviceUuid/hostname；volume 看规范 ID 是否属于本机卷、hostname 别名；disk 看 `links.volumeIds` 与本机卷是否相交 |
+| 无归属实体 | 面板手工加的 SN 映射没有主机痕迹，由看见它的主机持有，避免判不出就丢 |
+| 旧单文件 | `/device-registry.json` 只在分片目录不存在时读一次当迁移来源；之后既不读也不写，原地保留 |
+| 连上同步组之前 | 不落盘（还不知道自己是谁），连上后先重读再登记，避免用空快照覆盖自己那片 |
 
 ### 2.8 目录结构清单 v2
 
@@ -134,10 +151,24 @@
 
 | 模块 | 职责 |
 |---|---|
-| `web/tier-model.js` | 规则内核：解析副本规格、合并规则链、校验、算差集、产出 write 队列、容量预检 |
-| `web/tier-view.js` | 渲染（纯函数，输入快照输出 HTML 片段） |
-| `web/tier-dashboard.js` | 只读看板挂载与数据装配 |
+| `web/tier-model.js` | 规则内核：解析副本规格、合并规则链、校验、算差集、产出 write 队列、容量预检；另有 `buildFleet()` 归出「主机 → 盘 → 卷 + 空间」总览 |
+| `web/tier-view.js` | 渲染（纯函数，输入快照输出 HTML 片段）：存储总览、卡片、告警、待写队列、盘与层 |
+| `web/tier-dashboard.js` | 只读看板挂载与数据装配（含读身份注册表合并后的分片） |
 | `scripts/tier-plan.mjs` | 离线评估 CLI，输出 md + json 报告 |
+
+**看板的两层**
+
+1. 存储总览（主机与磁盘）：不依赖 `tier-config`，永远显示。数据来自身份注册表（谁属于谁）+ `/api/hostinfo`（本机实时空间、物理盘）。
+2. 分层评估（Stage 水位 / 待写动作 / 盘与层）：需要配置，没有配置时只给「放哪里、模板在哪」的提示。
+
+存储总览的层级与口径：
+
+| 层级 | 字段来源 | 口径 |
+|---|---|---|
+| 主机 | 注册表 `host` 实体的 hostname 别名；无注册表时用 `hostinfo.host` | 本机用 `machineId` 或主机名比对，标「本机」 |
+| 盘 | 本机取 `hostinfo.physicalDisks`（型号/SN/盘符/整盘容量/已用），远端取注册表 `disk` 实体 | 盘归属优先跟它上面的卷走，卷没了才看盘自己的 hostname |
+| 卷 | 注册表 `volume` 实体 + 本机 `hostinfo.volumes` 兜底 | 本机在线与否看是否出现在 `hostinfo.volumes`；远端一律「未知」，不下结论 |
+| 空间 | 只有本机拿得到：`hostinfo.volumeUsage` | 拿不到留 `null` 显示「—」，不用 0 冒充；单卷 ≥1 PiB 视为虚拟盘占位值，原样展示但**不计入总容量** |
 
 ### 2.12 基础设施
 
@@ -159,7 +190,7 @@
 
 | 类别 | 例子 | 谁写 | 能否丢 |
 |---|---|---|---|
-| 业务事实 | `/ufs/*.jsonl` 节点、`/selection.json`、`/drive-registry.json`、`/device-registry.json` | 用户操作触发 | 不能 |
+| 业务事实 | `/ufs/*.jsonl` 节点、`/selection.json`、`/drive-registry.json`、`/device-registry/*.json` | 用户操作触发 | 不能 |
 | 投影 | `/struct/*`、`/file-list/*` | 由事实派生（含扫描） | 可重建 |
 | 审计 | `/copies/*.json`、`ufs-public-state/*` | 只追加 | 不能（丢了就无法回答「副本在哪」） |
 | 缓存 | `codes/cached/`、`LOCALAPPDATA` 扫描缓存、WMI 缓存 | 本机进程 | 可丢 |
@@ -177,7 +208,8 @@
 /copies/<targetKey>/<年>/copies-<stamp>.json
 /selection.json
 /drive-registry.json
-/device-registry.json
+/device-registry/<hostKey>.json          身份主体：每台主机一片，多机互不覆盖
+/device-registry.json                    旧版单文件（只读迁移来源，不再写）
 /host-disks/host-disks.v2.json
 /vault                                   共享配置组的 KDBX
 ```

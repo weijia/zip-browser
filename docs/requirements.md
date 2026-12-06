@@ -41,6 +41,7 @@
 | FR-10 | 密码库 | 顶部「密码库」「缺省密码」 | `web/vault.js`、`vault-sync.js`、`server/vault-service.js` | 已实现 |
 | FR-11 | 对外访问与鉴权 | 启动参数 | `server/config.js`、`server/access.js`、`server/index.js` | 已实现 |
 | FR-12 | 分层存储 | 顶部「分层」 | `web/tier-model.js`、`tier-view.js`、`tier-dashboard.js`、`scripts/tier-plan.mjs` | 只读评估（阶段 0/1） |
+| FR-12.1 | 存储总览（主机 / 盘 / 卷 + 空间） | 顶部「分层」→ 存储总览 | `web/tier-model.js`（`buildFleet`）、`tier-view.js`、`tier-dashboard.js`、`server/hostinfo.js` | 已实现（只读） |
 | FR-13 | 非本机卷只读浏览 | 侧栏卷树 | `web/volume-tree.js`、`data-group-fs.js` | 已实现 |
 | FR-14 | 杂项工具 | 更多菜单 | `server/thumb.js`、`image-viewer.js`、`markdown.js`、`trash-service.js`、`explorer-service.js`、`version.js`、`web/update-checker.js` | 已实现 |
 
@@ -172,6 +173,18 @@ zip 走 `@zip.js/zip.js`，其余（7z / rar / tar.gz 等）走本机 7z 二进�
 **验收**：给定数据集，评估结果可复算；同一输入两次跑结果一致；面板明确写「只读」。
 
 **边界**：写入器、pending、加密实际执行、事件触发与定时均未实现。"不同物理磁盘上的两份"目前判定不了（见 §6）。
+
+### FR-12.1 存储总览（主机 / 磁盘 / 卷，P1）
+
+看板第一屏是「事实」，不是「评估」，因此不依赖分层配置：
+
+- 主机：本机标「本机」，显示主机名、盘数、卷数、总容量、剩余。
+- 磁盘：型号、序列号、占用盘符、整盘容量与已用；本机数据取 `/api/hostinfo` 的 `physicalDisks`，插上新盘立刻可见。
+- 卷：盘符、容量、剩余、已用百分比、卷 ID、在线状态、所在盘。
+- 已知与未知分开：只有本机的空间才拿得到；远端主机、未挂载卷一律显示「—/未知」，不用 0 冒充。
+- 单卷容量 ≥1 PiB 视为虚拟盘占位值（实测本机 `U:` 报 2^50 字节、已用 0）：原样展示并标 ⚠，不计入总容量。
+
+**验收**：无 `tier-config` 时该块照常渲染；总容量只累加可信卷；页面不出现 `NaN` / `undefined`。
 
 ### FR-13 非本机卷只读浏览（P1）
 
