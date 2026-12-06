@@ -6,7 +6,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { composeTierView } from '../web/tier-model.js';
-import { renderTierHtml, tierSidebarHtml, esc, formatBytes } from '../web/tier-view.js';
+import { renderTierHtml, tierSidebarHtml, esc, formatBytes, destPreview } from '../web/tier-view.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(here, '..');
@@ -101,4 +101,39 @@ test('CSS 侧前提：stage-scroll 靠 list-mode 拿到受限高度，且带 ove
   assert.ok(scrollRule, '找不到 .stage-scroll 规则');
   assert.match(scrollRule[0], /overflow:\s*auto/);
   assert.match(scrollRule[0], /overscroll-behavior:\s*contain/);
+});
+
+test('destPreview：与执行器同口径，bundle 段是净化的 key，不带 vol: 冒号', () => {
+  const dest = destPreview('Cold', '2026', 'vol:vol-stage/x', 'docs/a.txt');
+  assert.ok(dest.startsWith('ufs\\Cold\\2026\\vol_vol-stage_x-'), `落点第一段应是 ufsTagKey，实际：${dest}`);
+  assert.ok(!dest.includes(':'), 'Windows 落点里不能出现冒号（除了盘符）');
+  assert.ok(dest.endsWith('\\docs\\a.txt'), '原相对路径要保留层级');
+});
+
+test('按目录搬的行：目标路径是真落点、目标盘带物理盘号', async () => {
+  const v = await view({
+    files: [{
+      fileKey: 'vol:vol-stage/x/a.apk',
+      name: 'a.apk',
+      size: 1024,
+      tags: ['ret:hard', 'use:frequent'],
+      hash: 'sha256:a',
+      sourceVolumeId: 'vol-stage',
+      bundleId: 'vol:vol-stage/x',
+      rel: 'a.apk',
+      year: '2026',
+    }],
+    hostInfo: {
+      volumes: { C: 'vol-hot', J: 'vol-cold' },
+      volumeUsage: { C: { usedPercent: 0.3 }, J: { usedPercent: 0.3 } },
+      physicalDisks: {
+        0: { diskNumber: 0, model: 'WDC SN730', letters: ['C'], volumeIds: ['vol-hot'] },
+        1: { diskNumber: 1, model: 'Generic External USB', letters: ['J'], volumeIds: ['vol-cold'] },
+      },
+    },
+  });
+  const html = renderTierHtml(v);
+  assert.ok(html.includes('ufs\\Cold\\2026'), '按目录搬的落点列要写真实目录');
+  assert.ok(!/ufs\\[A-Za-z]+\\\d{4}\\vol:/.test(html), '目标路径里不能原样拼 bundleId（会出现 vol: 冒号）');
+  assert.ok(html.includes('盘#1'), '目标盘旁边要标物理盘号');
 });

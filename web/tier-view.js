@@ -28,8 +28,25 @@ export function when(ms) {
 // 路径常量与写入侧共用一份，避免「页面说要写这儿、执行器写到那儿」。
 // 注意必须 import 进来再用：直接 `export {} from` 不会在本模块留下局部绑定。
 import { TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH, TIER_ROOT_DIRNAME } from './copy-store.js';
+import { ufsTagKey } from './tags-sharded.js';
 
 export { TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH };
+
+/**
+ * 页面上给人看的落点：必须和 server/tier-copy.js 的 destRelFor 逐字一致。
+ * bundle 段是 `ufsTagKey(bundleId)`，不是 bundleId 本身——直接拼 bundleId 会
+ * 拼出 `vol:BEDE-7CA6/codes/AllBackup` 这种东西，既不是真落点，还是个非法路径。
+ */
+export function destPreview(tier, year, bundleId, rel = '') {
+  const parts = [`${TIER_ROOT_DIRNAME}`, tier || '?', year || '?', ufsTagKey(bundleId)];
+  const rest = String(rel || '').replace(/\\/g, '/').split('/').filter(Boolean);
+  return [...parts, ...rest].join('\\');
+}
+
+/** 「盘#1 · WDC...」这种物理盘标识在表格里只留短号，完整型号放 title。 */
+function physicalLabel(physical) {
+  return physical?.label || '';
+}
 
 function cardHtml(label, value, hint, tone = '') {
   return `<div class="tier-card${tone ? ` ${tone}` : ''}">
@@ -204,7 +221,7 @@ function groupsHtml(view) {
   const body = [];
   const emitGroup = (group, depth, hidden, parentKey) => {
     const title = group.executable
-      ? `${group.sourceDir} → ${group.targetLetter || '?'}:\\${TIER_ROOT_DIRNAME}\\${group.tier}\\${group.year || '?'}\\${group.bundleId}`
+      ? `${group.sourceDir} → ${group.targetLetter || '?'}:\\${destPreview(group.tier, group.year, group.bundleId)}`
       : '没有可执行的文件';
     const blockedNote = group.blockedCount
       ? `<span class="tier-hint-inline">${group.blockedCount} 个不可执行，留在明细里</span>`
@@ -220,7 +237,7 @@ function groupsHtml(view) {
       <td class="num">${group.fileCount}</td>
       <td class="num">${esc(formatBytes(group.sizeBytes))}</td>
       <td class="mono">${esc(targetPath)}</td>
-      <td class="mono">${group.targetLetter ? `${esc(group.targetLetter)}:` : '—'}</td>
+      <td class="mono">${group.targetLetter ? `${esc(group.targetLetter)}:` : '—'}${group.physicalDisk ? `<span class="tier-hint-inline" title="${esc(group.physicalDisk.model || '')}">${esc(physicalLabel(group.physicalDisk))}</span>` : ''}${group.samePhysicalDisk ? '<span class="tier-hint-inline" title="和已有副本在同一块物理盘上，坏了会一起丢">同盘</span>' : ''}</td>
       <td class="tier-action">${action}</td>
     </tr>`);
   };
@@ -406,7 +423,7 @@ function dirRowHtml(node, depth, hidden, collapsed, key, parentKey) {
 
 function queueRowHtml(row, { depth = 0, hidden = false, parentKey = '' } = {}) {
   const title = row.executable
-    ? `${row.sourcePath || '源路径未知'} → ${row.targetLetter || '?'}:\\${TIER_ROOT_DIRNAME}\\${row.to}\\${row.year || '?'}\\${row.rel || ''}`
+    ? `${row.sourcePath || '源路径未知'} → ${row.targetLetter || '?'}:\\${destPreview(row.to, row.year, row.bundleId, row.rel)}`
     : (row.blockers || []).join('；');
   const action = row.executable
     ? `<button type="button" class="tv-mini tier-run" data-action="tier-copy" data-file-key="${esc(row.fileKey)}" data-disk-id="${esc(row.diskId)}" data-tier="${esc(row.to)}" title="${esc(title)}">复制</button>`
@@ -417,7 +434,7 @@ function queueRowHtml(row, { depth = 0, hidden = false, parentKey = '' } = {}) {
       <td class="tier-file" title="${esc(row.fileKey)}" style="padding-left:${8 + depth * 18}px">${esc(row.name)}</td>
       <td class="num">${esc(formatBytes(row.size))}</td>
       <td>${esc(row.from)} → <b>${esc(row.to)}</b></td>
-      <td class="mono">${esc(row.diskId.replace(/^vol:/, ''))}</td>
+      <td class="mono">${esc(row.diskId.replace(/^vol:/, ''))}${row.samePhysicalDisk ? '<span class="tier-hint-inline" title="和已有副本在同一块物理盘上，坏了会一起丢">同盘</span>' : ''}</td>
       <td>${row.encrypted ? '加密' : '—'}</td>
       <td class="num">${row.copies == null ? '—' : row.copies}</td>
       <td class="tier-reason" title="${esc(row.reason)}">${esc(row.reason)}${esc(slot)}</td>
@@ -453,6 +470,7 @@ function devicesHtml(view) {
       <td class="mono">${esc(device.diskId.replace(/^vol:/, ''))}</td>
       <td>${device.hostname ? esc(device.hostname) : '—'}</td>
       <td>${device.letter ? esc(`${device.letter}:`) : '—'}</td>
+      <td class="tier-col-opt">${device.physicalDisk ? `<span title="${esc(device.physicalDisk.model || '')}">${esc(physicalLabel(device.physicalDisk))}</span>` : '—'}</td>
       <td>${device.online === null ? '未知' : (device.online ? '在线' : '离线')}</td>
       <td class="num">${device.usedPercent == null ? '—' : `${device.usedPercent.toFixed(1)}%`}</td>
       <td class="num tier-col-opt">${device.sizeBytes == null ? '—' : esc(formatBytes(device.sizeBytes))}</td>
@@ -462,7 +480,7 @@ function devicesHtml(view) {
   return `<div class="tier-block" data-tier-block="devices">
     <div class="tier-block-title">盘与层</div>
     <div class="tier-table-wrap"><table class="tier-table">
-      <thead><tr><th>层</th><th>盘</th><th>主机</th><th>盘符</th><th>状态</th><th class="num">已用</th><th class="num tier-col-opt">容量</th><th class="tier-col-opt">属性</th><th>信任</th></tr></thead>
+      <thead><tr><th>层</th><th>盘</th><th>主机</th><th>盘符</th><th class="tier-col-opt">物理盘</th><th>状态</th><th class="num">已用</th><th class="num tier-col-opt">容量</th><th class="tier-col-opt">属性</th><th>信任</th></tr></thead>
       <tbody>${body}</tbody>
     </table></div>
   </div>`;

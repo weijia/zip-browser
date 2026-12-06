@@ -270,6 +270,24 @@ export function bareDiskId(diskId) {
   return id.startsWith('vol:') ? id.slice(4) : id;
 }
 
+/**
+ * 卷 → 物理盘。`hostInfo.physicalDisks` 是「一块盘 + 它的 letters/volumeIds」，
+ * 摊平成「卷号 → { label, model, key }」；key 用来判「两块卷是不是同一块盘」。
+ */
+export function physicalDiskOf(hostInfo) {
+  const map = new Map();
+  for (const [index, disk] of Object.entries(hostInfo?.physicalDisks || {})) {
+    if (!disk || typeof disk !== 'object') continue;
+    const id = String(disk.diskNumber ?? index);
+    const key = `pd:${str(disk.serial) || id}`;
+    const entry = { label: `盘#${id}`, model: str(disk.model).trim(), key };
+    for (const volumeId of asArray(disk.volumeIds)) {
+      map.set(str(volumeId).toLowerCase(), entry);
+    }
+  }
+  return map;
+}
+
 export function disksOfTier(tierId, config) {
   return config?.tierById?.get(str(tierId))?.disks || [];
 }
@@ -560,6 +578,12 @@ export function diffSpec(spec, copyIndex, config, ctx = {}) {
     placed.push(record);
   }
   const online = ctx.onlineDiskIds instanceof Set ? ctx.onlineDiskIds : null;
+  // 物理盘：一个盘上可以有几个卷（J: 和 K: 同在一块 USB 盘上），
+  // 副本按卷分身不算冗余，坏一块盘两份一起没。要求异地的层必须落在另一块物理盘上。
+  const physicalOf = typeof ctx.physicalOf === 'function' ? ctx.physicalOf : () => null;
+  const physicalKeyOf = (diskId) => physicalOf(diskId)?.key || '';
+  const usedPhysical = new Set(placed.map((item) => physicalKeyOf(item.diskId)).filter(Boolean));
+  const usedPhysicalLabels = new Set(placed.map((item) => physicalOf(item.diskId)?.label).filter(Boolean));
 
   // 证据不足就不出写动作：算错目标层最多是多写一份，算错「已有副本」会直接导致删源。
   if (spec.incomplete) {
@@ -596,8 +620,19 @@ export function diffSpec(spec, copyIndex, config, ctx = {}) {
       continue;
     }
     const need = want.count - have;
+    const requiresOffsite = want.offsite === true || tier.offsite === true;
     for (let index = 0; index < need; index += 1) {
-      const diskId = candidates[index % candidates.length];
+      const fresh = candidates.filter((diskId) => !usedPhysical.has(physicalKeyOf(diskId)));
+      if (!fresh.length && requiresOffsite) {
+        actions.push({
+          op: 'blocked',
+          tier: want.tier,
+          reason: `${want.tier} 要求异地，但可用的盘都和已有副本在同一块物理盘上（${[...usedPhysicalLabels].join('、') || '本机盘'}）`,
+        });
+        continue;
+      }
+      const pool = fresh.length ? fresh : candidates;
+      const diskId = pool[index % pool.length];
       const trust = mediaTrustOf(diskId, cfg);
       const props = diskProps(diskId, cfg);
       const encrypted = spec.encryptPolicy === 'always'
@@ -605,6 +640,10 @@ export function diffSpec(spec, copyIndex, config, ctx = {}) {
       const offlineTarget = online
         ? (!online.has(diskId) && !online.has(bareDiskId(diskId)) && !diskId.startsWith('net:'))
         : !props.alwaysOnline;
+      const physical = physicalOf(diskId);
+      const samePhysicalDisk = Boolean(physicalKeyOf(diskId)) && usedPhysical.has(physicalKeyOf(diskId));
+      usedPhysical.add(physicalKeyOf(diskId));
+      if (physical) usedPhysicalLabels.add(physical.label);
       actions.push({
         op: 'write',
         tier: want.tier,
@@ -613,6 +652,8 @@ export function diffSpec(spec, copyIndex, config, ctx = {}) {
         encrypted,
         offlineTarget,
         offsite: props.offsite || want.offsite === true,
+        physicalDisk: physical || null,
+        samePhysicalDisk,
         copySeq: copySeq + index + 1,
         copySlots,
       });
@@ -674,8 +715,10 @@ export function composeTierView(input = {}) {
     onlineDiskIds.add(`vol:${str(volumeId)}`);
   }
   const diffs = [];
+  const physicalMap = physicalDiskOf(input.hostInfo);
+  const physicalOfDisk = (diskId) => physicalMap.get(bareDiskId(diskId).toLowerCase()) || null;
   for (const file of files) {
-    diffs.push(diffSpec(resolveSpec(file, config), index, config, { onlineDiskIds }));
+    diffs.push(diffSpec(resolveSpec(file, config), index, config, { onlineDiskIds, physicalOf: physicalOfDisk }));
   }
   const view = dashboardView({ config, diffs, hostInfo: input.hostInfo, copyIndex: index, generatedAt: input.generatedAt, fleet });
   view.degraded = [...new Set([...degraded, ...view.degraded])];
@@ -707,6 +750,9 @@ export function buildFleet({ identity, hostInfo } = {}) {
   for (const [letter, volumeId] of Object.entries(hostInfo?.volumes || {})) {
     if (volumeId) letterByVolume.set(str(volumeId).toLowerCase(), letter);
   }
+  // 没有同步组、只有本机时 links.diskIds 是空的，卷表里「所在盘」就全是 —，
+  // 看不出 J: 和 K: 是同一块盘。本机能拿到物理盘就按物理盘补上。
+  const physicalMap = physicalDiskOf(hostInfo);
 
   const groups = new Map();
   const ensureGroup = (key, seed = {}) => {
@@ -767,7 +813,7 @@ export function buildFleet({ identity, hostInfo } = {}) {
       suspectSize: suspectVolumeSize(sizeBytes),
       freeBytes: row ? bytesOf(row.freeBytes) : null,
       usedPercent: row?.usedPercent == null ? null : num(row.usedPercent, 0) * 100,
-      diskId: diskIds[0] || '',
+      diskId: diskIds[0] || (isLocalVolume ? (physicalMap.get(volumeId.toLowerCase())?.label || '') : ''),
     });
     for (const id of diskIds) if (!group.disks.includes(id)) group.disks.push(id);
   }
@@ -850,7 +896,7 @@ export function buildFleet({ identity, hostInfo } = {}) {
         suspectSize: suspectVolumeSize(sizeBytes),
         freeBytes: row ? bytesOf(row.freeBytes) : null,
         usedPercent: row?.usedPercent == null ? null : num(row.usedPercent, 0) * 100,
-        diskId: '',
+        diskId: physicalMap.get(id.toLowerCase())?.label || '',
       });
       seen.add((id || String(letter)).toLowerCase());
     }
@@ -1097,6 +1143,12 @@ export function dashboardView(input = {}) {
     if (volumeId) letterByVolume.set(str(volumeId), letter);
   }
   const usage = hostInfo?.volumeUsage || {};
+
+  // 盘符 → 物理盘。一个物理盘可以有好几个卷（本机 USB 那块 60G 就同时是 J: 和 K:），
+  // 按卷数副本等于把两份写在同一块盘上，坏盘一起没——所以冗余必须按物理盘算。
+  const physicalMap = physicalDiskOf(hostInfo);
+  const physicalOf = (diskId) => physicalMap.get(bareDiskId(diskId).toLowerCase()) || null;
+
   const stageDisks = [];
   for (const diskId of stageTier?.disks || []) {
     const letter = letterByVolume.get(bareDiskId(diskId)) || '';
@@ -1137,21 +1189,31 @@ export function dashboardView(input = {}) {
   // 违规与证据缺口
   const insufficient = diffs.filter((item) => item.status === 'insufficient').length;
   if (insufficient) alerts.push({ level: 'error', code: 'evidence.insufficient', message: `${insufficient} 个文件所在 bundle 不完整或缺少 hash，不能据此判断达标` });
-  // 「规则要这一层的副本，但这层一块盘都没登记」：这种要求没有落点，永远不会变成待写动作，
-  // 只会在明细里标 blocked。不单独说一句的话，页面上看起来就是「打了标签却毫无反应」。
-  const noDiskFiles = new Map();
+  // 「规则要这一层的副本，但这层落不下」的两种情形都要说出来：
+  // ① 这层一块盘都没登记；② 有盘但不满足异地（比如挂在已有副本那块盘上）。
+  // 不说的话，页面上只剩「打了标签却毫无反应」，也没法解释为什么队列里少一份。
+  const blockedByReason = new Map();
   for (const item of diffs) {
     for (const action of asArray(item.actions)) {
-      if (action.op !== 'blocked' || !/未登记任何盘/.test(String(action.reason || ''))) continue;
-      if (!noDiskFiles.has(action.tier)) noDiskFiles.set(action.tier, new Set());
-      noDiskFiles.get(action.tier).add(item.fileKey);
+      if (action.op !== 'blocked') continue;
+      const key = `${action.tier}\u0000${String(action.reason || '')}`;
+      if (!blockedByReason.has(key)) blockedByReason.set(key, { tier: action.tier, reason: String(action.reason || ''), keys: new Set() });
+      blockedByReason.get(key).keys.add(item.fileKey);
     }
   }
-  for (const [tier, keys] of noDiskFiles) {
+  for (const { tier, reason, keys } of blockedByReason.values()) {
+    if (/未登记任何盘/.test(reason)) {
+      alerts.push({
+        level: 'error',
+        code: 'tier.no-disk',
+        message: `${keys.size} 个文件要求 ${tier} 副本，但 ${tier} 一块盘都没登记——这部分不会出现在待写队列，只在逐文件明细里标「不可执行」`,
+      });
+      continue;
+    }
     alerts.push({
       level: 'error',
-      code: 'tier.no-disk',
-      message: `${keys.size} 个文件要求 ${tier} 副本，但 ${tier} 一块盘都没登记——这部分不会出现在待写队列，只在逐文件明细里标「不可执行」`,
+      code: 'tier.blocked',
+      message: `${keys.size} 个文件要落 ${tier} 副本，但落不下：${reason}`,
     });
   }
   if (summary.violations) alerts.push({ level: 'warn', code: 'policy.violations', message: `${summary.violations} 条 hard 规则校验未通过（副本数/异地/离线）` });
@@ -1171,6 +1233,7 @@ export function dashboardView(input = {}) {
         letter,
         online,
         hostname: hostOfVolume.get(bareDiskId(diskId).toLowerCase()) || '',
+        physicalDisk: physicalOf(diskId),
         isSyncDisk: props.isSyncDisk,
         offsite: props.offsite,
         trust: mediaTrustOf(diskId, cfg),
@@ -1213,6 +1276,8 @@ export function dashboardView(input = {}) {
         blockers: state.blockers,
         sourcePath: state.sourcePath,
         targetLetter: state.targetLetter,
+        physicalDisk: physicalOf(action.diskId),
+        samePhysicalDisk: action.samePhysicalDisk === true,
       });
     }
   }
@@ -1220,6 +1285,33 @@ export function dashboardView(input = {}) {
   const executableTotal = queue.filter((row) => row.executable).length;
   // 目录级视图：人按目录想事（标签也是打在目录上的），执行也按目录走。
   const groups = groupActions(queue);
+  const samePhysicalKeys = new Set(queue.filter((row) => row.samePhysicalDisk).map((row) => `${row.to}|${row.diskId}`));
+  for (const group of groups) {
+    group.physicalDisk = physicalOf(group.diskId);
+    group.samePhysicalDisk = samePhysicalKeys.has(`${group.tier}|${group.diskId}`);
+  }
+
+  // 同一块物理盘被多个层/多个卷共用：卷看起来不同，坏一块盘一起没。
+  // 不提示的话，页面上「C: 一份、J: 一份」看着像两份冗余，其实只防了卷级故障。
+  const physicalHosts = new Map();
+  for (const device of devices) {
+    if (!device.physicalDisk) continue;
+    const key = device.physicalDisk.label;
+    if (!physicalHosts.has(key)) physicalHosts.set(key, { model: device.physicalDisk.model, rows: [] });
+    physicalHosts.get(key).rows.push({ tier: device.tier, letter: device.letter, diskId: device.diskId, offsite: device.offsite });
+  }
+  for (const [label, item] of physicalHosts) {
+    const tiers = [...new Set(item.rows.map((row) => row.tier))];
+    // 同一块卷被两个层登记，那是 disk.conflict 的事；这里只说「不同卷落在同一块盘」。
+    const distinctDisks = new Set(item.rows.map((row) => row.diskId));
+    if (tiers.length < 2 || distinctDisks.size < 2) continue;
+    const detail = item.rows.map((row) => `${row.letter ? `${row.letter}:` : row.diskId}（${row.tier}）`).join(' + ');
+    alerts.push({
+      level: item.rows.some((row) => row.offsite) ? 'error' : 'warn',
+      code: 'disk.same-physical',
+      message: `${label}${item.model ? ` · ${item.model}` : ''} 上同时挂着 ${detail}——同一块物理盘的卷不构成跨盘冗余`,
+    });
+  }
 
   // 空间预检：目标盘剩余空间装不下这批写动作就提前说，别等执行到一半才发现。
   const needByDisk = new Map();

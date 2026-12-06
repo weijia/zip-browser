@@ -342,6 +342,109 @@ test('看板：所有层都挂了盘时不出这条告警（不制造假警报�
   assert.equal(view.alerts.some((item) => item.code === 'tier.no-disk'), false);
 });
 
+test('diffSpec：Archive 要求异地，落在同一块物理盘的另一块卷上也不算', async () => {
+  // J: 与 K: 是同一块 USB 盘的两个卷：卷号不同，盘只有一块，坏盘两份全没。
+  const config = await loadConfig({
+    tiers: [
+      { id: 'Stage', alwaysOnline: true, disks: ['vol-stage'] },
+      { id: 'Hot', alwaysOnline: true, disks: ['vol-hot'] },
+      { id: 'Cold', alwaysOnline: false, disks: ['vol-cold'] },
+      { id: 'Archive', alwaysOnline: false, offsite: true, disks: ['vol-archive'] },
+    ],
+  });
+  const physicalOf = (diskId) => {
+    const bare = String(diskId).replace(/^vol:/, '');
+    if (bare === 'vol-cold' || bare === 'vol-archive') return { label: '盘#1', key: 'pd:1' };
+    if (bare === 'vol-hot') return { label: '盘#0', key: 'pd:0' };
+    return null;
+  };
+  const spec = resolveSpec(file({ fileKey: 'vol:x/a', sourceVolumeId: 'vol-hot', tags: ['ret:hard', 'use:rare'] }), config);
+  const result = diffSpec(spec, indexWith(), config, { physicalOf });
+  const archive = result.actions.filter((action) => action.tier === 'Archive');
+  assert.equal(archive.length, 1);
+  assert.equal(archive[0].op, 'blocked', '同盘另一块卷不算异地');
+  assert.match(archive[0].reason, /要求异地/);
+  assert.match(archive[0].reason, /同一块物理盘/);
+  assert.deepEqual(result.actions.filter((action) => action.op === 'write').map((action) => action.tier), ['Cold']);
+
+  // 把 Archive 换到另一块盘上就该放行，并且行上带着物理盘。
+  const ok = diffSpec(spec, indexWith(), config, { physicalOf: (diskId) => (String(diskId).includes('archive') ? { label: '盘#2', key: 'pd:2' } : physicalOf(diskId)) });
+  const write = ok.actions.find((action) => action.tier === 'Archive' && action.op === 'write');
+  assert.ok(write, '不同物理盘时 Archive 应该能写');
+  assert.equal(write.samePhysicalDisk, false);
+  assert.equal(write.physicalDisk.label, '盘#2');
+});
+
+test('看板：同一块物理盘的两个卷各挂一层时直说「没有跨盘冗余」', async () => {
+  // 本机真实形状：USB 那块 60G 同时是 J: 和 K:。Cold 挂 J:、Archive 挂 K:，
+  // 页面上看着是「两块卷」，但坏一块盘两份一起没——必须按物理盘说，不能按卷说。
+  const config = await loadConfig({
+    tiers: [
+      { id: 'Stage', alwaysOnline: true, disks: ['vol-stage'] },
+      { id: 'Hot', alwaysOnline: true, disks: ['vol-hot'] },
+      { id: 'Cold', alwaysOnline: false, disks: ['vol-cold'] },
+      { id: 'Archive', alwaysOnline: false, offsite: true, disks: ['vol-archive'] },
+    ],
+  });
+  const hostInfo = {
+    volumes: { C: 'vol-hot', J: 'vol-cold', K: 'vol-archive' },
+    volumeUsage: {
+      C: { sizeBytes: 1000, freeBytes: 500, usedPercent: 0.5 },
+      J: { sizeBytes: 1000, freeBytes: 500, usedPercent: 0.5 },
+      K: { sizeBytes: 1000, freeBytes: 500, usedPercent: 0.5 },
+    },
+    physicalDisks: {
+      0: { diskNumber: 0, model: 'WDC SN730', letters: ['C'], volumeIds: ['vol-hot'] },
+      1: { diskNumber: 1, model: 'Generic External USB', letters: ['J', 'K'], volumeIds: ['vol-cold', 'vol-archive'] },
+    },
+  };
+  const view = composeTierView({
+    rawConfig: config.raw,
+    files: [file({ tags: ['ret:hard', 'use:rare'] })],
+    bundles: [],
+    hostInfo,
+    copyIndex: indexWith(),
+    generatedAt: 1700000000000,
+  });
+  const alert = view.alerts.find((item) => item.code === 'disk.same-physical');
+  assert.ok(alert, `应该有 disk.same-physical 告警，实际：${view.alerts.map((a) => a.code).join(',')}`);
+  assert.equal(alert.level, 'error', '其中一层要求异地，必须当阻塞说');
+  assert.match(alert.message, /盘#1/);
+  assert.match(alert.message, /J:（Cold）/);
+  assert.match(alert.message, /K:（Archive）/);
+  assert.match(alert.message, /物理盘/);
+
+  // 行上也要带物理盘，人才看得出两块卷是一块盘。
+  const device = view.devices.find((item) => item.diskId === 'vol-cold');
+  assert.equal(device.physicalDisk.label, '盘#1');
+  assert.ok(view.groups.every((group) => group.physicalDisk && group.physicalDisk.label));
+});
+
+test('看板：不同物理盘上不留这条告警（不制造假警报）', async () => {
+  const config = await loadConfig({
+    tiers: [
+      { id: 'Hot', alwaysOnline: true, disks: ['vol-hot'] },
+      { id: 'Cold', alwaysOnline: false, disks: ['vol-cold'] },
+    ],
+  });
+  const view = composeTierView({
+    rawConfig: config.raw,
+    files: [],
+    bundles: [],
+    hostInfo: {
+      volumes: { C: 'vol-hot', J: 'vol-cold' },
+      volumeUsage: { C: { sizeBytes: 1000, freeBytes: 500 }, J: { sizeBytes: 1000, freeBytes: 500 } },
+      physicalDisks: {
+        0: { diskNumber: 0, letters: ['C'], volumeIds: ['vol-hot'] },
+        1: { diskNumber: 1, letters: ['J'], volumeIds: ['vol-cold'] },
+      },
+    },
+    copyIndex: indexWith(),
+    generatedAt: 1700000000000,
+  });
+  assert.equal(view.alerts.some((item) => item.code === 'disk.same-physical'), false);
+});
+
 test('summarizeSpecs：状态分布与目标层计数', async () => {
   const config = await loadConfig();
   const diffs = [
