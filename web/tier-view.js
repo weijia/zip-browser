@@ -189,6 +189,42 @@ function alertsHtml(view) {
   return `<div class="tier-block"><div class="tier-block-title">告警与降级</div><ul class="tier-alerts">${rows.join('')}</ul></div>`;
 }
 
+/** 按目录：人按目录想事，标签也是打在目录上的，所以默认给这一层。 */
+function groupsHtml(view) {
+  const groups = view.groups || [];
+  if (!groups.length) return '';
+  const body = groups.map((group) => {
+    const title = group.executable
+      ? `${group.sourceDir} → ${group.targetLetter || '?'}:\\zip-tiers\\${group.tier}\\${group.year || '?'}\\${group.bundleId}`
+      : '没有可执行的文件';
+    const blockedNote = group.blockedCount
+      ? `<span class="tier-hint-inline">${group.blockedCount} 个不可执行，留在明细里</span>`
+      : '';
+    const action = group.executable
+      ? `<button type="button" class="tv-mini tier-run" data-action="tier-copy-group" data-group-key="${esc(group.key)}"
+        data-disk-id="${esc(group.diskId)}" data-tier="${esc(group.tier)}" title="${esc(title)}">搬这个目录</button>`
+      : `<span class="tier-blocked" title="这一组没有可执行的文件">不可执行</span>`;
+    return `<tr>
+      <td class="tier-file mono" title="${esc(group.sourceDir || group.path)}">${esc(group.path)}${blockedNote}</td>
+      <td class="num">${group.fileCount}</td>
+      <td class="num">${esc(formatBytes(group.sizeBytes))}</td>
+      <td>${esc(group.volumeId || '—')} → <b>${esc(group.tier)}</b></td>
+      <td class="mono">${group.targetLetter ? `${esc(group.targetLetter)}:` : '—'}</td>
+      <td class="tier-action">${action}</td>
+    </tr>`;
+  }).join('');
+  const runnable = groups.filter((group) => group.executable).length;
+  return `<div class="tier-block">
+    <div class="tier-block-title">按目录搬 <span class="tier-count">${groups.length} 组 · 可点执行 ${runnable} · 共 ${view.queue.length} 个文件</span></div>
+    <p class="tier-note">一个目录 + 一个目标层 = 一行。点一次把这一组的文件全搬过去：逐文件校验 hash、逐文件记副本账，
+    遇到第一个失败就停并告诉你停在哪。一个目录里混了两个目标层，就会拆成两行。</p>
+    <div class="tier-table-wrap"><table class="tier-table">
+      <thead><tr><th>目录</th><th class="num">文件</th><th class="num">体积</th><th>迁往</th><th>目标盘</th><th class="tier-action-head">操作</th></tr></thead>
+      <tbody>${body}</tbody>
+    </table></div>
+  </div>`;
+}
+
 function queueHtml(view) {
   // 这一页的用处就是「把要做的事全摆出来」，所以默认不截断；上限只是防极端数据把 DOM 撑爆。
   const QUEUE_RENDER_LIMIT = 2000;
@@ -217,7 +253,8 @@ function queueHtml(view) {
   const runnable = (view.queue || []).filter((row) => row.executable).length;
   return `<div class="tier-block">
     <div class="tier-block-title">待写动作 <span class="tier-count">${view.queue.length} 条${view.queue.length > rows.length ? `，显示前 ${rows.length}` : ''} · 可点执行 ${runnable}</span></div>
-    <p class="tier-note">点「复制」只做一件事：把这个文件复制到目标盘 <code>zip-tiers</code> 下、校验 hash、写一条副本记录。不删源文件，不批量。</p>
+    <p class="tier-note">逐文件明细：点「复制」只搬这一个文件，到目标盘 <code>zip-tiers</code> 下、校验 hash、写一条副本记录。
+    不删源文件；同一目录的一批文件用上面的「按目录搬」更省事。</p>
     <div class="tier-table-wrap"><table class="tier-table">
       <thead><tr><th>文件</th><th class="num">体积</th><th>迁往</th><th>目标盘</th><th>加密</th><th class="num">已有副本</th><th>依据</th><th class="tier-action-head">操作</th></tr></thead>
       <tbody>${body}</tbody>
@@ -295,7 +332,7 @@ export function renderTierHtml(view) {
     <div class="stage-scroll tier-scroll">
       ${view.missingConfig ? '' : cardsHtml(view)}
       ${fleetHtml(view)}
-      ${view.missingConfig ? missingConfigHtml(view) : `${alertsHtml(view)}${queueHtml(view)}${devicesHtml(view)}`}
+      ${view.missingConfig ? missingConfigHtml(view) : `${alertsHtml(view)}${groupsHtml(view)}${queueHtml(view)}${devicesHtml(view)}`}
       ${tierEditorHtml(view)}
     </div>`;
 }

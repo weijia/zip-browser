@@ -152,3 +152,45 @@ export async function copyInto({
 export function isCopySuccess(result) {
   return result?.ok === true && (result.action === 'copied' || result.action === 'exists' || result.action === 'dry-run');
 }
+
+/**
+ * 按目录批量复制：一个请求把同目录下的一批文件搬过去。
+ *
+ * 逐文件仍然走 copyInto（同一套越界/hash/幂等规则），只是省掉 N 次请求；
+ * 默认遇到第一个失败就停，返回已处理的部分——「成功 30、第 31 个失败」比「714 个都失败」有用。
+ */
+export async function copyMany({
+  destRoot,
+  tier,
+  year,
+  bundleId,
+  items = [],
+  dryRun = false,
+  stopOnError = true,
+} = {}) {
+  const list = Array.isArray(items) ? items : [];
+  if (!list.length) throw new HttpError(400, 'items 不能为空');
+  const results = [];
+  let stopped = null;
+  for (const item of list) {
+    const rel = String(item?.rel || '');
+    const sourcePath = String(item?.sourcePath || '');
+    let result;
+    try {
+      result = await copyInto({ sourcePath, destRoot, tier, year, bundleId, rel, dryRun });
+    } catch (err) {
+      // 放行/参数这类整批都会中的错，直接抛出去，不要逐条重试。
+      if (err instanceof HttpError) throw err;
+      result = { ok: false, action: 'copy-failed', reason: err?.message || String(err) };
+    }
+    results.push({ rel, sourcePath, ...result });
+    if (!isCopySuccess(result) && stopOnError) {
+      stopped = { rel, sourcePath, action: result?.action || 'failed', reason: result?.reason || '' };
+      break;
+    }
+  }
+  const copied = results.filter((row) => row.action === 'copied').length;
+  const existed = results.filter((row) => row.action === 'exists').length;
+  const failed = results.filter((row) => !isCopySuccess(row)).length;
+  return { ok: failed === 0, total: list.length, copied, existed, failed, stopped, results };
+}

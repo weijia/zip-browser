@@ -846,6 +846,67 @@ export function copyActionState({ spec, action, letterByVolume } = {}) {
 }
 
 /**
+ * 目录级动作分组：把逐文件队列收拢成「同一个目录 + 同一个目标」的一组。
+ *
+ * 判定仍然是文件级（一个目录里可能既有该去 Hot 又有该去 Cold 的），
+ * 这里只做呈现与执行的收拢：同一目录同一目标层的 N 个文件 = 一行、一次点。
+ * 组内可执行数 < 文件数时不整组拒绝：可执行的先走，剩下的留在清单里带原因。
+ */
+export function groupActions(queue) {
+  const groups = new Map();
+  for (const row of asArray(queue)) {
+    const rel = str(row.rel);
+    const cut = rel.lastIndexOf('/');
+    const dir = cut >= 0 ? rel.slice(0, cut) : '';
+    const key = [str(row.sourceVolumeId), str(row.bundleId), str(row.year), dir, str(row.to), str(row.diskId)].join('|');
+    let group = groups.get(key);
+    if (!group) {
+      group = {
+        key,
+        volumeId: str(row.sourceVolumeId),
+        bundleId: str(row.bundleId),
+        year: str(row.year),
+        dir,
+        tier: str(row.to),
+        diskId: str(row.diskId),
+        targetLetter: str(row.targetLetter),
+        sourceDir: '',
+        rows: [],
+        fileCount: 0,
+        sizeBytes: 0,
+        executableCount: 0,
+        blockedCount: 0,
+        executable: false,
+      };
+      groups.set(key, group);
+    }
+    group.rows.push(row);
+    group.fileCount += 1;
+    group.sizeBytes += num(row.size, 0);
+    if (row.executable) {
+      group.executableCount += 1;
+      if (!group.sourceDir) group.sourceDir = dirOfPath(row.sourcePath);
+    } else {
+      group.blockedCount += 1;
+    }
+  }
+  for (const group of groups.values()) {
+    group.executable = group.executableCount > 0 && Boolean(group.sourceDir);
+    if (group.executableCount > 0 && !group.sourceDir) group.blockedCount = group.fileCount;
+    group.path = group.dir || '（bundle 根目录）';
+  }
+  return [...groups.values()].sort((a, b) => b.sizeBytes - a.sizeBytes || b.fileCount - a.fileCount);
+}
+
+/** 取绝对路径的父目录，兼容 Windows 与 POSIX 分隔符。 */
+function dirOfPath(filePath) {
+  const value = str(filePath);
+  if (!value) return '';
+  const cut = Math.max(value.lastIndexOf('\\'), value.lastIndexOf('/'));
+  return cut > 0 ? value.slice(0, cut) : '';
+}
+
+/**
  * 看板视图模型：五个区块的数据全在这里算好，渲染层只负责拼 HTML。
  * 缺数据的来源显式标 `degraded`，不用 0 冒充「正常」。
  */
@@ -976,6 +1037,8 @@ export function dashboardView(input = {}) {
   }
   queue.sort((a, b) => b.size - a.size);
   const executableTotal = queue.filter((row) => row.executable).length;
+  // 目录级视图：人按目录想事（标签也是打在目录上的），执行也按目录走。
+  const groups = groupActions(queue);
 
   // 空间预检：目标盘剩余空间装不下这批写动作就提前说，别等执行到一半才发现。
   const needByDisk = new Map();
@@ -1016,7 +1079,7 @@ export function dashboardView(input = {}) {
         worstPercent: stageDisks.reduce((max, row) => (row.usedPercent == null ? max : Math.max(max, row.usedPercent)), -1),
         warnPercent: cfg.watermark.stageWarnPercent,
       },
-      queue: { total: queue.length, executable: executableTotal, overdue: 0, pendingLanded: false },
+      queue: { total: queue.length, executable: executableTotal, groups: groups.length, overdue: 0, pendingLanded: false },
       online: {
         total: devices.filter((device) => device.online !== null).length,
         online: devices.filter((device) => device.online === true).length,
@@ -1029,6 +1092,7 @@ export function dashboardView(input = {}) {
     fleet,
     devices,
     queue,
+    groups,
     files,
     summary,
     tiers: cfg.tiers.map((tier) => ({

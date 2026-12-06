@@ -13,7 +13,7 @@ import { readAllCopyRecords, buildCopyIndex } from './copy-store.js';
 import { hostDisksCachedDoc } from './host-disks-panel.js';
 import { createDeviceRegistryStore } from './device-registry-store.js';
 import { composeTierView, resolveNodeTags, fileKeyForNode } from './tier-model.js';
-import { runCopyAction, buildDraftConfig, writeTierConfig, tierEditorModel, toggleTierDisk } from './tier-actions.js';
+import { runCopyAction, runCopyGroup, buildDraftConfig, writeTierConfig, tierEditorModel, toggleTierDisk } from './tier-actions.js';
 import { renderTierHtml, tierSidebarHtml, when, TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH } from './tier-view.js';
 
 const CONFIG_FALLBACKS = [TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH];
@@ -56,6 +56,14 @@ export function initTierDashboard(options = {}) {
       });
       return;
     }
+    const copyGroupButton = event.target?.closest?.('[data-action="tier-copy-group"]');
+    if (copyGroupButton) {
+      event.preventDefault();
+      runGroupCopy(copyGroupButton).catch((error) => {
+        if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
+      });
+      return;
+    }
     const copyButton = event.target?.closest?.('[data-action="tier-copy"]');
     if (copyButton) {
       event.preventDefault();
@@ -92,6 +100,39 @@ async function runOneCopy(button) {
     button.disabled = false;
     button.textContent = label;
   }
+}
+
+/** 整组执行：一次请求搬完一个目录，成功多少就记多少账。 */
+async function runGroupCopy(button) {
+  if (button.dataset.running === '1') return;
+  const group = findGroup(button.dataset.groupKey);
+  if (!group) {
+    if (typeof hooks.status === 'function') hooks.status('这一组已经从清单里消失了，刷新一下再看', true);
+    return;
+  }
+  button.dataset.running = '1';
+  button.disabled = true;
+  const label = button.textContent;
+  button.textContent = '搬移中…';
+  try {
+    const result = await runCopyGroup(group, { api: hooks.api, status: hooks.status });
+    if (result.ok) {
+      cache = null;
+      await renderTierDashboard({ kind: 'tier', path: '/refresh' });
+      return;
+    }
+    if (typeof hooks.status === 'function') hooks.status(result.message, true);
+  } finally {
+    button.dataset.running = '';
+    button.disabled = false;
+    button.textContent = label;
+  }
+}
+
+/** 从当前视图里按 key 找回分组（页面不存第二份状态）。 */
+function findGroup(key) {
+  if (!key) return null;
+  return (cache?.groups || []).find((group) => group.key === key) || null;
 }
 
 /** 生成草稿配置：模板（服务端只读提供）+ 按本机盘类型推荐的层位 → 写进数据组。 */

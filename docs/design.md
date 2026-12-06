@@ -184,6 +184,21 @@
 | 复制 | `server/tier-copy.js` | 源必须 `isPathAllowed`；`destRoot` 绝对路径；`rel` 段拒绝 `..`/盘符/空段；最终 `path.relative` 反查越界；`COPYFILE_EXCL` 不覆盖；复制后重算 `sha256` 比对，不一致删目标 |
 | 记账 | `web/tier-actions.js` | `targetId=vol:<目标卷>`、`status=active`、`remotePath=<层>/<年>/<bundleKey>/<rel>`；记账失败必须报错 |
 
+**目录是一等公民，但不是判定单位**
+
+标签挂在节点上（目录、整棵树 `rel:""` 都合法，`tier-model.js:249` 的继承规则），人对「搬哪一批」的直觉也是目录；
+但落点和副本记录都是文件级，所以只在**呈现与执行**这一层收拢：
+
+| 环节 | 谁做 | 关键约束 |
+|---|---|---|
+| 分组 | `tier-model.js:groupActions` | 键 = 源卷 + bundle + 年 + 目录 + 目标层 + 目标盘；混层自然拆行；按体积降序 |
+| 组可执行性 | 同上 | 组内至少一个可执行即可整组点；`blockedCount` 写在行内，不静默丢 |
+| 一次放行 | `tier-actions.js:runCopyGroup` | 放行的是源**目录**，一个请求；服务端仍逐文件 `isPathAllowed` |
+| 批量复制 | `server/tier-copy.js:copyMany` | 逐文件复用 `copyInto`（hash/`EXCL`/幂等不变）；默认遇错即停，回传 `stopped` |
+| 批量记账 | `web/tier-actions.js` | 成功几个记几条（`fileKey` 一条不能少），但只写一片：`appendCopyRecords({records})` |
+
+1513 条文件动作在真实数据上收成 30 组（例：`NewBackup` 639 个文件一组、`铁北职高…/精装修/实训楼` 23 个文件一组）。
+
 落点固定为 `<盘符>:\zip-tiers\<层>\<年>\<bundleKey>\<原相对路径>`：一个卷上的分层目录自带说明书，
 不依赖任何外部索引就能看出「这是什么、从哪来」。**只复制、不删源**；跨机搬运要等目标机在线再点，
 离线盘的动作永远只排队。

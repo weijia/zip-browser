@@ -44,6 +44,7 @@
 | FR-12.1 | 存储总览（主机 / 盘 / 卷 + 空间） | 顶部「分层」→ 存储总览 | `web/tier-model.js`（`buildFleet`）、`tier-view.js`、`tier-dashboard.js`、`server/hostinfo.js` | 已实现（只读） |
 | FR-12.2 | 动作清单 + 逐条人工执行 | 顶部「分层」→ 待写动作 | `web/tier-model.js`（`copyActionState`）、`tier-actions.js`、`tier-view.js`、`server/tier-copy.js` | 已实现（单文件复制 + 记账） |
 | FR-12.3 | 配置零手写 + 层位界面编辑 | 顶部「分层」→ 缺配置引导 / 层位设置 | `web/tier-actions.js`（`recommendTierDisks`/`buildDraftConfig`/`writeTierConfig`/`tierEditorModel`/`toggleTierDisk`）、`tier-view.js`、`tier-dashboard.js`、`server/index.js`（`/api/tier/config-template`） | 已实现 |
+| FR-12.4 | 目录级搬运 | 顶部「分层」→ 按目录搬 | `web/tier-model.js`（`groupActions`）、`tier-actions.js`（`runCopyGroup`）、`tier-view.js`（`groupsHtml`）、`server/tier-copy.js`（`copyMany`） | 已实现 |
 | FR-13 | 非本机卷只读浏览 | 侧栏卷树 | `web/volume-tree.js`、`data-group-fs.js` | 已实现 |
 | FR-14 | 杂项工具 | 更多菜单 | `server/thumb.js`、`image-viewer.js`、`markdown.js`、`trash-service.js`、`explorer-service.js`、`version.js`、`web/update-checker.js` | 已实现 |
 
@@ -222,6 +223,22 @@ zip 走 `@zip.js/zip.js`，其余（7z / rar / tar.gz 等）走本机 7z 二进�
 
 **验收**：新机缺配置 → 点一次按钮得到可评估的配置（盘位与本机物理盘一致，规则与模板逐字节相同）；
 页面上点「J:」挂到 Cold → 配置里 `tiers[Cold].disks` 出现该卷 → 待写清单随目标盘变化；再点一次摘掉 → 恢复原状。
+
+### FR-12.4 目录级搬运（P1）
+
+标签是打在节点上的（目录、甚至整棵树 `rel:""`），人想事情的单位也是目录，所以「动作清单」不能只给逐文件：
+
+- 判定仍按文件：`resolveSpec` / `diffSpec` 的单位不变，一个目录里可能既有该去 Hot 又有该去 Cold 的。
+- 呈现按目录：`groupActions(queue)` 把「同源卷 + 同目录 + 同目标层 + 同目标盘」的文件收成一组
+  （真实数据 1513 个文件收成 30 组），组行显示目录、文件数、合计体积、目标层与盘。
+- 组内混有不可执行项（加密、离线盘）时不整组拒绝：可执行的先走，被扣下的计数写在行内，仍留在逐文件明细里。
+- 执行 `runCopyGroup`：一次 `POST /api/fs/allow` 放行整个源目录（不是每个文件一次）→
+  一次 `POST /api/tier/copy-batch` 搬一批 → 服务端 `copyMany` 逐文件仍走 `copyInto`（hash/越界/幂等不变），
+  遇第一个失败即停并回传停点 → 客户端把成功的**逐文件**记一条副本记录，一次落盘。
+- 不删源：目录搬完源目录原样保留，删源是另一个动作。
+
+**验收**：点「搬这个目录」→ 目标盘出现整棵子树且 hash 一致 → 这组从清单消失、单文件明细同步消失；
+重跑返回 `exists` 不重复占空间；中途失败时提示「已到位 M/N，停在某文件——原因」，其余不动。
 
 ### FR-13 非本机卷只读浏览（P1）
 

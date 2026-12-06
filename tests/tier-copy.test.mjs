@@ -438,3 +438,194 @@ test('层位面板渲染：已挂的按钮带 on，点上去能看出是哪一�
   assert.match(html, /要求异地/, 'Archive/异地这种属性要显示出来，人才能判断该不该挂');
   assert.match(html, /data-tier="Stage" data-volume="8281-15CC"[^>]*disabled/, '空间见底的 K: 按钮要置灰');
 });
+
+test('renderTierHtml：按目录一层渲染成一组一行，可整组点执行', () => {
+  const rows = [
+    qrow({ rel: 'docs/a.txt' }),
+    qrow({ rel: 'docs/b.txt', fileKey: 'k2' }),
+    qrow({ rel: 'docs/c.txt', fileKey: 'k3', executable: false, blockers: ['需要加密：执行器尚未实现 G2 加密'] }),
+  ];
+  const groups = groupActions(rows);
+  const html = renderTierHtml({
+    generatedAt: Date.now(),
+    missingConfig: false,
+    degraded: [],
+    bundles: [],
+    summary: { files: 3 },
+    queue: rows,
+    groups,
+    cards: {
+      stage: { tier: 'hot', disks: [], worstPercent: -1, warnPercent: 90 },
+      queue: { total: 3, executable: 2, groups: 1, overdue: 0, pendingLanded: false },
+      online: { total: 0, online: 0 },
+      verify: { anomalies: 0 },
+      fleet: null,
+    },
+    alerts: [],
+    devices: [],
+    files: [],
+    fleet: null,
+  });
+  assert.match(html, /按目录搬/);
+  assert.match(html, /data-action="tier-copy-group"/);
+  assert.match(html, /1 个不可执行，留在明细里/, '组内被扣下的文件要说出来');
+  assert.match(html, /共 3 个文件/);
+});
+import { copyMany } from '../server/tier-copy.js';
+import { groupActions } from '../web/tier-model.js';
+import { runCopyGroup, describeGroupResult } from '../web/tier-actions.js';
+
+function qrow(over = {}) {
+  return {
+    fileKey: 'vol:A401/stuff/docs/a.txt',
+    name: 'a.txt',
+    rel: 'docs/a.txt',
+    year: '2026',
+    bundleId: 'vol:A401/stuff',
+    sourceVolumeId: 'A401',
+    hash: 'h',
+    size: 10,
+    to: 'cold',
+    diskId: 'vol:4E21-0000',
+    executable: true,
+    blockers: [],
+    sourcePath: 'C:\\src\\stuff\\docs\\a.txt',
+    targetLetter: 'J',
+    ...over,
+  };
+}
+
+test('groupActions：同目录同目标合成一组，混目标层拆成两组', () => {
+  const groups = groupActions([
+    qrow({ rel: 'docs/a.txt', size: 10 }),
+    qrow({ rel: 'docs/b.txt', size: 20, fileKey: 'k2' }),
+    qrow({ rel: 'docs/c.txt', size: 5, fileKey: 'k3', to: 'hot', diskId: 'vol:A401', targetLetter: 'C' }),
+    qrow({ rel: 'top.txt', size: 1, fileKey: 'k4' }),
+  ]);
+  assert.equal(groups.length, 3, 'docs→cold / docs→hot / 根目录→cold');
+  const cold = groups.find((g) => g.dir === 'docs' && g.tier === 'cold');
+  assert.equal(cold.fileCount, 2);
+  assert.equal(cold.sizeBytes, 30);
+  assert.equal(cold.executableCount, 2);
+  assert.equal(cold.sourceDir, 'C:\\src\\stuff\\docs', '源目录从 sourcePath 取父级，用于一次放行');
+  assert.equal(groups[0].sizeBytes >= groups[1].sizeBytes, true, '按体积降序，先看到大的');
+  const root = groups.find((g) => g.dir === '');
+  assert.equal(root.path, '（bundle 根目录）');
+});
+
+test('groupActions：组内有不可执行项时组仍可执行，并记下不可执行数', () => {
+  const groups = groupActions([
+    qrow({ rel: 'docs/a.txt' }),
+    qrow({ rel: 'docs/b.txt', fileKey: 'k2', executable: false, blockers: ['需要加密：执行器尚未实现 G2 加密'] }),
+  ]);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].executableCount, 1);
+  assert.equal(groups[0].blockedCount, 1);
+  assert.equal(groups[0].executable, true, '可执行的部分先走，不整组拒绝');
+});
+
+test('groupActions：全组不可执行时组不可执行', () => {
+  const groups = groupActions([qrow({ executable: false, blockers: ['目标盘不在本机（离线只排队）'] })]);
+  assert.equal(groups[0].executable, false);
+});
+
+test('copyMany：一个请求搬一批，逐文件校验，遇错即停并报告停点', async () => {
+  const src = await tmpdir('src-many');
+  const dst = await tmpdir('dst-many');
+  allowDirectory(src);
+  await fs.mkdir(path.join(src, 'docs'), { recursive: true });
+  await fs.writeFile(path.join(src, 'docs', 'a.txt'), 'aaa');
+  await fs.writeFile(path.join(src, 'docs', 'b.txt'), 'bbb');
+  const items = [
+    { rel: 'docs/a.txt', sourcePath: path.join(src, 'docs', 'a.txt') },
+    { rel: 'docs/b.txt', sourcePath: path.join(src, 'docs', 'b.txt') },
+    { rel: 'docs/gone.txt', sourcePath: path.join(src, 'docs', 'gone.txt') },
+  ];
+  const batch = await copyMany({ destRoot: dst, tier: 'cold', year: '2026', bundleId: 'vol:A401/stuff', items });
+  assert.equal(batch.ok, false);
+  assert.equal(batch.copied, 2);
+  assert.equal(batch.failed, 1);
+  assert.equal(batch.total, 3);
+  assert.equal(batch.stopped.rel, 'docs/gone.txt', '停在第一个失败的文件上');
+  assert.match(batch.stopped.reason, /源文件不存在/);
+  assert.equal(await fs.readFile(path.join(dst, 'cold', '2026', batch.results[0].destRel.split('/')[2], 'docs/a.txt'), 'utf8'), 'aaa');
+
+  const again = await copyMany({ destRoot: dst, tier: 'cold', year: '2026', bundleId: 'vol:A401/stuff', items: items.slice(0, 2) });
+  assert.equal(again.ok, true);
+  assert.equal(again.existed, 2, '重跑幂等');
+  assert.equal(again.copied, 0);
+});
+
+test('copyMany：空 items 直接拒绝', async () => {
+  await assert.rejects(() => copyMany({ destRoot: 'C:\\x', tier: 'a', year: '2026', bundleId: 'b', items: [] }), /items/);
+});
+
+test('runCopyGroup：一次放行目录、一次记账 N 条，摘要说清成功几个', async () => {
+  const calls = [];
+  const fsNode = await import('node:fs/promises');
+  const src = await tmpdir('src-group');
+  const dst = await tmpdir('dst-group');
+  allowDirectory(src);
+  await fs.mkdir(path.join(src, 'docs'), { recursive: true });
+  await fs.writeFile(path.join(src, 'docs', 'a.txt'), 'aaa');
+  await fs.writeFile(path.join(src, 'docs', 'b.txt'), 'bbb');
+
+  const api = async (url, init) => {
+    calls.push({ url, body: init?.body ? JSON.parse(init.body) : null });
+    if (url === '/api/fs/allow') return { ok: true };
+    // 直接走真实服务端逻辑，避免手写假结果掩盖问题
+    return copyMany({ ...JSON.parse(init.body), destRoot: dst });
+  };
+  const rows = [
+    qrow({ rel: 'docs/a.txt', sourcePath: path.join(src, 'docs', 'a.txt'), fileKey: 'vol:A401/stuff/docs/a.txt' }),
+    qrow({ rel: 'docs/b.txt', sourcePath: path.join(src, 'docs', 'b.txt'), fileKey: 'vol:A401/stuff/docs/b.txt' }),
+  ];
+  const group = groupActions(rows)[0];
+  // 记账用真实的 appendCopyRecords，只把「数据组 fs」换成本地临时目录（浏览器里是 zen-fs）。
+  const dataDir = await tmpdir('data-group');
+  const fakeConnected = { fp: fs, pathFor: (rel) => path.join(dataDir, rel) };
+  const result = await runCopyGroup(group, { api, connected: fakeConnected });
+  assert.equal(calls.length, 2, '放行一次 + 批量复制一次');
+  assert.deepEqual(calls[0].body.paths, [path.join(src, 'docs')], '放行的是目录，不是逐个文件');
+  assert.equal(calls[1].url, '/api/tier/copy-batch');
+  assert.equal(calls[1].body.items.length, 2);
+  assert.match(result.message, /2\/2 个文件已到位/);
+  assert.equal(result.records?.length, 2, '每个文件一条副本记录');
+  const recordsOnDisk = [];
+  const copiesRoot = path.join(dataDir, 'copies');
+  for (const dir of await fs.readdir(copiesRoot)) {
+    for (const year of await fs.readdir(path.join(copiesRoot, dir))) {
+      for (const file of await fs.readdir(path.join(copiesRoot, dir, year))) {
+        if (!file.endsWith('.json')) continue;
+        const doc = JSON.parse(await fs.readFile(path.join(copiesRoot, dir, year, file), 'utf8'));
+        recordsOnDisk.push(...(doc.records || []));
+      }
+    }
+  }
+  assert.equal(recordsOnDisk.length, 2, '一次落盘写两条记录，不是两次落盘');
+  assert.equal(recordsOnDisk[0].targetId, 'vol:4E21-0000');
+  assert.deepEqual(recordsOnDisk.map((r) => r.fileKey).sort(), [
+    'vol:A401/stuff/docs/a.txt',
+    'vol:A401/stuff/docs/b.txt',
+  ]);
+  await fs.rm(dataDir, { recursive: true, force: true });
+  await fs.rm(src, { recursive: true, force: true });
+  await fs.rm(dst, { recursive: true, force: true });
+});
+
+test('runCopyGroup：目标盘不在本机时直接拒绝，不发请求', async () => {
+  const group = groupActions([qrow({ targetLetter: '' })])[0];
+  assert.equal(group.executable, true);
+  await assert.rejects(() => runCopyGroup(group, { api: async () => ({}) }), /目标盘不在本机/);
+});
+
+test('describeGroupResult：中途停住时点名哪个文件、为什么', () => {
+  const group = { path: 'docs', tier: 'cold', targetLetter: 'J', fileCount: 10 };
+  const text = describeGroupResult(group, {
+    total: 10, copied: 3, existed: 0, failed: 1,
+    stopped: { rel: 'docs/x.txt', sourcePath: 'C:\\src\\docs\\x.txt', action: 'conflict', reason: '目标已存在且内容不同' },
+  });
+  assert.match(text, /已到位 3\/10/);
+  assert.match(text, /x\.txt/);
+  assert.match(text, /内容不同/);
+});

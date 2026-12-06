@@ -37,7 +37,7 @@ import { scanPaths, listTreeLevel, readMtimes } from './manifest-scan.js';
 import { startScanJob, scanJobStatus, cancelScanJob, streamScanJob } from './scan-jobs.js';
 import { streamUfsScan, hashLocalFile } from './ufs-scan.js';
 import { publishFiles } from './ufs-publish.js';
-import { copyInto } from './tier-copy.js';
+import { copyInto, copyMany } from './tier-copy.js';
 import { checkWebdavQuota, probeWebdav, uploadWebdav } from './webdav-upload.js';
 import {
   createVault,
@@ -281,6 +281,11 @@ async function handleApi(req, res, url) {
   if (req.method === 'POST' && pathname === '/api/tier/copy') {
     const body = await readJson(req);
     return json(res, 200, await copyInto(body));
+  }
+  // 目录级搬运：同一目录同一目标层的一批文件一次请求，服务端仍逐文件校验（hash/越界/幂等）。
+  if (req.method === 'POST' && pathname === '/api/tier/copy-batch') {
+    const body = await readJson(req, BATCH_JSON_LIMIT);
+    return json(res, 200, await copyMany(body));
   }
   // 配置模板：生成草稿配置时用，只读仓库里的那份，不让浏览器凭空造规则。
   if (req.method === 'GET' && pathname === '/api/tier/config-template') {

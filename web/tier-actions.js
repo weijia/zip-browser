@@ -180,6 +180,93 @@ export async function runCopyAction(row, { api, status } = {}) {
 
   return { ok: true, result, record, message: `${message}，已记账` };
 }
+// ---- 按目录执行（一组的 N 个文件一次搬完） ----
+
+/** 一组执行结果的一句话摘要：成功多少、跳过多少、停在哪。 */
+export function describeGroupResult(group, response) {
+  const total = Number(response?.total) || group?.fileCount || 0;
+  const copied = Number(response?.copied) || 0;
+  const existed = Number(response?.existed) || 0;
+  const done = copied + existed;
+  const label = `${group?.path || '目录'} → ${group?.tier || '?'}（${group?.targetLetter || '?'}:）`;
+  if (!response) return `${label}：没有拿到结果`;
+  if (!response.stopped) {
+    return `${label}：${done}/${total} 个文件已到位（新复制 ${copied}、已存在 ${existed}）`;
+  }
+  const stop = response.stopped;
+  const where = String(stop.sourcePath || stop.rel || '').split(/[\\/]/).pop() || '未知文件';
+  return `${label}：已到位 ${done}/${total}，停在「${where}」——${stop.reason || stop.action || '未知原因'}；其余未动`;
+}
+
+/**
+ * 执行一整组（同目录同目标层）。
+ * 逐文件仍然由服务端 copyInto 校验，客户端只多做一件事：把成功的那些**逐条**记账。
+ * 少记一条，下次评估就会把同一个文件再列一遍。
+ */
+export async function runCopyGroup(group, { api, status, connected: connectedOverride = null } = {}) {
+  if (typeof api !== 'function') throw new Error('缺少 api 通道，无法执行');
+  const rows = (group?.rows || []).filter((row) => row.executable);
+  if (!rows.length) throw new Error('这一组里没有可执行的文件');
+  const destRoot = destRootFor(group.targetLetter);
+  if (!destRoot) throw new Error('目标盘不在本机，不能作为落点');
+  const sourceDir = group.sourceDir || '';
+  if (!sourceDir) throw new Error('缺少源目录绝对路径，无法整组放行');
+
+  // 一个目录放行一次（不是每个文件一次），服务端仍会逐文件复核 isPathAllowed。
+  await api('/api/fs/allow', { method: 'POST', body: JSON.stringify({ paths: [sourceDir] }) });
+
+  const response = await api('/api/tier/copy-batch', {
+    method: 'POST',
+    body: JSON.stringify({
+      destRoot,
+      tier: group.tier,
+      year: group.year,
+      bundleId: group.bundleId,
+      items: rows.map((row) => ({ sourcePath: row.sourcePath, rel: row.rel })),
+    }),
+  });
+
+  const message = describeGroupResult(group, response);
+  if (typeof status === 'function') status(message, response?.ok !== true);
+
+  const done = (response?.results || []).filter((row) => row?.ok === true);
+  const connected = connectedOverride || getConnectedFs();
+  if (!done.length) return { ok: false, response, message };
+  if (!connected?.fp) {
+    return { ok: false, response, message: `${message}，但数据同步组未就绪，副本没有记账（看板仍会显示待写）` };
+  }
+
+  const byRel = new Map(rows.map((row) => [row.rel, row]));
+  const targetId = group.diskId.startsWith('vol:') ? group.diskId : `vol:${group.diskId}`;
+  const records = [];
+  let unrecorded = 0;
+  for (const result of done) {
+    const row = byRel.get(result.rel);
+    if (!row) { unrecorded += 1; continue; }
+    const record = makeCopyRecord({
+      fileKey: row.fileKey,
+      contentHash: result.hash || row.hash,
+      size: result.size || row.size,
+      targetId,
+      targetKind: 'volume',
+      remotePath: String(result.destRel || ''),
+      status: 'active',
+    });
+    if (record) records.push(record); else unrecorded += 1;
+  }
+
+  try {
+    // 一次写一片：N 个文件 N 条记录，但只有一次落盘。
+    await appendCopyRecords(connected, { targetId, records });
+  } catch (error) {
+    return { ok: false, response, message: `${message}，但副本记账失败：${error?.message || error}` };
+  }
+
+  const tail = unrecorded ? `；${unrecorded} 条缺 hash/路径没有记账` : '';
+  const ok = response?.ok === true && !unrecorded;
+  return { ok, response, records, message: `${message}，已记账 ${records.length} 条${tail}` };
+}
+
 // ---- 界面上改层位（点选即保存） ----
 
 /**
