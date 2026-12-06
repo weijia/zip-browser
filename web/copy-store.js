@@ -54,21 +54,22 @@ export function remotePathFor(year, bundleKey, rel) {
 }
 
 /**
- * 目标卷上分层落脚的根目录名：`<盘符>:\UFS\<层>\...`。
- * 和 UFS（统一文件视图）同名，是为了在资源管理器里一眼看出「这些是照 UFS 规则铺出来的副本」，
- * 别和盘上原有的目录混起来。改名要连 `tier-actions.js` 的 destRootFor 与看板文案一起看，
+ * 目标卷上分层落脚的根目录名：`<盘符>:\ufs\<层>\...`。
+ * 小写，和页面里 `<盘符>:\ufs\` 的写法一致；和 UFS（统一文件视图）同名，
+ * 是为了在资源管理器里一眼看出「这些是照 UFS 规则铺出来的副本」，别和盘上原有的目录混起来。
+ * 改名要连 `tier-actions.js` 的 destRootFor 与看板文案一起看，
  * 已经在盘上的副本按 copies 记录里的实际路径找，不依赖这个名字。
  */
-export const TIER_ROOT_DIRNAME = 'UFS';
+export const TIER_ROOT_DIRNAME = 'ufs';
 
 /**
- * 分层配置在数据组里的位置。数据组 fs 的根就是内容根（`copies/`、`ufs/` 都在这层），
+ * 分层配置在数据组里的位置。数据组 fs 的根就是内容根（`copies/`、`ufs-tags/` 都在这层），
  * 所以配置落在 `tier/config/` 下；带 `app_data/` 前缀的旧路径只当迁移来源读。
  */
 export const TIER_CONFIG_PATH = 'tier/config/tier-config.json';
 export const TIER_CONFIG_LEGACY_PATH = 'app_data/tier/config/tier-config.json';
 
-/** 分层落点相对路径：`<层>/<年>/<bundleKey>/<rel>`（相对 UFS 根）。 */
+/** 分层落点相对路径：`<层>/<年>/<bundleKey>/<rel>`（相对 ufs 根）。 */
 export function tierPathFor(tier, year, bundleKey, rel) {
   const clean = normalizeRel(rel);
   return [String(tier || ''), String(year || ''), String(bundleKey || ''), clean]

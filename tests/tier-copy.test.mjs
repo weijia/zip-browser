@@ -240,9 +240,9 @@ test('renderTierHtml：可执行的行渲染出按钮，不可执行的行渲染
   assert.match(html, new RegExp(TIER_ROOT_DIRNAME));
 });
 
-test('落点根就是 <盘>:\\UFS，页面和复制都认这一个常量', () => {
-  assert.equal(TIER_ROOT_DIRNAME, 'UFS');
-  assert.equal(destRootFor('j:'), 'J:\\UFS');
+test('落点根就是 <盘>:\\ufs（小写），页面和复制都认这一个常量', () => {
+  assert.equal(TIER_ROOT_DIRNAME, 'ufs');
+  assert.equal(destRootFor('j:'), 'J:\\ufs');
   assert.equal(destRootFor(''), '');
   // 根目录名换了，层/年/bundle/rel 那一段不受影响，copies 记录里的相对路径还按老形状拼。
   assert.equal(tierPathFor('Cold', '2026', 'b1', 'a/b.txt'), 'Cold/2026/b1/a/b.txt');

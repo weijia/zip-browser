@@ -68,7 +68,7 @@ export function buildDestPath({ destRoot, tier, year, bundleId, rel }) {
   return dest;
 }
 
-/** 目标相对路径（相对目标卷上 UFS 根），写 /copies 记录时用同一形状。 */
+/** 目标相对路径（相对目标卷上 ufs 根），写 /copies 记录时用同一形状。 */
 export function destRelFor({ tier, year, bundleId, rel }) {
   return [sanitizeTierName(tier), sanitizeYear(year), ufsTagKey(bundleId), ...sanitizeRel(rel)].join('/');
 }
