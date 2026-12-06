@@ -1039,6 +1039,26 @@ export function groupActions(queue) {
   return [...groups.values()].sort((a, b) => b.sizeBytes - a.sizeBytes || b.fileCount - a.fileCount);
 }
 
+/**
+ * 某一棵目录子树里的所有组（含这一层自己的组）。
+ *
+ * 组是按「目录 + 目标层」收拢的，父目录自己没有待写文件就不会有组，所以「从顶层搬」
+ * 只能靠子树：按路径前缀把子孙目录的组全捞出来。path 是 `bundleId` 或
+ * `bundleId/dir`，和页面上的 `data-subtree-path` 同一形状。
+ */
+export function subtreeGroups(groups, path) {
+  const base = str(path).replace(/\/+$/, '');
+  if (!base) return [];
+  return asArray(groups)
+    .filter((group) => {
+      const groupPath = `${str(group.bundleId)}${group.dir ? `/${group.dir}` : ''}`;
+      return groupPath === base || groupPath.startsWith(`${base}/`);
+    })
+    .sort((a, b) => String(a.bundleId).localeCompare(String(b.bundleId))
+      || String(a.dir).localeCompare(String(b.dir))
+      || String(a.tier).localeCompare(String(b.tier)));
+}
+
 /** 取绝对路径的父目录，兼容 Windows 与 POSIX 分隔符。 */
 function dirOfPath(filePath) {
   const value = str(filePath);

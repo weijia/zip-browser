@@ -12,10 +12,11 @@ import { readUfsTags } from './tags-sharded.js';
 import { readAllCopyRecords, buildCopyIndex } from './copy-store.js';
 import { hostDisksCachedDoc } from './host-disks-panel.js';
 import { createDeviceRegistryStore } from './device-registry-store.js';
-import { composeTierView, resolveNodeTags, fileKeyForNode, matrixModel } from './tier-model.js';
+import { composeTierView, resolveNodeTags, fileKeyForNode, matrixModel, subtreeGroups } from './tier-model.js';
 import {
   runCopyAction,
   runCopyGroup,
+  runCopySubtree,
   buildDraftConfig,
   writeTierConfig,
   tierEditorModel,
@@ -96,6 +97,14 @@ export function initTierDashboard(options = {}) {
     if (copyGroupButton) {
       event.preventDefault();
       runGroupCopy(copyGroupButton).catch((error) => {
+        if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
+      });
+      return;
+    }
+    const copySubtreeButton = event.target?.closest?.('[data-action="tier-copy-subtree"]');
+    if (copySubtreeButton) {
+      event.preventDefault();
+      runSubtreeCopy(copySubtreeButton).catch((error) => {
         if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
       });
       return;
@@ -300,6 +309,46 @@ async function runGroupCopy(button) {
 function findGroup(key) {
   if (!key) return null;
   return (cache?.groups || []).find((group) => group.key === key) || null;
+}
+
+/**
+ * 搬这棵子树：父目录自己没有待写文件也能点，靠的是把子孙目录的组按路径前缀全捞出来。
+ *
+ * 一次点 = 串行跑 N 组，每组还是走原来那条整组复制（一次 copy-batch、逐文件校验与记账），
+ * 所以「一组一个目标盘」的前提没被破坏；遇到第一组失败就停下并说清停在哪一组哪一条。
+ */
+async function runSubtreeCopy(button) {
+  if (button.dataset.running === '1') return;
+  const path = button.dataset.subtreePath || '';
+  const groups = subtreeGroups(cache?.groups || [], path).filter((group) => group.executable);
+  if (!groups.length) {
+    if (typeof hooks.status === 'function') hooks.status('这棵子树里已经没有可执行的组了，刷新一下再看', true);
+    return;
+  }
+  button.dataset.running = '1';
+  button.disabled = true;
+  const label = button.textContent;
+  let result;
+  try {
+    result = await runCopySubtree(groups, {
+      api: hooks.api,
+      status: hooks.status,
+      onProgress: ({ index, total }) => {
+        button.textContent = `第 ${index + 1}/${total} 组…`;
+      },
+    });
+  } finally {
+    button.dataset.running = '';
+    button.disabled = false;
+    button.textContent = label;
+  }
+
+  const view = await refreshInPlace({ rereadFacts: true, message: result.message });
+  if (!view) {
+    cache = null;
+    await renderTierDashboard({ kind: 'tier', path: '/refresh' });
+  }
+  if (!result.ok && typeof hooks.status === 'function') hooks.status(result.message, true);
 }
 
 /** 生成草稿配置：模板（服务端只读提供）+ 按本机盘类型推荐的层位 → 写进数据组。 */

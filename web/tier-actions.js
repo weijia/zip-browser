@@ -267,6 +267,47 @@ export async function runCopyGroup(group, { api, status, connected: connectedOve
   return { ok, response, records, message: `${message}，已记账 ${records.length} 条${tail}` };
 }
 
+/**
+ * 搬一棵子树：把 N 组按顺序一组一组跑，还是走 runCopyGroup（一次 copy-batch、逐文件记账）。
+ *
+ * 为什么串行而不并行：一组 = 一个目标盘一个目标层，落点根只认一个；并行写同一块盘
+ * 既抢带宽又让「停在哪一组」说不清。所以这里只负责顺序、进度与「第一组失败就停」，
+ * 单组的语义一个字没改。
+ */
+export async function runCopySubtree(groups, { api, status, onProgress, connected = null } = {}) {
+  const list = (Array.isArray(groups) ? groups : []).filter((group) => group?.executable);
+  if (!list.length) return { ok: false, doneGroups: 0, doneFiles: 0, stopped: null, message: '这棵子树里没有可执行的组' };
+  let doneGroups = 0;
+  let doneFiles = 0;
+  for (const [index, group] of list.entries()) {
+    const where = group.dir || '（bundle 根目录）';
+    if (typeof onProgress === 'function') onProgress({ index, total: list.length, group });
+    if (typeof status === 'function') {
+      status(`搬 ${where} → ${group.tier}（第 ${index + 1}/${list.length} 组，本组 ${group.executableCount || 0} 个文件）`);
+    }
+    // 组内的逐条提示会盖掉这一层的进度，只把失败放出去。
+    const result = await runCopyGroup(group, {
+      api,
+      connected,
+      status: (message, bad) => {
+        if (bad && typeof status === 'function') status(message, true);
+      },
+    });
+    if (!result.ok) {
+      return {
+        ok: false,
+        doneGroups,
+        doneFiles,
+        stopped: { index, group, message: result.message },
+        message: `停在第 ${index + 1}/${list.length} 组（${where} → ${group.tier}）：${result.message}；前面 ${doneGroups} 组已搬完`,
+      };
+    }
+    doneGroups += 1;
+    doneFiles += (result.response?.results || []).filter((row) => row?.ok === true).length;
+  }
+  return { ok: true, doneGroups, doneFiles, stopped: null, message: `这棵子树已搬完 ${doneGroups} 组、${doneFiles} 个文件` };
+}
+
 // ---- 界面上改层位（点选即保存） ----
 
 /**

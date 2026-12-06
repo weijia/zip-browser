@@ -196,8 +196,11 @@
 | 一次放行 | `tier-actions.js:runCopyGroup` | 放行的是源**目录**，一个请求；服务端仍逐文件 `isPathAllowed` |
 | 批量复制 | `server/tier-copy.js:copyMany` | 逐文件复用 `copyInto`（hash/`EXCL`/幂等不变）；默认遇错即停，回传 `stopped` |
 | 批量记账 | `web/tier-actions.js` | 成功几个记几条（`fileKey` 一条不能少），但只写一片：`appendCopyRecords({records})` |
+| 子树批量 | `tier-actions.js:runCopySubtree` | 按路径前缀收拢子孙目录的组，**串行**逐组走 `runCopyGroup`；第一组失败即停并报「停在第 k/N 组」 |
 
 1513 条文件动作在真实数据上收成 30 组（例：`NewBackup` 639 个文件一组、`铁北职高…/精装修/实训楼` 23 个文件一组）。
+父目录自己没有待写文件时不会有组，但页面上仍给它「搬这棵子树 N 组」：`subtreeGroups()` 只认整段目录前缀，
+`docs-sub` 不会被当成 `docs` 的子孙。
 
 落点固定为 `<盘符>:\ufs\<层>\<年>\<bundleKey>\<原相对路径>`：一个卷上的分层目录自带说明书，
 不依赖任何外部索引就能看出「这是什么、从哪来」。**只复制、不删源**；跨机搬运要等目标机在线再点，

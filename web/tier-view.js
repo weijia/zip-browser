@@ -231,12 +231,19 @@ function groupsHtml(view) {
     const parts = String(full).split('/').filter(Boolean);
     const label = parts.length > 3 ? `…/${parts.slice(-2).join('/')}` : full;
     const meta = `${node.files} 个文件 · ${esc(formatBytes(node.sizeBytes))} · ${node.groupCount} 组`;
+    // 子树里可执行的组 ≥2 才给「搬这棵子树」：只有自己一组时，叶子行上的按钮已经够了。
+    const subtreePath = key.slice(2);
+    const subtreeAction = node.execGroups >= 2
+      ? `<button type="button" class="tv-mini tier-run" data-action="tier-copy-subtree" data-subtree-path="${esc(subtreePath)}"
+          title="按组串行搬这棵子树：共 ${node.execGroups} 组 / ${node.execFiles} 个文件，遇到第一组失败就停">搬这棵子树 ${node.execGroups} 组</button>`
+      : '';
     body.push(`<tr class="tier-dir-row${node.isBundle ? ' tier-dir-root' : ''}" data-dir-key="${esc(key)}" data-parent-key="${esc(parentKey || '')}"${hidden ? ' hidden' : ''}>
       <td colspan="6" style="padding-left:${8 + depth * 18}px">
         <button type="button" class="tier-dir-toggle${collapsed ? ' collapsed' : ''}" data-action="tier-dir-toggle" data-dir-key="${esc(key)}"
           data-collapsed="${collapsed ? '1' : '0'}" aria-expanded="${collapsed ? 'false' : 'true'}" title="展开 / 折叠">▾</button>
         <b title="${esc(node.name)}">${esc(label)}</b>
         <span class="tier-dir-meta">${meta}</span>
+        ${subtreeAction}
       </td>
     </tr>`);
     const childHidden = hidden || collapsed;
@@ -253,7 +260,8 @@ function groupsHtml(view) {
   return `<div class="tier-block" data-tier-block="groups">
     <div class="tier-block-title">按目录搬 <span class="tier-count">${groups.length} 组 · 可点执行 ${runnable} · 共 ${view.queue.length} 个文件</span></div>
     <p class="tier-note">按目录层级铺开：bundle → 子目录 → 这一层要搬的组，目录行上是整棵子树的文件数与组数，点三角可折叠。
-    点一次「搬这个目录」把这一组的文件全搬过去：逐文件校验 hash、逐文件记副本账，遇到第一个失败就停并告诉你停在哪。
+    父目录自己就算没有待写文件，只要子目录里有，也能点这一行上的「搬这棵子树」——一次串行跑完它下面的所有组，
+    遇到第一组失败就停并说清停在哪。单条「搬这个目录」只搬这一组：逐文件校验 hash、逐文件记副本账。
     一个目录里混了两个目标层，这个目录下面就会有两个叶子。</p>
     <div class="tier-table-wrap"><table class="tier-table">
       <thead><tr><th>目录与组</th><th class="num">文件</th><th class="num">体积</th><th>目标路径</th><th>目标盘</th><th class="tier-action-head">操作</th></tr></thead>
@@ -280,7 +288,7 @@ function groupTree(groups) {
 }
 
 function newGroupNode(name) {
-  return { name, isBundle: false, children: new Map(), groups: [], files: 0, sizeBytes: 0, groupCount: 0 };
+  return { name, isBundle: false, children: new Map(), groups: [], files: 0, sizeBytes: 0, groupCount: 0, execGroups: 0, execFiles: 0 };
 }
 
 /** 子树合计：组里的 fileCount 已经按文件算过，这里直接相加，不重复去重。 */
@@ -289,12 +297,18 @@ function rollupGroupNode(node) {
     node.files += group.fileCount || 0;
     node.sizeBytes += Number(group.sizeBytes) || 0;
     node.groupCount += 1;
+    if (group.executable) {
+      node.execGroups += 1;
+      node.execFiles += group.executableCount || 0;
+    }
   }
   for (const child of node.children.values()) {
     rollupGroupNode(child);
     node.files += child.files;
     node.sizeBytes += child.sizeBytes;
     node.groupCount += child.groupCount;
+    node.execGroups += child.execGroups;
+    node.execFiles += child.execFiles;
   }
 }
 

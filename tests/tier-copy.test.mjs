@@ -643,9 +643,68 @@ test('按目录搬：父子目录各有一组时缩进成两层，父行合计�
   assert.match(html, /<tr data-parent-key="g:vol:A401\/stuff\/docs\/sub">[\s\S]*?tier-copy-group/);
   assert.match(html, /padding-left:26px/, '子目录比父目录再进一层');
 });
+
+test('按目录搬：父目录自己没有待写文件，子目录有，父行也能「搬这棵子树」', () => {
+  const rows = [
+    qrow({ rel: 'docs/sub/b.txt', fileKey: 'k1' }),
+    qrow({ rel: 'docs/sub/c.txt', fileKey: 'k2' }),
+    qrow({ rel: 'docs/sub/deep/d.txt', fileKey: 'k3' }),
+  ];
+  const groups = groupActions(rows);
+  const html = renderTierHtml(viewFor(rows, { groups }));
+  // docs 自己没有任何一组，但它下面是 sub 与 sub/deep 两组 → 必须给子树按钮。
+  assert.match(html, /data-dir-key="g:vol:A401\/stuff\/docs"[\s\S]{0,400}data-action="tier-copy-subtree"/);
+  assert.match(html, /data-action="tier-copy-subtree" data-subtree-path="vol:A401\/stuff\/docs"/);
+  assert.match(html, /搬这棵子树 2 组/);
+  // docs/sub 下面还有 sub/deep，所以它自己也有 2 组；只有一组的叶子目录不再重复给按钮。
+  assert.match(html, /data-subtree-path="vol:A401\/stuff\/docs\/sub"/);
+  assert.doesNotMatch(html, /data-subtree-path="vol:A401\/stuff\/docs\/sub\/deep"/);
+});
+
+test('subtreeGroups：按路径前缀捞子孙目录的组，不串到兄弟目录', () => {
+  const groups = groupActions([
+    qrow({ rel: 'docs/a.txt', fileKey: 'k1' }),
+    qrow({ rel: 'docs/sub/b.txt', fileKey: 'k2' }),
+    qrow({ rel: 'docs/sub/deep/c.txt', fileKey: 'k3' }),
+    qrow({ rel: 'docs-sub/d.txt', fileKey: 'k4' }),
+    qrow({ rel: 'other/e.txt', fileKey: 'k5' }),
+  ]);
+  const picked = subtreeGroups(groups, 'vol:A401/stuff/docs');
+  assert.deepEqual(picked.map((group) => group.dir).sort(), ['docs', 'docs/sub', 'docs/sub/deep']);
+  // 前缀只认整段目录：docs-sub 不是 docs 的子孙。
+  assert.equal(picked.some((group) => group.dir === 'docs-sub'), false);
+  // 从 bundle 根捞，就是全部。
+  assert.equal(subtreeGroups(groups, 'vol:A401/stuff').length, groups.length);
+  assert.equal(subtreeGroups(groups, '').length, 0);
+});
 import { copyMany } from '../server/tier-copy.js';
-import { groupActions } from '../web/tier-model.js';
-import { runCopyGroup, describeGroupResult } from '../web/tier-actions.js';
+import { groupActions, subtreeGroups } from '../web/tier-model.js';
+import { runCopyGroup, describeGroupResult, runCopySubtree } from '../web/tier-actions.js';
+
+/** 造一个只关心队列与分组的视图，省得每个用例重复写那一大坨 cards。 */
+function viewFor(rows, over = {}) {
+  return {
+    generatedAt: Date.now(),
+    missingConfig: false,
+    degraded: [],
+    bundles: [],
+    summary: { files: rows.length },
+    queue: rows,
+    groups: [],
+    cards: {
+      stage: { tier: 'hot', disks: [], worstPercent: -1, warnPercent: 90 },
+      queue: { total: rows.length, executable: rows.length, groups: 0, overdue: 0, pendingLanded: false },
+      online: { total: 0, online: 0 },
+      verify: { anomalies: 0 },
+      fleet: null,
+    },
+    alerts: [],
+    devices: [],
+    files: [],
+    fleet: null,
+    ...over,
+  };
+}
 
 function qrow(over = {}) {
   return {
@@ -800,4 +859,112 @@ test('describeGroupResult：中途停住时点名哪个文件、为什么', () =
   assert.match(text, /已到位 3\/10/);
   assert.match(text, /x\.txt/);
   assert.match(text, /内容不同/);
+});
+
+test('runCopySubtree：父目录没待写文件也能从顶层搬，按组串行、逐组记账', async () => {
+  const src = await tmpdir('subtree-src');
+  const dst = await tmpdir('subtree-dst');
+  const dataDir = await tmpdir('subtree-data');
+  await fs.mkdir(path.join(src, 'docs', 'sub'), { recursive: true });
+  await fs.writeFile(path.join(src, 'docs', 'a.txt'), 'aaa');
+  await fs.writeFile(path.join(src, 'docs', 'sub', 'b.txt'), 'bbb');
+  await fs.writeFile(path.join(src, 'docs', 'sub', 'c.txt'), 'ccc');
+
+  const calls = [];
+  const api = async (url, init) => {
+    const body = init?.body ? JSON.parse(init.body) : null;
+    calls.push({ url, body });
+    // 放行是真的放行（服务端白名单是内存态），否则 copyMany 会拒。
+    if (url === '/api/fs/allow') {
+      for (const target of body.paths || []) allowDirectory(target);
+      return { ok: true };
+    }
+    return copyMany({ ...body, destRoot: dst });
+  };
+  const rows = [
+    qrow({ rel: 'docs/a.txt', sourcePath: path.join(src, 'docs', 'a.txt'), fileKey: 'vol:A401/stuff/docs/a.txt' }),
+    qrow({ rel: 'docs/sub/b.txt', sourcePath: path.join(src, 'docs', 'sub', 'b.txt'), fileKey: 'vol:A401/stuff/docs/sub/b.txt' }),
+    qrow({ rel: 'docs/sub/c.txt', sourcePath: path.join(src, 'docs', 'sub', 'c.txt'), fileKey: 'vol:A401/stuff/docs/sub/c.txt' }),
+  ];
+  const groups = subtreeGroups(groupActions(rows), 'vol:A401/stuff/docs');
+  assert.equal(groups.length, 2, '两层目录两组');
+  const dataGroup = { fp: fs, pathFor: (rel) => path.join(dataDir, rel) };
+  const progress = [];
+  const result = await runCopySubtree(groups, {
+    api,
+    connected: dataGroup,
+    onProgress: ({ index, total, group }) => progress.push(`${index + 1}/${total} ${group.dir}`),
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.doneGroups, 2);
+  assert.equal(result.doneFiles, 3);
+  assert.deepEqual(progress, ['1/2 docs', '2/2 docs/sub'], '按组顺序走，不是一次性全塞进去');
+  // 每组一次放行 + 一次批量复制：4 次请求，组之间不混。
+  assert.deepEqual(calls.map((c) => c.url), ['/api/fs/allow', '/api/tier/copy-batch', '/api/fs/allow', '/api/tier/copy-batch']);
+  assert.deepEqual(calls[1].body.items.map((item) => item.rel), ['docs/a.txt']);
+  assert.deepEqual(calls[3].body.items.map((item) => item.rel), ['docs/sub/b.txt', 'docs/sub/c.txt']);
+
+  // 落点仍是完整层级：子目录的文件落到 …/docs/sub/b.txt，没有被拍平。
+  assert.equal(calls[3].body.tier, 'cold');
+  const landed = [];
+  const walk = async (dir) => {
+    for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) await walk(full);
+      else landed.push(path.relative(dst, full).split(path.sep).join('/'));
+    }
+  };
+  await walk(dst);
+  const expect = (rel) => destRelFor({ tier: 'cold', year: '2026', bundleId: 'vol:A401/stuff', rel });
+  assert.deepEqual(landed.sort(), [
+    expect('docs/a.txt'),
+    expect('docs/sub/b.txt'),
+    expect('docs/sub/c.txt'),
+  ].sort());
+  assert.match(landed.find((p) => p.endsWith('docs/sub/b.txt')), /docs\/sub\/b\.txt$/, '子目录层级原样保留');
+
+  for (const dir of [src, dst, dataDir]) await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('runCopySubtree：第二组失败就停，并说清停在哪一组；空子树直接拒绝', async () => {
+  const src = await tmpdir('subtree-stop-src');
+  const dst = await tmpdir('subtree-stop-dst');
+  const dataDir = await tmpdir('subtree-stop-data');
+  await fs.mkdir(path.join(src, 'docs', 'sub'), { recursive: true });
+  await fs.writeFile(path.join(src, 'docs', 'a.txt'), 'aaa');
+  // 第二组指向一个不存在的文件：服务端逐文件校验会把它判掉。
+  await fs.writeFile(path.join(src, 'docs', 'sub', 'b.txt'), 'bbb');
+
+  const api = async (url, init) => {
+    const body = init?.body ? JSON.parse(init.body) : null;
+    if (url === '/api/fs/allow') {
+      for (const target of body.paths || []) allowDirectory(target);
+      return { ok: true };
+    }
+    return copyMany({ ...body, destRoot: dst });
+  };
+  const rows = [
+    qrow({ rel: 'docs/a.txt', sourcePath: path.join(src, 'docs', 'a.txt'), fileKey: 'vol:A401/stuff/docs/a.txt' }),
+    qrow({
+      rel: 'docs/sub/gone.txt',
+      sourcePath: path.join(src, 'docs', 'sub', 'gone.txt'),
+      fileKey: 'vol:A401/stuff/docs/sub/gone.txt',
+    }),
+  ];
+  const groups = subtreeGroups(groupActions(rows), 'vol:A401/stuff/docs');
+  const dataGroup = { fp: fs, pathFor: (rel) => path.join(dataDir, rel) };
+  const result = await runCopySubtree(groups, { api, connected: dataGroup });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.doneGroups, 1, '第一组照常搬完并记账');
+  assert.equal(result.stopped.index, 1);
+  assert.match(result.message, /停在第 2\/2 组/);
+  assert.match(result.message, /前面 1 组已搬完/);
+
+  const empty = await runCopySubtree([], { api });
+  assert.equal(empty.ok, false);
+  assert.match(empty.message, /没有可执行的组/);
+
+  for (const dir of [src, dst, dataDir]) await fs.rm(dir, { recursive: true, force: true });
 });
