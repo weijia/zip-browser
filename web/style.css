@@ -9,6 +9,14 @@
   --accent: #185fa5;
   --accent-soft: #e6f1fb;
   --radius: 8px;
+  /* 分层看板当初是照着一套暗色变量写的，本页从来没有那些名字。
+     var() 指到不存在的变量会让整条声明失效（浮条背景回退成 #222、文字颜色跟着失效
+     变成继承来的深色 —— 结果就是一块黑底黑字），所以这里一次性别名到浅色主题上。 */
+  --line: var(--border);
+  --border-2: var(--border);
+  --text-1: var(--text);
+  --bg-2: var(--bg-soft);
+  --danger: #b42318;
 }
 
 * { box-sizing: border-box; }
@@ -1076,9 +1084,9 @@ button.sel-pill:hover { filter: brightness(.92); }
 .tier-toast {
   position: fixed; left: 50%; bottom: 48px; transform: translate(-50%, 12px);
   max-width: min(88vw, 720px); padding: 9px 14px; border-radius: 10px;
-  background: var(--bg-2, #222); color: var(--text-1);
-  border: 1px solid var(--border-2, rgba(255, 255, 255, .16));
-  box-shadow: 0 8px 24px rgba(0, 0, 0, .28);
+  background: var(--bg); color: var(--text);
+  border: 1px solid var(--border);
+  box-shadow: 0 10px 30px rgba(15, 23, 42, .18), 0 2px 6px rgba(15, 23, 42, .08);
   font-size: 12px; line-height: 1.5; z-index: 90;
   opacity: 0; pointer-events: none; transition: opacity .18s ease, transform .18s ease;
 }
