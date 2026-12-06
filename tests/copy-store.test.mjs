@@ -127,6 +127,19 @@ test('三态判定：无记录可写、同内容跳过、异内容冲突、删�
   assert.equal(verdictAtRemote(buildCopyIndex([conflict]), { ...at, contentHash: 'h1' }).verdict, 'conflict');
 });
 
+test('buildCopyIndex：直接吃 readAllCopyRecords 的 Map，索引不能变空', () => {
+  const record = makeCopyRecord({
+    fileKey: 'vol:v/a.apk', contentHash: 'h1', targetId: 'WebDav-2', remotePath: '2026/k/a.apk', status: 'active', publishedAt: 1,
+  });
+  const grouped = new Map([['WebDav-2', [record]]]);
+  const index = buildCopyIndex(grouped);
+  // 这是真实踩过的坑：Map 直接迭代拿到的是 [key, value]，byId 全空 → 已有副本永远显示 0。
+  assert.equal(index.byId.size, 1);
+  assert.equal(index.byFileKey.get('vol:v/a.apk').length, 1);
+  // 数组照旧能用
+  assert.equal(buildCopyIndex([record]).byFileKey.size, 1);
+});
+
 test('副本片只追加：同 id 后写覆盖前写，按 fileKey 归集', async () => {
   const fp = memoryFs();
   const conn = connected(fp);

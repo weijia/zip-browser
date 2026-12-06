@@ -240,6 +240,74 @@ test('renderTierHtml：可执行的行渲染出按钮，不可执行的行渲染
   assert.match(html, new RegExp(TIER_ROOT_DIRNAME));
 });
 
+test('renderTierHtml：逐文件明细按目录分组，并标出「第 k/n 份」', () => {
+  const view = {
+    generatedAt: Date.now(),
+    missingConfig: false,
+    degraded: [],
+    bundles: [{ id: 'vol:A401/stuff', files: 2 }],
+    summary: { files: 2 },
+    queue: [
+      {
+        fileKey: 'vol:A401/stuff/docs/a.txt',
+        name: 'a.txt',
+        rel: 'docs/a.txt',
+        dir: 'docs',
+        size: 1024,
+        from: '—',
+        to: 'Hot',
+        diskId: 'vol:A401-6B8F',
+        encrypted: false,
+        copies: 2,
+        copySeq: 1,
+        copySlots: 2,
+        reason: 'base:normal.migration',
+        executable: true,
+        blockers: [],
+        sourcePath: 'C:\\stuff\\docs\\a.txt',
+        targetLetter: 'C',
+      },
+      {
+        fileKey: 'vol:A401/stuff/docs/a.txt',
+        name: 'a.txt',
+        rel: 'docs/a.txt',
+        dir: 'docs',
+        size: 1024,
+        from: '—',
+        to: 'Cold',
+        diskId: 'vol:4E21-0000',
+        encrypted: false,
+        copies: 2,
+        copySeq: 2,
+        copySlots: 2,
+        reason: 'base:normal.migration',
+        executable: true,
+        blockers: [],
+        sourcePath: 'C:\\stuff\\docs\\a.txt',
+        targetLetter: 'J',
+      },
+    ],
+    cards: {
+      stage: { tier: 'hot', disks: [], worstPercent: -1, warnPercent: 90 },
+      queue: { total: 2, executable: 2, overdue: 0, pendingLanded: false },
+      online: { total: 0, online: 0 },
+      verify: { anomalies: 0 },
+      fleet: null,
+    },
+    alerts: [],
+    devices: [],
+    files: [],
+    fleet: null,
+  };
+  const html = renderTierHtml(view);
+  // 目录只出现一次作为分组标题，文件行都挂在它下面。
+  assert.equal((html.match(/class="tier-dir-row"/g) || []).length, 1);
+  assert.match(html, /<b>docs<\/b>/);
+  assert.match(html, /1 个文件/);
+  assert.match(html, /第 1\/2 份/);
+  assert.match(html, /第 2\/2 份/);
+});
+
 test('副本记录：targetId 用 vol:<卷ID>，remotePath 用落点相对路径', () => {
   const record = makeCopyRecord({
     fileKey: 'vol:A401/stuff/docs/a.txt',

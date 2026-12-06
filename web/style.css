@@ -1060,6 +1060,10 @@ button.sel-pill:hover { filter: brightness(.92); }
 .tier-table td.tier-file { max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
 .tier-table td.tier-reason { max-width: 240px; overflow: hidden; text-overflow: ellipsis; color: var(--text-3); }
 .tier-table td.tier-action { text-align: right; }
+/* 逐文件明细里的目录分隔行：目录一级比文件行更重，扫读时先看目录。 */
+.tier-table tr.tier-dir-row td { background: rgba(127, 127, 127, .07); border-bottom: 1px solid var(--line); }
+.tier-table tr.tier-dir-row b { font-weight: 600; }
+.tier-table .tier-dir-meta { color: var(--text-3); font-size: 11px; margin-left: 8px; }
 .tier-run { padding: 2px 10px; }
 .tier-run[disabled] { opacity: .6; cursor: progress; }
 .tier-blocked { color: var(--text-3); font-size: 11px; border-bottom: 1px dotted currentColor; cursor: help; }

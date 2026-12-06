@@ -148,9 +148,10 @@ async function generateConfig(button) {
     const { config, notes } = buildDraftConfig({ template, hostInfo: lastHostInfo });
     const written = await writeTierConfig(config);
     if (typeof hooks.status === 'function') hooks.status(`已写入 ${written}：${notes.join('；')}`);
-    // 写完立刻重读：能算出动作就直接列出来，算不出来（层位留空）也会说明原因。
+    // 写完立刻重算：能算出动作就直接列出来，算不出来（层位留空）也会说明原因。
+    lastRawConfig = config;
     cache = null;
-    await renderTierDashboard({ kind: 'tier', path: '/refresh' });
+    await renderTierDashboard({ rawConfig: config });
   } finally {
     button.dataset.running = '';
     button.disabled = false;
@@ -180,7 +181,9 @@ async function toggleDisk(chip) {
     if (typeof hooks.status === 'function') hooks.status(`${tier} ${wantOn ? '挂上' : '摘掉'} ${volumeId}：已写回配置`);
     lastRawConfig = config;
     cache = null;
-    await renderTierDashboard({ kind: 'tier', path: '/refresh' });
+    // 把刚写进去的配置一起带回去重绘：不再依赖「写后立刻读回」，
+    // 数据组读回滞后时页面也不会看起来没生效。
+    await renderTierDashboard({ rawConfig: config });
   } finally {
     chip.dataset.running = '';
     chip.disabled = false;
@@ -192,16 +195,21 @@ function findQueueRow(fileKey, diskId, tier) {
   return queue.find((row) => row.fileKey === fileKey && row.diskId === diskId && row.to === tier) || null;
 }
 
-/** 拉一份现状快照：配置 + 文件事实 + 标签 + 副本 + 主机遥测。 */
-async function loadSnapshot() {
+/**
+ * 拉一份现状快照：配置 + 文件事实 + 标签 + 副本 + 主机遥测。
+ * `configOverride` 用于「刚写完配置、马上要重绘」的场景：数据组 fs 对同一路径的
+ * 读可能落后于写（本地副本缓存），读回来是旧的就会看着像没生效、非刷新页面不可。
+ * 这时手上那份刚写进去的配置才是唯一可靠的事实，直接用，不再读回。
+ */
+async function loadSnapshot({ configOverride = null } = {}) {
   const degraded = [];
   const connected = getConnectedFs();
   const fs = getDataGroupFs();
 
-  let rawConfig = null;
+  let rawConfig = configOverride;
   if (!connected?.fp) {
     degraded.push('数据同步组未就绪，读不到配置与副本事实');
-  } else {
+  } else if (!rawConfig) {
     for (const candidate of CONFIG_FALLBACKS) {
       try {
         rawConfig = JSON.parse(await connected.fp.readFile(candidate, 'utf8'));
@@ -319,7 +327,7 @@ async function loadSnapshot() {
   return { rawConfig, files, bundles, copyIndex, hostInfo, identity, degraded };
 }
 
-export async function renderTierDashboard() {
+export async function renderTierDashboard(options = {}) {
   const stage = document.getElementById('stage');
   if (cache) {
     paint(cache);
@@ -330,7 +338,7 @@ export async function renderTierDashboard() {
       <div class="stage-scroll tier-scroll"><div class="tier-block"><p class="tier-note">正在读 ufs 快照、标签、副本记录与主机遥测。</p></div></div>`;
   }
   if (!loading) {
-    loading = loadSnapshot()
+    loading = loadSnapshot({ configOverride: options.rawConfig })
       .then((snapshot) => {
         const view = composeTierView({ ...snapshot, generatedAt: Date.now() });
         // 层位编辑面板只依赖「已有配置 + 本机卷」，缺配置时不渲染。

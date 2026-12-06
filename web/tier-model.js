@@ -437,15 +437,22 @@ export function diffSpec(spec, copyIndex, config, ctx = {}) {
   }
 
   const actions = [];
+  // 一份规则要几份副本：`keep` 与 `write` 加起来才是全部槽位。
+  // 队列里同一文件会出现多行（Hot 一行、Cold 一行），行上带「第 k/n 份」
+  // 才能一眼看出它们是同一份规则的多个副本，而不是重复排了两遍。
+  const copySlots = spec.copies.reduce((sum, want) => sum + want.count, 0);
+  let copySeq = 0;
   for (const want of spec.copies) {
     const tier = cfg.tierById.get(want.tier);
     const have = placed.filter((item) => item.tier === want.tier).length;
     if (have >= want.count) {
+      copySeq += want.count;
       actions.push({ op: 'keep', tier: want.tier, have, want: want.count });
       continue;
     }
     if (!tier) {
       actions.push({ op: 'blocked', tier: want.tier, reason: '配置里没有这个 tier' });
+      copySeq += want.count;
       continue;
     }
     const candidates = tier.disks.filter((diskId) => !(spec.forbidSyncDisk && diskProps(diskId, cfg).isSyncDisk));
@@ -455,6 +462,7 @@ export function diffSpec(spec, copyIndex, config, ctx = {}) {
         tier: want.tier,
         reason: tier.disks.length ? '该 tier 的盘全是同步盘，被护栏禁止' : 'tier 未登记任何盘',
       });
+      copySeq += want.count;
       continue;
     }
     const need = want.count - have;
@@ -475,8 +483,11 @@ export function diffSpec(spec, copyIndex, config, ctx = {}) {
         encrypted,
         offlineTarget,
         offsite: props.offsite || want.offsite === true,
+        copySeq: copySeq + index + 1,
+        copySlots,
       });
     }
+    copySeq += want.count;
   }
 
   let status = 'satisfied';
@@ -1027,6 +1038,9 @@ export function dashboardView(input = {}) {
         offlineTarget: action.offlineTarget === true,
         status: 'waiting',
         reason: (item.spec?.rulePath || []).join(' → '),
+        dir: dirOfPath(item.spec?.rel || ''),
+        copySeq: num(action.copySeq, 0),
+        copySlots: num(action.copySlots, 0),
         copies: copiesOf(item.fileKey),
         executable: state.executable,
         blockers: state.blockers,

@@ -225,35 +225,66 @@ function groupsHtml(view) {
   </div>`;
 }
 
-function queueHtml(view) {
-  // 这一页的用处就是「把要做的事全摆出来」，所以默认不截断；上限只是防极端数据把 DOM 撑爆。
-  const QUEUE_RENDER_LIMIT = 2000;
-  const rows = (view.queue || []).slice(0, QUEUE_RENDER_LIMIT);
-  if (!rows.length) {
-    return `<div class="tier-block"><div class="tier-block-title">待写动作</div><p class="tier-note">${view.summary.files ? '当前布局已满足配置，没有待写动作。' : '没有可评估的文件（ufs 快照为空）。'}</p></div>`;
+/**
+ * 逐文件明细的行：按目录分组。
+ * 判定必须逐文件（一个目录可以混层、副本记录按 fileKey 记），但人看和实际搬运都
+ * 是以目录为单位，所以明细里每个目录先给一行标题（文件数 + 合计体积），下面是它的文件。
+ */
+function queueBodyHtml(rows) {
+  const buckets = new Map();
+  for (const row of rows) {
+    const key = `${row.bundleId || ''}\u0000${row.dir || ''}`;
+    if (!buckets.has(key)) buckets.set(key, { dir: row.dir || '', rows: [], keys: new Set(), sizeBytes: 0 });
+    const bucket = buckets.get(key);
+    bucket.rows.push(row);
+    // 同一文件可能因为要两份副本而出现两行，文件数按 fileKey 去重，别把 1 个文件说成 2 个。
+    if (!bucket.keys.has(row.fileKey)) {
+      bucket.keys.add(row.fileKey);
+      bucket.sizeBytes += Number(row.size) || 0;
+    }
   }
-  const body = rows.map((row) => {
-    const title = row.executable
-      ? `${row.sourcePath || '源路径未知'} → ${row.targetLetter || '?'}:\\zip-tiers\\${row.to}\\${row.year || '?'}\\${row.rel || ''}`
-      : (row.blockers || []).join('；');
-    const action = row.executable
-      ? `<button type="button" class="tv-mini tier-run" data-action="tier-copy" data-file-key="${esc(row.fileKey)}" data-disk-id="${esc(row.diskId)}" data-tier="${esc(row.to)}" title="${esc(title)}">复制</button>`
-      : `<span class="tier-blocked" title="${esc(title)}">不可执行</span>`;
-    return `<tr>
+  const ordered = [...buckets.values()].sort((a, b) => b.sizeBytes - a.sizeBytes || a.dir.localeCompare(b.dir));
+  return ordered.map((bucket) => {
+    bucket.rows.sort((a, b) => String(a.name).localeCompare(String(b.name)) || String(a.to).localeCompare(String(b.to)));
+    const head = `<tr class="tier-dir-row"><td colspan="8"><b>${esc(bucket.dir || '（bundle 根目录）')}</b>
+      <span class="tier-dir-meta">${bucket.keys.size} 个文件 · ${esc(formatBytes(bucket.sizeBytes))}</span></td></tr>`;
+    return head + bucket.rows.map((row) => queueRowHtml(row)).join('');
+  }).join('');
+}
+
+function queueRowHtml(row) {
+  const title = row.executable
+    ? `${row.sourcePath || '源路径未知'} → ${row.targetLetter || '?'}:\\zip-tiers\\${row.to}\\${row.year || '?'}\\${row.rel || ''}`
+    : (row.blockers || []).join('；');
+  const action = row.executable
+    ? `<button type="button" class="tv-mini tier-run" data-action="tier-copy" data-file-key="${esc(row.fileKey)}" data-disk-id="${esc(row.diskId)}" data-tier="${esc(row.to)}" title="${esc(title)}">复制</button>`
+    : `<span class="tier-blocked" title="${esc(title)}">不可执行</span>`;
+  // 同一份规则的多个副本会各占一行，行上标「第 k/n 份」，否则「同一依据出现两次」会被当成重复。
+  const slot = row.copySlots > 1 && row.copySeq ? ` · 第 ${row.copySeq}/${row.copySlots} 份` : '';
+  return `<tr>
       <td class="tier-file" title="${esc(row.fileKey)}">${esc(row.name)}</td>
       <td class="num">${esc(formatBytes(row.size))}</td>
       <td>${esc(row.from)} → <b>${esc(row.to)}</b></td>
       <td class="mono">${esc(row.diskId.replace(/^vol:/, ''))}</td>
       <td>${row.encrypted ? '加密' : '—'}</td>
       <td class="num">${row.copies == null ? '—' : row.copies}</td>
-      <td class="tier-reason" title="${esc(row.reason)}">${esc(row.reason)}</td>
+      <td class="tier-reason" title="${esc(row.reason)}">${esc(row.reason)}${esc(slot)}</td>
       <td class="tier-action">${action}</td>
     </tr>`;
-  }).join('');
+}
+
+function queueHtml(view) {
+  const QUEUE_RENDER_LIMIT = 2000;
+  const rows = (view.queue || []).slice(0, QUEUE_RENDER_LIMIT);
+  if (!rows.length) {
+    return `<div class="tier-block"><div class="tier-block-title">待写动作</div><p class="tier-note">${view.summary.files ? '当前布局已满足配置，没有待写动作。' : '没有可评估的文件（ufs 快照为空）。'}</p></div>`;
+  }
+  const body = queueBodyHtml(rows);
   const runnable = (view.queue || []).filter((row) => row.executable).length;
   return `<div class="tier-block">
     <div class="tier-block-title">待写动作 <span class="tier-count">${view.queue.length} 条${view.queue.length > rows.length ? `，显示前 ${rows.length}` : ''} · 可点执行 ${runnable}</span></div>
-    <p class="tier-note">逐文件明细：点「复制」只搬这一个文件，到目标盘 <code>zip-tiers</code> 下、校验 hash、写一条副本记录。
+    <p class="tier-note">逐文件明细：按目录分组（同一目录的文件摆在一起，和上面的「按目录搬」对应）。
+    点「复制」只搬这一个文件，到目标盘 <code>zip-tiers</code> 下、校验 hash、写一条副本记录。
     不删源文件；同一目录的一批文件用上面的「按目录搬」更省事。</p>
     <div class="tier-table-wrap"><table class="tier-table">
       <thead><tr><th>文件</th><th class="num">体积</th><th>迁往</th><th>目标盘</th><th>加密</th><th class="num">已有副本</th><th>依据</th><th class="tier-action-head">操作</th></tr></thead>

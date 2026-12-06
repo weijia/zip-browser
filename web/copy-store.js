@@ -249,12 +249,18 @@ export async function readAllCopyRecords(connected) {
 /**
  * 索引：id 去重（后片覆盖前片）、fileKey 归集、remotePath 唯一。
  * byRemote 的 key 用 `targetId\0remotePath`，避免同名目录误判。
+ *
+ * `records` 既接受摊平后的数组，也接受 `readAllCopyRecords()` 返回的
+ * `Map<targetId, records[]>`：直接 `for...of` 一个 Map 拿到的是 `[key, value]`，
+ * 每条都取不到 `.id`，索引会静默变空——看板的「已有副本」于是永远显示 0。
+ * 读取侧返回什么就喂什么，别让调用方各自记得摊平。
  */
 export function buildCopyIndex(records = []) {
+  const list = records instanceof Map ? [...records.values()].flat() : records;
   const byId = new Map();
   const byFileKey = new Map();
   const byRemote = new Map();
-  for (const record of records) {
+  for (const record of list) {
     if (!record?.id) continue;
     const previous = byId.get(record.id);
     // 同一事实多片：publishedAt 大的算新；同刻按读入顺序后者为准。
