@@ -1,6 +1,6 @@
 # zip-browser 测试文档（as-built）
 
-版本：0.1.3 ｜ 核对日期：2026-12-06 ｜ 最近一次实跑：**35 个测试文件 / 416 个用例 / 0 失败 / 1 跳过**
+版本：0.1.3 ｜ 核对日期：2026-12-06 ｜ 最近一次实跑：**35 个测试文件 / 417 个用例 / 0 失败 / 1 跳过**
 
 ## 1. 怎么跑
 
@@ -38,7 +38,7 @@ npm run dist                          # 构建 web 包，产物在 build/
 | `file-copy-ui.test.mjs` | 7 | 复制/发布交互的状态机 |
 | `volume-tags.test.mjs` | 7 | 卷级标签分片 |
 | `net-drive-tags.test.mjs` | 6 | 网络盘标签分片 |
-| `tier-view.test.mjs` | 6 | 分层看板渲染（纯函数输入输出） |
+| `tier-view.test.mjs` | 8 | 分层看板渲染（纯函数输入输出）；`paint` 必须进 `list-mode`，否则 `.stage-scroll` 的 `overscroll-behavior: contain` 会吞掉滚轮 |
 | `tier-fleet.test.mjs` | 10 | 存储总览：主机→盘→卷归属、本机物理盘补全、远端空间留空、1 PiB 虚拟盘不计入总容量、缺配置也显示 |
 | `tier-copy.test.mjs` | 38 | 动作执行：路径越界/盘符/`..` 拒绝、复制后 hash 校验、幂等重跑、冲突不覆盖、源未放行 403、dryRun、可执行判定与原因、按钮渲染；配置：盘位推荐（含总线未知时只认 C）、草稿生成、写盘降级、层位点选（只动 `tiers[].disks`、虚拟盘不进选项、空间见底置灰）；目录级：分组键与拆组、组内混不可执行、`copyMany` 批量与遇错停点、整组一次放行一次记账、缺目标盘拒绝、摘要文案 |
 | `static-whitelist.test.mjs` | 4 | 静态资源守卫：`web/` 每个 `.js` 必进白名单、白名单无幽灵条目、`app.js` import 文件存在、命名导出存在（防「整页卡连接」） |

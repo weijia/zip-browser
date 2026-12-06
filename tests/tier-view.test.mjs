@@ -9,6 +9,7 @@ import { composeTierView } from '../web/tier-model.js';
 import { renderTierHtml, tierSidebarHtml, esc, formatBytes } from '../web/tier-view.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.join(here, '..');
 
 async function config() {
   const template = JSON.parse(await fs.readFile(path.join(here, '..', 'configs', 'tier-config.template.json'), 'utf8'));
@@ -80,4 +81,24 @@ test('renderTierHtml：文件名里的尖括号被转义，不会破坏表格', 
 test('tierSidebarHtml：正常与缺配置两种文案', async () => {
   assert.match(tierSidebarHtml(await view()), /1 个文件/);
   assert.match(tierSidebarHtml(composeTierView({ rawConfig: null })), /待配置/);
+});
+// 这一页是「工具条 + 一个 .stage-scroll」，必须让 stage 进 list-mode：
+// 不进的话 stage-scroll 没有受限高度、自身滚不动，而它的 overscroll-behavior: contain
+// 会把滚轮吞掉也不交给父层 —— 现象就是滚动条在、鼠标滚轮没反应。
+test('paint 必须让 stage 进 list-mode，否则滚轮被 overscroll-behavior 吞掉', async () => {
+  const src = await fs.readFile(path.join(ROOT, 'web', 'tier-dashboard.js'), 'utf8');
+  const start = src.indexOf('function paint(');
+  assert.ok(start > 0, '找不到 paint 函数');
+  const body = src.slice(start, start + 600);
+  assert.match(body, /classList\.add\('list-mode'\)/, 'paint 要给 stage 加 list-mode');
+  assert.doesNotMatch(body, /classList\.remove\('list-mode'\)/, '不能反过来移除');
+});
+
+test('CSS 侧前提：stage-scroll 靠 list-mode 拿到受限高度，且带 overscroll-behavior: contain', async () => {
+  const css = await fs.readFile(path.join(ROOT, 'web', 'style.css'), 'utf8');
+  assert.match(css, /\.stage\.list-mode\s*\{[^}]*display:\s*flex/, 'list-mode 要把 stage 变成纵向 flex');
+  const scrollRule = css.match(/\.stage-scroll\s*\{[^}]*\}/);
+  assert.ok(scrollRule, '找不到 .stage-scroll 规则');
+  assert.match(scrollRule[0], /overflow:\s*auto/);
+  assert.match(scrollRule[0], /overscroll-behavior:\s*contain/);
 });

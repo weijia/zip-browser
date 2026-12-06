@@ -354,7 +354,10 @@ function paint(view) {
   const sidebar = document.getElementById('sidebar');
   if (sidebar) sidebar.innerHTML = tierSidebarHtml(view);
   stage.innerHTML = renderTierHtml(view);
-  stage.classList.remove('list-mode');
+  // 必须进 list-mode：这一页是「工具条 + 一个 .stage-scroll」。
+  // 不进 list-mode 时 stage-scroll 没有受限高度、自身滚不动，而它的 overscroll-behavior: contain
+  // 会把滚轮吞掉、也不交给父层 .stage —— 表现就是滚动条在、滚轮无效。
+  stage.classList.add('list-mode');
 }
 
 export function resetTierCache() {
