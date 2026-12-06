@@ -12,9 +12,21 @@ import { readUfsTags } from './tags-sharded.js';
 import { readAllCopyRecords, buildCopyIndex } from './copy-store.js';
 import { hostDisksCachedDoc } from './host-disks-panel.js';
 import { createDeviceRegistryStore } from './device-registry-store.js';
-import { composeTierView, resolveNodeTags, fileKeyForNode } from './tier-model.js';
-import { runCopyAction, runCopyGroup, buildDraftConfig, writeTierConfig, tierEditorModel, toggleTierDisk } from './tier-actions.js';
-import { renderTierHtml, tierSidebarHtml, when, TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH } from './tier-view.js';
+import { composeTierView, resolveNodeTags, fileKeyForNode, matrixModel } from './tier-model.js';
+import {
+  runCopyAction,
+  runCopyGroup,
+  buildDraftConfig,
+  writeTierConfig,
+  tierEditorModel,
+  toggleTierDisk,
+  setTierCellCopies,
+  setTierCellKeep,
+  addTierLabelValue,
+  removeTierLabelValue,
+  setTierUnknownCell,
+} from './tier-actions.js';
+import { renderTierHtml, tierSidebarHtml, when, formatBytes, TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH } from './tier-view.js';
 
 const CONFIG_FALLBACKS = [TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH];
 
@@ -76,8 +88,66 @@ export function initTierDashboard(options = {}) {
       runOneCopy(copyButton).catch((error) => {
         if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
       });
+      return;
+    }
+    const ruleOpen = event.target?.closest?.('[data-action="tier-rule-open"]');
+    if (ruleOpen) {
+      event.preventDefault();
+      toggleRuleCell(ruleOpen);
+      return;
+    }
+    const ruleAdd = event.target?.closest?.('[data-action="tier-rule-add"]');
+    if (ruleAdd) {
+      event.preventDefault();
+      guard(runRuleAdd(ruleAdd));
+      return;
+    }
+    const ruleDel = event.target?.closest?.('[data-action="tier-rule-del"]');
+    if (ruleDel) {
+      event.preventDefault();
+      guard(runRuleDelete(ruleDel));
+      return;
+    }
+    const labelAdd = event.target?.closest?.('[data-action="tier-label-add"]');
+    if (labelAdd) {
+      event.preventDefault();
+      guard(runLabelAdd(labelAdd));
+      return;
+    }
+    const labelDel = event.target?.closest?.('[data-action="tier-label-del"]');
+    if (labelDel) {
+      event.preventDefault();
+      guard(runLabelDelete(labelDel));
     }
   });
+
+  // 表单控件走 change：数字框在打字途中不该写盘，失焦/回车才存。
+  document.addEventListener('change', (event) => {
+    const target = event.target;
+    const action = target?.dataset?.action;
+    if (!action) return;
+    if (action === 'tier-rule-tier') guard(runRuleTier(target));
+    else if (action === 'tier-rule-count') guard(runRuleCount(target));
+    else if (action === 'tier-rule-offsite') guard(runRuleOffsite(target));
+    else if (action === 'tier-rule-keep') guard(runRuleKeep(target));
+    else if (action === 'tier-unknown-cell') guard(runUnknownCell(target, target.value));
+    else if (action === 'tier-unknown-audit') guard(runUnknownCell(target, undefined, target.checked));
+  });
+}
+
+function guard(promise) {
+  Promise.resolve(promise).catch((error) => {
+    if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
+  });
+}
+
+/** 点格子的摘要行：就地展开/收起编辑区，纯 DOM，不发请求。 */
+function toggleRuleCell(button) {
+  const cell = button.closest('.tier-rule-cell');
+  const edit = cell?.querySelector('.tier-rule-edit');
+  if (!edit) return;
+  edit.hidden = !edit.hidden;
+  cell.classList.toggle('open', !edit.hidden);
 }
 
 /**
@@ -218,6 +288,210 @@ async function toggleDisk(chip) {
     chip.dataset.running = '';
     chip.disabled = false;
   }
+}
+
+// ---------------------------------------------------------------------------
+// 规则矩阵与标签取值：改一格 = 写一次配置 + 按新规则重算
+//
+// 重绘本身就是试算：新规则算出的队列条数与待写字节数直接写在状态栏里，
+// 用的是同一份真实数据（ufs + 标签 + 副本 + hostinfo），不另造一套估算逻辑。
+// ---------------------------------------------------------------------------
+
+let rulesSaveChain = Promise.resolve();
+
+function matrixSnapshot() {
+  return matrixModel({ rawConfig: lastRawConfig });
+}
+
+function cellOfControl(el) {
+  const cell = el?.closest?.('.tier-rule-cell');
+  if (!cell) return null;
+  return { ret: cell.dataset.ret || '', use: cell.dataset.use || '', node: cell };
+}
+
+function copiesOfCell(ret, use) {
+  const cell = matrixSnapshot().cells.find((item) => item.ret === ret && item.use === use);
+  return cell ? cell.copies.map((copy) => ({ ...copy })) : [];
+}
+
+function queueStats(view) {
+  const rows = Array.isArray(view?.queue) ? view.queue : [];
+  return { rows: rows.length, bytes: rows.reduce((sum, row) => sum + (Number(row.size) || 0), 0) };
+}
+
+/** 连点几下不能各自基于旧配置写盘，否则后一次覆盖前一次；一律串行。 */
+function queueRulesSave(task) {
+  rulesSaveChain = rulesSaveChain.then(task, task);
+  return rulesSaveChain;
+}
+
+async function persistRules(config, message) {
+  if (!config) return;
+  const before = queueStats(cache);
+  await writeTierConfig(config);
+  lastRawConfig = config;
+  cache = null;
+  await renderTierDashboard({ rawConfig: config });
+  const after = queueStats(cache);
+  if (typeof hooks.status === 'function') {
+    hooks.status(`${message}：队列 ${before.rows} → ${after.rows} 条，待写 ${formatBytes(before.bytes)} → ${formatBytes(after.bytes)}`);
+  }
+}
+
+function describeCell(ret, use, copies) {
+  const text = copies.map((copy) => `${copy.tier}×${copy.count}${copy.offsite ? '（异地）' : ''}`).join(' + ');
+  return `${ret}.${use} → ${text || '不要求副本'}`;
+}
+
+function runRuleTier(select) {
+  return queueRulesSave(async () => {
+    const target = cellOfControl(select);
+    if (!target || !lastRawConfig) return;
+    const index = Number(select.dataset.idx);
+    const copies = copiesOfCell(target.ret, target.use);
+    if (!copies[index]) return;
+    if (!select.value) copies.splice(index, 1);
+    else copies[index] = { ...copies[index], tier: select.value };
+    await persistRules(
+      setTierCellCopies(lastRawConfig, { ret: target.ret, use: target.use, copies }),
+      describeCell(target.ret, target.use, copies),
+    );
+  });
+}
+
+function runRuleCount(input) {
+  return queueRulesSave(async () => {
+    const target = cellOfControl(input);
+    if (!target || !lastRawConfig) return;
+    const index = Number(input.dataset.idx);
+    const copies = copiesOfCell(target.ret, target.use);
+    if (!copies[index]) return;
+    const count = Math.min(9, Math.max(1, Math.round(Number(input.value) || 1)));
+    copies[index] = { ...copies[index], count };
+    await persistRules(
+      setTierCellCopies(lastRawConfig, { ret: target.ret, use: target.use, copies }),
+      describeCell(target.ret, target.use, copies),
+    );
+  });
+}
+
+function runRuleOffsite(input) {
+  return queueRulesSave(async () => {
+    const target = cellOfControl(input);
+    if (!target || !lastRawConfig) return;
+    const index = Number(input.dataset.idx);
+    const copies = copiesOfCell(target.ret, target.use);
+    if (!copies[index]) return;
+    copies[index] = { ...copies[index], offsite: input.checked };
+    await persistRules(
+      setTierCellCopies(lastRawConfig, { ret: target.ret, use: target.use, copies }),
+      describeCell(target.ret, target.use, copies),
+    );
+  });
+}
+
+function runRuleAdd(button) {
+  return queueRulesSave(async () => {
+    const target = cellOfControl(button);
+    if (!target || !lastRawConfig) return;
+    const model = matrixSnapshot();
+    const firstTier = model.tiers[0] || '';
+    if (!firstTier) {
+      if (typeof hooks.status === 'function') hooks.status('配置里还没有任何层，先在上面挂一层', true);
+      return;
+    }
+    const copies = copiesOfCell(target.ret, target.use);
+    copies.push({ tier: firstTier, count: 1, offsite: false });
+    await persistRules(
+      setTierCellCopies(lastRawConfig, { ret: target.ret, use: target.use, copies }),
+      `${describeCell(target.ret, target.use, copies)}（层可选，先按 ${firstTier} 记）`,
+    );
+  });
+}
+
+function runRuleDelete(button) {
+  return queueRulesSave(async () => {
+    const target = cellOfControl(button);
+    if (!target || !lastRawConfig) return;
+    const index = Number(button.dataset.idx);
+    const copies = copiesOfCell(target.ret, target.use);
+    if (!copies[index]) return;
+    copies.splice(index, 1);
+    await persistRules(
+      setTierCellCopies(lastRawConfig, { ret: target.ret, use: target.use, copies }),
+      describeCell(target.ret, target.use, copies),
+    );
+  });
+}
+
+function runRuleKeep(input) {
+  return queueRulesSave(async () => {
+    const target = cellOfControl(input);
+    if (!target || !lastRawConfig) return;
+    const keep = input.checked ? 'index-only' : '';
+    await persistRules(
+      setTierCellKeep(lastRawConfig, { ret: target.ret, use: target.use, keep }),
+      `${target.ret}.${target.use} → ${keep ? '仅索引，不留实体' : '恢复按副本要求'}`,
+    );
+  });
+}
+
+function runLabelAdd(button) {
+  return queueRulesSave(async () => {
+    if (!lastRawConfig) return;
+    const dim = button.dataset.dim;
+    const row = button.closest('.tier-label-row');
+    const input = row?.querySelector('.tier-label-input');
+    const value = String(input?.value || '').trim();
+    if (!value) {
+      if (typeof hooks.status === 'function') hooks.status('先填一个取值', true);
+      return;
+    }
+    const result = addTierLabelValue(lastRawConfig, { dim, value });
+    if (result.error) {
+      if (typeof hooks.status === 'function') hooks.status(result.error, true);
+      return;
+    }
+    const filled = result.filled.length ? `，补齐了 ${result.filled.length} 格` : '，矩阵本来就有这些格';
+    await persistRules(result.config, `新增 ${dim}:${value}${filled}`);
+  });
+}
+
+function runLabelDelete(button) {
+  return queueRulesSave(async () => {
+    if (!lastRawConfig) return;
+    const dim = button.dataset.dim;
+    const value = button.dataset.value;
+    const model = matrixSnapshot();
+    if (dim === 'ret') {
+      const customized = model.cells.filter((cell) => cell.ret === value && !cell.missing && !cell.sameAsNormal
+        && !(cell.copies.length === 0 && !cell.keep));
+      if (customized.length && typeof window !== 'undefined' && typeof window.confirm === 'function'
+        && !window.confirm(`删掉 ret:${value} 会连带删掉 ${customized.length} 格手调过的规则，继续？`)) {
+        return;
+      }
+    }
+    const result = removeTierLabelValue(lastRawConfig, { dim, value });
+    if (result.error) {
+      if (typeof hooks.status === 'function') hooks.status(result.error, true);
+      return;
+    }
+    const removed = result.removedCells.length ? `，删掉 ${result.removedCells.length} 格规则` : '';
+    await persistRules(result.config, `删除 ${dim}:${value}${removed}`);
+  });
+}
+
+function runUnknownCell(control, to, audit) {
+  return queueRulesSave(async () => {
+    if (!lastRawConfig) return;
+    const current = matrixSnapshot().unknownCell;
+    const nextTo = to == null ? current.to : String(to || 'normal');
+    const nextAudit = audit == null ? current.audit : audit === true;
+    await persistRules(
+      setTierUnknownCell(lastRawConfig, { to: nextTo, audit: nextAudit }),
+      `未知格兜底 → ${nextTo}${nextAudit ? '（有审计）' : '（无审计）'}`,
+    );
+  });
 }
 
 function findQueueRow(fileKey, diskId, tier) {
@@ -373,6 +647,8 @@ export async function renderTierDashboard(options = {}) {
         const view = composeTierView({ ...snapshot, generatedAt: Date.now() });
         // 层位编辑面板只依赖「已有配置 + 本机卷」，缺配置时不渲染。
         view.editor = tierEditorModel({ rawConfig: snapshot.rawConfig, hostInfo: snapshot.hostInfo });
+        // 规则矩阵面板：行/列取自 labels，格子取自 baseMatrix，缺格要显式标出来。
+        view.matrix = snapshot.rawConfig ? matrixModel({ rawConfig: snapshot.rawConfig }) : null;
         return view;
       })
       .then((view) => {

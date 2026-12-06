@@ -351,3 +351,167 @@ export function toggleTierDisk(config, tierId, volumeId, enabled) {
   });
   return { config: { ...config, tiers }, changed };
 }
+
+// ---------------------------------------------------------------------------
+// 规则矩阵（ruleEngine.baseMatrix）与标签取值（labels.*）的编辑
+//
+// 全部是纯函数：入参配置 → 新配置，不改原对象、不读写盘。落地由调用方 writeTierConfig。
+// 一条硬约束：`copies` 与 `keep: index-only` 互斥——有副本就不可能有「仅索引」，
+// 反过来设了「仅索引」就把 copies 清掉，免得写出一格自相矛盾的规则。
+// ---------------------------------------------------------------------------
+
+const TIER_RET_DEFAULT = ['hard', 'normal', 'easy'];
+const TIER_USE_DEFAULT = ['frequent', 'migration', 'rare'];
+
+function cloneConfig(config) {
+  return JSON.parse(JSON.stringify(config || {}));
+}
+
+function matrixOf(config) {
+  config.ruleEngine = config.ruleEngine || {};
+  config.ruleEngine.baseMatrix = config.ruleEngine.baseMatrix || {};
+  return config.ruleEngine.baseMatrix;
+}
+
+function labelValuesOf(config, dim) {
+  config.labels = config.labels || {};
+  config.labels[dim] = config.labels[dim] || {};
+  const fallback = dim === 'ret' ? TIER_RET_DEFAULT : TIER_USE_DEFAULT;
+  if (!Array.isArray(config.labels[dim].values) || !config.labels[dim].values.length) {
+    config.labels[dim].values = [...fallback];
+  }
+  return config.labels[dim].values;
+}
+
+function cleanCopies(copies) {
+  return (Array.isArray(copies) ? copies : [])
+    .map((copy) => ({
+      tier: String(copy?.tier || '').trim(),
+      count: Math.max(1, Number(copy?.count) || 1),
+      offsite: copy?.offsite === true,
+    }))
+    .filter((copy) => copy.tier)
+    .map((copy) => (copy.offsite
+      ? { tier: copy.tier, count: copy.count, offsite: true }
+      : { tier: copy.tier, count: copy.count }));
+}
+
+/** 只改目标格的 `copies`，同格的其他字段（hash/avoid/extraBackups/sizeExceptions）原样保留。 */
+export function setTierCellCopies(config, { ret, use, copies } = {}) {
+  const retId = String(ret || '');
+  const useId = String(use || '');
+  if (!retId || !useId) return config;
+  const next = cloneConfig(config);
+  const matrix = matrixOf(next);
+  const cell = { ...(matrix[retId]?.[useId] || {}) };
+  cell.copies = cleanCopies(copies);
+  if (cell.copies.length) delete cell.keep;
+  matrix[retId] = { ...(matrix[retId] || {}), [useId]: cell };
+  return next;
+}
+
+/** `keep: "index-only"` 开关。打开就清空 copies（互斥）。 */
+export function setTierCellKeep(config, { ret, use, keep } = {}) {
+  const retId = String(ret || '');
+  const useId = String(use || '');
+  if (!retId || !useId) return config;
+  const next = cloneConfig(config);
+  const matrix = matrixOf(next);
+  const cell = { ...(matrix[retId]?.[useId] || {}) };
+  if (keep === 'index-only' || keep === true) {
+    cell.keep = 'index-only';
+    delete cell.copies;
+  } else {
+    delete cell.keep;
+  }
+  matrix[retId] = { ...(matrix[retId] || {}), [useId]: cell };
+  return next;
+}
+
+/**
+ * 补齐缺失格：新加的标签值不会自己长出规则，缺格又会被 resolveSpec 静默按 normal 处理。
+ * 这里按 `normal[同一个 use]`（再不行 `normal.migration`）克隆一份，让它变成一条明写的规则。
+ */
+export function fillTierMatrix(config) {
+  const next = cloneConfig(config);
+  const matrix = matrixOf(next);
+  const rows = [...labelValuesOf(next, 'ret')].map(String);
+  const cols = [...labelValuesOf(next, 'use')].map(String);
+  const filled = [];
+  for (const ret of rows) {
+    for (const use of cols) {
+      if (matrix?.[ret]?.[use]) continue;
+      const template = matrix?.normal?.[use] || matrix?.normal?.migration || { copies: [] };
+      matrix[ret] = { ...(matrix[ret] || {}), [use]: JSON.parse(JSON.stringify(template)) };
+      filled.push(`${ret}.${use}`);
+    }
+  }
+  return { config: next, filled };
+}
+
+/** 加一个标签取值（ret 或 use），同时补齐矩阵，避免「加了值等于没加」。 */
+export function addTierLabelValue(config, { dim, value } = {}) {
+  const dimId = String(dim || '');
+  const label = String(value || '').trim();
+  if ((dimId !== 'ret' && dimId !== 'use') || !label) {
+    return { config, filled: [], error: '取值不能为空' };
+  }
+  const next = cloneConfig(config);
+  const values = labelValuesOf(next, dimId);
+  if (values.map(String).includes(label)) {
+    return { config, filled: [], error: `${label} 已经在 ${dimId} 里了` };
+  }
+  values.push(label);
+  const filled = fillTierMatrix(next);
+  return { config: filled.config, filled: filled.filled };
+}
+
+/**
+ * 删一个标签取值：连带删掉矩阵里对应的行/列（留着就是死配置），
+ * 若 `unknownCell.to` 指向它则退回 normal。最后一个取值不许删。
+ */
+export function removeTierLabelValue(config, { dim, value } = {}) {
+  const dimId = String(dim || '');
+  const target = String(value || '');
+  if ((dimId !== 'ret' && dimId !== 'use') || !target) {
+    return { config, removedCells: [], error: '取值不能为空' };
+  }
+  const next = cloneConfig(config);
+  const values = labelValuesOf(next, dimId);
+  if (!values.map(String).includes(target)) {
+    return { config, removedCells: [], error: `${target} 不在 ${dimId} 里` };
+  }
+  if (values.length <= 1) {
+    return { config, removedCells: [], error: `${dimId} 至少要留一个取值` };
+  }
+  const matrix = matrixOf(next);
+  const removedCells = [];
+  const index = values.findIndex((item) => String(item) === target);
+  values.splice(index, 1);
+  if (dimId === 'ret') {
+    for (const use of Object.keys(matrix[target] || {})) removedCells.push(`${target}.${use}`);
+    delete matrix[target];
+    if (String(next.ruleEngine.unknownCell?.to || '') === target) {
+      next.ruleEngine.unknownCell = { ...next.ruleEngine.unknownCell, to: 'normal' };
+    }
+  } else {
+    for (const ret of Object.keys(matrix)) {
+      if (!matrix[ret] || typeof matrix[ret] !== 'object') continue;
+      if (!(target in matrix[ret])) continue;
+      delete matrix[ret][target];
+      removedCells.push(`${ret}.${target}`);
+    }
+  }
+  return { config: next, removedCells };
+}
+
+/** `unknownCell` 写成对象形式（字符串旧值一并清掉），从此这条兜底真的可调。 */
+export function setTierUnknownCell(config, { to, audit } = {}) {
+  const next = cloneConfig(config);
+  next.ruleEngine = next.ruleEngine || {};
+  next.ruleEngine.unknownCell = {
+    to: String(to || 'normal') || 'normal',
+    audit: audit !== false,
+  };
+  return next;
+}

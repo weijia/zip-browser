@@ -265,6 +265,22 @@ export function resolveNodeTags(rel, tagMap) {
 }
 
 /**
+ * `ruleEngine.unknownCell` 归一。
+ *
+ * 旧配置里它是一句中文说明（`"fallback-to-normal + 审计告警"`），代码从来没读过这段文字，
+ * 兜底行为是写死在 resolveSpec 里的。现在支持对象形式才真正可调：
+ *   `{ "to": "normal", "audit": true }`
+ * 字符串形式只当 legacy 保留读取、不改变行为，`legacy: true` 供页面提示。
+ */
+export function unknownCellPolicy(ruleEngine) {
+  const raw = ruleEngine?.unknownCell;
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return { to: str(raw.to) || 'normal', audit: raw.audit !== false, legacy: false };
+  }
+  return { to: 'normal', audit: true, legacy: typeof raw === 'string' && raw.trim() !== '' };
+}
+
+/**
  * 单文件 → 目标布局（base → ensure → guardrail → validate）。
  * 返回的 spec 是后续 diff / 看板 / pending 的唯一输入。
  */
@@ -297,11 +313,15 @@ export function resolveSpec(file, config) {
     }
   } else {
     // fail-closed 的反面：不空布局（空布局等于「没有目标」，容易被误读成全删），
-    // 退回 normal 同 use，并留审计告警。
-    const fallback = matrix?.normal?.[use] || matrix?.normal?.migration || { copies: [] };
+    // 退回 `ruleEngine.unknownCell.to` 指定的那一行（缺省 normal）的同 use 格，并留审计告警。
+    const policy = unknownCellPolicy(cfg.ruleEngine);
+    const fallback = matrix?.[policy.to]?.[use]
+      || matrix?.normal?.[use]
+      || matrix?.normal?.migration
+      || { copies: [] };
     cell = fallback;
-    rulePath.push(`unknownCell:${ret}.${use}->normal.${use}`);
-    notes.push({ code: 'unknownCell', detail: `${ret}/${use}` });
+    rulePath.push(`unknownCell:${ret}.${use}->${policy.to}.${use}`);
+    notes.push({ code: 'unknownCell', detail: `${ret}/${use}`, to: policy.to, audit: policy.audit });
   }
 
   copies = asArray(cell.copies).map((copy) => ({
@@ -1116,5 +1136,61 @@ export function dashboardView(input = {}) {
       isSyncDisk: tier.isSyncDisk,
       offsite: tier.offsite,
     })),
+  };
+}
+
+/**
+ * 规则矩阵的视图模型：`baseMatrix[ret][use]` 摊平成一组格子。
+ *
+ * 只读原始 config（不是 normalize 后的），因为编辑面板要看到「文件里到底写了什么」：
+ * 某一格写没写、写了几份、是不是跟 normal 一模一样（还没被单独调过）。
+ */
+export function matrixModel({ rawConfig } = {}) {
+  const labels = rawConfig?.labels || {};
+  const retValues = asArray(labels?.ret?.values).map(str).filter(Boolean);
+  const useValues = asArray(labels?.use?.values).map(str).filter(Boolean);
+  const rows = retValues.length ? retValues : ['hard', 'normal', 'easy'];
+  const cols = useValues.length ? useValues : ['frequent', 'migration', 'rare'];
+  const matrix = rawConfig?.ruleEngine?.baseMatrix || {};
+  const cells = [];
+  const norm = (value) => JSON.stringify(value);
+  for (const ret of rows) {
+    for (const use of cols) {
+      const cell = matrix?.[ret]?.[use] || null;
+      const copies = asArray(cell?.copies)
+        .map((copy) => ({
+          tier: str(copy?.tier),
+          count: Math.max(1, num(copy?.count, 1)),
+          offsite: copy?.offsite === true,
+        }))
+        .filter((copy) => copy.tier);
+      const baseline = matrix?.normal?.[use] || null;
+      cells.push({
+        ret,
+        use,
+        missing: !cell,
+        copies,
+        total: copies.reduce((sum, copy) => sum + copy.count, 0),
+        keep: str(cell?.keep),
+        hash: str(cell?.hash),
+        avoid: asArray(cell?.avoid).map(str),
+        extraBackups: cell?.extraBackups === false ? false : null,
+        sizeExceptions: Object.keys(cell?.sizeExceptions || {}),
+        // 「跟 normal 那一格一模一样」= 还没被单独调过，页面上给个淡标记，不算缺失。
+        sameAsNormal: Boolean(cell && baseline && ret !== 'normal' && norm(cell) === norm(baseline)),
+      });
+    }
+  }
+  return {
+    rows,
+    cols,
+    cells,
+    missingCount: cells.filter((cell) => cell.missing).length,
+    labels: {
+      ret: { values: rows, fallback: asArray(labels?.ret?.values).length === 0 },
+      use: { values: cols, fallback: asArray(labels?.use?.values).length === 0 },
+    },
+    unknownCell: unknownCellPolicy(rawConfig?.ruleEngine),
+    tiers: asArray(rawConfig?.tiers).map((tier) => str(tier?.id)).filter(Boolean),
   };
 }

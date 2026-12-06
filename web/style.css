@@ -1094,3 +1094,48 @@ button.sel-pill:hover { filter: brightness(.92); }
   .tier-table th:last-child:not(.tier-action-head),
   .tier-table td:last-child:not(.tier-action) { display: none; }
 }
+
+/* 规则矩阵：一条 ret 一行，行内三格（frequent / migration / rare）竖排。
+   窄屏不横向滚：格子的摘要行本身会折行，展开后是竖向表单。 */
+.tier-rules { display: flex; flex-direction: column; gap: 8px; }
+.tier-rule-row { border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; }
+.tier-rule-ret { font-size: 12px; font-weight: 600; margin-bottom: 4px; }
+.tier-rule-cell { border-bottom: 1px dashed var(--line); }
+.tier-rule-cell:last-child { border-bottom: 0; }
+.tier-rule-cell.missing { background: rgba(180, 35, 24, .06); }
+.tier-rule-sum {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px;
+  width: 100%; padding: 5px 2px; border: 0; background: none;
+  font: inherit; font-size: 12px; color: var(--text-1); text-align: left; cursor: pointer;
+}
+.tier-rule-sum:hover { color: var(--accent); }
+.tier-rule-use { color: var(--text-3); font-size: 11px; min-width: 68px; }
+.tier-rule-copies { font-weight: 500; }
+.tier-rule-cell.open .tier-rule-sum { color: var(--accent); }
+.tier-badge {
+  font-size: 10px; line-height: 1.5; padding: 0 6px; border-radius: 999px;
+  border: 1px solid var(--border-2); color: var(--text-3);
+}
+.tier-badge.warn { border-color: #b42318; color: #b42318; }
+.tier-badge.muted { opacity: .6; }
+.tier-rule-edit { padding: 2px 0 8px; }
+.tier-rule-slot { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; flex-wrap: wrap; }
+.tier-rule-slot select, .tier-rule-slot input[type="number"] {
+  font: inherit; font-size: 12px; padding: 2px 4px;
+  border: 1px solid var(--border-2); border-radius: 6px; background: var(--bg); color: var(--text-1);
+}
+.tier-rule-slot input[type="number"] { width: 48px; }
+.tier-rule-flag { font-size: 11px; color: var(--text-2); display: inline-flex; align-items: center; gap: 4px; }
+.tier-rule-line { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 4px; }
+.tier-label-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
+.tier-label-dim { font-size: 11px; color: var(--text-3); min-width: 40px; }
+.tier-label-input {
+  font: inherit; font-size: 12px; padding: 2px 6px; min-width: 80px;
+  border: 1px solid var(--border-2); border-radius: 6px; background: var(--bg); color: var(--text-1);
+}
+.tier-chip-x { background: none; border: 0; color: inherit; opacity: .75; cursor: pointer; padding: 0 0 0 2px; font-size: 11px; }
+.tier-chip-x:hover { opacity: 1; }
+.tier-label-row select {
+  font: inherit; font-size: 12px; padding: 2px 4px;
+  border: 1px solid var(--border-2); border-radius: 6px; background: var(--bg); color: var(--text-1);
+}

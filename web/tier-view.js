@@ -415,6 +415,109 @@ function tierEditorHtml(view) {
   </div>`;
 }
 
+/**
+ * 规则矩阵：`baseMatrix[ret][use]` 一格一块，默认收起，点开就地改。
+ * 改的是「这一格要几份、放哪层」，不是文件本身——保存后整页按新规则重算。
+ */
+function rulesHtml(view) {
+  const matrix = view.matrix;
+  if (!matrix) return '';
+  const tierOptions = matrix.tiers;
+
+  const summaryOf = (cell) => {
+    if (cell.missing) return '缺格：按兜底行处理';
+    if (cell.keep === 'index-only') return '仅索引，不留实体';
+    if (!cell.copies.length) return '不要求副本';
+    return cell.copies
+      .map((copy) => `${copy.tier}×${copy.count}${copy.offsite ? '（异地）' : ''}`)
+      .join(' + ');
+  };
+
+  const badgesOf = (cell) => [
+    cell.missing ? '<span class="tier-badge warn">缺格</span>' : '',
+    cell.hash ? `<span class="tier-badge">${esc(cell.hash)}</span>` : '',
+    cell.avoid.length ? `<span class="tier-badge">避 ${esc(cell.avoid.join('/'))}</span>` : '',
+    cell.extraBackups === false ? '<span class="tier-badge">不额外备份</span>' : '',
+    cell.sizeExceptions.length ? `<span class="tier-badge">体积例外 ${esc(cell.sizeExceptions.join('/'))}</span>` : '',
+    cell.sameAsNormal ? '<span class="tier-badge muted">同 normal</span>' : '',
+  ].filter(Boolean).join('');
+
+  const slotHtml = (cell, copy, index) => {
+    const options = ['<option value="">—</option>'].concat(tierOptions.map((tier) => (
+      `<option value="${esc(tier)}"${tier === copy.tier ? ' selected' : ''}>${esc(tier)}</option>`
+    ))).join('');
+    return `<div class="tier-rule-slot">
+      <select data-action="tier-rule-tier" data-idx="${index}" title="放到哪一层">${options}</select>
+      <input type="number" min="1" max="9" step="1" value="${copy.count}" data-action="tier-rule-count" data-idx="${index}" title="要几份">
+      <label class="tier-rule-flag"><input type="checkbox" data-action="tier-rule-offsite" data-idx="${index}"${copy.offsite ? ' checked' : ''}> 异地</label>
+      <button type="button" class="tv-mini" data-action="tier-rule-del" data-idx="${index}" title="删掉这一份">×</button>
+    </div>`;
+  };
+
+  const cellHtml = (cell) => {
+    const key = `${cell.ret}.${cell.use}`;
+    const slots = cell.copies.map((copy, index) => slotHtml(cell, copy, index)).join('');
+    return `<div class="tier-rule-cell${cell.missing ? ' missing' : ''}" data-ret="${esc(cell.ret)}" data-use="${esc(cell.use)}">
+      <button type="button" class="tier-rule-sum" data-action="tier-rule-open">
+        <span class="tier-rule-use">${esc(cell.use)}</span>
+        <span class="tier-rule-copies">${esc(summaryOf(cell))}</span>
+        ${badgesOf(cell)}
+      </button>
+      <div class="tier-rule-edit" hidden>
+        ${slots || '<p class="tier-note">这一格现在不要求任何副本。</p>'}
+        <div class="tier-rule-line">
+          <button type="button" class="tv-mini" data-action="tier-rule-add">＋ 加一份</button>
+          <label class="tier-rule-flag"><input type="checkbox" data-action="tier-rule-keep"${cell.keep === 'index-only' ? ' checked' : ''}> 仅索引（不留实体）</label>
+        </div>
+        <p class="tier-note">规则路径里会记成 <code>base:${esc(key)}</code>；改完立刻重算队列。</p>
+      </div>
+    </div>`;
+  };
+
+  const rows = matrix.rows.map((ret) => `<div class="tier-rule-row">
+    <div class="tier-rule-ret">${esc(ret)}</div>
+    ${matrix.cells.filter((cell) => cell.ret === ret).map(cellHtml).join('')}
+  </div>`).join('');
+
+  const labelRow = (dim, hint) => {
+    const values = matrix.labels[dim].values;
+    const chips = values.map((value) => `<span class="tier-chip on">${esc(value)}
+      <button type="button" class="tier-chip-x" data-action="tier-label-del" data-dim="${dim}" data-value="${esc(value)}" title="删掉这个取值">×</button></span>`).join('');
+    return `<div class="tier-label-row">
+      <span class="tier-label-dim">${esc(dim)}</span>
+      ${chips}
+      <input type="text" class="tier-label-input" data-label-dim="${dim}" placeholder="${esc(hint)}" size="8">
+      <button type="button" class="tv-mini" data-action="tier-label-add" data-dim="${dim}">加</button>
+    </div>`;
+  };
+
+  const unknown = matrix.unknownCell;
+  const unknownOptions = matrix.rows.map((ret) => (
+    `<option value="${esc(ret)}"${ret === unknown.to ? ' selected' : ''}>${esc(ret)}</option>`
+  )).join('');
+
+  return `<div class="tier-block">
+    <div class="tier-block-title">规则矩阵 <span class="tier-count">点一格展开改</span></div>
+    <p class="tier-note">行是保留等级 <code>ret</code>，列是使用方式 <code>use</code>；每格写「要几份、放哪层」，
+    就是配置里的 <code>ruleEngine.baseMatrix</code>。
+    ${matrix.missingCount ? `<b>${matrix.missingCount} 格缺失</b>，缺格会静默按兜底行处理——建议补齐。` : '九格齐全。'}</p>
+    <div class="tier-rules">${rows}</div>
+  </div>
+  <div class="tier-block">
+    <div class="tier-block-title">标签取值 <span class="tier-count">加值自动补矩阵</span></div>
+    <p class="tier-note">这里是 <code>labels</code> 认哪些值：<code>ret:xxx</code> / <code>use:xxx</code> 打在目录上会被整棵子树继承。
+    加一个新取值会自动按 <code>normal</code> 补齐矩阵缺格；删取值会连带删掉对应行列。</p>
+    ${labelRow('ret', '如 archive')}
+    ${labelRow('use', '如 archive')}
+    <div class="tier-label-row">
+      <span class="tier-label-dim">未知格</span>
+      <select data-action="tier-unknown-cell" title="标签值不在 labels 里时按哪一行兜底">${unknownOptions}</select>
+      <label class="tier-rule-flag"><input type="checkbox" data-action="tier-unknown-audit"${unknown.audit ? ' checked' : ''}> 审计告警</label>
+      ${unknown.legacy ? '<span class="tier-hint-inline">配置里还是旧的说明文字，代码不读它；改一下这里才会真正生效</span>' : ''}
+    </div>
+  </div>`;
+}
+
 export function renderTierHtml(view) {
   return `<div class="stage-tools tier-tools">
       <span class="tier-tools-title">分层存储</span>
@@ -426,6 +529,7 @@ export function renderTierHtml(view) {
       ${fleetHtml(view)}
       ${view.missingConfig ? missingConfigHtml(view) : `${alertsHtml(view)}${groupsHtml(view)}${queueHtml(view)}${devicesHtml(view)}`}
       ${tierEditorHtml(view)}
+      ${view.missingConfig ? '' : rulesHtml(view)}
     </div>`;
 }
 

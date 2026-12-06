@@ -45,6 +45,7 @@
 | FR-12.2 | 动作清单 + 逐条人工执行 | 顶部「分层」→ 待写动作 | `web/tier-model.js`（`copyActionState`）、`tier-actions.js`、`tier-view.js`、`server/tier-copy.js` | 已实现（单文件复制 + 记账） |
 | FR-12.3 | 配置零手写 + 层位界面编辑 | 顶部「分层」→ 缺配置引导 / 层位设置 | `web/tier-actions.js`（`recommendTierDisks`/`buildDraftConfig`/`writeTierConfig`/`tierEditorModel`/`toggleTierDisk`）、`tier-view.js`、`tier-dashboard.js`、`server/index.js`（`/api/tier/config-template`） | 已实现 |
 | FR-12.4 | 目录级搬运 | 顶部「分层」→ 按目录搬 | `web/tier-model.js`（`groupActions`）、`tier-actions.js`（`runCopyGroup`）、`tier-view.js`（`groupsHtml`）、`server/tier-copy.js`（`copyMany`） | 已实现 |
+| FR-12.5 | 规则矩阵界面编辑 | 顶部「分层」→ 规则矩阵 / 标签取值 | `web/tier-model.js`（`matrixModel`/`unknownCellPolicy`）、`tier-actions.js`（`setTierCellCopies`/`setTierCellKeep`/`addTierLabelValue`/`removeTierLabelValue`/`setTierUnknownCell`/`fillTierMatrix`）、`tier-view.js`（`rulesHtml`）、`tier-dashboard.js` | 已实现 |
 | FR-13 | 非本机卷只读浏览 | 侧栏卷树 | `web/volume-tree.js`、`data-group-fs.js` | 已实现 |
 | FR-14 | 杂项工具 | 更多菜单 | `server/thumb.js`、`image-viewer.js`、`markdown.js`、`trash-service.js`、`explorer-service.js`、`version.js`、`web/update-checker.js` | 已实现 |
 
