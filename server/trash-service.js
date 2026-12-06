@@ -256,7 +256,8 @@ export async function trashPaths(input, options = {}) {
     throw new HttpError(501, '删除到回收站目前仅支持 Windows');
   }
   const { items } = await validateTrashTargets(input?.dir, input?.paths);
-  const results = await (options.run || runPowerShell)(items);
+  const raw = await (options.run || runPowerShell)(items);
+  const results = await reconcileWithDisk(raw);
   const trashed = results.filter((row) => row.ok).length;
   return {
     ok: trashed === results.length,
@@ -264,4 +265,38 @@ export async function trashPaths(input, options = {}) {
     failed: results.length - trashed,
     results,
   };
+}
+
+/**
+ * 别信命令的返回码，信盘上的事实。
+ *
+ * 真机上遇到过一次：回收站调用报告成功，文件却原样躺在那里、剩余空间一点没变
+ * （那块盘上有东西在拦删除）。如果照抄返回码，账上会写 deleted、页面上说「搬完了」，
+ * 而旧文件还在——这正是「副本数对不上」的来源。所以每一项都回盘上再查一次：
+ * - 报成功但文件还在 → 判失败，并把原因说清楚；
+ * - 报失败但文件已经没了 → 按成功算（可能只是退出码/输出解析的问题）。
+ */
+export async function reconcileWithDisk(results) {
+  const fixed = [];
+  for (const row of results) {
+    let exists = false;
+    try {
+      const stat = await fs.lstat(row.path);
+      exists = Boolean(stat);
+    } catch {
+      exists = false;
+    }
+    if (row.ok && exists) {
+      fixed.push({
+        ...row,
+        ok: false,
+        error: `删除命令报告成功，但文件仍在盘上（${row.path}）：这块盘/这个目录现在删不掉东西，先查有没有备份、同步或杀毒软件在保护它`,
+      });
+    } else if (!row.ok && !exists) {
+      fixed.push({ ...row, ok: true, error: '' });
+    } else {
+      fixed.push(row);
+    }
+  }
+  return fixed;
 }
