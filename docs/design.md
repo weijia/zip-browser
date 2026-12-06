@@ -152,8 +152,10 @@
 | 模块 | 职责 |
 |---|---|
 | `web/tier-model.js` | 规则内核：解析副本规格、合并规则链、校验、算差集、产出 write 队列、容量预检；另有 `buildFleet()` 归出「主机 → 盘 → 卷 + 空间」总览 |
-| `web/tier-view.js` | 渲染（纯函数，输入快照输出 HTML 片段）：存储总览、卡片、告警、待写队列、盘与层 |
-| `web/tier-dashboard.js` | 只读看板挂载与数据装配（含读身份注册表合并后的分片） |
+| `web/tier-view.js` | 渲染（纯函数，输入快照输出 HTML 片段）：存储总览、卡片、告警、待写队列（含逐条「复制」按钮/不可执行原因）、盘与层 |
+| `web/tier-dashboard.js` | 看板挂载与数据装配（含读身份注册表合并后的分片）；点击委托 → 执行一条动作 → 重读快照 |
+| `web/tier-actions.js` | 执行一条动作：放行源 → `POST /api/tier/copy` → 写 `/copies` 记账；失败原样返回，不假装成功 |
+| `server/tier-copy.js` | 受控写入：`sanitizeRel`/`buildDestPath` 防越界，`copyFile(EXCL)` + `sha256` 校验，重复执行幂等（`exists`） |
 | `scripts/tier-plan.mjs` | 离线评估 CLI，输出 md + json 报告 |
 
 **看板的两层**
@@ -169,6 +171,22 @@
 | 盘 | 本机取 `hostinfo.physicalDisks`（型号/SN/盘符/整盘容量/已用），远端取注册表 `disk` 实体 | 盘归属优先跟它上面的卷走，卷没了才看盘自己的 hostname |
 | 卷 | 注册表 `volume` 实体 + 本机 `hostinfo.volumes` 兜底 | 本机在线与否看是否出现在 `hostinfo.volumes`；远端一律「未知」，不下结论 |
 | 空间 | 只有本机拿得到：`hostinfo.volumeUsage` | 拿不到留 `null` 显示「—」，不用 0 冒充；单卷 ≥1 PiB 视为虚拟盘占位值，原样展示但**不计入总容量** |
+
+**从「算」到「搬」的闭环**
+
+清单与执行都只有一条事实来源：`diffSpec`。判断一份副本够不够只看 `/copies` 里有没有
+`targetId` 能折算成目标层的记录，因此执行器写完文件必须补记一条，否则下次评估还会把同一件事再列一遍。
+
+| 环节 | 谁做 | 关键约束 |
+|---|---|---|
+| 列出动作 | `dashboardView` 的 `queue` | 每个 `write` 一行；`copyActionState` 给出 `executable` 与 `blockers`（目标盘离线、需加密、来源是 zip、缺 `rel`） |
+| 点按钮 | `tier-dashboard.js` 点击委托 | 一次只跑一条；按钮置灰防重复点击；成功后清缓存重新评估 |
+| 复制 | `server/tier-copy.js` | 源必须 `isPathAllowed`；`destRoot` 绝对路径；`rel` 段拒绝 `..`/盘符/空段；最终 `path.relative` 反查越界；`COPYFILE_EXCL` 不覆盖；复制后重算 `sha256` 比对，不一致删目标 |
+| 记账 | `web/tier-actions.js` | `targetId=vol:<目标卷>`、`status=active`、`remotePath=<层>/<年>/<bundleKey>/<rel>`；记账失败必须报错 |
+
+落点固定为 `<盘符>:\zip-tiers\<层>\<年>\<bundleKey>\<原相对路径>`：一个卷上的分层目录自带说明书，
+不依赖任何外部索引就能看出「这是什么、从哪来」。**只复制、不删源**；跨机搬运要等目标机在线再点，
+离线盘的动作永远只排队。
 
 ### 2.12 基础设施
 

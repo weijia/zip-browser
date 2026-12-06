@@ -53,6 +53,17 @@ export function remotePathFor(year, bundleKey, rel) {
   return `${String(year)}/${String(bundleKey)}/${clean}`;
 }
 
+/** 目标卷上分层落脚的根目录名：`<盘符>:\zip-tiers\<层>\...`。 */
+export const TIER_ROOT_DIRNAME = 'zip-tiers';
+
+/** 分层落点相对路径：`<层>/<年>/<bundleKey>/<rel>`（相对 zip-tiers 根）。 */
+export function tierPathFor(tier, year, bundleKey, rel) {
+  const clean = normalizeRel(rel);
+  return [String(tier || ''), String(year || ''), String(bundleKey || ''), clean]
+    .filter((part, index) => index < 3 || part)
+    .join('/');
+}
+
 /**
  * bundle 内容指纹：按 rel 排序后对 `rel\0size\0mtime` 求 SHA-1。
  * 只描述「这次扫到的是什么」，不含扫描时刻，因此同一份内容重扫得到同一个值。

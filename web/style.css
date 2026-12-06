@@ -1059,12 +1059,19 @@ button.sel-pill:hover { filter: brightness(.92); }
 .tier-table td.mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; }
 .tier-table td.tier-file { max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
 .tier-table td.tier-reason { max-width: 240px; overflow: hidden; text-overflow: ellipsis; color: var(--text-3); }
+.tier-table td.tier-action { text-align: right; }
+.tier-run { padding: 2px 10px; }
+.tier-run[disabled] { opacity: .6; cursor: progress; }
+.tier-blocked { color: var(--text-3); font-size: 11px; border-bottom: 1px dotted currentColor; cursor: help; }
 @media (max-width: 640px) {
   .tier-card-value { font-size: 17px; }
   .tier-table td.tier-file { max-width: 150px; }
-  /* 窄屏收起次要列：表头和单元格一起藏，避免整行错位 */
+  /* 窄屏收起次要列：表头和单元格一起藏，避免整行错位。
+     「操作」列例外——它是这一页唯一能点的东西，藏了整页就变成只读。 */
   .tier-table td.tier-reason,
   .tier-table th.tier-col-opt,
   .tier-table td.tier-col-opt { display: none; }
-  .tier-table th:last-child, .tier-table td:last-child { display: none; }
+  .tier-table th:nth-last-child(2), .tier-table td:nth-last-child(2) { display: none; }
+  .tier-table th:last-child:not(.tier-action-head),
+  .tier-table td:last-child:not(.tier-action) { display: none; }
 }

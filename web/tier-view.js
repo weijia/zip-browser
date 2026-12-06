@@ -181,11 +181,20 @@ function alertsHtml(view) {
 }
 
 function queueHtml(view) {
-  const rows = (view.queue || []).slice(0, 200);
+  // 这一页的用处就是「把要做的事全摆出来」，所以默认不截断；上限只是防极端数据把 DOM 撑爆。
+  const QUEUE_RENDER_LIMIT = 2000;
+  const rows = (view.queue || []).slice(0, QUEUE_RENDER_LIMIT);
   if (!rows.length) {
     return `<div class="tier-block"><div class="tier-block-title">待写动作</div><p class="tier-note">${view.summary.files ? '当前布局已满足配置，没有待写动作。' : '没有可评估的文件（ufs 快照为空）。'}</p></div>`;
   }
-  const body = rows.map((row) => `<tr>
+  const body = rows.map((row) => {
+    const title = row.executable
+      ? `${row.sourcePath || '源路径未知'} → ${row.targetLetter || '?'}:\\zip-tiers\\${row.to}\\${row.year || '?'}\\${row.rel || ''}`
+      : (row.blockers || []).join('；');
+    const action = row.executable
+      ? `<button type="button" class="tv-mini tier-run" data-action="tier-copy" data-file-key="${esc(row.fileKey)}" data-disk-id="${esc(row.diskId)}" data-tier="${esc(row.to)}" title="${esc(title)}">复制</button>`
+      : `<span class="tier-blocked" title="${esc(title)}">不可执行</span>`;
+    return `<tr>
       <td class="tier-file" title="${esc(row.fileKey)}">${esc(row.name)}</td>
       <td class="num">${esc(formatBytes(row.size))}</td>
       <td>${esc(row.from)} → <b>${esc(row.to)}</b></td>
@@ -193,11 +202,15 @@ function queueHtml(view) {
       <td>${row.encrypted ? '加密' : '—'}</td>
       <td class="num">${row.copies == null ? '—' : row.copies}</td>
       <td class="tier-reason" title="${esc(row.reason)}">${esc(row.reason)}</td>
-    </tr>`).join('');
+      <td class="tier-action">${action}</td>
+    </tr>`;
+  }).join('');
+  const runnable = (view.queue || []).filter((row) => row.executable).length;
   return `<div class="tier-block">
-    <div class="tier-block-title">待写动作 <span class="tier-count">${view.queue.length} 条${view.queue.length > rows.length ? `，显示前 ${rows.length}` : ''}</span></div>
+    <div class="tier-block-title">待写动作 <span class="tier-count">${view.queue.length} 条${view.queue.length > rows.length ? `，显示前 ${rows.length}` : ''} · 可点执行 ${runnable}</span></div>
+    <p class="tier-note">点「复制」只做一件事：把这个文件复制到目标盘 <code>zip-tiers</code> 下、校验 hash、写一条副本记录。不删源文件，不批量。</p>
     <div class="tier-table-wrap"><table class="tier-table">
-      <thead><tr><th>文件</th><th class="num">体积</th><th>迁往</th><th>目标盘</th><th>加密</th><th class="num">已有副本</th><th>依据</th></tr></thead>
+      <thead><tr><th>文件</th><th class="num">体积</th><th>迁往</th><th>目标盘</th><th>加密</th><th class="num">已有副本</th><th>依据</th><th class="tier-action-head">操作</th></tr></thead>
       <tbody>${body}</tbody>
     </table></div>
   </div>`;

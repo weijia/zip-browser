@@ -13,6 +13,7 @@ import { readAllCopyRecords, buildCopyIndex } from './copy-store.js';
 import { hostDisksCachedDoc } from './host-disks-panel.js';
 import { createDeviceRegistryStore } from './device-registry-store.js';
 import { composeTierView, resolveNodeTags, fileKeyForNode } from './tier-model.js';
+import { runCopyAction } from './tier-actions.js';
 import { renderTierHtml, tierSidebarHtml, when, TIER_CONFIG_PATH } from './tier-view.js';
 
 const CONFIG_FALLBACKS = [TIER_CONFIG_PATH, 'tier/config/tier-config.json'];
@@ -28,14 +29,56 @@ export function initTierDashboard(options = {}) {
   });
   // 一次性委托：stage 每次渲染都会换内容，但 stage 元素本身不变。
   document.addEventListener('click', (event) => {
-    const button = event.target?.closest?.('[data-action="tier-refresh"]');
-    if (!button) return;
-    event.preventDefault();
-    cache = null;
-    renderTierDashboard({ kind: 'tier', path: '/refresh' }).catch((error) => {
-      if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
-    });
+    const refresh = event.target?.closest?.('[data-action="tier-refresh"]');
+    if (refresh) {
+      event.preventDefault();
+      cache = null;
+      renderTierDashboard({ kind: 'tier', path: '/refresh' }).catch((error) => {
+        if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
+      });
+      return;
+    }
+    const copyButton = event.target?.closest?.('[data-action="tier-copy"]');
+    if (copyButton) {
+      event.preventDefault();
+      runOneCopy(copyButton).catch((error) => {
+        if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
+      });
+    }
   });
+}
+
+/** 页面上的一条动作被点中：执行 → 重读快照，让这条从「待写」里消失。 */
+async function runOneCopy(button) {
+  if (button.dataset.running === '1') return;
+  const row = findQueueRow(button.dataset.fileKey, button.dataset.diskId, button.dataset.tier);
+  if (!row) {
+    if (typeof hooks.status === 'function') hooks.status('这条动作已经从清单里消失了，刷新一下再看', true);
+    return;
+  }
+  button.dataset.running = '1';
+  button.disabled = true;
+  const label = button.textContent;
+  button.textContent = '复制中…';
+  try {
+    const result = await runCopyAction(row, { api: hooks.api, status: hooks.status });
+    if (result.ok) {
+      // 记账成功后重新评估：diffSpec 认到这份副本，本条自然从队列里消失。
+      cache = null;
+      await renderTierDashboard({ kind: 'tier', path: '/refresh' });
+      return;
+    }
+    if (typeof hooks.status === 'function') hooks.status(result.message, true);
+  } finally {
+    button.dataset.running = '';
+    button.disabled = false;
+    button.textContent = label;
+  }
+}
+
+function findQueueRow(fileKey, diskId, tier) {
+  const queue = cache?.queue || [];
+  return queue.find((row) => row.fileKey === fileKey && row.diskId === diskId && row.to === tier) || null;
 }
 
 /** 拉一份现状快照：配置 + 文件事实 + 标签 + 副本 + 主机遥测。 */
@@ -89,6 +132,10 @@ async function loadSnapshot() {
               hash,
               incomplete: !hash,
               bundleId: read.meta.id,
+              // 执行器要用：源卷 + 卷内根相对路径 + 年份，才能拼出源文件绝对路径。
+              rel,
+              year: String(row.year || ''),
+              source: read.meta?.source || null,
               sourceVolumeId: read.meta?.source?.volumeId || '',
               tags: resolveNodeTags(rel, tags),
             });

@@ -42,6 +42,7 @@
 | FR-11 | 对外访问与鉴权 | 启动参数 | `server/config.js`、`server/access.js`、`server/index.js` | 已实现 |
 | FR-12 | 分层存储 | 顶部「分层」 | `web/tier-model.js`、`tier-view.js`、`tier-dashboard.js`、`scripts/tier-plan.mjs` | 只读评估（阶段 0/1） |
 | FR-12.1 | 存储总览（主机 / 盘 / 卷 + 空间） | 顶部「分层」→ 存储总览 | `web/tier-model.js`（`buildFleet`）、`tier-view.js`、`tier-dashboard.js`、`server/hostinfo.js` | 已实现（只读） |
+| FR-12.2 | 动作清单 + 逐条人工执行 | 顶部「分层」→ 待写动作 | `web/tier-model.js`（`copyActionState`）、`tier-actions.js`、`tier-view.js`、`server/tier-copy.js` | 已实现（单文件复制 + 记账） |
 | FR-13 | 非本机卷只读浏览 | 侧栏卷树 | `web/volume-tree.js`、`data-group-fs.js` | 已实现 |
 | FR-14 | 杂项工具 | 更多菜单 | `server/thumb.js`、`image-viewer.js`、`markdown.js`、`trash-service.js`、`explorer-service.js`、`version.js`、`web/update-checker.js` | 已实现 |
 
@@ -186,6 +187,22 @@ zip 走 `@zip.js/zip.js`，其余（7z / rar / tar.gz 等）走本机 7z 二进�
 
 **验收**：无 `tier-config` 时该块照常渲染；总容量只累加可信卷；页面不出现 `NaN` / `undefined`。
 
+### FR-12.2 动作清单与逐条人工执行（P1）
+
+评估算出来的每一条写动作都要能看见、能一条条点着做，不允许「知道该搬但只能手工复制」：
+
+- 清单：`diffSpec` 产出的每个 `write` 动作一行，字段含文件、体积、迁往层、目标盘、加密、已有副本、依据。
+- 可执行判定在模型里算好（`copyActionState`），阻塞原因必须写出来，不许静默禁用按钮：
+  目标盘不在本机（离线只排队）、需要加密（G2 未实现）、来源是压缩包内条目、缺 `rel`/`source`。
+- 执行范围：一条 = 一个文件。落点 `<盘符>:\zip-tiers\<层>\<年>\<bundleKey>\<原相对路径>`；
+  只复制不删源；目标已存在则比大小 + `sha256` 一致即跳过（幂等），不一致报冲突且不覆盖。
+- 记账：执行成功后写一条 `targetId = vol:<目标卷>`、`status=active`、`remotePath=<落点相对路径>` 的副本记录；
+  记不上账必须提示「文件已复制但看板仍显示待写」，不能假装成功。
+- 安全：源必须已在本次会话放行（`isPathAllowed`）；`destRoot` 必须绝对路径；`rel` 拒绝 `..`、盘符、空段；最终路径再 `path.relative` 反查越界。
+
+**验收**：清单数字与 `diffSpec` 队列一致；点一条 → 目标盘出现文件且 hash 一致 → 刷新后该条从清单消失；
+重复点不会产生第二份；离线盘/加密项显示「不可执行 + 原因」。
+
 ### FR-13 非本机卷只读浏览（P1）
 
 不在本机的卷，从数据组读：
@@ -226,7 +243,7 @@ zip 走 `@zip.js/zip.js`，其余（7z / rar / tar.gz 等）走本机 7z 二进�
 |---|---|
 | FR-09 | 上传成功后删除本地中转副本 **未实现**，同一份文件长期占两份空间 |
 | FR-09 | FR-04 的「目录链 hash」（目录本身算 hash）未定义、未实现；hash 反查只有读时现算，无落盘索引与专用界面 |
-| FR-12 | 只有只读评估；写入器 / pending / 加密执行 / 事件与定时全部未实现 |
+| FR-12 | 写入器只做到「单文件复制 + 记账」：无批量、无删源、无加密执行、无事件与定时；跨机搬运也要等目标机在线再点 |
 | FR-12 | 「两份必须在不同物理磁盘」判定不了：`sameVolume()` 只比盘符根，tier 身份只有 volumeId，物理盘信息有采集但没进注册表也没被 tier 读 |
 | FR-06 | `host-disks.v2.json` 的 `telemetry.diskId` 填的是卷 ID；`sanitizeRegistry` 会丢掉 `\\.\PHYSICALDRIVEn` 这种 kind；主机 key 优先级在 `host-disks-browser.js:383` 与 `host-disk-merge.js:581` 不一致 |
 | FR-12 | unknown 卷当前策略未落配置：应为「不当作独立域（fail-closed）+ 提示用户人工分组」 |

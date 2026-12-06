@@ -37,6 +37,7 @@ import { scanPaths, listTreeLevel, readMtimes } from './manifest-scan.js';
 import { startScanJob, scanJobStatus, cancelScanJob, streamScanJob } from './scan-jobs.js';
 import { streamUfsScan, hashLocalFile } from './ufs-scan.js';
 import { publishFiles } from './ufs-publish.js';
+import { copyInto } from './tier-copy.js';
 import { checkWebdavQuota, probeWebdav, uploadWebdav } from './webdav-upload.js';
 import {
   createVault,
@@ -274,6 +275,12 @@ async function handleApi(req, res, url) {
   if (req.method === 'POST' && pathname === '/api/ufs/publish') {
     const body = await readJson(req, BATCH_JSON_LIMIT);
     return json(res, 200, await publishFiles(body));
+  }
+
+  // 分层搬运：一次只搬一个文件，由看板上的按钮逐条触发（不自动跑、不删源）。
+  if (req.method === 'POST' && pathname === '/api/tier/copy') {
+    const body = await readJson(req);
+    return json(res, 200, await copyInto(body));
   }
 
   // WebDAV 远端上传：预检额度与执行上传分开，前端确认框先显示预计流量。

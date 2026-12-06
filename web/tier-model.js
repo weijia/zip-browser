@@ -354,6 +354,9 @@ export function resolveSpec(file, config) {
   const spec = {
     fileKey: str(file?.fileKey),
     name: str(file?.name) || str(file?.fileKey).split('/').pop(),
+    rel: str(file?.rel),
+    year: str(file?.year),
+    source: file?.source || null,
     size: num(file?.size, 0),
     mtime: num(file?.mtime, 0),
     hash: str(file?.hash),
@@ -791,6 +794,58 @@ export function buildFleet({ identity, hostInfo } = {}) {
 }
 
 /**
+ * 卷内绝对路径：`<盘符>:\<source.rel>\<rel>`。拿不到盘符就返回 ''，绝不猜。
+ * 只做字符串拼接，不碰文件系统——真正落盘由执行器再校验一次。
+ */
+export function volumeAbsolutePath(letter, sourceRel, nodeRel) {
+  const drive = str(letter).replace(/:$/, '').toUpperCase();
+  if (!drive) return '';
+  const parts = [str(sourceRel), str(nodeRel)]
+    .join('/')
+    .split('/')
+    .filter((part) => part && part !== '.');
+  if (!parts.length) return '';
+  return `${drive}:\\${parts.join('\\')}`;
+}
+
+/**
+ * 一条待写动作能不能「点一下就跑」：所有阻塞条件都写清楚，不许静默禁用按钮。
+ * 判断只用模型已有的事实（源卷盘符、目标盘是否在本机），不额外发请求。
+ */
+export function copyActionState({ spec, action, letterByVolume } = {}) {
+  const blockers = [];
+  const letters = letterByVolume instanceof Map ? letterByVolume : new Map();
+  const source = spec?.source || null;
+  const kind = str(source?.kind);
+  const rel = str(spec?.rel);
+  const targetDisk = str(action?.diskId);
+  const targetVolumeId = targetDisk.startsWith('vol:') ? targetDisk.slice(4) : '';
+
+  if (action?.encrypted === true) blockers.push('需要加密：执行器尚未实现 G2 加密');
+  if (!rel) blockers.push('缺少文件相对路径（bundle 未带 rel）');
+  if (!source) blockers.push('缺少来源信息');
+  else if (kind === 'zip') blockers.push('来源是压缩包内条目，无法直接复制');
+  else if (kind === 'volume' && !letters.get(str(source?.volumeId))) blockers.push('源卷不在本机（未挂载）');
+  else if (kind !== 'volume' && kind !== 'local') blockers.push(`不支持的来源类型：${kind || '未知'}`);
+  if (!targetVolumeId) blockers.push('目标不是可写的卷标识');
+  else if (!letters.get(targetVolumeId)) blockers.push('目标盘不在本机（离线只排队）');
+
+  const sourcePath = kind === 'volume'
+    ? volumeAbsolutePath(letters.get(str(source?.volumeId)), source?.rel, rel)
+    : kind === 'local' && source?.path
+      ? volumeAbsolutePath('', source.path, rel) || `${str(source.path).replace(/[\\/]+$/, '')}\\${rel.split('/').join('\\')}`
+      : '';
+
+  return {
+    executable: blockers.length === 0,
+    blockers,
+    sourcePath,
+    targetVolumeId,
+    targetLetter: targetVolumeId ? (letters.get(targetVolumeId) || '') : '',
+  };
+}
+
+/**
  * 看板视图模型：五个区块的数据全在这里算好，渲染层只负责拼 HTML。
  * 缺数据的来源显式标 `degraded`，不用 0 冒充「正常」。
  */
@@ -888,14 +943,21 @@ export function dashboardView(input = {}) {
     }
   }
 
-  // 待写队列：阶段 0/1 没有 pending 事实，这里只列「规则算出的写动作」。
+  // 待写队列：规则算出的「要做的事」，每条都带可执行判断，供页面逐条人工触发。
   const queue = [];
   for (const item of diffs) {
     for (const action of asArray(item.actions)) {
       if (action.op !== 'write') continue;
+      const state = copyActionState({ spec: item.spec, action, letterByVolume });
       queue.push({
         fileKey: item.fileKey,
         name: item.spec?.name || '',
+        rel: item.spec?.rel || '',
+        year: item.spec?.year || '',
+        bundleId: item.spec?.bundleId || '',
+        source: item.spec?.source || null,
+        sourceVolumeId: item.spec?.sourceVolumeId || '',
+        hash: item.spec?.hash || '',
         size: num(item.spec?.size, 0),
         from: item.spec?.sourceVolumeId ? (tierOfDisk(item.spec.sourceVolumeId, cfg) || '—') : '—',
         to: action.tier,
@@ -905,10 +967,15 @@ export function dashboardView(input = {}) {
         status: 'waiting',
         reason: (item.spec?.rulePath || []).join(' → '),
         copies: copiesOf(item.fileKey),
+        executable: state.executable,
+        blockers: state.blockers,
+        sourcePath: state.sourcePath,
+        targetLetter: state.targetLetter,
       });
     }
   }
   queue.sort((a, b) => b.size - a.size);
+  const executableTotal = queue.filter((row) => row.executable).length;
 
   // 空间预检：目标盘剩余空间装不下这批写动作就提前说，别等执行到一半才发现。
   const needByDisk = new Map();
@@ -949,7 +1016,7 @@ export function dashboardView(input = {}) {
         worstPercent: stageDisks.reduce((max, row) => (row.usedPercent == null ? max : Math.max(max, row.usedPercent)), -1),
         warnPercent: cfg.watermark.stageWarnPercent,
       },
-      queue: { total: queue.length, overdue: 0, pendingLanded: false },
+      queue: { total: queue.length, executable: executableTotal, overdue: 0, pendingLanded: false },
       online: {
         total: devices.filter((device) => device.online !== null).length,
         online: devices.filter((device) => device.online === true).length,
