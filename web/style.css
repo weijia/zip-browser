@@ -1063,6 +1063,17 @@ button.sel-pill:hover { filter: brightness(.92); }
 .tier-run { padding: 2px 10px; }
 .tier-run[disabled] { opacity: .6; cursor: progress; }
 .tier-blocked { color: var(--text-3); font-size: 11px; border-bottom: 1px dotted currentColor; cursor: help; }
+.tier-hint-inline { color: var(--text-3); font-size: 11px; margin-left: 8px; }
+/* 层位按钮：未挂的是描边，挂上的是实心，点一下即存。 */
+.tier-chip {
+  font: inherit; font-size: 12px; line-height: 1.6;
+  margin: 2px 4px 2px 0; padding: 1px 8px;
+  border: 1px solid var(--border-2); border-radius: 999px;
+  background: transparent; color: var(--text-2); cursor: pointer;
+}
+.tier-chip:hover { border-color: var(--accent); color: var(--text-1); }
+.tier-chip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.tier-chip[disabled] { opacity: .5; cursor: default; }
 @media (max-width: 640px) {
   .tier-card-value { font-size: 17px; }
   .tier-table td.tier-file { max-width: 150px; }

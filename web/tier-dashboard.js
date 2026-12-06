@@ -13,14 +13,16 @@ import { readAllCopyRecords, buildCopyIndex } from './copy-store.js';
 import { hostDisksCachedDoc } from './host-disks-panel.js';
 import { createDeviceRegistryStore } from './device-registry-store.js';
 import { composeTierView, resolveNodeTags, fileKeyForNode } from './tier-model.js';
-import { runCopyAction } from './tier-actions.js';
-import { renderTierHtml, tierSidebarHtml, when, TIER_CONFIG_PATH } from './tier-view.js';
+import { runCopyAction, buildDraftConfig, writeTierConfig, tierEditorModel, toggleTierDisk } from './tier-actions.js';
+import { renderTierHtml, tierSidebarHtml, when, TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH } from './tier-view.js';
 
-const CONFIG_FALLBACKS = [TIER_CONFIG_PATH, 'tier/config/tier-config.json'];
+const CONFIG_FALLBACKS = [TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH];
 
 let hooks = {};
 let cache = null;
 let loading = null;
+let lastHostInfo = null;
+let lastRawConfig = null;
 
 export function initTierDashboard(options = {}) {
   hooks = options;
@@ -34,6 +36,22 @@ export function initTierDashboard(options = {}) {
       event.preventDefault();
       cache = null;
       renderTierDashboard({ kind: 'tier', path: '/refresh' }).catch((error) => {
+        if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
+      });
+      return;
+    }
+    const genButton = event.target?.closest?.('[data-action="tier-gen-config"]');
+    if (genButton) {
+      event.preventDefault();
+      generateConfig(genButton).catch((error) => {
+        if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
+      });
+      return;
+    }
+    const toggleChip = event.target?.closest?.('[data-action="tier-disk-toggle"]');
+    if (toggleChip) {
+      event.preventDefault();
+      toggleDisk(toggleChip).catch((error) => {
         if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
       });
       return;
@@ -73,6 +91,58 @@ async function runOneCopy(button) {
     button.dataset.running = '';
     button.disabled = false;
     button.textContent = label;
+  }
+}
+
+/** 生成草稿配置：模板（服务端只读提供）+ 按本机盘类型推荐的层位 → 写进数据组。 */
+async function generateConfig(button) {
+  if (button.dataset.running === '1') return;
+  const label = button.textContent;
+  button.dataset.running = '1';
+  button.disabled = true;
+  button.textContent = '生成中…';
+  try {
+    if (typeof hooks.status === 'function') hooks.status('正在取配置模板…');
+    const template = await hooks.api('/api/tier/config-template');
+    const { config, notes } = buildDraftConfig({ template, hostInfo: lastHostInfo });
+    const written = await writeTierConfig(config);
+    if (typeof hooks.status === 'function') hooks.status(`已写入 ${written}：${notes.join('；')}`);
+    // 写完立刻重读：能算出动作就直接列出来，算不出来（层位留空）也会说明原因。
+    cache = null;
+    await renderTierDashboard({ kind: 'tier', path: '/refresh' });
+  } finally {
+    button.dataset.running = '';
+    button.disabled = false;
+    button.textContent = label;
+  }
+}
+
+/** 点一下层位按钮：改 tiers[].disks → 立刻写回数据组 → 重算。 */
+async function toggleDisk(chip) {
+  if (chip.dataset.running === '1') return;
+  const tier = chip.dataset.tier;
+  const volumeId = chip.dataset.volume;
+  const wantOn = chip.dataset.on !== '1';
+  if (!lastRawConfig) {
+    if (typeof hooks.status === 'function') hooks.status('还没有配置，先点「生成草稿配置」', true);
+    return;
+  }
+  chip.dataset.running = '1';
+  chip.disabled = true;
+  try {
+    const { config, changed } = toggleTierDisk(lastRawConfig, tier, volumeId, wantOn);
+    if (!changed) {
+      if (typeof hooks.status === 'function') hooks.status('这一层已经就是这个状态了');
+      return;
+    }
+    await writeTierConfig(config);
+    if (typeof hooks.status === 'function') hooks.status(`${tier} ${wantOn ? '挂上' : '摘掉'} ${volumeId}：已写回配置`);
+    lastRawConfig = config;
+    cache = null;
+    await renderTierDashboard({ kind: 'tier', path: '/refresh' });
+  } finally {
+    chip.dataset.running = '';
+    chip.disabled = false;
   }
 }
 
@@ -203,6 +273,8 @@ async function loadSnapshot() {
     }
   }
 
+  lastHostInfo = hostInfo;
+  lastRawConfig = rawConfig;
   return { rawConfig, files, bundles, copyIndex, hostInfo, identity, degraded };
 }
 
@@ -218,7 +290,12 @@ export async function renderTierDashboard() {
   }
   if (!loading) {
     loading = loadSnapshot()
-      .then((snapshot) => composeTierView({ ...snapshot, generatedAt: Date.now() }))
+      .then((snapshot) => {
+        const view = composeTierView({ ...snapshot, generatedAt: Date.now() });
+        // 层位编辑面板只依赖「已有配置 + 本机卷」，缺配置时不渲染。
+        view.editor = tierEditorModel({ rawConfig: snapshot.rawConfig, hostInfo: snapshot.hostInfo });
+        return view;
+      })
       .then((view) => {
         cache = view;
         return view;

@@ -154,7 +154,7 @@
 | `web/tier-model.js` | 规则内核：解析副本规格、合并规则链、校验、算差集、产出 write 队列、容量预检；另有 `buildFleet()` 归出「主机 → 盘 → 卷 + 空间」总览 |
 | `web/tier-view.js` | 渲染（纯函数，输入快照输出 HTML 片段）：存储总览、卡片、告警、待写队列（含逐条「复制」按钮/不可执行原因）、盘与层 |
 | `web/tier-dashboard.js` | 看板挂载与数据装配（含读身份注册表合并后的分片）；点击委托 → 执行一条动作 → 重读快照 |
-| `web/tier-actions.js` | 执行一条动作：放行源 → `POST /api/tier/copy` → 写 `/copies` 记账；失败原样返回，不假装成功 |
+| `web/tier-actions.js` | 执行一条动作：放行源 → `POST /api/tier/copy` → 写 `/copies` 记账；失败原样返回，不假装成功。另有配置侧 `recommendTierDisks`/`buildDraftConfig`/`writeTierConfig`/`tierEditorModel`/`toggleTierDisk` |
 | `server/tier-copy.js` | 受控写入：`sanitizeRel`/`buildDestPath` 防越界，`copyFile(EXCL)` + `sha256` 校验，重复执行幂等（`exists`） |
 | `scripts/tier-plan.mjs` | 离线评估 CLI，输出 md + json 报告 |
 
@@ -187,6 +187,20 @@
 落点固定为 `<盘符>:\zip-tiers\<层>\<年>\<bundleKey>\<原相对路径>`：一个卷上的分层目录自带说明书，
 不依赖任何外部索引就能看出「这是什么、从哪来」。**只复制、不删源**；跨机搬运要等目标机在线再点，
 离线盘的动作永远只排队。
+
+**配置：界面里看懂并改掉**
+
+配置本身只有两样东西：`tiers[].disks`（哪层落在哪些卷）与 `ruleEngine`（规则）。规则由模板给定，
+真正要人决定的是盘位，所以入口做成「生成一次 + 点选微调」，不要求手写 JSON：
+
+| 环节 | 谁做 | 关键约束 |
+|---|---|---|
+| 常量归属 | `web/copy-store.js` | `TIER_CONFIG_PATH='tier/config/tier-config.json'`、`TIER_CONFIG_LEGACY_PATH='app_data/…'`（只当迁移来源）。放在 copy-store 是为了让渲染层与执行侧共用一份，且不产生 `tier-actions ↔ tier-view` 循环依赖 |
+| 缺配置引导 | `tier-view.js:missingConfigHtml` | 说明「只有盘位 + 规则」，给「生成草稿配置」按钮；不再引导人去写旧路径 |
+| 取模板 | `server/index.js:GET /api/tier/config-template` | 只读仓库里的 `configs/tier-config.template.json`；规则不由浏览器生成 |
+| 推荐盘位 | `tier-actions.js:recommendTierDisks` | 按 `hostinfo.physicalDisks.busType`：内置 → Stage/Hot，USB → Cold；Warm 与要求异地的 Archive 永远留空；总线未知时只认系统盘；≥1 PiB 虚拟盘排除 |
+| 写盘 | `tier-actions.js:writeTierConfig` | `mkdir` 先试 `recursive` 再退单层，最后 `writeFile(JSON+'\n')`；无数据组 fs 直接报「未就绪」 |
+| 点选编辑 | `tier-actions.js:tierEditorModel/toggleTierDisk` + `tier-view.js:tierEditorHtml` | 只改 `tiers[].disks`，其余段原样保留；卷不存在则标「不在线」；剩余 <1 GiB 置灰；点击即写回并重算，无保存按钮 |
 
 ### 2.12 基础设施
 

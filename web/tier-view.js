@@ -1,6 +1,6 @@
 // 分层存储看板的纯渲染层：输入视图模型，输出 HTML 字符串。
-// 刻意不 import 任何浏览器模块（只有 DOM 字符串拼接），这样 Node 里能直接单测，
-// 也让「能测的渲染」和「上线的渲染」是同一份代码。
+// 除了 copy-store 里的路径常量与落点规则，不 import 任何浏览器状态模块，
+// 这样 Node 里能直接单测，「能测的渲染」和「上线的渲染」是同一份代码。
 
 export function esc(value) {
   return String(value == null ? '' : value)
@@ -25,7 +25,11 @@ export function when(ms) {
   return new Date(ms).toLocaleString('zh-CN', { hour12: false });
 }
 
-export const TIER_CONFIG_PATH = 'app_data/tier/config/tier-config.json';
+// 路径常量与写入侧共用一份，避免「页面说要写这儿、执行器写到那儿」。
+// 注意必须 import 进来再用：直接 `export {} from` 不会在本模块留下局部绑定。
+import { TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH } from './copy-store.js';
+
+export { TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH };
 
 function cardHtml(label, value, hint, tone = '') {
   return `<div class="tier-card${tone ? ` ${tone}` : ''}">
@@ -38,8 +42,13 @@ function cardHtml(label, value, hint, tone = '') {
 function missingConfigHtml(view) {
   return `<div class="tier-block">
     <div class="tier-block-title">还没有分层配置</div>
-    <p class="tier-note">看板不会自己造配置。在数据同步组里放一份 <code>${esc(TIER_CONFIG_PATH)}</code>，刷新本页即可评估。
-    仓库里的模板是 <code>configs/tier-config.template.json</code>，把 <code>tiers[].disks</code> 填成真实卷之后就能算出目标布局。</p>
+    <p class="tier-note">这份配置里只有两样东西：<b>每个层放在哪个卷</b>（<code>tiers[].disks</code>）和
+    <b>什么文件该有几份、放哪个层</b>（<code>ruleEngine</code>）。规则部分模板里已经写好了，
+    所以真正要填的只是盘位。</p>
+    <p class="tier-note">懒得填就让看板生成一份：会取仓库模板 + 按本机盘的类型猜层位（内置盘 → Hot/Stage，外接 USB 盘 → Cold），
+    写到 <code>${esc(TIER_CONFIG_PATH)}</code>，之后随便改。</p>
+    <p class="tier-note"><button type="button" class="tv-mini" data-action="tier-gen-config">生成草稿配置</button>
+    <span class="tier-hint-inline">Archive 要求异地，不会自动填——那一层留空，等你指定外置/远程盘。</span></p>
     <p class="tier-note">已经读到 ${view.bundles?.length || 0} 个 ufs 快照、${view.files?.length || 0} 个文件节点，说明数据链路是通的，只缺配置。</p>
   </div>`;
 }
@@ -240,6 +249,43 @@ function devicesHtml(view) {
   </div>`;
 }
 
+/** 层位设置：每层一行，勾选可用的卷；点一下就存，不另设保存按钮。 */
+function tierEditorHtml(view) {
+  const editor = view.editor;
+  if (!editor?.tiers?.length) return '';
+  const optionCells = (tier) => editor.options.map((option) => {
+    const on = tier.disks.some((disk) => disk.diskId === `vol:${option.volumeId}`);
+    const reason = option.blocked || (on ? '取消挂载' : '挂到这一层');
+    return `<button type="button" class="tier-chip${on ? ' on' : ''}" data-action="tier-disk-toggle"
+      data-tier="${esc(tier.id)}" data-volume="${esc(option.volumeId)}" data-on="${on ? '1' : '0'}"
+      title="${esc(reason)}"${option.blocked && !on ? ' disabled' : ''}>${esc(option.letter)}:</button>`;
+  }).join('');
+  const rows = editor.tiers.map((tier) => {
+    const current = tier.disks.length
+      ? tier.disks.map((disk) => `${disk.letter || disk.diskId.replace(/^vol:/, '')}:${disk.online ? '' : '（不在线）'}`).join(' ')
+      : '—';
+    const flags = [tier.alwaysOnline ? '常在线' : '', tier.offsite ? '要求异地' : ''].filter(Boolean).join(' · ');
+    return `<tr>
+      <td>${esc(tier.id)}${flags ? `<span class="tier-hint-inline">${esc(flags)}</span>` : ''}</td>
+      <td>${esc(current)}</td>
+      <td>${optionCells(tier)}</td>
+    </tr>`;
+  }).join('');
+  const empty = editor.options.length
+    ? ''
+    : '<p class="tier-note">没有可选卷：本机只认到虚拟盘或拿不到容量，插上真盘再刷新。</p>';
+  return `<div class="tier-block">
+    <div class="tier-block-title">层位设置 <span class="tier-count">点一下就保存</span></div>
+    <p class="tier-note">这里改的就是配置里的 <code>tiers[].disks</code>（<code>${esc(editor.path)}</code>）。
+    规则矩阵、加密策略那些不动——改层位不会顺手改规则。</p>
+    <div class="tier-table-wrap"><table class="tier-table">
+      <thead><tr><th>层</th><th>当前挂载</th><th>可选卷</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>
+    ${empty}
+  </div>`;
+}
+
 export function renderTierHtml(view) {
   return `<div class="stage-tools tier-tools">
       <span class="tier-tools-title">分层存储</span>
@@ -250,6 +296,7 @@ export function renderTierHtml(view) {
       ${view.missingConfig ? '' : cardsHtml(view)}
       ${fleetHtml(view)}
       ${view.missingConfig ? missingConfigHtml(view) : `${alertsHtml(view)}${queueHtml(view)}${devicesHtml(view)}`}
+      ${tierEditorHtml(view)}
     </div>`;
 }
 

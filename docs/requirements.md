@@ -43,6 +43,7 @@
 | FR-12 | 分层存储 | 顶部「分层」 | `web/tier-model.js`、`tier-view.js`、`tier-dashboard.js`、`scripts/tier-plan.mjs` | 只读评估（阶段 0/1） |
 | FR-12.1 | 存储总览（主机 / 盘 / 卷 + 空间） | 顶部「分层」→ 存储总览 | `web/tier-model.js`（`buildFleet`）、`tier-view.js`、`tier-dashboard.js`、`server/hostinfo.js` | 已实现（只读） |
 | FR-12.2 | 动作清单 + 逐条人工执行 | 顶部「分层」→ 待写动作 | `web/tier-model.js`（`copyActionState`）、`tier-actions.js`、`tier-view.js`、`server/tier-copy.js` | 已实现（单文件复制 + 记账） |
+| FR-12.3 | 配置零手写 + 层位界面编辑 | 顶部「分层」→ 缺配置引导 / 层位设置 | `web/tier-actions.js`（`recommendTierDisks`/`buildDraftConfig`/`writeTierConfig`/`tierEditorModel`/`toggleTierDisk`）、`tier-view.js`、`tier-dashboard.js`、`server/index.js`（`/api/tier/config-template`） | 已实现 |
 | FR-13 | 非本机卷只读浏览 | 侧栏卷树 | `web/volume-tree.js`、`data-group-fs.js` | 已实现 |
 | FR-14 | 杂项工具 | 更多菜单 | `server/thumb.js`、`image-viewer.js`、`markdown.js`、`trash-service.js`、`explorer-service.js`、`version.js`、`web/update-checker.js` | 已实现 |
 
@@ -202,6 +203,25 @@ zip 走 `@zip.js/zip.js`，其余（7z / rar / tar.gz 等）走本机 7z 二进�
 
 **验收**：清单数字与 `diffSpec` 队列一致；点一条 → 目标盘出现文件且 hash 一致 → 刷新后该条从清单消失；
 重复点不会产生第二份；离线盘/加密项显示「不可执行 + 原因」。
+
+### FR-12.3 配置零手写与层位界面编辑（P1）
+
+配置不能靠人照着模板手敲 JSON，也不能只有「去线下改文件」一条路：
+
+- 位置：数据组 fs 的根就是内容根，配置在 `tier/config/tier-config.json`（`web/copy-store.js:TIER_CONFIG_PATH`）；
+  带 `app_data/` 前缀的旧路径只当迁移来源读，界面不再拿它当落点提示。
+- 生成：缺配置时页面解释「配置里只有两样东西：`tiers[].disks` 盘位 + `ruleEngine` 规则」，给一个「生成草稿配置」按钮：
+  服务端 `GET /api/tier/config-template` 返回仓库里的 `configs/tier-config.template.json`（规则只读，不让浏览器凭空造），
+  前端 `recommendTierDisks` 按本机物理盘推荐（内置盘 → Stage/Hot，USB → Cold；Warm 与要求异地的 Archive 永远留空），
+  `buildDraftConfig` 只替换 `tiers[].disks` 并写 `generated={by,at,notes}`。
+- 编辑：看板底部「层位设置」按层一行，列出可选卷，点一下就写回配置并重新评估，无「保存」按钮。
+  只改 `tiers[].disks`，`ruleEngine`/`mediaTrust`/`watermark` 一概不动。
+- 可选卷的取舍：≥1 PiB 的虚拟盘（本机 `U:`）直接不进选项；剩余 <1 GiB 的卷仍列出但按钮置灰并说明原因（本机 `K:`）；
+  拿不到容量的卷（网络盘/虚拟挂载）不拦，悬停说明。
+- 配置里挂的卷不在本机时，显示卷 ID 并标「不在线」，不假装在线。
+
+**验收**：新机缺配置 → 点一次按钮得到可评估的配置（盘位与本机物理盘一致，规则与模板逐字节相同）；
+页面上点「J:」挂到 Cold → 配置里 `tiers[Cold].disks` 出现该卷 → 待写清单随目标盘变化；再点一次摘掉 → 恢复原状。
 
 ### FR-13 非本机卷只读浏览（P1）
 

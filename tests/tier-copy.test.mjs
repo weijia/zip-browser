@@ -21,6 +21,7 @@ import { allowDirectory } from '../server/fs-service.js';
 import { tierPathFor, makeCopyRecord } from '../web/copy-store.js';
 import { copyActionState, volumeAbsolutePath } from '../web/tier-model.js';
 import { renderTierHtml } from '../web/tier-view.js';
+import { recommendTierDisks, buildDraftConfig, writeTierConfig } from '../web/tier-actions.js';
 
 async function tmpdir(tag) {
   return fs.mkdtemp(path.join(os.tmpdir(), `zb-tier-${tag}-`));
@@ -253,4 +254,187 @@ test('副本记录：targetId 用 vol:<卷ID>，remotePath 用落点相对路径
   assert.equal(record.status, 'active');
   assert.equal(record.remoteDir, 'archive/2026/vol_A401_stuff-1a2b3c4d/docs');
   assert.equal(record.remoteName, 'a.txt');
+});
+// ---- 配置生成 ----
+
+/** 本机形态夹具：内置 NVMe 480GiB（C）+ 外接 USB 55GiB（J/K）+ 一个 1PiB 虚拟盘（U）。 */
+function realHostInfo() {
+  return {
+    volumes: { C: 'A401-6B8F', J: '4E21-0000', K: '8281-15CC', U: '7360-56ED' },
+    volumeUsage: {
+      C: { sizeBytes: 510275874816, freeBytes: 42338455552, usedPercent: 0.917 },
+      J: { sizeBytes: 59986018304, freeBytes: 37083938816, usedPercent: 0.3818 },
+      K: { sizeBytes: 33277440, freeBytes: 1087488, usedPercent: 0.9673 },
+      U: { sizeBytes: 2 ** 50, freeBytes: 2 ** 50, usedPercent: 0 },
+    },
+    physicalDisks: {
+      0: { diskNumber: 0, busType: 'SCSI', sizeBytes: 512105932800, letters: ['C'] },
+      1: { diskNumber: 1, busType: 'USB', sizeBytes: 60019868160, letters: ['J', 'K'] },
+    },
+  };
+}
+
+test('recommendTierDisks：内置盘进 Stage/Hot，USB 盘进 Cold，1 PiB 虚拟盘排除、Archive 不猜', () => {
+  const { disks, notes } = recommendTierDisks(realHostInfo());
+  assert.deepEqual(disks.Stage, ['vol:A401-6B8F']);
+  assert.deepEqual(disks.Hot, ['vol:A401-6B8F']);
+  assert.deepEqual(disks.Cold, ['vol:4E21-0000']);
+  assert.deepEqual(disks.Archive, []);
+  assert.deepEqual(disks.Warm, []);
+  assert.ok(!JSON.stringify(disks).includes('7360-56ED'), '1 PiB 虚拟盘不能当落点');
+  assert.equal(notes.length, 4);
+  assert.match(notes.join('；'), /Archive 要求异地/);
+});
+
+test('recommendTierDisks：没有盘信息时全部留空，不瞎猜', () => {
+  const { disks } = recommendTierDisks({});
+  assert.deepEqual(disks, { Stage: [], Hot: [], Warm: [], Cold: [], Archive: [] });
+});
+
+test('recommendTierDisks：拿不到 busType 时只认系统盘 C 当内置', () => {
+  const hostInfo = { volumes: { C: 'A401-6B8F', D: 'DDDD-1111' }, volumeUsage: { C: { sizeBytes: 100 }, D: { sizeBytes: 200 } } };
+  const { disks } = recommendTierDisks(hostInfo);
+  assert.deepEqual(disks.Hot, ['vol:A401-6B8F'], '总线未知时不能按容量把 D: 当内置');
+  assert.deepEqual(disks.Cold, [], '总线未知时不能猜外接盘');
+});
+
+test('buildDraftConfig：保留模板规则，只改 tiers[].disks，并留下生成痕迹', () => {
+  const template = {
+    schemaVersion: 2,
+    tiers: [
+      { id: 'Stage', alwaysOnline: true, disks: [] },
+      { id: 'Hot', alwaysOnline: true, disks: ['vol:OLD'] },
+      { id: 'Cold', alwaysOnline: false, disks: [] },
+      { id: 'Archive', offsite: true, disks: [] },
+    ],
+    ruleEngine: { baseMatrix: { normal: { migration: { copies: [{ tier: 'Cold', count: 1 }] } } } },
+  };
+  const { config, notes } = buildDraftConfig({ template, hostInfo: realHostInfo(), at: Date.UTC(2026, 11, 6) });
+  assert.deepEqual(config.tiers.find((tier) => tier.id === 'Hot').disks, ['vol:A401-6B8F'], '旧占位值必须被替换');
+  assert.deepEqual(config.tiers.find((tier) => tier.id === 'Cold').disks, ['vol:4E21-0000']);
+  assert.deepEqual(config.tiers.find((tier) => tier.id === 'Archive').disks, []);
+  assert.deepEqual(config.ruleEngine, template.ruleEngine, '规则部分一个字都不能动');
+  assert.equal(config.generated.by, 'tier-dashboard');
+  assert.equal(config.generated.at, '2026-12-06T00:00:00.000Z');
+  assert.deepEqual(config.generated.notes, notes);
+});
+
+test('buildDraftConfig：没有模板直接报错，不返回半成品', () => {
+  assert.throws(() => buildDraftConfig({ hostInfo: realHostInfo() }), /缺少配置模板/);
+});
+
+test('writeTierConfig：建目录失败也要落盘（后端不认 recursive）', async () => {
+  const calls = [];
+  const fp = {
+    mkdir: async (dir, options) => {
+      calls.push(['mkdir', dir, options]);
+      if (options) throw new Error('ENOTSUP'); // 模拟不认 recursive 的后端
+    },
+    writeFile: async (target, text) => { calls.push(['writeFile', target, text]); },
+  };
+  const path = await writeTierConfig({ schemaVersion: 2 }, { fp });
+  assert.equal(path, 'tier/config/tier-config.json');
+  assert.deepEqual(calls[0], ['mkdir', 'tier/config', { recursive: true }]);
+  assert.deepEqual(calls[1], ['mkdir', 'tier/config', undefined]);
+  assert.equal(calls[2][0], 'writeFile');
+  assert.equal(calls[2][1], 'tier/config/tier-config.json');
+  assert.match(calls[2][2], /"schemaVersion": 2/);
+  assert.ok(calls[2][2].endsWith('\n'));
+});
+
+test('writeTierConfig：没有数据组 fs 时明确报错', async () => {
+  await assert.rejects(writeTierConfig({}, { fp: null }), /数据同步组未就绪/);
+});
+
+import { tierEditorModel, toggleTierDisk } from '../web/tier-actions.js';
+
+function cfg(tiers) {
+  return { schemaVersion: 2, ruleEngine: { mergeOrder: ['base'] }, tiers };
+}
+
+test('tierEditorModel：列出层与可选卷，虚拟盘不进选项', () => {
+  const config = cfg([
+    { id: 'Stage', disks: ['vol:A401-6B8F'] },
+    { id: 'Cold', disks: ['vol:4E21-0000'] },
+    { id: 'Archive', offsite: true, disks: [] },
+  ]);
+  const editor = tierEditorModel({ rawConfig: config, hostInfo: realHostInfo() });
+  assert.deepEqual(editor.options.map((o) => o.letter), ['C', 'J', 'K'], 'U: 是 1 PiB 虚拟盘，不能出现在选项里');
+  const k = editor.options.find((o) => o.letter === 'K');
+  assert.match(k.blocked, /只剩/, 'K: 只剩 1 MiB 的卷要标出来，不能让人误点');
+  assert.equal(editor.options.find((o) => o.letter === 'C').blocked, '', '正常卷不该被拦');
+  assert.equal(editor.path, 'tier/config/tier-config.json');
+  const stage = editor.tiers.find((t) => t.id === 'Stage');
+  assert.deepEqual(stage.disks, [{ diskId: 'vol:A401-6B8F', letter: 'C', online: true }]);
+  const archive = editor.tiers.find((t) => t.id === 'Archive');
+  assert.equal(archive.offsite, true);
+  assert.deepEqual(archive.disks, []);
+});
+
+test('tierEditorModel：配置里的卷不在本机时标成不在线', () => {
+  const editor = tierEditorModel({
+    rawConfig: cfg([{ id: 'Cold', disks: ['vol:ZZZZ-9999'] }]),
+    hostInfo: realHostInfo(),
+  });
+  assert.deepEqual(editor.tiers[0].disks, [{ diskId: 'vol:ZZZZ-9999', letter: '', online: false }]);
+});
+
+test('tierEditorModel：没有 tiers 时返回 null，不渲染空壳面板', () => {
+  assert.equal(tierEditorModel({ rawConfig: {}, hostInfo: realHostInfo() }), null);
+});
+
+test('toggleTierDisk：挂上/摘掉只动 tiers[].disks，规则原样保留', () => {
+  const config = cfg([{ id: 'Hot', disks: ['vol:A401-6B8F'] }, { id: 'Cold', disks: [] }]);
+  const added = toggleTierDisk(config, 'Cold', '4E21-0000', true);
+  assert.equal(added.changed, true);
+  assert.deepEqual(added.config.tiers[1].disks, ['vol:4E21-0000']);
+  assert.deepEqual(added.config.tiers[0].disks, ['vol:A401-6B8F'], '别的层不能被顺手改动');
+  assert.deepEqual(added.config.ruleEngine, { mergeOrder: ['base'] }, '规则矩阵不能被改写');
+  assert.deepEqual(config.tiers[1].disks, [], '原对象不能被就地修改');
+});
+
+test('toggleTierDisk：重复挂同一卷不产生重复项，且报告未变更', () => {
+  const config = cfg([{ id: 'Hot', disks: ['vol:A401-6B8F'] }]);
+  const again = toggleTierDisk(config, 'Hot', 'vol:A401-6B8F', true);
+  assert.equal(again.changed, false);
+  assert.deepEqual(again.config.tiers[0].disks, ['vol:A401-6B8F']);
+});
+
+test('toggleTierDisk：摘掉不存在的卷不报错也不改配置', () => {
+  const config = cfg([{ id: 'Hot', disks: ['vol:A401-6B8F'] }]);
+  const removed = toggleTierDisk(config, 'Hot', 'DDDD-1111', false);
+  assert.equal(removed.changed, false);
+  assert.deepEqual(removed.config.tiers[0].disks, ['vol:A401-6B8F']);
+});
+
+test('层位面板渲染：已挂的按钮带 on，点上去能看出是哪一层哪个卷', () => {
+  const config = cfg([
+    { id: 'Stage', disks: ['vol:A401-6B8F'] },
+    { id: 'Cold', offsite: true, disks: [] },
+  ]);
+  const html = renderTierHtml({
+    generatedAt: Date.now(),
+    missingConfig: false,
+    degraded: [],
+    bundles: [],
+    summary: { files: 0 },
+    queue: [],
+    cards: {
+      stage: { tier: 'hot', disks: [], worstPercent: -1, warnPercent: 90 },
+      queue: { total: 0, executable: 0, overdue: 0, pendingLanded: false },
+      online: { total: 0, online: 0 },
+      verify: { anomalies: 0 },
+      fleet: null,
+    },
+    alerts: [],
+    devices: [],
+    files: [],
+    fleet: null,
+    editor: tierEditorModel({ rawConfig: config, hostInfo: realHostInfo() }),
+  });
+  assert.match(html, /层位设置/);
+  assert.match(html, /data-action="tier-disk-toggle"[^>]*data-tier="Stage"[^>]*data-volume="A401-6B8F"[^>]*data-on="1"/);
+  assert.match(html, /data-tier="Cold"[^>]*data-volume="A401-6B8F"[^>]*data-on="0"/);
+  assert.match(html, /要求异地/, 'Archive/异地这种属性要显示出来，人才能判断该不该挂');
+  assert.match(html, /data-tier="Stage" data-volume="8281-15CC"[^>]*disabled/, '空间见底的 K: 按钮要置灰');
 });

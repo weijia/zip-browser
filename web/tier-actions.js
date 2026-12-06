@@ -6,8 +6,88 @@
 // 为什么必须记账：`diffSpec` 判断「这份副本够不够」只认 /copies 里 status=active 的记录，
 // 记不上账的话文件已经复制过去了，看板还会一直显示「待写」，下次又会重搬一遍。
 
-import { appendCopyRecords, makeCopyRecord, TIER_ROOT_DIRNAME } from './copy-store.js';
-import { getConnectedFs } from './manifest-sync.js';
+import { appendCopyRecords, makeCopyRecord, TIER_ROOT_DIRNAME, TIER_CONFIG_PATH } from './copy-store.js';
+import { getConnectedFs, getDataGroupFs } from './manifest-sync.js';
+
+/** 单卷 ≥1 PiB 是虚拟盘占位值（本机 U: 实测 2^50），不能当落点。 */
+const IMPLAUSIBLE_BYTES = 2 ** 50;
+/** 剩余不到 1 GiB 的卷挂上去也放不下东西（本机 K: 只剩 1 MiB），按钮置灰。 */
+const MIN_USABLE_BYTES = 1024 ** 3;
+
+/**
+ * 按本机盘的类型推荐层位：内置盘 → Stage/Hot，外接 USB 盘 → Cold。
+ *
+ * 只做「能自证」的判断：盘的总线类型和容量都来自 /api/hostinfo，判不出来就留空。
+ * Archive 要求异地，属于人的决定，永远不自动填。
+ */
+export function recommendTierDisks(hostInfo) {
+  const volumes = hostInfo?.volumes || {};
+  const usage = hostInfo?.volumeUsage || {};
+  const busOfLetter = new Map();
+  for (const disk of Object.values(hostInfo?.physicalDisks || {})) {
+    for (const letter of Array.isArray(disk?.letters) ? disk.letters : []) {
+      busOfLetter.set(String(letter).replace(/:$/, '').toUpperCase(), String(disk?.busType || '').toUpperCase());
+    }
+  }
+
+  const rows = [];
+  for (const [letter, volumeId] of Object.entries(volumes)) {
+    if (!volumeId) continue;
+    const key = String(letter).replace(/:$/, '').toUpperCase();
+    const row = usage[key] || usage[letter] || null;
+    const sizeBytes = Number(row?.sizeBytes) || 0;
+    if (sizeBytes >= IMPLAUSIBLE_BYTES) continue; // 虚拟盘，不当落点
+    rows.push({ letter: key, volumeId: String(volumeId), bus: busOfLetter.get(key) || '', sizeBytes });
+  }
+  rows.sort((a, b) => b.sizeBytes - a.sizeBytes);
+
+  const usb = rows.filter((row) => row.bus === 'USB');
+  // 总线未知的行不参与「内置盘」排序（否则会按容量把 D: 之类当成内置盘）。
+  const internal = rows.filter((row) => row.bus && row.bus !== 'USB');
+  // 完全没有总线信息时退一步：只认系统盘（C），其余不猜。
+  const hot = internal[0] || rows.find((row) => row.letter === 'C') || null;
+  const cold = usb[0] || null;
+
+  const vol = (row) => (row ? [`vol:${row.volumeId}`] : []);
+  const notes = [];
+  if (hot) notes.push(`内置盘 ${hot.letter}:（${hot.bus || '总线未知'}）→ Stage / Hot`);
+  else notes.push('没认出内置盘：Stage / Hot 留空');
+  if (cold) notes.push(`外接盘 ${cold.letter}:（USB）→ Cold`);
+  else notes.push('没有外接 USB 盘：Cold 留空');
+  notes.push('Archive 要求异地，留空等你指定');
+  notes.push('Warm 留空（没有中间层需求就先不用）');
+
+  return {
+    disks: { Stage: vol(hot), Hot: vol(hot), Warm: [], Cold: vol(cold), Archive: [] },
+    notes,
+  };
+}
+
+/** 用模板 + 推荐层位拼出一份可用的配置；规则部分原样保留。 */
+export function buildDraftConfig({ template, hostInfo, at = Date.now() } = {}) {
+  if (!template || typeof template !== 'object') throw new Error('缺少配置模板，无法生成');
+  const { disks, notes } = recommendTierDisks(hostInfo);
+  const config = JSON.parse(JSON.stringify(template));
+  config.tiers = (Array.isArray(config.tiers) ? config.tiers : []).map((tier) => ({
+    ...tier,
+    disks: Array.isArray(disks[tier.id]) ? [...disks[tier.id]] : [],
+  }));
+  config.generated = { by: 'tier-dashboard', at: new Date(at).toISOString(), notes };
+  return { config, notes };
+}
+
+/** 写进数据组：先建目录（后端不一定认 recursive），再整体覆写。 */
+export async function writeTierConfig(config, { fp, path = TIER_CONFIG_PATH } = {}) {
+  const fs = fp || getDataGroupFs() || getConnectedFs()?.fp;
+  if (!fs || typeof fs.writeFile !== 'function') throw new Error('数据同步组未就绪，写不了配置');
+  const dir = String(path).split('/').slice(0, -1).join('/');
+  if (dir && typeof fs.mkdir === 'function') {
+    try { await fs.mkdir(dir, { recursive: true }); }
+    catch { try { await fs.mkdir(dir); } catch { /* 已存在或建不了，交给 writeFile 报错 */ } }
+  }
+  await fs.writeFile(path, `${JSON.stringify(config, null, 2)}\n`);
+  return path;
+}
 
 /** 目标卷上的落脚根：`<盘符>:\zip-tiers`。 */
 export function destRootFor(letter) {
@@ -99,4 +179,88 @@ export async function runCopyAction(row, { api, status } = {}) {
   }
 
   return { ok: true, result, record, message: `${message}，已记账` };
+}
+// ---- 界面上改层位（点选即保存） ----
+
+/**
+ * 编辑面板的数据：每层一行，列出「当前挂了哪些卷」和「可选的卷」。
+ *
+ * 可选卷只列本机真实挂载、且有可信容量的卷——虚拟盘（≥1 PiB）和空壳卷不参与，
+ * 免得点一下就把整个层指到一个假落点。
+ */
+export function tierEditorModel({ rawConfig, hostInfo } = {}) {
+  const tiers = Array.isArray(rawConfig?.tiers) ? rawConfig.tiers : [];
+  if (!tiers.length) return null;
+  const volumes = hostInfo?.volumes || {};
+  const usage = hostInfo?.volumeUsage || {};
+  const busOfLetter = new Map();
+  for (const disk of Object.values(hostInfo?.physicalDisks || {})) {
+    for (const letter of Array.isArray(disk?.letters) ? disk.letters : []) {
+      busOfLetter.set(String(letter).replace(/:$/, '').toUpperCase(), String(disk?.busType || '').toUpperCase());
+    }
+  }
+  const letterOf = new Map();
+  const options = [];
+  for (const [letter, volumeId] of Object.entries(volumes)) {
+    if (!volumeId) continue;
+    const key = String(letter).replace(/:$/, '').toUpperCase();
+    const row = usage[key] || usage[letter] || null;
+    const sizeBytes = Number(row?.sizeBytes) || 0;
+    if (sizeBytes >= IMPLAUSIBLE_BYTES) continue;
+    letterOf.set(String(volumeId), key);
+    // 空间见底的卷仍然列出来，但点不动——静默隐藏会让人以为盘没插上。
+    // 拿不到容量的卷（网络盘/虚拟挂载）不拦，只在悬停里说明，挂不挂由人决定。
+    const freeBytes = Number(row?.freeBytes) || 0;
+    const blocked = sizeBytes > 0 && freeBytes < MIN_USABLE_BYTES
+      ? `只剩 ${Math.floor(freeBytes / 1024 ** 2)} MiB，不够放东西`
+      : '';
+    options.push({
+      letter: key,
+      volumeId: String(volumeId),
+      bus: busOfLetter.get(key) || '',
+      sizeBytes,
+      freeBytes,
+      blocked,
+    });
+  }
+  options.sort((a, b) => a.letter.localeCompare(b.letter));
+
+  return {
+    path: TIER_CONFIG_PATH,
+    options,
+    tiers: tiers.map((tier) => ({
+      id: String(tier.id || ''),
+      offsite: tier.offsite === true,
+      alwaysOnline: tier.alwaysOnline === true,
+      disks: (Array.isArray(tier.disks) ? tier.disks : []).map((diskId) => ({
+        diskId: String(diskId),
+        letter: letterOf.get(String(diskId).replace(/^vol:/, '')) || '',
+        online: letterOf.has(String(diskId).replace(/^vol:/, '')),
+      })),
+    })),
+  };
+}
+
+/**
+ * 切换某一层与某个卷的关系，返回新配置（不改原对象）。
+ * 只动 `tiers[].disks`，其余字段（规则矩阵、护栏、信任策略）原样保留。
+ */
+export function toggleTierDisk(config, tierId, volumeId, enabled) {
+  const target = `vol:${String(volumeId).replace(/^vol:/, '')}`;
+  let changed = false;
+  const tiers = (Array.isArray(config?.tiers) ? config.tiers : []).map((tier) => {
+    if (String(tier.id) !== String(tierId)) return tier;
+    const current = (Array.isArray(tier.disks) ? tier.disks : []).map(String);
+    const has = current.includes(target);
+    if (enabled && !has) {
+      changed = true;
+      return { ...tier, disks: [...current, target] };
+    }
+    if (!enabled && has) {
+      changed = true;
+      return { ...tier, disks: current.filter((diskId) => diskId !== target) };
+    }
+    return tier;
+  });
+  return { config: { ...config, tiers }, changed };
 }

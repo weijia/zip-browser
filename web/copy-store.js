@@ -56,6 +56,13 @@ export function remotePathFor(year, bundleKey, rel) {
 /** 目标卷上分层落脚的根目录名：`<盘符>:\zip-tiers\<层>\...`。 */
 export const TIER_ROOT_DIRNAME = 'zip-tiers';
 
+/**
+ * 分层配置在数据组里的位置。数据组 fs 的根就是内容根（`copies/`、`ufs/` 都在这层），
+ * 所以配置落在 `tier/config/` 下；带 `app_data/` 前缀的旧路径只当迁移来源读。
+ */
+export const TIER_CONFIG_PATH = 'tier/config/tier-config.json';
+export const TIER_CONFIG_LEGACY_PATH = 'app_data/tier/config/tier-config.json';
+
 /** 分层落点相对路径：`<层>/<年>/<bundleKey>/<rel>`（相对 zip-tiers 根）。 */
 export function tierPathFor(tier, year, bundleKey, rel) {
   const clean = normalizeRel(rel);

@@ -62,7 +62,9 @@ test('renderTierHtml：告警分级与降级都渲染出来', async () => {
 test('renderTierHtml：缺配置时只提示路径，不输出假数字', async () => {
   const html = renderTierHtml(composeTierView({ rawConfig: null, files: [{ fileKey: 'vol:x/a' }], bundles: [], degraded: [] }));
   assert.ok(html.includes('还没有分层配置'));
-  assert.ok(html.includes('app_data/tier/config/tier-config.json'));
+  // 数据组 fs 的根就是内容根，配置在 `tier/config/` 下；带 app_data 前缀的是旧路径，不能再引导人去写。
+  assert.ok(html.includes('tier/config/tier-config.json'));
+  assert.ok(!html.includes('app_data/tier/config/tier-config.json'));
   assert.ok(!html.includes('Stage 用水位'));
   assert.ok(!html.includes('undefined'));
 });

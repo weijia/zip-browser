@@ -282,6 +282,12 @@ async function handleApi(req, res, url) {
     const body = await readJson(req);
     return json(res, 200, await copyInto(body));
   }
+  // 配置模板：生成草稿配置时用，只读仓库里的那份，不让浏览器凭空造规则。
+  if (req.method === 'GET' && pathname === '/api/tier/config-template') {
+    const file = path.join(ROOT_DIR, 'configs', 'tier-config.template.json');
+    const text = await fs.readFile(file, 'utf8');
+    return json(res, 200, JSON.parse(text));
+  }
 
   // WebDAV 远端上传：预检额度与执行上传分开，前端确认框先显示预计流量。
   if (req.method === 'POST' && pathname === '/api/drive/webdav/quota') {
