@@ -11,6 +11,10 @@
 ## 本机网络情况
 
 - 2026-12-05 实测：`git ls-remote https://github.com/...` 曾出现 `Recv failure: Connection was reset`，但浏览器能正常打开 github.com，隔一段时间重试又恢复。判断为链路抖动，不要一次失败就认定 GitHub 不可达。
+- 2026-12-06 实测（当天两次推不上）：先是 `Connection timed out after 300009 ms`，复测变成 `Failed to connect to github.com port 443`，第三次 `Recv failure: Connection was reset`。
+  当时 `weijia432` 备用仓已落后 42 个提交（`main = 9ac3624`），直接 `git push https://gitee.com/weijia432/zip-browser.git HEAD:main`
+  成功（`9ac3624..9db60d7`）；约 3 分钟后再推 `origin` 就通了（`b3ae4b0..9db60d7`），两个远端头一致。
+  结论：**GitHub 断的时候不必等**，先落到备用仓，再回头补推 origin 并用 `ls-remote` 校验；别只用一次失败就宣布封网。
 - Gitee 侧两条链路都可用：`weijia`（镜像方向）与 `weijia432`（备用）。
 
 ## 推荐的同步顺序
