@@ -519,3 +519,21 @@ test('明细树的目录身份用路径：队列顺序变了，dir-key 与 paren
   // 文件行只记父目录，可见性靠一路往上问。
   assert.match(a.queue, /<tr data-parent-key="vol:BEDE-7CA6\/AllBackup\/docs\/sub"[^>]*>[\s\S]*?b\.txt/);
 });
+// —— 没连上同步组 ≠ 缺配置 ——
+// 真实场景：在内置浏览器新开一个标签页，组还没连上，页面却写「数据链路是通的，只缺配置」，
+// 于是人去「生成草稿配置」，其实一个 ufs 快照都没读到。
+test('连不上同步组时不能显示成「只缺配置」', async () => {
+  const { composeTierView } = await import('../web/tier-model.js');
+  const { renderTierHtml } = await import('../web/tier-view.js');
+
+  const offline = composeTierView({ connected: false, degraded: ['数据同步组未就绪，读不到配置与副本事实'] });
+  assert.equal(offline.missingConfig, true);
+  assert.equal(offline.noGroup, true);
+  const html = renderTierHtml(offline);
+  assert.match(html, /同步组还没连上/);
+  assert.doesNotMatch(html, /数据链路是通的/);
+
+  const online = composeTierView({ connected: true });
+  assert.equal(online.noGroup, false);
+  assert.match(renderTierHtml(online), /数据链路是通的/);
+});

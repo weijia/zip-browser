@@ -67,6 +67,15 @@ function cardHtml(label, value, hint, tone = '') {
 }
 
 function missingConfigHtml(view) {
+  // 没连上同步组：一个 ufs 快照、一条副本都没读到，这时候说「只缺配置」是误导。
+  if (view.noGroup) {
+    return `<div class="tier-block">
+      <div class="tier-block-title">同步组还没连上</div>
+      <p class="tier-note">这一页全部读自数据同步组（ufs 快照、ufs-tags、copies、tier 配置）。
+      现在读不到任何一份，所以「缺配置」不代表真的没有配置——先点顶部<b>同步收藏</b>连上组，再回来刷新。</p>
+      <p class="tier-note"><span class="tier-hint-inline">注意：新开的标签页可能还在等组就绪；原标签页连着的组不会自动共享。</span></p>
+    </div>`;
+  }
   return `<div class="tier-block">
     <div class="tier-block-title">还没有分层配置</div>
     <p class="tier-note">这份配置里只有两样东西：<b>每个层放在哪个卷</b>（<code>tiers[].disks</code>）和

@@ -6,10 +6,11 @@
 //
 // 分工：tier-model 负责算（纯函数），tier-view 负责拼 HTML（纯字符串），本文件只负责取数与挂载。
 
-import { getDataGroupFs, getConnectedFs, listDataGroupFs } from './manifest-sync.js';
+import { getDataGroupFs, getConnectedFs } from './manifest-sync.js';
 import { listBundleYears, listBundles, readBundle } from './ufs-store.js';
 import { readUfsTags } from './tags-sharded.js';
 import { readCopyRecordsFromGroups, buildCopyIndex } from './copy-store.js';
+import { readCopiesAll } from './copies-lookup.js';
 import { hostDisksCachedDoc } from './host-disks-panel.js';
 import { createDeviceRegistryStore } from './device-registry-store.js';
 import { composeTierView, resolveNodeTags, fileKeyForNode, matrixModel, subtreeGroups } from './tier-model.js';
@@ -828,43 +829,6 @@ function findQueueRow(fileKey, diskId, tier) {
 }
 
 /**
- * 副本记录：把「所有已加载的数据组」都读一遍再合并。
- *
- * 写回与读回可能不在同一个组（同步面板换过组、default 组重建过、两个实例并存），
- * 只读选中组就会让已经发生的搬运在页面上变成「副本数没增加」。合并安全：
- * `buildCopyIndex` 按 id 去重，同 id 以 publishedAt 新的为准。
- */
-async function readCopiesEverywhere(connected, rawConfig = null) {
-  let groups = [];
-  try {
-    groups = await listDataGroupFs();
-  } catch {
-    groups = [];
-  }
-  if (!Array.isArray(groups) || !groups.length) {
-    groups = connected?.fp ? [{ id: '', fp: connected.fp, pathFor: connected.pathFor }] : [];
-  }
-  return readCopyRecordsFromGroups(groups, { extraTargets: knownCopyTargets(rawConfig) });
-}
-
-/**
- * 配置里已经点名的副本目标（层的挂盘 + 磁盘字典的键）。
- * `copies/` 那层的目录列表可能落后：新建的目标目录第一次出现时不一定列得到，
- * 只按列表遍历就会整个目标都漏掉，看上去就是「副本数没增加」。
- * 已知目标按路径直接读，不依赖父目录列举。
- */
-function knownCopyTargets(rawConfig) {
-  const out = new Set();
-  for (const tier of Array.isArray(rawConfig?.tiers) ? rawConfig.tiers : []) {
-    for (const disk of Array.isArray(tier?.disks) ? tier.disks : []) {
-      if (disk) out.add(String(disk));
-    }
-  }
-  for (const id of Object.keys(rawConfig?.disks || {})) out.add(String(id));
-  return [...out];
-}
-
-/**
  * 拉一份现状快照：配置 + 文件事实 + 标签 + 副本 + 主机遥测。
  * `configOverride` 用于「刚写完配置、马上要重绘」的场景：数据组 fs 对同一路径的
  * 读可能落后于写（本地副本缓存），读回来是旧的就会看着像没生效、非刷新页面不可。
@@ -941,8 +905,8 @@ async function loadSnapshot({ configOverride = null } = {}) {
   // 不要退化成「空账本」——那等于对外宣称「一个副本都没有」。
   if (connected?.fp) {
     try {
-      const copies = await readCopiesEverywhere(connected, rawConfig);
-      copyIndex = buildCopyIndex(copies.records);
+      const copies = await readCopiesAll({ connected, config: rawConfig });
+      copyIndex = copies.index;
       const used = copies.sources.filter((source) => source.count > 0);
       if (used.length > 1) {
         const detail = used.map((source) => `${source.id || '当前组'} ${source.count} 条`).join('、');
@@ -1036,7 +1000,13 @@ export async function renderTierDashboard(options = {}) {
 
 /** 用一份「事实 + 配置」算出整页视图。改规则时换掉配置、复用事实。 */
 function buildView(snapshot) {
-  const view = composeTierView({ ...snapshot, generatedAt: Date.now() });
+  const view = composeTierView({
+    ...snapshot,
+    // 连没连上数据组要一路传到视图：没连上时一个字节都没读到，
+    // 不能显示成「只缺配置」。
+    connected: Boolean(getConnectedFs()?.fp),
+    generatedAt: Date.now(),
+  });
   // 层位编辑面板只依赖「已有配置 + 本机卷」，缺配置时不渲染。
   view.editor = tierEditorModel({ rawConfig: snapshot.rawConfig, hostInfo: snapshot.hostInfo });
   // 规则矩阵面板：行/列取自 labels，格子取自 baseMatrix，缺格要显式标出来。
@@ -1095,7 +1065,7 @@ async function refreshInPlace({ config = null, message = '', rereadFacts = false
     const fresh = (Array.isArray(records) ? records : []).filter(Boolean);
     if (connected?.fp) {
       try {
-        const copies = await readCopiesEverywhere(connected, snapshot.rawConfig);
+        const copies = await readCopiesAll({ connected, config: snapshot.rawConfig });
         // 刚写成功的记录优先：数据组对同一路径的读可能落后于写（缓存或换组），
         // 只信重读会让页面显示「搬完了但副本数没增加」。同一 id 以 publishedAt 新的为准。
         snapshot = { ...snapshot, copyIndex: buildCopyIndex([...fresh, ...copies.records]) };

@@ -522,3 +522,20 @@ test('copyInto 支持 destRel：落点相对路径原样使用，不按 tier/yea
   await assert.rejects(() => copyInto({ sourcePath: src, destRoot, destRel: 'C:/Windows/x.bin' }), /相对路径/);
   await fs.rm(root, { recursive: true, force: true });
 });
+// —— 副本目标的兜底清单 ——
+// 「搬完看不见」的真实成因之一是：新建的目标目录不在 copies/ 的列表里。
+// 配置里已经点名的盘必须能补进读取清单（顺序无关、去重、非法值忽略）。
+test('copyTargetsOfConfig：层的挂盘 + 磁盘字典的键都要补进副本读取清单', async () => {
+  const { copyTargetsOfConfig } = await import('../web/tier-model.js');
+  const targets = copyTargetsOfConfig({
+    tiers: [
+      { id: 'Hot', disks: ['vol:A401-6B8F'] },
+      { id: 'Archive', disks: ['vol:A47A-8033', 'vol:58D0-CCB4', 'vol:A47A-8033'] },
+      { id: 'Cold', disks: [] },
+      { id: 'Broken' },
+    ],
+    disks: { 'vol:1EFA-B734': { maxPercent: 0.9 } },
+  });
+  assert.deepEqual([...targets].sort(), ['vol:1EFA-B734', 'vol:A401-6B8F', 'vol:A47A-8033', 'vol:58D0-CCB4'].sort());
+  assert.deepEqual(copyTargetsOfConfig(null), []);
+});

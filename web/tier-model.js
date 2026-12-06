@@ -337,6 +337,25 @@ export function diskProps(diskId, config) {
   };
 }
 
+/**
+ * 配置里已经点名的副本目标（层的挂盘 + 磁盘字典的键）。
+ *
+ * 读 `copies/` 时用它兜底：那层目录列表可能落后，新建的目标目录第一次出现时
+ * 不一定列得到，只按列表遍历会整个目标都漏掉 —— 表现就是「搬完了、副本数没增加」。
+ */
+export function copyTargetsOfConfig(rawConfig) {
+  const out = new Set();
+  for (const tier of Array.isArray(rawConfig?.tiers) ? rawConfig.tiers : []) {
+    for (const disk of Array.isArray(tier?.disks) ? tier.disks : []) {
+      if (disk) out.add(String(disk));
+    }
+  }
+  const disks = rawConfig?.disks;
+  const ids = disks instanceof Map ? [...disks.keys()] : Object.keys(disks || {});
+  for (const id of ids) out.add(String(id));
+  return [...out];
+}
+
 /** bundle 源 + 节点 rel → fileKey（与 copy-store.volumeFileKey 同规则，此处独立实现以保持纯函数）。 */
 export function fileKeyForNode(meta, rel, hostId = 'pc') {
   const source = meta?.source || {};
@@ -742,8 +761,11 @@ export function composeTierView(input = {}) {
   const bundles = asArray(input.bundles);
   const files = asArray(input.files);
   const fleet = buildFleet({ identity: input.identity, hostInfo: input.hostInfo });
+  // 没连上数据组和「连上了但没配置」是两件事：前者一个字节都没读到，
+  // 这时说「数据链路是通的，只缺配置」会把人引到错的方向。
+  const noGroup = input.connected === false;
   if (!input.rawConfig) {
-    return { missingConfig: true, degraded, bundles, files, fleet };
+    return { missingConfig: true, noGroup, degraded, bundles, files, fleet };
   }
   const config = normalizeConfig(input.rawConfig);
   const index = input.copyIndex || { byFileKey: new Map(), byId: new Map() };

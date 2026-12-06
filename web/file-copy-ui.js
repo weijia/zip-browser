@@ -3,6 +3,7 @@
 // 不读写文件、不上传内容，事实源仍是数据组的 /file-copy-refs。
 
 import { copyRefsFor } from './manifest-selection.js';
+import { fileKeyForNode } from './tier-model.js';
 
 function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, (char) => ({
@@ -111,6 +112,44 @@ export function ufsCopyBadgeSlotHtml(node, localPath, copies) {
     size: Number(node.size) || 0,
     mtime: Number(node.mtime) || 0,
   }, refs);
+}
+
+/**
+ * 分层副本槽：这个文件在 `copies/` 账里有几份 active、分别落在哪块盘。
+ *
+ * 与分层页读的是同一份事实（`web/copies-lookup.js` 的 `readCopiesAll`），按 fileKey 查，
+ * 所以两处份数不会打架。`index` 为空表示**账没读到**（同步组未就绪 / copies 读失败），
+ * 显示「副本 ?」而不是「副本 0」——后者是在断言「一份副本都没有」。
+ *
+ * @param {object} input
+ * @param {object|null} input.index  buildCopyIndex 的结果
+ * @param {object} input.meta        bundle 元数据（fileKey 由它 + rel 得出）
+ * @param {object} input.node        ufs 节点
+ * @param {Map}    [input.letters]   卷 ID → 盘符
+ */
+export function ufsCopyFactBadgeHtml({ index = null, meta = null, node = null, letters = null } = {}) {
+  if (!node || node.type === 'dir') return '';
+  if (!index) {
+    return '<span class="ufs-copy-fact unknown" title="副本账没读到：数据同步组未就绪，或 copies/ 读取失败">副本 ?</span>';
+  }
+  const key = fileKeyForNode(meta, node.rel);
+  const records = (key && index.byFileKey?.get?.(key)) || [];
+  const active = records.filter((record) => record?.status === 'active');
+  const lookup = letters instanceof Map ? letters : new Map();
+  const where = active.map((record) => {
+    const target = String(record.targetId || '');
+    const volume = target.replace(/^vol:/i, '');
+    const letter = lookup.get(volume) || lookup.get(target) || '';
+    // 有盘符就写 `D:`（一眼能对上「此电脑」里的盘），没有就退回卷 ID。
+    return letter ? `${letter}:` : (volume || target || '?');
+  });
+  const title = active.length
+    ? active.map((record) => `${record.targetId} → ${record.remotePath}`).join('\n')
+    : 'copies/ 里这个文件没有 active 副本';
+  const label = active.length
+    ? `副本 ${active.length}${where.length ? ` · ${where.join(' ')}` : ''}`
+    : '副本 0';
+  return `<span class="ufs-copy-fact ${active.length ? 'ok' : 'none'}" title="${esc(title)}">${esc(label)}</span>`;
 }
 
 /** 详情页里的副本列表：URL 直接可点，非 URL 路径只展示文本。 */

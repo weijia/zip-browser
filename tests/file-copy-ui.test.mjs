@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { copyBadgeHtml, copyBadgeSlotHtml, copyRefsHtml, ufsCopyBadgeSlotHtml, mergeCopyRefLists, mergeCopyRefs } from '../web/file-copy-ui.js';
+import { copyBadgeHtml, copyBadgeSlotHtml, copyRefsHtml, ufsCopyBadgeSlotHtml, ufsCopyFactBadgeHtml, mergeCopyRefLists, mergeCopyRefs } from '../web/file-copy-ui.js';
+import { buildCopyIndex } from '../web/copy-store.js';
 import { resolveSource } from '../web/ufs-public-publisher.js';
 import { compactTarget, localTargetFromCompact, encodeLocation, decodeLocation } from '../web/location.js';
 
@@ -160,4 +161,50 @@ test('file detail target round-trips through the location hash', () => {
   const snap = decodeLocation(hash);
   assert.equal(snap.t.k, 'file-detail');
   assert.deepEqual(localTargetFromCompact(snap.t), target);
+});
+
+// —— 分层副本槽（copies/ 事实）——
+
+const ufsMeta = { source: { kind: 'volume', volumeId: 'A401-6B8F', rel: 'Users/vivia/Documents' } };
+const ufsNode = { type: 'file', rel: 'WIN系统专用/WIN安装教程.doc', name: 'WIN安装教程.doc', size: 1 };
+const letters = new Map([['A47A-8033', 'D'], ['58D0-CCB4', 'G']]);
+const factRecord = (targetId, extra = {}) => ({
+  id: `cp_${targetId}`,
+  fileKey: 'vol:A401-6B8F/Users/vivia/Documents/WIN系统专用/WIN安装教程.doc',
+  remotePath: 'Archive/2026/vol_A401-6B8F/WIN安装教程.doc',
+  targetId,
+  status: 'active',
+  publishedAt: 1,
+  ...extra,
+});
+
+test('UFS 文件行：副本份数与落点来自 copies/ 账，不是「没登记」的 0', () => {
+  const index = buildCopyIndex([factRecord('vol:A47A-8033'), factRecord('vol:58D0-CCB4')]);
+  const html = ufsCopyFactBadgeHtml({ index, meta: ufsMeta, node: ufsNode, letters });
+  assert.match(html, /副本 2/);
+  assert.match(html, /D:/);
+  assert.match(html, /G:/);
+  // 悬停能看到每份落在哪
+  assert.ok(html.includes('Archive/2026/vol_A401-6B8F/WIN安装教程.doc'));
+});
+
+test('UFS 文件行：deleted 记录不算份数，没有 active 才是「副本 0」', () => {
+  const onlyDeleted = buildCopyIndex([factRecord('vol:A47A-8033', { status: 'deleted' })]);
+  assert.match(ufsCopyFactBadgeHtml({ index: onlyDeleted, meta: ufsMeta, node: ufsNode, letters }), /副本 0/);
+  const none = ufsCopyFactBadgeHtml({ index: buildCopyIndex([]), meta: ufsMeta, node: ufsNode, letters });
+  assert.match(none, /副本 0/);
+  assert.match(none, /class="ufs-copy-fact none"/);
+});
+
+test('UFS 文件行：账没读到显示「副本 ?」，不能冒充 0；目录不显示这个槽', () => {
+  const unknown = ufsCopyFactBadgeHtml({ index: null, meta: ufsMeta, node: ufsNode, letters });
+  assert.match(unknown, /副本 \?/);
+  assert.match(unknown, /class="ufs-copy-fact unknown"/);
+  assert.equal(ufsCopyFactBadgeHtml({ index: buildCopyIndex([]), meta: ufsMeta, node: { type: 'dir', rel: 'x' }, letters }), '');
+});
+
+test('UFS 文件行：同 fileKey 不同卷不串账（fileKey 由 bundle 源决定）', () => {
+  const index = buildCopyIndex([factRecord('vol:A47A-8033')]);
+  const otherMeta = { source: { kind: 'volume', volumeId: 'B000-0000', rel: 'Users/vivia/Documents' } };
+  assert.match(ufsCopyFactBadgeHtml({ index, meta: otherMeta, node: ufsNode, letters }), /副本 0/);
 });

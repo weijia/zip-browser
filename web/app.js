@@ -21,9 +21,10 @@ import { loadHostDisksDoc, describeVirtual, describeTreePath, treePath, probeVol
 import { createSelectionStore, isDirSelected, isFileSelected, addDirSelection, removeDirSelection, removeFileDirSelection, removePickedFile, selectionPathKey, copyRefsFor } from './manifest-selection.js';
 import { copyViewState, initCopyView, refreshCopyView, setLegacyCopyRefs } from './copy-view.js';
 import { readAllCopyRecords, appendCopyRecords } from './copy-store.js';
+import { readCopiesAll } from './copies-lookup.js';
 import { sanitizeCopyRefs } from './manifest-selection.js';
 import { configureBackfillIO, runBackfill, showBackfillReport } from './copies-backfill.js';
-import { copyBadgeHtml, copyBadgeSlotHtml, copyRefsHtml, ufsCopyBadgeSlotHtml, mergeCopyRefs } from './file-copy-ui.js';
+import { copyBadgeHtml, copyBadgeSlotHtml, copyRefsHtml, ufsCopyBadgeSlotHtml, ufsCopyFactBadgeHtml, mergeCopyRefs } from './file-copy-ui.js';
 import { getConfigRepo, onConfigRepo } from './config-repo.js';
 import { COPY_REFS_KEY } from './manifest-selection.js';
 import { loadVolumeTree, findTreeNode } from './volume-tree.js';
@@ -2189,10 +2190,15 @@ function ufsTreeHeaderHtml(view) {
   const hint = isFile
     ? '这是 UFS 快照；本机来源文件可用时可打开实时文件。'
     : '这是 UFS 快照；本机源目录可用时可额外打开实时目录。';
+  // 副本账读没读到要说清：「副本 0」和「副本 ?」是两件事。
+  const copyLine = view.copyIndex
+    ? `<p class="stage-hint">副本账已读到 ${view.copyIndex.byId?.size || 0} 条事实，行上「副本 N · 盘符」就是这份文件的 active 副本</p>`
+    : `<p class="stage-hint" style="color:#c0392b">副本账没读到${(view.copyIssues || []).length ? `：${esc(view.copyIssues.join('；'))}` : '（数据同步组未就绪）'}——行上的「副本 ?」不代表没有副本</p>`;
   return `<h2 class="stage-title">UFS · ${esc(meta.name)}</h2>
     <p class="stage-hint">${esc(ufsSourceWhere(meta.source))} · 加入 ${meta.addedAt ? new Date(meta.addedAt).toLocaleString('zh-CN', { hour12: false }) : '—'}</p>
     <p class="stage-hint">${Number(summary.dirs) || 0} 个目录 · ${Number(summary.files) || 0} 个文件 · ${formatSize(Number(summary.size) || 0)}${partial}${hashFailed}</p>
     <p class="stage-hint">整份快照标签：<span class="row-tags ufs-row-tags" id="ufsRootTags" data-ufs-rel="">${ufsRootTagsInner(view)}</span></p>
+    ${copyLine}
     <p class="stage-hint" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">${badge}${localButton}
       <span style="color:var(--text-3)">${hint}</span>
     </p>`;
@@ -2364,6 +2370,20 @@ function ufsCopyBadgeHtml(view, node) {
   return ufsCopyBadgeSlotHtml(node, localPath, copyViewState());
 }
 
+/**
+ * 分层副本槽：这个文件在 `copies/` 账里有几份 active、分别落在哪块盘。
+ * 渲染在 file-copy-ui（有单测），这里只把当前页面的视图状态递进去。
+ */
+function ufsCopyFactSlotHtml(view, node) {
+  if (!view) return '';
+  return ufsCopyFactBadgeHtml({
+    index: view.copyIndex,
+    meta: view.meta,
+    node,
+    letters: view.letters,
+  });
+}
+
 function ufsTreeNodeRowHtml(view, node, depth) {
   const indent = Math.max(0, Number(depth) || 0) * 18;
   const tagSlot = ufsTagsHtml(view, node.rel);
@@ -2387,12 +2407,14 @@ function ufsTreeNodeRowHtml(view, node, depth) {
     ? esc(`${hash.slice(0, 19)}…`)
     : (node.hashError ? '<span style="color:#c0392b">hash 失败</span>' : '—');
   const copySlot = ufsCopyBadgeHtml(view, node);
+  const factSlot = ufsCopyFactSlotHtml(view, node);
   return `<div class="ufs-tree-row" data-action="ufs-node-open" data-id="${esc(node.id)}" style="display:flex;align-items:center;gap:7px;padding:5px 4px 5px ${indent + 4}px;border-bottom:1px solid var(--border);cursor:pointer">
     <span style="width:14px"></span>
     <span class="icon icon-file"></span>
     <span style="font-size:12px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(node.rel)}">${esc(node.name)}</span>
     ${tagSlot}
     ${copySlot}
+    ${factSlot}
     <span style="flex:1;min-width:0;font-size:10px;color:var(--text-3);text-align:right">${formatSize(Number(node.size) || 0)} · ${esc(ufsFormatTime(node.mtime))}</span>
     <button type="button" data-action="ufs-copy" data-text="${esc(hash || node.rel)}" title="${esc(node.hashError || hash || node.rel)}" style="font-size:10px;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${hashHtml}</button>
   </div>`;
@@ -2442,6 +2464,7 @@ function ufsFilterRowHtml(view, node) {
     <span class="ufs-filter-path">${esc(node.rel || node.name)}</span>
     ${ufsTagsHtml(view, node.rel)}
     ${isDir ? '' : ufsCopyBadgeHtml(view, node)}
+    ${isDir ? '' : ufsCopyFactSlotHtml(view, node)}
     <span class="ufs-filter-meta">${isDir ? '目录' : formatSize(Number(node.size) || 0)} · ${esc(ufsFormatTime(node.mtime))}</span>
     ${isDir ? '' : `<button type="button" data-action="ufs-copy" data-text="${esc(hash || node.rel)}" title="${esc(node.hashError || hash || node.rel)}" style="font-size:10px;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${hashHtml}</button>`}
     <button type="button" class="ufs-filter-open" data-action="ufs-filter-open" data-id="${esc(node.id)}" title="${isDir ? '在目录树中定位这个目录' : '打开这个文件'}">打开</button>
@@ -2601,10 +2624,18 @@ async function renderUfsTree(target) {
     limits: new Map([[tree.root.id, 200]]),
     tags,
     letters,
+    // 分层副本事实：与分层页同一份账。读不到就是 null（行上显示「副本 ?」）。
+    copyIndex: null,
+    copyIssues: [],
     selected: new Set(),
     filter: ufsFilterQuery,
     localState: { kind: 'checking', localPath: null },
   };
+  // 副本事实：与分层页读同一份账（copies/），按 fileKey 落到每个文件行上。
+  // 读不到就保持 null，行上显示「副本 ?」——不能显示 0，那是在断言「一份都没有」。
+  const copies = await readCopiesAll({ config: null }).catch(() => null);
+  ufsTreeView.copyIndex = copies?.index || null;
+  ufsTreeView.copyIssues = (copies?.errors || []).map((error) => `组 ${error.id || '当前'}：${error.message}`);
   stage.innerHTML = `<div id="ufsTreeHead">${ufsTreeHeaderHtml(ufsTreeView)}</div>
     ${bundle.broken ? `<p class="stage-hint" style="color:#c0392b">${bundle.broken} 行节点读取失败，已跳过。</p>` : ''}
     ${ufsPublishControlsHtml()}
