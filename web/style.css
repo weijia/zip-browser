@@ -1146,3 +1146,15 @@ button.sel-pill:hover { filter: brightness(.92); }
   font: inherit; font-size: 12px; padding: 2px 4px;
   border: 1px solid var(--border-2); border-radius: 6px; background: var(--bg); color: var(--text-1);
 }
+/* 别名行：名字 + 四个维度下拉 + 生成的映射预览。窄屏允许折行，不出横向滚动条。 */
+.tier-alias-row {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  padding: 5px 8px; margin-bottom: 6px; border-radius: 8px;
+  background: var(--bg-2, rgba(128, 128, 128, .06));
+}
+.tier-alias-name { font-size: 12px; font-weight: 600; min-width: 76px; word-break: break-all; }
+.tier-alias-row select {
+  font: inherit; font-size: 12px; padding: 2px 4px; max-width: 110px;
+  border: 1px solid var(--border-2); border-radius: 6px; background: var(--bg); color: var(--text-1);
+}
+.tier-alias-map { font-size: 11px; color: var(--text-3); margin-left: auto; }

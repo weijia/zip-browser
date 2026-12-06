@@ -515,3 +515,66 @@ export function setTierUnknownCell(config, { to, audit } = {}) {
   };
   return next;
 }
+
+function aliasesOf(config) {
+  config.labels = config.labels || {};
+  const current = config.labels.aliases;
+  if (!current || typeof current !== 'object' || Array.isArray(current)) config.labels.aliases = {};
+  return config.labels.aliases;
+}
+
+const ALIAS_DIMS = ['ret', 'use', 'size', 'sec'];
+
+/** 四个下拉槽位拼回 `["ret:normal","use:rare"]`，空槽位不写。 */
+function aliasMapping(dims) {
+  const out = [];
+  for (const dim of ALIAS_DIMS) {
+    const value = String(dims?.[dim] || '').trim();
+    if (value) out.push(`${dim}:${value}`);
+  }
+  return out;
+}
+
+/**
+ * 普通标签 → 维度标签的别名，例如 `ARCHIVE` → `ret:normal` + `use:rare`。
+ * 校验目标值必须在本维度取值里：不然 `parseTierTags` 会按 value-not-in-config 丢掉，
+ * 页面上看起来配好了，实际一点用没有。
+ */
+export function setTierAlias(config, { alias, dims } = {}) {
+  const name = String(alias || '').trim();
+  if (!name) return { config, error: '别名不能为空' };
+  if (/^(ret|use|size|sec):/i.test(name)) {
+    return { config, error: `${name} 长得像维度标签，别名请用普通词（例如 ARCHIVE）` };
+  }
+  const mapped = aliasMapping(dims);
+  if (!mapped.length) return { config, error: '至少给一个维度选个取值' };
+  for (const item of mapped) {
+    const [dim, value] = item.split(/:(.+)/);
+    const allowed = labelValuesOf(config, dim).map(String);
+    if (allowed.length && !allowed.includes(value)) {
+      return { config, error: `${dim} 没有 ${value}，可选：${allowed.join('/')}` };
+    }
+  }
+  const next = cloneConfig(config);
+  const aliases = aliasesOf(next);
+  // 只改大小写也算同一个别名，别在配置里留下 ARCHIVE 与 Archive 两条。
+  const lower = name.toLowerCase();
+  for (const key of Object.keys(aliases)) {
+    if (key !== name && key.toLowerCase() === lower) delete aliases[key];
+  }
+  aliases[name] = mapped;
+  return { config: next };
+}
+
+/** 删别名。最后一个删掉后把 `labels.aliases` 一并收走，免得配置里留个空壳。 */
+export function removeTierAlias(config, { alias } = {}) {
+  const name = String(alias || '').trim();
+  const next = cloneConfig(config);
+  const aliases = aliasesOf(next);
+  const keys = Object.keys(aliases);
+  const hit = keys.includes(name) ? name : keys.find((key) => key.toLowerCase() === name.toLowerCase());
+  if (!hit) return { config, error: `${name || '空'} 不在别名里` };
+  delete aliases[hit];
+  if (!Object.keys(aliases).length) delete next.labels.aliases;
+  return { config: next, removed: hit };
+}

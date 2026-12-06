@@ -110,6 +110,42 @@ export function normalizeConfig(raw = {}) {
   }
 
   const labels = source.labels && typeof source.labels === 'object' ? source.labels : {};
+
+  // 标签别名：普通标签（ARCHIVE / 备份 / 工程）映射成 ret:/use: 这类维度标签。
+  // 值必须落在本维度已登记的取值里，否则这条别名永远解析不出来——必须在页面上说出来。
+  for (const [alias, mapped] of Object.entries(labels.aliases && typeof labels.aliases === 'object' ? labels.aliases : {})) {
+    const name = str(alias).trim();
+    if (!name) {
+      errors.push({ code: 'alias.name', message: 'labels.aliases 里有空的别名' });
+      continue;
+    }
+    const dims = asArray(mapped).map(str).filter(Boolean);
+    if (!dims.length) {
+      errors.push({ code: 'alias.empty', message: `别名 ${name} 没有任何映射` });
+      continue;
+    }
+    const seenDims = new Set();
+    for (const item of dims) {
+      const match = /^(ret|use|size|sec):(.+)$/.exec(item);
+      if (!match) {
+        errors.push({ code: 'alias.format', message: `别名 ${name} 的映射 ${item} 不是 维度:值 形式` });
+        continue;
+      }
+      const [, dim, value] = match;
+      const allowed = asArray(labels?.[dim]?.values).map(str);
+      if (allowed.length && !allowed.includes(value)) {
+        errors.push({
+          code: 'alias.invalid',
+          message: `别名 ${name} 映射到 ${dim}:${value}，但 ${dim} 只有 ${allowed.join('/')}`,
+        });
+      }
+      if (seenDims.has(dim)) {
+        errors.push({ code: 'alias.duplicate-dim', message: `别名 ${name} 重复映射了 ${dim}，只有最后一个会生效` });
+      }
+      seenDims.add(dim);
+    }
+  }
+
   const mediaTrust = source.mediaTrust && typeof source.mediaTrust === 'object' ? source.mediaTrust : {};
   const ruleEngine = source.ruleEngine && typeof source.ruleEngine === 'object' ? source.ruleEngine : {};
   const watermark = source.watermark && typeof source.watermark === 'object' ? source.watermark : {};
@@ -159,23 +195,58 @@ export function parseTierTags(tags, labels = {}) {
   for (const [dim, def] of Object.entries(labels || {})) {
     if (def && Array.isArray(def.values)) known[dim] = new Set(def.values.map(str));
   }
-  const out = { ret: null, use: null, size: null, sec: null, raw: [], unknown: [] };
+  const aliases = new Map();
+  for (const [alias, mapped] of Object.entries(labels?.aliases || {})) {
+    const key = str(alias).trim().toLowerCase();
+    if (!key) continue;
+    const dims = asArray(mapped).map(str)
+      .map((item) => item.trim())
+      .filter((item) => /^(ret|use|size|sec):.+/.test(item));
+    if (dims.length) aliases.set(key, dims);
+  }
+
+  const out = { ret: null, use: null, size: null, sec: null, raw: [], unknown: [], aliased: [] };
+  // 第一遍只认「普通标签」，把它按别名摊成维度标签。别名不区分大小写：
+  // ufs 里既有 ARCHIVE 也有 Archive，人不会记得自己当初怎么写的。
+  const expanded = [];
   for (const item of asArray(tags)) {
     if (typeof item !== 'string') continue;
     const tag = item.trim();
     if (!tag) continue;
     out.raw.push(tag);
+    const mapped = aliases.get(tag.toLowerCase());
+    if (!mapped) continue;
+    out.aliased.push({ tag, dims: [...mapped] });
+    expanded.push(...mapped);
+  }
+
+  const fromAliasDim = new Set();
+  const assign = (tag, fromAlias) => {
     const match = /^(ret|use|size|sec):(.+)$/.exec(tag);
-    if (!match) continue;
+    if (!match) return;
     const [, dim, value] = match;
     const allowed = known[dim];
     if (allowed && !allowed.has(value)) {
-      out.unknown.push({ tag, reason: 'value-not-in-config' });
-      continue;
+      out.unknown.push({ tag, reason: 'value-not-in-config', viaAlias: fromAlias });
+      return;
     }
-    if (out[dim] === null) out[dim] = value;
-    else if (out[dim] !== value) out.unknown.push({ tag, reason: 'duplicate-dimension' });
-  }
+    if (out[dim] === null) {
+      out[dim] = value;
+      if (fromAlias) fromAliasDim.add(dim);
+      return;
+    }
+    // 别名之间不互相告警；显式标签可以覆盖别名展开来的值。
+    if (fromAlias) return;
+    if (fromAliasDim.has(dim)) {
+      out[dim] = value;
+      fromAliasDim.delete(dim);
+      return;
+    }
+    if (out[dim] !== value) out.unknown.push({ tag, reason: 'duplicate-dimension' });
+  };
+
+  for (const tag of expanded) assign(tag, true);
+  for (const tag of out.raw) assign(tag, false);
   return out;
 }
 
@@ -332,6 +403,10 @@ export function resolveSpec(file, config) {
 
   const dims = { ret, use, size: sizeClass, sec };
   const rulePath = [];
+  // 别名是「为什么这个文件落在这格」的一部分，必须留在规则路径里，否则页面上看不出依据。
+  for (const alias of parsed.aliased || []) {
+    rulePath.push(`alias:${alias.tag}→${alias.dims.join(',')}`);
+  }
   let copies = [];
   let keep = null;
   let avoid = [];
@@ -418,6 +493,7 @@ export function resolveSpec(file, config) {
     bundleId: str(file?.bundleId),
     sourceVolumeId: str(file?.sourceVolumeId),
     tags: parsed.raw,
+    aliasedTags: asArray(parsed.aliased).map((alias) => alias.tag),
     ret,
     use,
     sizeClass,
@@ -1131,6 +1207,8 @@ export function dashboardView(input = {}) {
     size: num(item.spec?.size, 0),
     tier: item.spec?.sourceVolumeId ? (tierOfDisk(`vol:${item.spec.sourceVolumeId}`, cfg) || '—') : '—',
     tags: (item.spec?.tags || []).filter((tag) => /^(ret|use|size|sec):/.test(tag)),
+    // 普通标签不参与维度判断，但它经别名决定了落哪一格，得单独留一份，否则页面上看不出根。
+    aliasedTags: asArray(item.spec?.aliasedTags),
     status: item.status,
     targets: [...new Set(asArray(item.actions).filter((action) => action.op === 'write').map((action) => `${action.tier}:${action.diskId}`))],
     rulePath: (item.spec?.rulePath || []).join(' → '),
@@ -1223,6 +1301,17 @@ export function matrixModel({ rawConfig } = {}) {
     meanings[dim] = Object.fromEntries(values.map((value) => [value, labelMeaning(dim, value, rawConfig)]));
   }
   const thresholds = labels?.size?.thresholdsMB || {};
+  // 别名：普通标签 → 维度标签。解析成四个槽位，页面上就是四个下拉框。
+  const aliases = Object.entries(labels?.aliases && typeof labels.aliases === 'object' ? labels.aliases : {})
+    .map(([alias, mapped]) => {
+      const dims = { ret: '', use: '', size: '', sec: '' };
+      for (const item of asArray(mapped).map(str)) {
+        const match = /^(ret|use|size|sec):(.+)$/.exec(item.trim());
+        if (match) dims[match[1]] = match[2];
+      }
+      return { alias: str(alias), dims, raw: asArray(mapped).map(str) };
+    })
+    .filter((row) => row.alias);
   return {
     rows,
     cols,
@@ -1232,6 +1321,9 @@ export function matrixModel({ rawConfig } = {}) {
       ret: { values: rows, fallback: asArray(labels?.ret?.values).length === 0 },
       use: { values: cols, fallback: asArray(labels?.use?.values).length === 0 },
     },
+    // 别名编辑区的下拉取值，跟维度取值同源，避免页面上出现配置里没有的值。
+    dimValues: { ret: rows, use: cols, size: sizeValues, sec: secValues },
+    aliases,
     meanings,
     // 体积档的阈值：页面上说明「大文件」到底多大，不能只写个好听的词。
     sizeThresholds: { small: num(thresholds.small, 100), medium: num(thresholds.medium, 1024) },

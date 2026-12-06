@@ -8,13 +8,15 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { matrixModel, normalizeConfig, resolveSpec, unknownCellPolicy, labelMeaning } from '../web/tier-model.js';
+import { matrixModel, normalizeConfig, resolveSpec, unknownCellPolicy, labelMeaning, parseTierTags } from '../web/tier-model.js';
 import {
   setTierCellCopies,
   setTierCellKeep,
   addTierLabelValue,
   removeTierLabelValue,
   setTierUnknownCell,
+  setTierAlias,
+  removeTierAlias,
   fillTierMatrix,
 } from '../web/tier-actions.js';
 import { renderTierHtml } from '../web/tier-view.js';
@@ -295,4 +297,133 @@ test('renderTierHtml：矩阵面板可展开编辑，并提示缺格', async () 
   assert.ok(html.includes('Hard') === false, '层名按配置原样输出');
   assert.ok(!html.includes('undefined'), '页面上出现了 undefined');
   assert.ok(!html.includes('NaN'), '页面上出现了 NaN');
+});
+
+test('parseTierTags：普通标签按别名摊成维度标签，大小写不敏感', async () => {
+  const cfg = normalizeConfig(await rawConfig());
+  const labels = { ...cfg.labels, aliases: { ARCHIVE: ['ret:normal', 'use:rare'] } };
+
+  const upper = parseTierTags(['ARCHIVE'], labels);
+  assert.equal(upper.ret, 'normal');
+  assert.equal(upper.use, 'rare');
+  assert.deepEqual(upper.aliased, [{ tag: 'ARCHIVE', dims: ['ret:normal', 'use:rare'] }]);
+  assert.equal(upper.unknown.length, 0);
+
+  const lower = parseTierTags(['  archive '], labels);
+  assert.equal(lower.use, 'rare', 'ufs 里大小写不会统一，必须忽略大小写');
+});
+
+test('parseTierTags：文件自己写的维度标签覆盖别名展开的值', async () => {
+  const cfg = normalizeConfig(await rawConfig());
+  const labels = { ...cfg.labels, aliases: { ARCHIVE: ['ret:normal', 'use:rare'] } };
+  const parsed = parseTierTags(['ARCHIVE', 'use:frequent'], labels);
+  assert.equal(parsed.ret, 'normal', '别名给的 ret 保留');
+  assert.equal(parsed.use, 'frequent', '显式写的覆盖别名');
+  assert.equal(parsed.unknown.length, 0, '覆盖不算冲突，不该报警');
+});
+
+test('别名：映射到不存在的取值要报错，否则页面上看着配好了实际没生效', async () => {
+  const before = await rawConfig();
+  before.labels.aliases = {
+    ARCHIVE: ['ret:archived', 'use:rare'],
+    BAD: ['nope:normal'],
+    EMPTY: [],
+  };
+  const cfg = normalizeConfig(before);
+  const codes = cfg.errors.map((error) => error.code);
+  assert.ok(codes.includes('alias.invalid'), `缺 alias.invalid：${codes.join(',')}`);
+  assert.ok(codes.includes('alias.format'), '缺 alias.format');
+  assert.ok(codes.includes('alias.empty'), '缺 alias.empty');
+
+  // 值不在配置里的那一维被丢掉，进 unknown 并标明是别名带来的。
+  const parsed = parseTierTags(['ARCHIVE'], before.labels);
+  assert.equal(parsed.ret, null);
+  assert.equal(parsed.use, 'rare');
+  assert.equal(parsed.unknown[0].viaAlias, true);
+});
+
+test('setTierAlias / removeTierAlias：只写一个键，不改别的别名与矩阵', async () => {
+  const before = await rawConfig();
+  const one = setTierAlias(before, { alias: 'ARCHIVE', dims: { ret: 'normal', use: 'rare' } });
+  assert.deepEqual(one.config.labels.aliases, { ARCHIVE: ['ret:normal', 'use:rare'] });
+  assert.ok(!('ARCHIVE' in (before.labels.aliases || {})), '原配置没被改');
+
+  const two = setTierAlias(one.config, { alias: '备份', dims: { ret: 'hard' } });
+  assert.deepEqual(two.config.labels.aliases, { ARCHIVE: ['ret:normal', 'use:rare'], 备份: ['ret:hard'] });
+  assert.deepEqual(two.config.ruleEngine.baseMatrix, one.config.ruleEngine.baseMatrix, '矩阵不该被动');
+
+  // 只改大小写视为同一个别名，不留两条。
+  const renamed = setTierAlias(two.config, { alias: 'Archive', dims: { use: 'frequent' } });
+  assert.deepEqual(Object.keys(renamed.config.labels.aliases).sort(), ['Archive', '备份']);
+});
+
+test('setTierAlias：空名、像维度标签、非法取值都要挡住', async () => {
+  const before = await rawConfig();
+  assert.equal(setTierAlias(before, { alias: '', dims: { ret: 'normal' } }).error, '别名不能为空');
+  assert.ok(setTierAlias(before, { alias: 'ret:x', dims: { use: 'rare' } }).error.includes('维度标签'));
+  assert.ok(setTierAlias(before, { alias: 'A', dims: {} }).error.includes('至少'));
+  const bad = setTierAlias(before, { alias: 'A', dims: { ret: 'archived' } });
+  assert.ok(bad.error.includes('archived'), bad.error);
+  assert.equal(bad.config, before, '报错时配置原样返回');
+});
+
+test('removeTierAlias：删最后一个后把 labels.aliases 收走，不留空壳', async () => {
+  const before = await rawConfig();
+  const added = setTierAlias(before, { alias: 'ARCHIVE', dims: { use: 'rare' } });
+  const removed = removeTierAlias(added.config, { alias: 'archive' });
+  assert.equal(removed.removed, 'ARCHIVE', '删除也不区分大小写');
+  assert.equal(removed.config.labels.aliases, undefined);
+  assert.ok(removeTierAlias(before, { alias: 'NOPE' }).error.includes('NOPE'));
+});
+
+test('resolveSpec：只打 ARCHIVE 的文件按别名映射的格子落副本，规则路径留痕', async () => {
+  const before = await rawConfig();
+  before.labels.aliases = { ARCHIVE: ['ret:normal', 'use:rare'] };
+  const cfg = normalizeConfig(before);
+  const spec = resolveSpec(
+    { fileKey: 'vol:vol-cold/x/c.bin', name: 'c.bin', rel: 'x/c.bin', size: 10, hash: 'sha256:c', tags: ['ARCHIVE'] },
+    cfg,
+  );
+  assert.equal(spec.ret, 'normal');
+  assert.equal(spec.use, 'rare');
+  assert.deepEqual(spec.aliasedTags, ['ARCHIVE']);
+  assert.ok(spec.rulePath.some((item) => item === 'alias:ARCHIVE→ret:normal,use:rare'), spec.rulePath.join(','));
+  assert.ok(spec.rulePath.some((item) => item === 'base:normal.rare'), spec.rulePath.join(','));
+});
+
+test('matrixModel / renderTierHtml：别名区能看能改，四个维度都有下拉', async () => {
+  const before = await rawConfig();
+  before.labels.aliases = { ARCHIVE: ['ret:normal', 'use:rare'] };
+  const model = matrixModel({ rawConfig: before });
+  assert.deepEqual(model.aliases, [{ alias: 'ARCHIVE', dims: { ret: 'normal', use: 'rare', size: '', sec: '' }, raw: ['ret:normal', 'use:rare'] }]);
+  assert.deepEqual(model.dimValues.ret, ['hard', 'normal', 'easy']);
+
+  const html = renderTierHtml({
+    missingConfig: false,
+    generatedAt: 1700000000000,
+    matrix: model,
+    cards: {
+      stage: { tier: 'Stage', disks: [], worstPercent: -1, warnPercent: 80 },
+      queue: { total: 0, executable: 0, groups: 0, overdue: 0, pendingLanded: false },
+      online: { total: 0, online: 0 },
+      verify: { anomalies: 0 },
+      fleet: null,
+    },
+    alerts: [],
+    degraded: [],
+    fleet: null,
+    devices: [],
+    queue: [],
+    groups: [],
+    files: [],
+    summary: { files: 0, bytes: 0, byStatus: {}, byTier: {}, violations: 0 },
+    tiers: [],
+    editor: null,
+  });
+  assert.ok(html.includes('标签别名'), '缺别名区块');
+  assert.ok(html.includes('data-action="tier-alias-add"'), '要能加别名');
+  assert.ok(html.includes('data-action="tier-alias-del"'), '要能删别名');
+  assert.ok(html.includes('data-action="tier-alias-dim"'), '要能选映射');
+  assert.ok(html.includes('ret:normal use:rare'), '映射结果要显出来');
+  assert.ok(!html.includes('undefined'), '别名区出现了 undefined');
 });

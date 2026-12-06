@@ -25,6 +25,8 @@ import {
   addTierLabelValue,
   removeTierLabelValue,
   setTierUnknownCell,
+  setTierAlias,
+  removeTierAlias,
 } from './tier-actions.js';
 import { renderTierHtml, tierSidebarHtml, when, formatBytes, TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH } from './tier-view.js';
 
@@ -118,6 +120,18 @@ export function initTierDashboard(options = {}) {
     if (labelDel) {
       event.preventDefault();
       guard(runLabelDelete(labelDel));
+      return;
+    }
+    const aliasAdd = event.target?.closest?.('[data-action="tier-alias-add"]');
+    if (aliasAdd) {
+      event.preventDefault();
+      guard(runAliasAdd(aliasAdd));
+      return;
+    }
+    const aliasDel = event.target?.closest?.('[data-action="tier-alias-del"]');
+    if (aliasDel) {
+      event.preventDefault();
+      guard(runAliasDelete(aliasDel));
     }
   });
 
@@ -132,6 +146,7 @@ export function initTierDashboard(options = {}) {
     else if (action === 'tier-rule-keep') guard(runRuleKeep(target));
     else if (action === 'tier-unknown-cell') guard(runUnknownCell(target, target.value));
     else if (action === 'tier-unknown-audit') guard(runUnknownCell(target, undefined, target.checked));
+    else if (action === 'tier-alias-dim') guard(runAliasDim(target));
   });
 }
 
@@ -491,6 +506,72 @@ function runUnknownCell(control, to, audit) {
       setTierUnknownCell(lastRawConfig, { to: nextTo, audit: nextAudit }),
       `未知格兜底 → ${nextTo}${nextAudit ? '（有审计）' : '（无审计）'}`,
     );
+  });
+}
+
+/** 新别名：先落一个名字（映射留空 = 还没生效），随后在同一行四个下拉里选映射。 */
+function runAliasAdd(button) {
+  return queueRulesSave(async () => {
+    if (!lastRawConfig) return;
+    const row = button.closest('.tier-label-row');
+    const input = row?.querySelector('[data-alias-input]');
+    const alias = String(input?.value || '').trim();
+    if (!alias) {
+      if (typeof hooks.status === 'function') hooks.status('先填一个别名，例如 ARCHIVE', true);
+      return;
+    }
+    const exists = (matrixSnapshot().aliases || []).some((item) => item.alias.toLowerCase() === alias.toLowerCase());
+    if (exists) {
+      if (typeof hooks.status === 'function') hooks.status(`别名 ${alias} 已经有了，直接在那一行选映射`, true);
+      return;
+    }
+    const result = setTierAlias(lastRawConfig, { alias, dims: { ret: 'normal', use: String(aliasTemplateUse()) } });
+    if (result.error) {
+      if (typeof hooks.status === 'function') hooks.status(result.error, true);
+      return;
+    }
+    await persistRules(result.config, `新增别名 ${alias}（映射待定）`);
+  });
+}
+
+/** 加别名时先给的默认映射：use 取配置里的 default，剩下三维留空，等用户自己选。 */
+function aliasTemplateUse() {
+  const defaults = matrixSnapshot().defaults || {};
+  return String(defaults.use || 'migration');
+}
+
+/** 改某一行的某个维度：四个下拉一起读回来，避免只写一维把其他维覆盖掉。 */
+function runAliasDim(select) {
+  return queueRulesSave(async () => {
+    if (!lastRawConfig) return;
+    const alias = select.dataset.alias;
+    const row = select.closest('.tier-alias-row');
+    if (!alias || !row) return;
+    const dims = {};
+    for (const control of row.querySelectorAll('[data-action="tier-alias-dim"]')) {
+      dims[control.dataset.dim] = control.value;
+    }
+    const result = setTierAlias(lastRawConfig, { alias, dims });
+    if (result.error) {
+      if (typeof hooks.status === 'function') hooks.status(result.error, true);
+      return;
+    }
+    const mapped = Object.entries(dims).filter(([, value]) => value)
+      .map(([dim, value]) => `${dim}:${value}`).join(' ');
+    await persistRules(result.config, `别名 ${alias} → ${mapped || '未映射'}`);
+  });
+}
+
+function runAliasDelete(button) {
+  return queueRulesSave(async () => {
+    if (!lastRawConfig) return;
+    const alias = button.dataset.alias;
+    const result = removeTierAlias(lastRawConfig, { alias });
+    if (result.error) {
+      if (typeof hooks.status === 'function') hooks.status(result.error, true);
+      return;
+    }
+    await persistRules(result.config, `删除别名 ${result.removed}`);
   });
 }
 

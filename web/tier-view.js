@@ -276,6 +276,9 @@ function queueBodyHtml(rows) {
 /** 子树文件数到这个量级就默认折叠，单看着数字决定要不要展开。 */
 const AUTO_COLLAPSE_FILES = 100;
 
+/** 别名编辑的维度顺序：固定成 ret→use→size→sec，页面上每次都一样。 */
+const ALIAS_PREVIEW_ORDER = ['ret', 'use', 'size', 'sec'];
+
 function newQueueNode(name, isBundle) {
   return { name, isBundle, children: new Map(), rows: [], fileKeys: new Set(), files: 0, sizeBytes: 0, id: '' };
 }
@@ -519,6 +522,40 @@ function rulesHtml(view) {
     `<option value="${esc(ret)}"${ret === unknown.to ? ' selected' : ''}>${esc(ret)}</option>`
   )).join('');
 
+  // 别名：普通标签 → 维度标签。四个下拉对应 ret/use/size/sec，留空就是不映射这一维。
+  const aliasDimSelect = (alias, dim) => {
+    const values = matrix.dimValues?.[dim] || [];
+    const current = alias.dims?.[dim] || '';
+    const options = ['<option value="">—</option>'].concat(values.map((value) => (
+      `<option value="${esc(value)}"${value === current ? ' selected' : ''}>${esc(value)}</option>`
+    ))).join('');
+    return `<select data-action="tier-alias-dim" data-alias="${esc(alias.alias)}" data-dim="${dim}"
+      title="${esc(dim)}：${esc(matrix.meanings?.[dim]?.[current] || '不映射这一维')}">${options}</select>`;
+  };
+  const aliasRows = (matrix.aliases || []).map((alias) => {
+    const mapped = ALIAS_PREVIEW_ORDER.filter((dim) => alias.dims?.[dim])
+      .map((dim) => `${dim}:${alias.dims[dim]}`).join(' ');
+    return `<div class="tier-alias-row" data-alias="${esc(alias.alias)}">
+      <span class="tier-alias-name" title="匹配时不分大小写">${esc(alias.alias)}</span>
+      ${ALIAS_PREVIEW_ORDER.map((dim) => aliasDimSelect(alias, dim)).join('')}
+      <span class="tier-alias-map">${mapped ? esc(mapped) : '未映射'}</span>
+      <button type="button" class="tier-chip-x" data-action="tier-alias-del" data-alias="${esc(alias.alias)}" title="删掉这条别名">×</button>
+    </div>`;
+  }).join('');
+  const aliasHtml = `<div class="tier-block">
+    <div class="tier-block-title">标签别名 <span class="tier-count">普通标签 → 维度标签</span></div>
+    <p class="tier-note">ufs 里的普通标签（如 <code>ARCHIVE</code>、<code>备份</code>）在这里映射成维度标签。
+    配成 <code>ARCHIVE → ret:normal + use:rare</code> 后，只打了 <code>ARCHIVE</code> 的文件就按 <code>normal.rare</code> 那格去落副本，
+    不用回头给每个文件补 <code>ret:</code>/<code>use:</code>。同一个文件若自己也写了维度标签，以文件上写的为准；别名匹配不分大小写。</p>
+    ${aliasRows || '<p class="tier-note">还没有别名。下面加一个，例如 <code>ARCHIVE</code>。</p>'}
+    <div class="tier-label-row">
+      <span class="tier-label-dim">新别名</span>
+      <input type="text" class="tier-label-input" data-alias-input placeholder="如 ARCHIVE" size="12">
+      <button type="button" class="tv-mini" data-action="tier-alias-add">加</button>
+      <span class="tier-hint-inline">加完先点它右边四个下拉选映射；只加名字不选映射等于没生效</span>
+    </div>
+  </div>`;
+
   return `<div class="tier-block">
     <div class="tier-block-title">规则矩阵 <span class="tier-count">点一格展开改</span></div>
     <p class="tier-note">行是保留等级 <code>ret</code>，列是使用方式 <code>use</code>；每格写「要几份、放哪层」，
@@ -541,7 +578,8 @@ function rulesHtml(view) {
       <label class="tier-rule-flag"><input type="checkbox" data-action="tier-unknown-audit"${unknown.audit ? ' checked' : ''}> 审计告警</label>
       ${unknown.legacy ? '<span class="tier-hint-inline">配置里还是旧的说明文字，代码不读它；改一下这里才会真正生效</span>' : ''}
     </div>
-  </div>`;
+  </div>
+  ${aliasHtml}`;
 }
 
 export function renderTierHtml(view) {

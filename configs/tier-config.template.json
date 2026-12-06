@@ -23,7 +23,8 @@
     "size": { "prefix": "size:", "values": ["small", "medium", "large"],
               "thresholdsMB": { "small": 100, "medium": 1024 } },
     "sec":  { "prefix": "sec:",  "values": ["normal", "private", "license"], "default": "normal",
-              "note": "private=私有文件（按目标介质触发加密）；license=许可证（无条件加密+禁同步盘）" }
+              "note": "private=私有文件（按目标介质触发加密）；license=许可证（无条件加密+禁同步盘）" },
+    "aliases": {}
   },
 
   "mediaTrust": {
