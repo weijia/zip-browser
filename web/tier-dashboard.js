@@ -32,6 +32,7 @@ import {
   runDropDir,
   runDropDisk,
   runRebalanceDisk,
+  runMigrateDir,
 } from './tier-actions.js';
 import { renderTierHtml, tierSidebarHtml, tierBlocks, when, formatBytes, TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH } from './tier-view.js';
 import {
@@ -141,6 +142,14 @@ export function initTierDashboard(options = {}) {
     if (dropCopyButton) {
       event.preventDefault();
       runSingleDrop(dropCopyButton).catch((error) => {
+        if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
+      });
+      return;
+    }
+    const migrateDirButton = event.target?.closest?.('[data-action="tier-migrate-dir"]');
+    if (migrateDirButton) {
+      event.preventDefault();
+      runSingleMigrate(migrateDirButton).catch((error) => {
         if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
       });
       return;
@@ -442,6 +451,43 @@ async function runDiskDrop(button) {
       status: hooks.status,
       onProgress: ({ done, total }) => { button.textContent = `第 ${done + 1}/${total} 个目录…`; },
     });
+  } finally {
+    button.dataset.running = '';
+    button.disabled = false;
+    button.textContent = label;
+  }
+  const view = await refreshInPlace({ rereadFacts: true, records: result.records, message: result.message });
+  if (!view) {
+    cache = null;
+    await renderTierDashboard({ kind: 'tier', path: '/refresh' });
+  }
+  if (!result.ok && typeof hooks.status === 'function') hooks.status(result.message, true);
+}
+
+/** 计划表里单个目录「搬这个目录」：和盘级「搬这 N 个目录」同一套四步，只是只做一个目录。 */
+async function runSingleMigrate(button) {
+  if (button.dataset.running === '1') return;
+  const data = button.dataset;
+  const index = Number(data.moveIndex);
+  const move = Number.isInteger(index) ? (cache?.rebalance?.moves || [])[index] : null;
+  if (!move || move.dirRel !== data.dirRel) {
+    if (typeof hooks.status === 'function') hooks.status('计划已经变了，刷新一下再搬', true);
+    return;
+  }
+  if (move.dropOnly || !move.toDiskId) {
+    if (typeof hooks.status === 'function') hooks.status('这个目录没有目标盘（这块盘没有层归属），只能撤', true);
+    return;
+  }
+  const files = Array.isArray(move.files) ? move.files.length : 0;
+  const name = String(move.dirRel || '').split('/').pop() || move.dirRel;
+  const bytes = formatBytes(move.totalBytes ?? move.size ?? 0);
+  if (!confirmDestructive(`把目录 ${name}（${files} 份，${bytes}）从 ${move.fromLetter}: 搬到 ${move.toLetter}:？\n先复制并校验、写好新记录，再删旧盘上的文件（进回收站，可还原）。`)) return;
+  button.dataset.running = '1';
+  button.disabled = true;
+  const label = button.textContent;
+  let result;
+  try {
+    result = await runMigrateDir(move, { api: hooks.api, status: hooks.status });
   } finally {
     button.dataset.running = '';
     button.disabled = false;

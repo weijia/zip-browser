@@ -180,3 +180,45 @@ test('磁盘均衡：没登记在任何层的满盘要成行，并写明「不�
 
 
 
+
+test('磁盘均衡明细行：能单独「搬这个目录」，盘行要给出目录名摘要', async () => {
+  // 之前明细行只有「撤这个目录」，而「搬这 N 个目录」只在盘级——单个目录想搬只能连累整块盘。
+  const g = (n, path) => ({
+    id: `cp_${n}`, fileKey: `vol:vol-x/Photos/${n}.jpg`, contentHash: 'sha256:zz',
+    targetId: 'vol:vg', status: 'active', remotePath: path, size: 1024 * 1024,
+  });
+  const v = composeTierView({
+    rawConfig: {
+      ...(await config()),
+      tiers: [
+        { id: 'Stage', alwaysOnline: true, disks: ['vol-stage'] },
+        { id: 'Hot', alwaysOnline: true, disks: ['vol-hot'] },
+        { id: 'Cold', alwaysOnline: false, disks: ['vol-cold'] },
+        { id: 'Archive', alwaysOnline: false, offsite: true, disks: ['vol:vg', 'vol:vi'] },
+      ],
+    },
+    files: [],
+    bundles: [],
+    hostInfo: {
+      volumes: { G: 'vg', I: 'vi' },
+      volumeUsage: {
+        G: { usedPercent: 0.959, sizeBytes: 39 * 1024 ** 3, freeBytes: 1.6 * 1024 ** 3 },
+        I: { usedPercent: 0.622, sizeBytes: 488 * 1024 ** 3, freeBytes: 184 * 1024 ** 3 },
+      },
+    },
+    copyIndex: {
+      byFileKey: new Map(),
+      byId: new Map([
+        ['cp_a', g('a', 'Archive/2026/vol_a/Photos/a.jpg')],
+        ['cp_b', g('b', 'Archive/2026/vol_a/Photos/b.jpg')],
+      ]),
+    },
+    generatedAt: 1700000000000,
+  });
+  const html = renderTierHtml(v);
+  assert.ok(html.includes('data-action="tier-migrate-dir"'), '明细行要有「搬这个目录」');
+  assert.ok(html.includes('搬这个目录'));
+  assert.ok(html.includes('data-action="tier-drop-dir"'), '撤还在，两种动作并列');
+  assert.ok(html.includes('Archive/2026/vol_a/Photos'), '盘行要给目录名摘要，不能只说「搬 1 个目录」');
+  assert.ok(html.includes('G: → I:'));
+});

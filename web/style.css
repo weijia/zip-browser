@@ -1085,6 +1085,8 @@ button.sel-pill:hover { filter: brightness(.92); }
 .tier-dir-toggle.collapsed { transform: rotate(-90deg); }
 .tier-run { padding: 2px 10px; }
 .tier-run[disabled] { opacity: .6; cursor: progress; }
+/* 明细行两个按钮并排，不换行占高度 */
+.tier-btn-row { display: inline-flex; gap: 6px; }
 .tier-blocked { color: var(--text-3); font-size: 11px; border-bottom: 1px dotted currentColor; cursor: help; }
 .tier-hint-inline { color: var(--text-3); font-size: 11px; margin-left: 8px; }
 /* 搬迁行里的绝对路径：太长，单独一行并截断，完整值放 title */

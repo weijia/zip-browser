@@ -584,8 +584,10 @@ function rebalanceHtml(view) {
         : '<span class="tier-hint-inline">没有副本</span>'}</td>
     </tr>`;
     }
+    const moveDirNames = droppable.map((move) => String(move.dirRel || '')).filter(Boolean);
     const planText = own.length
       ? `搬 ${own.length} 个目录（${files} 份，${formatBytes(bytes)}）→ ${toLetters.map((letter) => `${esc(letter)}:`).join(' / ')}`
+        + `：${esc(moveDirNames.slice(0, 3).join('、'))}${moveDirNames.length > 3 ? ` 等 ${moveDirNames.length} 个` : ''}`
       : '这块盘上没有可搬的副本（同层没有别的盘，或别的盘也放不下）';
     return `<tr>
       <td class="mono">${runText}<span class="tier-hint-inline">${esc(disk.tier || '')}</span></td>
@@ -620,9 +622,13 @@ function rebalanceHtml(view) {
           ? `<span class="tier-path-mini" title="${esc(toAbs)}">→ ${esc(toAbs)}</span>`
           : '<span class="tier-path-mini">→ 没有目标盘（这块盘没有层归属，只能撤）</span>'}</td>
       <td class="tier-reason" title="${esc(files.map((file) => file.remotePath).join('\n'))}">${esc(files.length > 3 ? `${sample} 等 ${files.length} 份` : sample)}</td>
-      <td class="tier-action"><button type="button" class="tv-mini" data-action="tier-drop-dir"
+      <td class="tier-action"><span class="tier-btn-row">
+        ${move.dropOnly ? '' : `<button type="button" class="tv-mini tier-run" data-action="tier-migrate-dir"
+          data-move-index="${index}" data-dir-rel="${esc(move.dirRel)}"
+          title="只搬这个目录：整目录复制到 ${esc(move.toLetter)}: 并校验、记新账，再删 ${esc(move.fromLetter)}: 上的旧文件">搬这个目录</button>`}
+        <button type="button" class="tv-mini" data-action="tier-drop-dir"
         data-move-index="${index}" data-dir-rel="${esc(move.dirRel)}" data-from-disk-id="${esc(move.fromDiskId)}"
-        title="只撤这个目录：整个目录进回收站并把记录标 deleted，不找新落点">撤这个目录</button></td>
+        title="只撤这个目录：整个目录进回收站并把记录标 deleted，不找新落点">撤这个目录</button></span></td>
     </tr>`;
   });
   const totalBytes = plan.totalBytes || 0;
