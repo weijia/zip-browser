@@ -493,15 +493,18 @@ function absOfDir(letter, dirRel, root) {
  * 只写「用户此刻要确认的东西」：搬的话是两头绝对路径；撤（或没有落点）只有被删的那一头。
  * 文件名按目录内的相对路径列出（多数情况下一目了然），超过 maxFiles 就截断，
  * 免得一个上千份的目录把确认框撑成一屏代码。
+ *
+ * asDrop：同一份计划既可能被「搬」也可能被「撤」，撤的时候必须只看被删的那一头——
+ * 不然弹窗里会出现一个其实不会被用到的落点（计划里有目标盘，但这次只撤）。
  */
-export function describeMove(move = {}, { maxFiles = 8, root = 'ufs' } = {}) {
+export function describeMove(move = {}, { maxFiles = 8, root = 'ufs', asDrop = false } = {}) {
   const dirRel = str(move.dirRel).replace(/\\/g, '/');
   const name = dirRel.split('/').pop() || dirRel;
   const fromAbs = absOfDir(move.fromLetter, dirRel, root);
   const toAbs = absOfDir(move.toLetter, dirRel, root);
   const files = Array.isArray(move.files) ? move.files : [];
   const bytes = num(move.totalBytes ?? move.size, files.reduce((sum, file) => sum + num(file?.size, 0), 0));
-  const dropOnly = Boolean(move.dropOnly) || !toAbs;
+  const dropOnly = asDrop || Boolean(move.dropOnly) || !toAbs;
 
   const lines = [];
   if (dropOnly) {
@@ -525,20 +528,20 @@ export function describeMove(move = {}, { maxFiles = 8, root = 'ufs' } = {}) {
 }
 
 /** 一个目录一行：盘级「搬这 N 个目录 / 只撤这 N 个目录」的确认框用。 */
-export function moveSummaryLine(move = {}) {
+export function moveSummaryLine(move = {}, { asDrop = false } = {}) {
   const dirRel = str(move.dirRel).replace(/\\/g, '/');
   const files = Array.isArray(move.files) ? move.files : [];
   const bytes = num(move.totalBytes ?? move.size, files.reduce((sum, file) => sum + num(file?.size, 0), 0));
   const from = letterOf(move.fromLetter);
   const to = letterOf(move.toLetter);
-  const where = move.dropOnly || !to ? `${from || '?'}: 上只撤` : `${from || '?'}: → ${to}:`;
+  const where = asDrop || move.dropOnly || !to ? `${from || '?'}: 上只撤` : `${from || '?'}: → ${to}:`;
   return `· ${dirRel || '（没有目录）'}　${files.length} 份 · ${formatSize(bytes)}　${where}`;
 }
 
-export function describeMoves(moves = [], { maxDirs = 6 } = {}) {
+export function describeMoves(moves = [], { maxDirs = 6, asDrop = false } = {}) {
   const list = Array.isArray(moves) ? moves : [];
   const limit = Math.max(0, num(maxDirs, 0));
-  const lines = list.slice(0, limit).map(moveSummaryLine);
+  const lines = list.slice(0, limit).map((move) => moveSummaryLine(move, { asDrop }));
   if (list.length > limit) lines.push(`…还有 ${list.length - limit} 个目录`);
   return lines.join('\n');
 }

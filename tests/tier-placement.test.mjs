@@ -652,3 +652,20 @@ test('取消节点/细节太多时截断，不把确认框撑成一屏', () => {
   assert.equal(summary.at(-1), '…还有 3 个目录');
   assert.match(summary[0], /E: → I:/);
 });
+
+test('同一份计划点「撤」时只看被删的那一头，不把计划里的落点写成「到：」', () => {
+  const move = {
+    dirRel: 'Archive/2026/vol_A401-6B8F',
+    fromLetter: 'G',
+    toLetter: 'E',
+    dropOnly: false,
+    files: [{ remotePath: 'Archive/2026/vol_A401-6B8F/a.bin', name: 'a.bin', size: 2048 }],
+    totalBytes: 2048,
+  };
+  const asMove = describeMove(move).split('\n');
+  assert.ok(asMove.includes('到：E:\\ufs\\Archive\\2026\\vol_A401-6B8F'), '搬的时候要写落点');
+  const asDrop = describeMove(move, { asDrop: true }).split('\n');
+  assert.match(asDrop[0], /只撤/);
+  assert.equal(asDrop.some((line) => line.startsWith('到：')), false, '撤的时候不能说会搬到 E:');
+  assert.equal(describeMoves([move], { asDrop: true }), '· Archive/2026/vol_A401-6B8F　1 份 · 2 KiB　G: 上只撤');
+});

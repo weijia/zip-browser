@@ -443,7 +443,7 @@ async function runDiskDrop(button) {
   const bytes = moves.reduce((sum, move) => sum + (Number(move.totalBytes ?? move.size) || 0), 0);
   const files = moves.reduce((sum, move) => sum + Number(move.count ?? (move.files || []).length), 0);
   const fromLetter2 = String(moves[0]?.fromLetter || '').replace(/:$/, '').toUpperCase();
-  if (!confirmDestructive(`只撤掉 ${fromLetter2}: 上这 ${moves.length} 个目录（${files} 份，${formatBytes(bytes)}）？\n\n${describeMoves(moves)}\n\n不会找新落点，这些副本会少掉；整个目录的文件进回收站，可还原。`)) return;
+  if (!confirmDestructive(`只撤掉 ${fromLetter2}: 上这 ${moves.length} 个目录（${files} 份，${formatBytes(bytes)}）？\n\n${describeMoves(moves, { asDrop: true })}\n\n不会找新落点，这些副本会少掉；整个目录的文件进回收站，可还原。`)) return;
   button.dataset.running = '1';
   button.disabled = true;
   const label = button.textContent;
@@ -481,9 +481,8 @@ async function runSingleMigrate(button) {
     if (typeof hooks.status === 'function') hooks.status('这个目录没有目标盘（这块盘没有层归属），只能撤', true);
     return;
   }
-  const files = Array.isArray(move.files) ? move.files.length : 0;
   const name = String(move.dirRel || '').split('/').pop() || move.dirRel;
-  if (!confirmDestructive(`把目录 ${name}（${files} 份）搬到 ${move.toLetter}:？\n\n${describeMove(move)}\n\n先复制并校验、写好新记录，再删旧盘上的文件（进回收站，可还原）。`)) return;
+  if (!confirmDestructive(`把目录 ${name} 从 ${move.fromLetter}: 搬到 ${move.toLetter}:？\n\n${describeMove(move)}\n\n先复制并校验、写好新记录，再删旧盘上的文件（进回收站，可还原）。`)) return;
   button.dataset.running = '1';
   button.disabled = true;
   const label = button.textContent;
@@ -513,9 +512,8 @@ async function runSingleDrop(button) {
     if (typeof hooks.status === 'function') hooks.status('计划已经变了，刷新一下再撤', true);
     return;
   }
-  const files = Array.isArray(move.files) ? move.files.length : 0;
   const name = String(move.dirRel || '').split('/').pop() || move.dirRel;
-  if (!confirmDestructive(`撤掉目录 ${name}（${files} 份）？\n\n${describeMove(move)}\n\n整个目录的文件进回收站（可还原），副本记录会标成 deleted。`)) return;
+  if (!confirmDestructive(`撤掉目录 ${name}？\n\n${describeMove(move, { asDrop: true })}\n\n整个目录的文件进回收站（可还原），副本记录会标成 deleted。`)) return;
   button.dataset.running = '1';
   button.disabled = true;
   const label = button.textContent;
