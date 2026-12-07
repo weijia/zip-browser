@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { allowDirectory } from '../server/fs-service.js';
 import { scanPaths } from '../server/manifest-scan.js';
+import { openScanIndex, rememberFileHashes } from '../server/dir-index-store.js';
 
 async function readShards(dir) {
   const out = [];
@@ -44,6 +45,27 @@ test('manifest-scan：哈希结果落本机索引，重复扫描可直接复用'
       second.files[root].map((row) => [row.path, row.hash]),
       rows.map((row) => [row.path, row.hash]),
     );
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(cacheDir, { recursive: true, force: true });
+  }
+});
+
+test('rememberFileHashes：缺 type 的记录按文件补齐，不会被 write() 静默丢弃', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'zb-remember-hash-'));
+  const cacheDir = path.join(os.tmpdir(), `zb-remember-hash-cache-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  try {
+    const file = path.join(root, 'a.txt');
+    await fs.writeFile(file, 'alpha');
+    const stat = await fs.stat(file);
+
+    const first = await openScanIndex(root, { case: 'remember' }, cacheDir);
+    await rememberFileHashes(first, [{
+      path: file, size: stat.size, mtimeMs: stat.mtimeMs, hash: 'sha256:abcd',
+    }]);
+
+    const second = await openScanIndex(root, { case: 'remember' }, cacheDir);
+    assert.equal(await second.hashFor(file, stat), 'sha256:abcd');
   } finally {
     await fs.rm(root, { recursive: true, force: true });
     await fs.rm(cacheDir, { recursive: true, force: true });

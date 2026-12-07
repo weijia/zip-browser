@@ -48,8 +48,12 @@ export async function cachedFileHash(index, abs, stat) {
 /** 回填一批文件 hash；批量写避免每个文件都重写索引。 */
 export async function rememberFileHashes(index, records) {
   if (!index || !Array.isArray(records) || !records.length) return;
+  // 包内 write() 只认 type:'file'，缺类型的记录会被静默忽略（不报错也不落盘），这里统一补齐。
+  const batch = records.map((record) => (
+    record && !record.type && !record.file && !record.dir ? { ...record, type: 'file' } : record
+  ));
   try {
-    await index.write(records);
+    await index.write(batch);
   } catch {
     // 缓存写入失败不能影响扫描/发布本身。
   }
