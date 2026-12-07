@@ -38,6 +38,7 @@ import { startScanJob, scanJobStatus, cancelScanJob, streamScanJob } from './sca
 import { streamUfsScan, hashLocalFile } from './ufs-scan.js';
 import { publishFiles } from './ufs-publish.js';
 import { copyInto, copyMany } from './tier-copy.js';
+import { readTierLayout } from './tier-layout.js';
 import { checkWebdavQuota, probeWebdav, uploadWebdav } from './webdav-upload.js';
 import {
   createVault,
@@ -192,6 +193,14 @@ async function handleApi(req, res, url) {
   if (req.method === 'GET' && pathname === '/api/list') {
     const abs = normalizeLocalPath(url.searchParams.get('path') || '');
     return json(res, 200, await listDirectory(abs));
+  }
+
+  // 分层落点的目录结构：一次走完整棵树（目录合计 + 摊平的文件相对路径），供「落点结构」块渲染。
+  // 只读、不 hash；根不存在返回 exists:false（这块盘还没被写过，不是错误）。
+  if (req.method === 'GET' && pathname === '/api/tier/layout') {
+    const abs = normalizeLocalPath(url.searchParams.get('path') || '');
+    const depth = Number(url.searchParams.get('depth')) || undefined;
+    return json(res, 200, await readTierLayout(abs, { maxDepth: depth }));
   }
 
   // 批量放行真实存在的本机路径：发布时用于恢复「本次会话已打开」授权。

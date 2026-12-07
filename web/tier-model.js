@@ -792,7 +792,7 @@ export function composeTierView(input = {}) {
       volumeUsage,
     }));
   }
-  const view = dashboardView({ config, diffs, hostInfo: input.hostInfo, copyIndex: index, generatedAt: input.generatedAt, fleet });
+  const view = dashboardView({ config, diffs, hostInfo: input.hostInfo, copyIndex: index, generatedAt: input.generatedAt, fleet, layoutByLetter: input.layoutByLetter });
   view.degraded = [...new Set([...degraded, ...view.degraded])];
   view.bundles = bundles;
   view.configErrors = config.errors;
@@ -1191,6 +1191,134 @@ function dirOfPath(filePath) {
 }
 
 /**
+ * 落点结构：把「盘上真实存在的目录树」和「账上的 active 副本」摆到一张表里。
+ *
+ * 为什么要这块：落点路径是约定出来的（`<盘符>:\ufs\<层>\<年>\vol_<源卷>\<rel>`），
+ * 数据组里只有源的清单和副本账，**没有一处记录「盘上到底长成什么形状」**。
+ * 想知道 Archive 实际写成了什么样，以前只能开资源管理器一层层点。
+ *
+ * 每块盘给两件事：目录树（每层含子树的文件数与体积），以及跟账的差——
+ * `unrecorded` = 盘上有、账上没有（这些副本不会被任何规则看见，清了也不会少一份账）；
+ * `ghost` = 账上有、盘上没有（对账要处理的那一类）。
+ * 册子被截断（深度/条目上限）或这块盘读不全时，`ghost` 一律置 null：
+ * 「没列到」不等于「不存在」，这里不能编一个 0。
+ */
+export function layoutModel({ disks = [], layoutByLetter = {}, copyIndex = null } = {}) {
+  const recordsByDisk = new Map();
+  if (copyIndex?.byId instanceof Map) {
+    for (const record of copyIndex.byId.values()) {
+      if (!record || record.status !== 'active') continue;
+      const diskId = str(record.targetId);
+      const list = recordsByDisk.get(diskId) || [];
+      list.push(record);
+      recordsByDisk.set(diskId, list);
+    }
+  }
+  const normPath = (value) => str(value).replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+  const rows = [];
+  const totals = { disks: 0, withRoot: 0, files: 0, bytes: 0, unrecorded: 0, unrecordedBytes: 0, ghost: 0, records: 0 };
+
+  for (const disk of asArray(disks)) {
+    const letter = str(disk.letter).replace(/:$/, '').toUpperCase();
+    const diskId = str(disk.diskId);
+    const layout = letter ? layoutByLetter[letter] || null : null;
+    const records = recordsByDisk.get(diskId) || [];
+    const row = {
+      tier: str(disk.tier),
+      diskId,
+      letter,
+      exists: Boolean(layout?.exists),
+      truncated: Boolean(layout?.truncated),
+      files: num(layout?.totals?.files, 0),
+      bytes: num(layout?.totals?.bytes, 0),
+      records: records.length,
+      dirs: [],
+      unrecorded: 0,
+      unrecordedBytes: 0,
+      ghost: null,
+    };
+    totals.disks += 1;
+    totals.records += records.length;
+    if (layout?.exists) {
+      totals.withRoot += 1;
+      totals.files += row.files;
+      totals.bytes += row.bytes;
+
+      const fileList = asArray(layout.files).map((file) => ({ rel: str(file?.rel), size: num(file?.size, 0) }));
+      const fileSet = new Set(fileList.map((file) => normPath(file.rel)));
+      const recordSet = new Set(records.map((record) => normPath(record.remotePath)));
+      // 盘上有、账上没有：这些文件不会被任何规则看见（既不算副本、也不会被搬/撤）。
+      const unrecordedFiles = fileList.filter((file) => !recordSet.has(normPath(file.rel)));
+      row.unrecorded = unrecordedFiles.length;
+      row.unrecordedBytes = unrecordedFiles.reduce((sum, file) => sum + file.size, 0);
+      // 账上有、盘上没有：清单不全时不给结论（null），免得把「没列到」说成「不存在」。
+      row.ghost = row.truncated ? null : records.filter((record) => !fileSet.has(normPath(record.remotePath))).length;
+      totals.unrecorded += row.unrecorded;
+      totals.unrecordedBytes += row.unrecordedBytes;
+      if (row.ghost != null) totals.ghost += row.ghost;
+
+      // 目录摊平：父目录一定排在子目录前面，渲染层直接按 depth 缩进就行。
+      const flat = [];
+      const byRel = new Map();
+      const walk = (node) => {
+        const item = {
+          rel: str(node?.rel),
+          name: str(node?.name),
+          depth: num(node?.depth, 0),
+          files: num(node?.files, 0),
+          bytes: num(node?.bytes, 0),
+          partial: node?.partial === true,
+          records: 0,
+          unrecorded: 0,
+          ghost: null,
+        };
+        flat.push(item);
+        byRel.set(normPath(item.rel), item);
+        for (const child of asArray(node?.dirs)) walk(child);
+      };
+      for (const child of asArray(layout?.tree?.dirs)) walk(child);
+      // 目录上的账：按 remotePath 前缀算，跑不到子串误判（`/a` 不能吃到 `/ab/x`）。
+      for (const item of flat) {
+        const prefix = `${normPath(item.rel)}/`;
+        item.records = records.filter((record) => {
+          const path = normPath(record.remotePath);
+          return path === normPath(item.rel) || path.startsWith(prefix);
+        }).length;
+      }
+      // 目录上「没记账」：每个漏账文件往它的父目录链上各加一次。
+      for (const file of unrecordedFiles) {
+        let parent = normPath(file.rel);
+        const cut = parent.lastIndexOf('/');
+        parent = cut > 0 ? parent.slice(0, cut) : '';
+        let guard = 0;
+        while (parent && guard < 32) {
+          guard += 1;
+          const node = byRel.get(parent);
+          if (node) node.unrecorded += 1;
+          const up = parent.lastIndexOf('/');
+          parent = up > 0 ? parent.slice(0, up) : '';
+        }
+      }
+      if (!row.truncated) {
+        for (const item of flat) {
+          const prefix = `${normPath(item.rel)}/`;
+          item.ghost = records.filter((record) => {
+            const path = normPath(record.remotePath);
+            if (!(path === normPath(item.rel) || path.startsWith(prefix))) return false;
+            return !fileSet.has(path);
+          }).length;
+        }
+      }
+      row.dirs = flat;
+    }
+    rows.push(row);
+  }
+  // 有根的排前面，同组按体积从大到小——与「副本对账」一个口径。
+  rows.sort((a, b) => (Number(b.exists) - Number(a.exists)) || (b.bytes - a.bytes));
+  return { disks: rows, totals };
+}
+
+/**
  * 看板视图模型：五个区块的数据全在这里算好，渲染层只负责拼 HTML。
  * 缺数据的来源显式标 `degraded`，不用 0 冒充「正常」。
  */
@@ -1547,6 +1675,12 @@ export function dashboardView(input = {}) {
     degraded.push(`${row.diskId} 当前没有盘符，账上 ${row.records} 份副本无法核对`);
   }
 
+  const layout = layoutModel({
+    disks: devices.map((device) => ({ tier: device.tier, diskId: device.diskId, letter: device.letter })),
+    layoutByLetter: input.layoutByLetter || {},
+    copyIndex,
+  });
+
   const files = diffs.map((item) => ({
     fileKey: item.fileKey,
     name: item.spec?.name || '',
@@ -1587,6 +1721,7 @@ export function dashboardView(input = {}) {
     groups,
     rebalance,
     reconcile,
+    layout,
     files,
     summary,
     tiers: cfg.tiers.map((tier) => ({

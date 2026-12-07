@@ -14,6 +14,7 @@ import {
   validateSpec,
   summarizeSpecs,
   dashboardView,
+  layoutModel,
   composeTierView,
   tierOfDisk,
   mediaTrustOf,
@@ -304,6 +305,87 @@ test('看板：副本对账只按本机卷聚合，没挂载的和网盘分开�
   assert.equal(view.reconcile.disks.some((row) => row.diskId.startsWith('net:')), false);
   // 能核对的排前面。
   assert.equal(view.reconcile.disks[0].diskId, 'vol:58D0-CCB4');
+});
+
+test('layoutModel：目录层级 + 「盘上有账上没有」逐层算对，清单被截断时不给幽灵数', () => {
+  const layoutByLetter = {
+    I: {
+      exists: true,
+      truncated: false,
+      totals: { files: 2, bytes: 400 },
+      files: [
+        { rel: 'Archive/2026/vol_A401-6B8F/a.doc', size: 100 },
+        { rel: 'Archive/2026/vol_A401-6B8F/Users/vivia/b.mp4', size: 300 },
+      ],
+      tree: {
+        dirs: [{
+          rel: 'Archive', name: 'Archive', depth: 1, files: 2, bytes: 400,
+          dirs: [{
+            rel: 'Archive/2026', name: '2026', depth: 2, files: 2, bytes: 400,
+            dirs: [{
+              rel: 'Archive/2026/vol_A401-6B8F', name: 'vol_A401-6B8F', depth: 3, files: 2, bytes: 400,
+              dirs: [{ rel: 'Archive/2026/vol_A401-6B8F/Users', name: 'Users', depth: 4, files: 1, bytes: 300, dirs: [] }],
+            }],
+          }],
+        }],
+      },
+    },
+  };
+  const records = [
+    // 只有 a.doc 记过账；b.mp4 是「盘上有、账上没有」。
+    { fileKey: 'vol:A401-6B8F/a.doc', targetId: 'vol:1EFA-B734', status: 'active', remotePath: 'Archive/2026/vol_A401-6B8F/a.doc', size: 100 },
+    // 账上有、盘上无（幽灵），要能被指出来。
+    { fileKey: 'vol:A401-6B8F/gone.bin', targetId: 'vol:1EFA-B734', status: 'active', remotePath: 'Archive/2026/vol_A401-6B8F/gone.bin', size: 900 },
+  ];
+  const index = { byId: new Map(records.map((record, i) => [`cp_${i}`, record])), byFileKey: new Map() };
+  const model = layoutModel({
+    disks: [{ tier: 'Archive', diskId: 'vol:1EFA-B734', letter: 'I' }, { tier: 'Archive', diskId: 'vol:380D-086E', letter: 'E' }],
+    layoutByLetter,
+    copyIndex: index,
+  });
+
+  const i = model.disks.find((disk) => disk.letter === 'I');
+  assert.equal(i.exists, true);
+  assert.equal(i.files, 2);
+  assert.equal(i.unrecorded, 1, 'b.mp4 盘上有、账上没有');
+  assert.equal(i.ghost, 1, 'gone.bin 账上有、盘上无');
+  assert.deepEqual(i.dirs.map((dir) => [dir.rel, dir.records, dir.unrecorded]),
+    [
+      ['Archive', 2, 1],
+      ['Archive/2026', 2, 1],
+      ['Archive/2026/vol_A401-6B8F', 2, 1],
+      ['Archive/2026/vol_A401-6B8F/Users', 0, 1],
+    ].map(([rel, recordsCount, unrecorded]) => [rel, recordsCount, unrecorded]));
+
+  // 没有 ufs 根的盘照样出一行（页面要能说「这块盘还没被写过」），幽灵数不算。
+  const e = model.disks.find((disk) => disk.letter === 'E');
+  assert.equal(e.exists, false);
+  assert.equal(e.ghost, null);
+  assert.deepEqual(e.dirs, []);
+  assert.equal(model.totals.withRoot, 1);
+  // 有根的排前面。
+  assert.equal(model.disks[0].letter, 'I');
+});
+
+test('layoutModel：清单被截断时 ghost 置 null，不拿「没列到」当「不存在」', () => {
+  const layoutByLetter = {
+    I: {
+      exists: true,
+      truncated: true,
+      totals: { files: 1, bytes: 10 },
+      files: [{ rel: 'Archive/a.doc', size: 10 }],
+      tree: { dirs: [{ rel: 'Archive', name: 'Archive', depth: 1, files: 1, bytes: 10, dirs: [] }] },
+    },
+  };
+  const records = [{ fileKey: 'k', targetId: 'vol:1EFA-B734', status: 'active', remotePath: 'Archive/zzz.bin', size: 1 }];
+  const model = layoutModel({
+    disks: [{ tier: 'Archive', diskId: 'vol:1EFA-B734', letter: 'I' }],
+    layoutByLetter,
+    copyIndex: { byId: new Map([['cp_1', records[0]]]) },
+  });
+  assert.equal(model.disks[0].ghost, null);
+  assert.equal(model.disks[0].dirs[0].ghost, null);
+  assert.equal(model.totals.ghost, 0);
 });
 
 test('composeTierView：缺配置时只报缺配置，不编造数字', async () => {

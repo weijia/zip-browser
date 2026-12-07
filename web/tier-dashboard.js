@@ -9,7 +9,7 @@
 import { getDataGroupFs, getConnectedFs } from './manifest-sync.js';
 import { listBundleYears, listBundles, readBundle } from './ufs-store.js';
 import { readUfsTags } from './tags-sharded.js';
-import { readCopyRecordsFromGroups, buildCopyIndex } from './copy-store.js';
+import { readCopyRecordsFromGroups, buildCopyIndex, TIER_ROOT_DIRNAME } from './copy-store.js';
 import { readCopiesAll } from './copies-lookup.js';
 import { hostDisksCachedDoc } from './host-disks-panel.js';
 import { createDeviceRegistryStore } from './device-registry-store.js';
@@ -152,6 +152,14 @@ export function initTierDashboard(options = {}) {
     if (migrateDirButton) {
       event.preventDefault();
       runSingleMigrate(migrateDirButton).catch((error) => {
+        if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
+      });
+      return;
+    }
+    const openDirButton = event.target?.closest?.('[data-action="tier-open-dir"]');
+    if (openDirButton) {
+      event.preventDefault();
+      openDirInExplorer(openDirButton).catch((error) => {
         if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
       });
       return;
@@ -474,6 +482,18 @@ async function runDiskDrop(button) {
     await renderTierDashboard({ kind: 'tier', path: '/refresh' });
   }
   if (!result.ok && typeof hooks.status === 'function') hooks.status(result.message, true);
+}
+
+/** 「落点结构」里的「打开」：把这块盘的 `<盘符>:\ufs` 交给资源管理器。 */
+async function openDirInExplorer(button) {
+  const path = button.dataset.path || '';
+  if (!path) return;
+  if (typeof hooks.api !== 'function') throw new Error('缺少 api 通道');
+  const auth = await hooks.api('/api/fs/allow', { method: 'POST', body: JSON.stringify({ paths: [path] }) });
+  const denied = (auth?.results || []).find((item) => !item?.ok);
+  if (denied) throw new Error(`打不开 ${path}：${denied.reason || '不存在'}`);
+  const result = await hooks.api('/api/explorer/open', { method: 'POST', body: JSON.stringify({ path }) });
+  if (typeof hooks.status === 'function') hooks.status(`已打开 ${result?.path || path}`);
 }
 
 /**
@@ -932,6 +952,44 @@ function findQueueRow(fileKey, diskId, tier) {
  * 读可能落后于写（本地副本缓存），读回来是旧的就会看着像没生效、非刷新页面不可。
  * 这时手上那份刚写进去的配置才是唯一可靠的事实，直接用，不再读回。
  */
+/**
+ * 读每块「层盘」上的落点目录结构（`<盘符>:\ufs`）。
+ *
+ * 纯只读：先放行根目录，再每块盘一次 `/api/tier/layout`，服务端一次走完整棵树。
+ * 根不存在（这块盘还没被写过）是正常状态，服务端返回 `exists:false`——
+ * 不能把它算成错误，否则新加的盘会让整块视图看起来「降级」。
+ */
+async function loadTierLayouts({ rawConfig, hostInfo } = {}) {
+  const degraded = [];
+  const byLetter = {};
+  if (typeof hooks.api !== 'function' || !rawConfig || !hostInfo) return { byLetter, degraded };
+  const letterByVolume = new Map();
+  for (const [letter, volumeId] of Object.entries(hostInfo?.volumes || {})) {
+    if (volumeId) letterByVolume.set(String(volumeId).replace(/^vol:/i, '').toUpperCase(), String(letter).toUpperCase());
+  }
+  const roots = new Map();
+  for (const tier of Array.isArray(rawConfig?.tiers) ? rawConfig.tiers : []) {
+    for (const diskId of Array.isArray(tier?.disks) ? tier.disks : []) {
+      const bare = String(diskId).replace(/^vol:/i, '').toUpperCase();
+      const letter = letterByVolume.get(bare);
+      if (letter) roots.set(letter, `${letter}:\\${TIER_ROOT_DIRNAME}`);
+    }
+  }
+  if (!roots.size) return { byLetter, degraded };
+  try {
+    await hooks.api('/api/fs/allow', { method: 'POST', body: JSON.stringify({ paths: [...new Set(roots.values())] }) });
+  } catch (error) {
+    degraded.push(`放行落点根目录失败：${error?.message || error}`);
+  }
+  const results = await Promise.allSettled([...roots].map(async ([letter, root]) => {
+    byLetter[letter] = await hooks.api(`/api/tier/layout?path=${encodeURIComponent(root)}`);
+  }));
+  for (const result of results) {
+    if (result.status === 'rejected') degraded.push(`读落点结构失败：${result.reason?.message || result.reason}`);
+  }
+  return { byLetter, degraded };
+}
+
 async function loadSnapshot({ configOverride = null } = {}) {
   const degraded = [];
   const connected = getConnectedFs();
@@ -1066,7 +1124,10 @@ async function loadSnapshot({ configOverride = null } = {}) {
 
   lastHostInfo = hostInfo;
   lastRawConfig = rawConfig;
-  return { rawConfig, files, bundles, copyIndex, hostInfo, identity, degraded };
+  // 落点结构最后读：它依赖 hostInfo 的「卷 → 盘符」才知道每块层盘的根路径。
+  const layouts = await loadTierLayouts({ rawConfig, hostInfo });
+  degraded.push(...layouts.degraded);
+  return { rawConfig, files, bundles, copyIndex, hostInfo, identity, degraded, layoutByLetter: layouts.byLetter };
 }
 
 export async function renderTierDashboard(options = {}) {
@@ -1191,6 +1252,9 @@ async function refreshInPlace({ config = null, message = '', rereadFacts = false
         // 拿不到水位就沿用旧值；这不影响「谁该搬到哪」的判断。
       }
     }
+    // 搬/撤/对账之后盘上的目录变了，落点结构得跟着重读，否则这块会停在旧形状。
+    const layouts = await loadTierLayouts({ rawConfig: snapshot.rawConfig, hostInfo: snapshot.hostInfo });
+    snapshot = { ...snapshot, layoutByLetter: layouts.byLetter };
   }
   const view = buildView(snapshot);
   lastSnapshot = snapshot;
