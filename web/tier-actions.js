@@ -824,6 +824,88 @@ export async function runRetireSource({ item } = {}, { api, status } = {}) {
   return { ok: true, message };
 }
 
+const canRetireRow = (row) => row?.retirable === true || (row?.retirable == null && row?.hashOk === true);
+
+/**
+ * 退役整棵目录：把子树里每个可退役的文件送进回收站，再把腾空的目录自底向上摘掉。
+ *
+ * 只在这棵树里**每个**文件都能退时按钮才出现（判定在 `planRedundancy` 的 `retireDirs`），
+ * 所以这里不再挑三拣四：传进来的 `rows` 就是这棵树的全部文件。
+ * 一组（同一父目录）失败就停在那组并报出来——不能把半个目录删掉还说成功。
+ * 清目录复用 `/api/rmdir-empty`：服务端只认「刚被这次删除腾空的那棵树」，不是通用删目录口子。
+ */
+export async function runRetireDir({ dir, rows } = {}, { api, status } = {}) {
+  if (typeof api !== 'function') throw new Error('缺少 api 通道，无法执行');
+  const root = String(dir || '');
+  const list = (Array.isArray(rows) ? rows : []).filter((row) => row?.path && canRetireRow(row));
+  if (!root || !list.length) throw new Error('这棵目录没有可退役的文件');
+
+  const groups = new Map();
+  for (const row of list) {
+    const abs = String(row.path);
+    const cut = abs.lastIndexOf('\\');
+    if (cut <= 3) continue;
+    const parent = abs.slice(0, cut);
+    const k = parent.toLowerCase();
+    if (!groups.has(k)) groups.set(k, { dir: parent, paths: [] });
+    groups.get(k).paths.push(abs);
+  }
+  if (!groups.size) throw new Error('这些文件没有可用的父目录');
+
+  // 组目录 → 这棵树的根：这一段链就是「这组删完之后可能要清的空壳」，
+  // 随 trash 一起报备给服务端，`rmdir-empty` 才认它们；根以上一个都不碰。
+  const rootKey = root.toLowerCase();
+  const chainToRoot = (start) => {
+    const out = [];
+    let cur = start;
+    for (let guard = 0; cur && guard < 32; guard += 1) {
+      const k = cur.toLowerCase();
+      if (k !== rootKey && !k.startsWith(`${rootKey}\\`)) break;
+      out.push(cur);
+      if (k === rootKey) break;
+      const cut = cur.lastIndexOf('\\');
+      if (cut <= 0) break;
+      cur = cur.slice(0, cut);
+    }
+    return out;
+  };
+
+  const done = [];
+  for (const group of groups.values()) {
+    const rmdirDirs = chainToRoot(group.dir);
+    await api('/api/fs/allow', { method: 'POST', body: JSON.stringify({ paths: [group.dir, ...group.paths] }) });
+    const trash = await api('/api/trash', { method: 'POST', body: JSON.stringify({ dir: group.dir, paths: group.paths, rmdirDirs }) });
+    const described = describeTrash(trash, group.paths);
+    if (!described.ok) {
+      const message = `退役整棵停在第 ${done.length + 1} 组（${group.dir}）：${described.message}`;
+      if (typeof status === 'function') status(message, true);
+      return { ok: false, message, trashed: done.reduce((sum, item) => sum + item.paths.length, 0), removed: 0 };
+    }
+    done.push({ ...group, rmdirDirs });
+  }
+
+  // 自底向上：从各组的父目录一路收到这棵树的根，根以上一个都不碰。
+  const dirs = new Set();
+  for (const group of done) {
+    for (const item of group.rmdirDirs) dirs.add(item);
+  }
+  const ordered = [...dirs].sort((a, b) => b.split('\\').length - a.split('\\').length);
+  let removed = 0;
+  if (ordered.length) {
+    try {
+      const out = await api('/api/rmdir-empty', { method: 'POST', body: JSON.stringify({ paths: ordered }) });
+      removed = Array.isArray(out?.removed) ? out.removed.length : 0;
+    } catch {
+      // 清目录失败不影响「文件已经退役」这件事，只是源盘上留下空壳，页面上看得出来。
+    }
+  }
+
+  const total = done.reduce((sum, item) => sum + item.paths.length, 0);
+  const message = `已退役 ${root} 整棵 ${total} 个文件${removed ? `，顺手摘掉 ${removed} 个空目录` : ''}；归档层那几份没动`;
+  if (typeof status === 'function') status(message);
+  return { ok: true, message, trashed: total, removed };
+}
+
 /**
  * 撤掉一份副本：文件进回收站（可还原），再写一条 `status:'deleted'` 的记录。
  *

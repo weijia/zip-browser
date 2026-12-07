@@ -70,7 +70,7 @@ await service.close();
 - **同键并发只读一次盘**；`signal` 中止只影响本订阅者。
 - 浏览器等平台没有目录 mtime，`capabilities.dirMtime: false` 时目录缓存自动降级为每次 `readdir`，其余行为不变。
 
-旧接口 `openDirIndex()` 仍然导出，但在 0.2 周期内会被移除。
+旧接口 `openDirIndex()` 仍然导出，但在 0.2 周期内会被移除。目录索引的 SQLite 版是同名能力的另一个实现（`openDirIndexSqlite()`，见下文「缓存放在哪」），不改变它的语义。
 
 ## 缓存放在哪
 
@@ -85,6 +85,30 @@ JSON 后端的磁盘布局：
 SQLite 后端就是一个数据库文件（另外有 WAL 产生的 `-wal` / `-shm`）。读的时候以目录里实际存在的分片为准，没有中心清单，所以并发实例之间不会互相抹掉对方写的分片。
 
 分片按相对路径第一段，避免单个 JSON 过大。写操作先落 `.tmp` 再 rename；缓存损坏或过期一律当作未命中，调用方回退全量扫描，不会抛异常。
+
+### 目录索引的 SQLite 后端
+
+`dir-index/sqlite` 里还导出 `openDirIndexSqlite()`：参数与 `openDirIndex()` 相同，判断逻辑一字不改，只把「一个 indexKey 一个目录 + meta.json + shards/*.json」换成「一个卷一个 `dir.db`」。
+
+```js
+import { openDirIndexSqlite } from 'dir-index/sqlite';   // 需要 Node >= 22.5
+
+const index = await openDirIndexSqlite({ root: 'D:/photos', cacheDir: '/cache', volumeId: 'd' });
+await index.write([{ path: 'D:/photos', type: 'dir', mtime: 1_700_000_000_000, childCount: 12 }]);
+const plan = await index.check();          // 同一套 reusable / stale / removed
+await index.close();                       // 必须显式关，否则 Windows 删不掉 dir.db
+```
+
+磁盘布局：
+
+```
+<cacheDir>/dir-index/<volumeId>/dir.db    # 一个卷一个库，所有扫描根共用
+  indexes(index_key PK, root, root_key, volume_id, options_key, created_at, updated_at)
+  dirs(index_key, shard, rel, mtime, child_count, summary, PK(index_key, rel))
+  files(index_key, shard, rel, size, mtime, hash, PK(index_key, rel))
+```
+
+`index_key` 仍是 `sha256(rootKey + optionsKey + volumeId)` 前 20 位，与 JSON 后端同一算法，所以两边的键含义一致；`shard` 保留相对路径第一段，写入时整片替换，写放大与旧实现相同。
 
 ## 增量规则
 

@@ -529,6 +529,17 @@ export function planRedundancy({
   const skipped = [];
   // 原版该退役：标签要的是别的层，原版所在层一份都不要，而要求层都已达标。
   const retireRows = [];
+  // 目录级退役：`total` / `retirable` 都按**子树**口径数（含子目录里的文件）——
+  // 「整棵可退」要求这棵树下每个文件都能退，缺一个就只能逐行点。
+  // 先数一遍全部文件（不只候选），候选只统计能点的。
+  const dirTotals = new Map();
+  for (const diff of asArray(diffs)) {
+    const spec = diff?.spec || {};
+    for (const node of retireDirChain(str(spec.sourcePath), str(spec.bundleId), str(spec.rel))) {
+      dirTotals.set(node.key, (dirTotals.get(node.key) || 0) + 1);
+    }
+  }
+  const dirAgg = new Map();
   for (const diff of asArray(diffs)) {
     const spec = diff?.spec || {};
     if (diff?.status === 'insufficient' || spec.incomplete) {
@@ -685,6 +696,8 @@ export function planRedundancy({
         // 副本记录里的 hash 是复制时和源逐字节比对过的；对得上才敢说「归档的那份就是这个源」。
         const hashOk = Boolean(wantHash) && copies.some((item) => bareHash(item.record?.contentHash) === bareHash(wantHash));
         const retirable = srcState === 'present' && hashOk;
+        const cut = sourcePath.lastIndexOf('\\');
+        const absDir = cut > 2 ? sourcePath.slice(0, cut) : '';
         retireRows.push({
           fileKey: str(diff?.fileKey),
           name: str(spec.name),
@@ -698,6 +711,7 @@ export function planRedundancy({
           diskId: str(srcItem.diskId),
           letter,
           path: sourcePath,
+          absDir,
           size: num(spec.size, 0),
           hash: wantHash,
           hashOk,
@@ -705,6 +719,19 @@ export function planRedundancy({
           retirable,
           reason: !hashOk ? 'off-tier-source-no-hash' : srcState === 'present' ? 'off-tier-source' : 'off-tier-source-not-checked',
         });
+        if (absDir) {
+          for (const node of retireDirChain(sourcePath, str(spec.bundleId), str(spec.rel))) {
+            if (!dirAgg.has(node.key)) {
+              dirAgg.set(node.key, { dir: node.abs, depth: node.depth, letter, tier: srcTier, candidates: 0, retirable: 0, bytes: 0 });
+            }
+            const agg = dirAgg.get(node.key);
+            agg.candidates += 1;
+            if (retirable) {
+              agg.retirable += 1;
+              agg.bytes += num(spec.size, 0);
+            }
+          }
+        }
       }
     }
 
@@ -921,6 +948,24 @@ export function planRedundancy({
   }
   offTier.disks = [...offTierDisks].sort();
 
+  // 目录级退役：`total` 是这棵子树里的全部文件数（含子目录、含不能退的），
+  // 只有 `retirable === total` 时才允许「整棵」——少一个都不能整目录删。
+  const retireDirs = [...dirAgg.entries()].map(([k, agg]) => {
+    const total = dirTotals.get(k) || agg.candidates;
+    return {
+      key: k,
+      dir: agg.dir,
+      depth: agg.depth,
+      letter: agg.letter,
+      tier: agg.tier,
+      total,
+      candidates: agg.candidates,
+      retirable: agg.retirable,
+      bytes: agg.bytes,
+      allRetirable: total > 0 && agg.retirable === total,
+    };
+  }).sort((a, b) => a.dir.localeCompare(b.dir));
+
   return {
     rows: surface,
     held,
@@ -933,6 +978,7 @@ export function planRedundancy({
     spreadCopies: spreadRows.reduce((sum, row) => sum + (row.move?.length || 0), 0),
     // 原版该退役：错层、且要求层已达标。hash 对得上的才给按钮。
     retire: retireRows,
+    retireDirs,
     retireFiles: retireRows.filter((row) => row.retirable).length,
     retireBytes: retireRows.filter((row) => row.retirable).reduce((sum, row) => sum + row.size, 0),
     actionableFiles: actionable.length,
@@ -955,6 +1001,31 @@ export function planRedundancy({
 function bundleRelOf(bundleId) {
   const match = /^vol:[^/]+\/(.+)$/.exec(str(bundleId));
   return match ? match[1] : '';
+}
+
+/**
+ * 一个源文件所在的目录链：从 bundle 根一直排到它直属的目录，每级给一个绝对路径。
+ *
+ * `rel` 是 **bundle 内**相对路径（`tier-model` 里 `spec.rel` 就是这种），所以目录链 =
+ * `bundleRel` 的各段 + `rel` 去掉文件名后的各段；从 `sourcePath` 倒推每级的绝对路径。
+ * 停在 bundle 根，不往上爬到 `C:\Users\vivia\Documents`——那几层是用户的，不是这次要处置的对象。
+ */
+export function retireDirChain(sourcePath, bundleId, rel) {
+  const full = str(sourcePath).replace(/\//g, '\\');
+  const cut = full.lastIndexOf('\\');
+  const absDir = cut > 2 ? full.slice(0, cut) : '';
+  const bundleSegs = bundleRelOf(bundleId).split('/').filter(Boolean);
+  const relSegs = str(rel).replace(/\\/g, '/').split('/').filter(Boolean).slice(0, -1);
+  if (!absDir || !bundleSegs.length) return [];
+  const absSegs = absDir.split('\\');
+  const prefix = absSegs.length - bundleSegs.length - relSegs.length;
+  if (prefix < 1) return [];
+  const out = [];
+  for (let len = 0; len <= relSegs.length; len += 1) {
+    const dirAbs = absSegs.slice(0, prefix + bundleSegs.length + len).join('\\');
+    out.push({ key: dirAbs.toLowerCase(), abs: dirAbs, depth: len });
+  }
+  return out;
 }
 
 /**

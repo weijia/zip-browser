@@ -32,6 +32,7 @@ import {
   runDropDir,
   runDropCopy,
   runRetireSource,
+  runRetireDir,
   runDropDisk,
   runRebalanceDisk,
   runMigrateDir,
@@ -191,6 +192,14 @@ export function initTierDashboard(options = {}) {
     if (retireButton) {
       event.preventDefault();
       runSingleRetireSource(retireButton).catch((error) => {
+        if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
+      });
+      return;
+    }
+    const retireDirButton = event.target?.closest?.('[data-action="tier-retire-dir"]');
+    if (retireDirButton) {
+      event.preventDefault();
+      runSingleRetireDir(retireDirButton).catch((error) => {
         if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
       });
       return;
@@ -761,6 +770,40 @@ async function runSingleRetireSource(button) {
   let result;
   try {
     result = await runRetireSource({ item }, { api: hooks.api, status: hooks.status });
+  } finally {
+    button.dataset.running = '';
+    button.disabled = false;
+    button.textContent = label;
+  }
+  await refreshInPlace({ rereadFacts: true, message: result?.message || '', bad: result?.ok === false });
+}
+
+async function runSingleRetireDir(button) {
+  if (button.dataset.running === '1') return;
+  const data = button.dataset;
+  const dir = String(data.dir || '');
+  const key = String(data.dirKey || '').toLowerCase();
+  const letter = String(data.letter || '').replace(/:$/, '').toUpperCase();
+  const all = Array.isArray(cache?.redundancy?.retire) ? cache.redundancy.retire : [];
+  // 子树口径：这一行目录自己的文件 + 所有子目录的文件（判定层已经算过「全部可退」）。
+  const rows = key
+    ? all.filter((row) => {
+      const k = String(row.absDir || '').toLowerCase();
+      return k === key || k.startsWith(`${key}\\`);
+    })
+    : [];
+  if (!dir || !rows.length) {
+    if (typeof hooks.status === 'function') hooks.status('这棵目录的退役清单已经过期，刷新一下再看', true);
+    return;
+  }
+  const files = Number(data.files) || rows.length;
+  if (!confirmDestructive(`退役 ${letter}: 上的整棵 ${dir}？\n\n这棵树里 ${files} 个文件分别送进回收站（可还原），腾空的目录一并摘掉；归档层的副本一份不动。`)) return;
+  button.dataset.running = '1';
+  button.disabled = true;
+  const label = button.textContent;
+  let result;
+  try {
+    result = await runRetireDir({ dir, rows }, { api: hooks.api, status: hooks.status });
   } finally {
     button.dataset.running = '';
     button.disabled = false;

@@ -1,5 +1,8 @@
 // SQLite Store（可选后端）：WAL + 单事务批量写。只在 ./sqlite 子路径里引入，
 // 因此不影响核心对 Node 18 的兼容。
+//
+// 同一子路径还导出目录索引的 SQLite 后端 openDirIndexSqlite（见 indexer-sqlite.js）：
+// 两者都用 node:sqlite，都要求 Node >= 22.5。
 import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import fs from 'node:fs/promises';
@@ -162,3 +165,5 @@ export async function createSqliteStore({ file, openDatabase = (target) => new D
     },
   };
 }
+
+export { openDirIndexSqlite } from './indexer-sqlite.js';

@@ -370,6 +370,8 @@ async function handleApi(req, res, url) {
       dir: body.dir,
       paths: body.paths,
       permanent: body.permanent === true,
+      // 整棵退役时的收尾：把这棵树里随后要清的目录一起报备，删成功后它们才允许被 rmdir-empty 摘掉。
+      rmdirDirs: Array.isArray(body.rmdirDirs) ? body.rmdirDirs : undefined,
     }));
   }
 

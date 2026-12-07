@@ -989,6 +989,7 @@ export function retireHtml(view) {
   const rows = Array.isArray(plan.retire) ? plan.retire : [];
   if (!rows.length) return '';
   const ready = rows.filter((row) => row.retirable === true || (row.retirable == null && row.hashOk));
+  const dirs = Array.isArray(plan.retireDirs) ? plan.retireDirs : [];
   const blockedNote = (row) => {
     if (row.hashOk === false) {
       return `<span class="tier-blocked" title="bundle 或副本记录里没有可比的 hash，无法确认归档里那份和源是同一内容——不给按钮，先去重新扫描">缺 hash，先扫一遍</span>`;
@@ -998,29 +999,99 @@ export function retireHtml(view) {
     }
     return `<span class="tier-blocked" title="还没核过源盘上这份在不在（页面刚打开或核对失败）；核对过一次才给按钮">还没核源盘</span>`;
   };
-  const body = rows.slice(0, 50).map((row) => {
+
+  // 目录 → 直属文件；目录 → 子目录。目录认绝对路径（小写），父级由路径前缀决定：
+  // 往上找到法在本次目录集合里的那一层，找不到就当树根（bundle 根，不再往上爬）。
+  const filesOf = new Map();
+  for (const row of rows) {
+    const k = String(row.absDir || '').toLowerCase();
+    if (!k) continue;
+    if (!filesOf.has(k)) filesOf.set(k, []);
+    filesOf.get(k).push(row);
+  }
+  const known = new Set(dirs.map((dir) => dir.key));
+  const children = new Map();
+  const roots = [];
+  for (const dir of dirs) {
+    const cut = String(dir.key).lastIndexOf('\\');
+    const parentKey = cut > 0 ? String(dir.key).slice(0, cut) : '';
+    if (parentKey && known.has(parentKey)) {
+      if (!children.has(parentKey)) children.set(parentKey, []);
+      children.get(parentKey).push(dir);
+    } else {
+      roots.push(dir);
+    }
+  }
+
+  const fileRow = (row, depth) => {
     const letter = String(row.letter || '');
     const abs = String(row.path || '');
-    const button = (row.retirable === true || (row.retirable == null && row.hashOk))
+    const can = row.retirable === true || (row.retirable == null && row.hashOk);
+    const button = can
       ? `<button type="button" class="tier-act" data-action="tier-retire-source" data-file-key="${esc(row.fileKey)}" data-path="${esc(abs)}" data-letter="${esc(letter)}" data-size="${Number(row.size) || 0}" data-hash="${esc(row.hash || '')}" data-name="${esc(row.name)}" title="把 ${esc(abs)} 送进回收站（可还原）；归档层那份不动，份数不会变">退役 ${esc(letter)}: 这份</button>`
       : blockedNote(row);
-    return `<tr>
-      <td class="tier-file" title="${esc(abs)}">${esc(row.dirLabel || row.dir || '(bundle 根)')}<span class="tier-dir-sub">${esc(row.tier)} · ${esc(row.name)}</span></td>
+    return `<tr data-parent-key="${esc(String(row.absDir || '').toLowerCase())}">
+      <td class="tier-file" title="${esc(abs)}" style="padding-left:${8 + depth * 18}px">${esc(row.name)}<span class="tier-dir-sub">${esc(row.tier)} · ${esc(formatBytes(Number(row.size) || 0))}</span></td>
       <td class="num">${esc(formatBytes(Number(row.size) || 0))}</td>
       <td class="mono">${letter ? `${esc(letter)}:` : '—'}<span class="tier-path-mini" title="${esc(abs)}">${esc(abs)}</span></td>
       <td class="mono">${button}</td>
     </tr>`;
-  }).join('');
+  };
+
+  const dirRow = (dir, depth) => {
+    const key = String(dir.key);
+    const label = String(dir.dir || '').split('\\').pop() || String(dir.dir || '');
+    const total = Number(dir.total) || 0;
+    const retirable = Number(dir.retirable) || 0;
+    const bytes = Number(dir.bytes) || 0;
+    const letter = String(dir.letter || '');
+    const whole = dir.allRetirable === true;
+    const meta = whole
+      ? `整棵可退役 · ${total} 个文件 · ${esc(formatBytes(bytes))}`
+      : `${retirable}/${total} 可退役 · ${esc(formatBytes(bytes))}`;
+    const action = whole
+      ? `<button type="button" class="tier-act" data-action="tier-retire-dir" data-dir="${esc(String(dir.dir || ''))}" data-dir-key="${esc(key)}" data-letter="${esc(letter)}" data-files="${total}" data-size="${bytes}" title="把这棵树里 ${total} 个文件全部退役（分别送进回收站，任一失败就停），再把腾空的目录自底向上摘掉；归档层那几份不动">退役整棵 · ${total} 个文件</button>`
+      : `<span class="tier-blocked" title="这棵树里有 ${total - retirable} 个文件现在退不了（缺 hash / 源盘已没有 / 还没核过），整棵删会把它们留在原地变成碎片——展开逐行点">${retirable}/${total} 可退役</span>`;
+    return `<tr class="tier-dir-row${depth === 0 ? ' tier-dir-root' : ''}" data-dir-key="${esc(key)}">
+      <td class="tier-file" title="${esc(String(dir.dir || ''))}" style="padding-left:${8 + depth * 18}px">
+        <button type="button" class="tier-dir-toggle collapsed" data-action="tier-dir-toggle" data-dir-key="${esc(key)}"
+          data-collapsed="1" aria-expanded="false" title="展开 / 折叠">▾</button>
+        <b>${esc(label)}</b>
+        <span class="tier-dir-meta">${meta}</span>
+      </td>
+      <td class="num">${esc(formatBytes(bytes))}</td>
+      <td class="mono">${letter ? `${esc(letter)}:` : '—'}</td>
+      <td class="mono">${action}</td>
+    </tr>`;
+  };
+
+  const body = [];
+  const walk = (dir) => {
+    const depth = Number(dir.depth) || 0;
+    body.push(dirRow(dir, depth));
+    for (const row of filesOf.get(String(dir.key)) || []) body.push(fileRow(row, depth + 1));
+    for (const child of children.get(String(dir.key)) || []) walk(child);
+  };
+  for (const dir of roots) walk(dir);
+  // 目录信息缺行时（旧快照 / 手工拼的 view）兜底：直接铺文件，不要整块消失。
+  const covered = new Set();
+  for (const dir of dirs) {
+    covered.add(String(dir.key));
+    for (const child of children.get(String(dir.key)) || []) covered.add(String(child.key));
+  }
+  for (const row of rows) {
+    if (!covered.has(String(row.absDir || '').toLowerCase())) body.push(fileRow(row, 0));
+  }
+
   return `<div class="tier-block" data-tier-block="retire">
     <div class="tier-block-title">原版该退役 <span class="tier-count">${ready.length} 个可退役${rows.length > ready.length ? ` · ${rows.length - ready.length} 个还点不了` : ''} · ${esc(formatBytes(Number(plan.retireBytes) || 0))}</span></div>
     <p class="tier-note">这些文件<b>标签要的是别的层</b>（例如 <code>Archive×2</code>），要求层已经<b>全部达标、且异地满足</b>——所以源盘上的原版是一份<b>错层</b>的实体：<b>删掉它，归档层的份数一份都不会少</b>。
     退役 = 把源文件送进<b>回收站</b>（可还原），不复制、不搬、不改副本记录；只有 bundle 里记了 hash、且与副本记录的 hash 对得上的才给按钮。
-    删完之后这个文件不再出现在扫描结果里，归档层那几份仍是数据本体。</p>
+    <b>整棵</b>按钮只在这棵树里每个文件都能退时才出现，点完会把腾空的目录一并摘掉。</p>
     <div class="tier-table-wrap"><table class="tier-table">
       <thead><tr><th>目录 / 文件</th><th class="num">体积</th><th>原版在哪</th><th>操作</th></tr></thead>
-      <tbody>${body}</tbody>
+      <tbody>${body.join('')}</tbody>
     </table></div>
-    ${rows.length > 50 ? `<p class="tier-note">另有 ${rows.length - 50} 个没列出来，按体积从大到小排。</p>` : ''}
   </div>`;
 }
 
