@@ -414,3 +414,73 @@ Hitachi」。现在本机卷以 `physicalDisks` 实测为准（序列号 → 注
 
 **没做（明确）。** 退役后源目录的空壳不自动清（`rmdirEmptyDirs` 只认 `ufs` 下，
 源路径不适用）；不做批量退役（一次一个按钮，想清一批就一个一个点）。
+这两条都在 §11.8 里补上了，但出发点不一样：目录级退役是**按目录**给按钮，
+而不是把每一行都变成批量。
+
+### 11.8 目录级退役：整棵目录一次退，顺手收掉空壳（2026-12-07 晚）
+
+**为什么。** 退役的自然单位是目录：`WIN系统专用` 这棵树里三个文件都要退，
+逐行点要三次、还要自己去删空目录。要求是「退役时显示成一个目录结构，
+直接退役某一个有冗余副本的根目录」。
+
+**判定（`web/tier-placement.js`）。**
+
+- `retireDirChain(sourcePath, bundleId, rel)` 给每个文件算出它所在的目录链：
+  从 bundle 根（`bundleRelOf(bundleId)` 的末节）一直到它直属的目录，每级一个绝对路径。
+  `rel` 是 **bundle 内**相对路径（`spec.rel` 就是这个口径），所以绝对路径是
+  `absDir` 按段数倒推（`prefix = absSegs.length - bundleSegs.length - relSegs.length`）。
+  停在 bundle 根，不往 `C:\Users\vivia\Documents` 上爬——那几层是用户的。
+- `retireDirs` 每项：`{ key, dir, depth, letter, tier, total, candidates, retirable, bytes, allRetirable }`。
+  `total` / `retirable` / `bytes` 都是**子树口径**：一份文件记到它的每一级祖先目录头上，
+  所以 `WIN系统专用` 的 `total` 是 3（含两个子目录里的文件），不是它直属的 1 个。
+  `total` 由一遍独立的预统计得出，**包含不能退役的文件**——`allRetirable` 要求
+  `retirable === total`，缺一个就只能逐行点，不能整棵删（否则目录里会留下碎片）。
+- 排序按 `dir` 字典序：前缀相同则短的在前，天然就是树的先序。
+
+**视图（`web/tier-view.js` `retireHtml`）。** 从一张平表改成树：
+bundle 根 → 子目录 → 文件，缩进 `8 + depth * 18px`。目录行是
+`tr.tier-dir-row`（根加 `tier-dir-root`），带 `data-dir-key` 与折叠按钮
+（`data-action="tier-dir-toggle"`，缺省 `collapsed`），文件行带 `data-parent-key`
+指向直属目录——和「按目录搬」「待写动作」同一套 `syncDirRows`，不再另写折叠逻辑。
+
+目录行的操作列：
+
+- `allRetirable` → `退役整棵 · N 个文件`（`data-action="tier-retire-dir"`，
+  `data-dir` 放绝对目录，`data-files` / `data-size` 给确认框用）；
+- 否则只写 `N/M 可退役`，说明「整棵删会把退不了的留在原地变成碎片」，展开逐行点。
+
+文件行保留原来的「退役 X: 这份」。目录行的小字写「整棵可退役 · N 个文件 · 体积」
+或「N/M 可退役 · 体积」。
+
+**执行（`web/tier-actions.js` `runRetireDir`）。**
+
+1. 按父目录分组（回收站接口只收**同一目录的直接子项**），一组一次 `/api/trash`；
+2. 一组失败就停在那组并报出（已删的不回滚，页面刷新后如实显示）；
+3. 每组随请求带 `rmdirDirs`（该组父目录到退役根的整条链），服务端记入白名单；
+4. 全部成功后把这条链并起来、从深到浅交给 `/api/rmdir-empty`。
+
+**服务端（`server/trash-service.js`）。** `rmdirEmptyDirs` 原来只认 `ufs` 树，
+现在多认一类：`RECENTLY_EMPTIED`——`/api/trash` 成功后记下
+
+- 这次**真有文件被删走**的父目录；
+- 请求里显式报备（`rmdirDirs`）、且与已删文件**同属一棵树**（祖先或后代）的目录。
+
+只认白名单里的**目录本身**，不接受它的后代（否则刚删掉 `Docs\2019\x` 就能顺手清掉兄弟目录
+`Docs\Other`）；TTL 10 分钟；仍要求至少三段（`盘符\a\b`）、仍走 `isProtectedPath` /
+`isInsideProtectedTree`（`Documents`、`home`、仓库目录都在保护名单里）、仍用
+`fs.rmdir` 自己判空。这样「清空壳」能跟着退役走，但**没有**把 `rmdir-empty`
+放开成「传任意绝对路径删空目录」。
+
+**顺带修的真 bug。** 从非 Windows PowerShell 会话起的服务，`PATH` 里没有
+`System32\WindowsPowerShell\v1.0`，`execFile('powershell.exe')` 直接 `ENOENT`，
+所有退役/撤副本全部失败，报错只有一句「回收站调用失败」。现在 `powershellExe()`
+先找 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`（再 `Sysnative`），
+找不到才回退 PATH。
+
+**测试。** T35（子树口径的 `retireDirs`：3/3 全可退、混一个 hash 不同就退化成 3/4）、
+T36（树渲染：目录按钮出现条件、`data-parent-key` 挂载、部分可退只报数）、
+`runRetireDir` 三例（分组、失败即停、不可点的行不跟着走）、`rmdirEmptyDirs`
+来源白名单一例（刚腾空的自己与报备过的祖先可清，兄弟目录不动）。
+
+**不做（明确）。** 目录级「撤副本」不照此办：同一目录的几份副本可能分散在不同盘，
+`offsite` 还要求异地，按目录撤会把隔离打散；那一份仍然逐份撤。

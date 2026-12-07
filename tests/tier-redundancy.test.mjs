@@ -839,3 +839,121 @@ test('T34 原版退役的渲染：按钮字段齐全，hash 对不上不给按�
   assert.match(noHash, /缺 hash/);
   assert.equal(retireHtml({ redundancy: { retire: [] } }), '', '没有可退役的就不渲染整块');
 });
+
+// 目录级退役的公共夹具：一棵 `C:\Users\vivia\Docs` 下的树，每个文件两份 Archive（异地）。
+function retireTreeFixture(bundleId = 'vol:C/Users/vivia/Docs') {
+  const letterOf = (diskId) => ({ 'vol:C': 'C', 'vol:D': 'D', 'vol:F': 'F' })[diskId] || '';
+  const twoArchive = (rel, hash) => [
+    { tier: 'Archive', diskId: 'vol:D', record: record(`d_${rel}`, 'vol:D', `Archive/2026/vol_C/${rel}`, { contentHash: hash }) },
+    { tier: 'Archive', diskId: 'vol:F', record: record(`f_${rel}`, 'vol:F', `Archive/2026/vol_C/${rel}`, { contentHash: hash }) },
+  ];
+  const fileDiff = (rel, { specHash = 'sha256:aaa', recHash = 'sha256:aaa' } = {}) => {
+    const fullRel = `Users/vivia/Docs/${rel}`;
+    const diff = diffOf({
+      fileKey: `vol:C/${fullRel}`,
+      rel,
+      copies: [{ tier: 'Archive', count: 2, offsite: true }],
+      placed: [placedOfSource('vol:C'), ...twoArchive(fullRel, recHash)],
+    });
+    diff.spec.bundleId = bundleId;
+    diff.spec.hash = specHash;
+    diff.spec.sourcePath = `C:\\Users\\vivia\\Docs\\${rel.split('/').join('\\')}`;
+    return diff;
+  };
+  const planOf = (diffs) => {
+    const existence = new Map();
+    for (const diff of diffs) {
+      for (const item of diff.placed) if (item.record?.id) existence.set(item.record.id, 'present');
+    }
+    const sourceExistence = new Map(diffs.map((diff) => [diff.fileKey, 'present']));
+    return planRedundancy({ diffs, existence, sourceExistence, physicalKeyOf: phys, letterOf });
+  };
+  return { fileDiff, planOf };
+}
+
+test('T35 目录级退役：文件数按整棵子树算，缺一个就只给逐行', () => {
+  const { fileDiff, planOf } = retireTreeFixture();
+  const whole = planOf([fileDiff('a.txt'), fileDiff('2019/b.txt'), fileDiff('2021/c.txt')]);
+  const rootDir = whole.retireDirs.find((dir) => dir.dir === 'C:\\Users\\vivia\\Docs');
+  assert.ok(rootDir, 'bundle 根要作为目录级的一行出现');
+  assert.equal(rootDir.total, 3, '根这一行的 total 是整棵子树的文件数，不是它直属的 1 个');
+  assert.equal(rootDir.retirable, 3);
+  assert.equal(rootDir.allRetirable, true);
+  assert.equal(rootDir.bytes, 300, '体积也只算可退役的那几份');
+  assert.equal(rootDir.letter, 'C');
+  assert.equal(rootDir.depth, 0);
+  const sub = whole.retireDirs.find((dir) => dir.dir === 'C:\\Users\\vivia\\Docs\\2019');
+  assert.equal(sub.total, 1);
+  assert.equal(sub.depth, 1);
+  assert.equal(sub.allRetirable, true);
+
+  // 混进一个 hash 对不上的：根与它所在目录都不能整棵，剩下的子目录照旧。
+  const partial = planOf([
+    fileDiff('a.txt'),
+    fileDiff('2019/b.txt'),
+    fileDiff('2021/c.txt'),
+    fileDiff('2021/d.txt', { recHash: 'sha256:bbb' }),
+  ]);
+  const partialRoot = partial.retireDirs.find((dir) => dir.dir === 'C:\\Users\\vivia\\Docs');
+  assert.equal(partialRoot.total, 4, '不能退的那个也要计入 total');
+  assert.equal(partialRoot.retirable, 3);
+  assert.equal(partialRoot.allRetirable, false, '整棵有条件：一个都不能少');
+  const mixed = partial.retireDirs.find((dir) => dir.dir === 'C:\\Users\\vivia\\Docs\\2021');
+  assert.equal(mixed.total, 2);
+  assert.equal(mixed.retirable, 1);
+  assert.equal(mixed.allRetirable, false);
+  const clean = partial.retireDirs.find((dir) => dir.dir === 'C:\\Users\\vivia\\Docs\\2019');
+  assert.equal(clean.allRetirable, true, '别的子目录不受牵连');
+});
+
+test('T36 目录级退役的渲染：目录行给整棵按钮，文件行挂在该目录下缩进；部分可退只报数', () => {
+  const html = retireHtml({
+    redundancy: {
+      retire: [
+        {
+          fileKey: 'vol:C/Users/vivia/Docs/a.txt', name: 'a.txt', rel: 'Users/vivia/Docs/a.txt',
+          absDir: 'C:\\Users\\vivia\\Docs', path: 'C:\\Users\\vivia\\Docs\\a.txt',
+          tier: 'Hot', letter: 'C', size: 100, hash: 'sha256:aaa', hashOk: true, retirable: true,
+        },
+        {
+          fileKey: 'vol:C/Users/vivia/Docs/2019/b.txt', name: 'b.txt', rel: 'Users/vivia/Docs/2019/b.txt',
+          absDir: 'C:\\Users\\vivia\\Docs\\2019', path: 'C:\\Users\\vivia\\Docs\\2019\\b.txt',
+          tier: 'Hot', letter: 'C', size: 100, hash: 'sha256:aaa', hashOk: true, retirable: true,
+        },
+      ],
+      retireDirs: [
+        { key: 'c:\\users\\vivia\\docs', dir: 'C:\\Users\\vivia\\Docs', depth: 0, letter: 'C', total: 2, candidates: 2, retirable: 2, bytes: 200, allRetirable: true },
+        { key: 'c:\\users\\vivia\\docs\\2019', dir: 'C:\\Users\\vivia\\Docs\\2019', depth: 1, letter: 'C', total: 1, candidates: 1, retirable: 1, bytes: 100, allRetirable: true },
+      ],
+      retireBytes: 200,
+    },
+  });
+  assert.ok(html.includes('data-action="tier-retire-dir"'), '整棵可退时目录行要给按钮');
+  assert.ok(html.includes('data-dir="C:\\Users\\vivia\\Docs"'));
+  assert.match(html, /退役整棵 · 2 个文件/);
+  assert.ok(html.includes('data-parent-key="c:\\users\\vivia\\docs"'), '根下的文件挂到根这一行');
+  assert.ok(html.includes('data-parent-key="c:\\users\\vivia\\docs\\2019"'), '子目录里的文件挂到子目录');
+  assert.ok(html.includes('data-action="tier-retire-source"'), '文件行仍保留逐份退役');
+  assert.match(html, /data-dir-key="c:\\users\\vivia\\docs\\2019"/, '子目录也要能折叠');
+
+  const partial = retireHtml({
+    redundancy: {
+      retire: [
+        {
+          fileKey: 'k1', name: 'a.txt', absDir: 'C:\\Users\\vivia\\Docs', path: 'C:\\Users\\vivia\\Docs\\a.txt',
+          tier: 'Hot', letter: 'C', size: 100, hash: 'sha256:aaa', hashOk: true, retirable: true,
+        },
+        {
+          fileKey: 'k2', name: 'b.txt', absDir: 'C:\\Users\\vivia\\Docs', path: 'C:\\Users\\vivia\\Docs\\b.txt',
+          tier: 'Hot', letter: 'C', size: 100, hash: '', hashOk: false, retirable: false,
+        },
+      ],
+      retireDirs: [
+        { key: 'c:\\users\\vivia\\docs', dir: 'C:\\Users\\vivia\\Docs', depth: 0, letter: 'C', total: 2, candidates: 2, retirable: 1, bytes: 100, allRetirable: false },
+      ],
+      retireBytes: 100,
+    },
+  });
+  assert.ok(!partial.includes('tier-retire-dir'), '有一个退不了就不给整棵按钮');
+  assert.match(partial, /1\/2 可退役/);
+});

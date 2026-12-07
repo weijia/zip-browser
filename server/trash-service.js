@@ -1,5 +1,6 @@
 import { P } from './platform.js';
 import fs from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
@@ -102,6 +103,55 @@ async function recycleSupportForPath(abs) {
 
 function key(value) {
   return String(value).replace(/\//g, '\\').toLowerCase().replace(/\\+$/, '');
+}
+
+/**
+ * 刚刚被 /api/trash 腾空的目录（目录键 → 时间戳）。
+ *
+ * 清空目录这个动作不放开任意路径：只认两种目录，10 分钟内有效——
+ * 1. 这次真有文件被删走的那个目录；
+ * 2. 调用方在同一请求里显式点名、且与已删文件同属一棵树的祖先/后代目录
+ *    （退役整棵之后，`...\WIN系统专用` 自己可能没有直属文件，但它确实是刚被腾空的那棵树的根）。
+ * 没被这次删动过的原生空目录一律不碰——兄弟目录、用户自己的空文件夹都不受影响。
+ */
+const RECENTLY_EMPTIED = new Map();
+const EMPTIED_TTL_MS = 10 * 60 * 1000;
+
+function parentKeyOf(filePath) {
+  const abs = String(filePath).replace(/\//g, '\\');
+  const cut = abs.lastIndexOf('\\');
+  return cut > 2 ? key(abs.slice(0, cut)) : '';
+}
+
+function rememberEmptiedDirs(results, extraDirs) {
+  const now = Date.now();
+  for (const [dirKey, at] of RECENTLY_EMPTIED) {
+    if (now - at > EMPTIED_TTL_MS) RECENTLY_EMPTIED.delete(dirKey);
+  }
+  const emptied = new Set();
+  for (const row of results || []) {
+    if (!row?.ok || !row.path) continue;
+    const dirKey = parentKeyOf(row.path);
+    if (dirKey) emptied.add(dirKey);
+  }
+  for (const dirKey of emptied) RECENTLY_EMPTIED.set(dirKey, now);
+  for (const raw of extraDirs || []) {
+    const k = key(raw);
+    if (!k) continue;
+    for (const dirKey of emptied) {
+      if (k === dirKey || k.startsWith(`${dirKey}\\`) || dirKey.startsWith(`${k}\\`)) {
+        RECENTLY_EMPTIED.set(k, now);
+        break;
+      }
+    }
+  }
+}
+
+/** 这个目录正是某个「刚腾空的目录」吗（不接受后代，避免把兄弟目录一起放进来）。 */
+function isEmptiedDir(abs) {
+  const k = key(abs);
+  const at = RECENTLY_EMPTIED.get(k);
+  return Boolean(at) && Date.now() - at <= EMPTIED_TTL_MS;
 }
 
 function protectedKeys() {
@@ -266,13 +316,35 @@ export function parseTrashOutput(stdout, items) {
   }));
 }
 
-async function runPowerShell(items) {
-  const script = buildTrashScript(items);
+/**
+ * 找 Windows PowerShell 的可执行文件。
+ *
+ * 不能只靠 `powershell.exe` 走 PATH：进程的 PATH 里没有 `System32\WindowsPowerShell\v1.0`
+ * 时（从别的 shell 起服务就是这样），`spawn powershell.exe` 直接 ENOENT，
+ * 结果是一个文件都退役不了，报错却只有一句「回收站调用失败」。
+ */
+function powershellExe() {
+  const root = process.env.SystemRoot || 'C:\\Windows';
+  const candidates = [
+    P.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    P.join(root, 'Sysnative', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (existsSync(candidate)) return candidate;
+    } catch {
+      // 探测失败当没有，继续下一个
+    }
+  }
+  return 'powershell.exe';
+}
+
+async function runPowerShell(items) {  const script = buildTrashScript(items);
   // -EncodedCommand 是 PowerShell 官方的 Unicode 安全传参方式（UTF-16LE + base64）。
   const encoded = encodedCommand(script);
   try {
     const { stdout } = await execFileAsync(
-      'powershell.exe',
+      powershellExe(),
       ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
       { timeout: POWERSHELL_TIMEOUT_MS, windowsHide: true, maxBuffer: 1024 * 1024 },
     );
@@ -334,6 +406,7 @@ export async function trashPaths(input = {}, options = {}) {
   if (permanent) {
     const raw = await (options.runPermanent || permanentDelete)(items);
     const results = await reconcileWithDisk(raw);
+    rememberEmptiedDirs(results, input.rmdirDirs);
     const trashed = results.filter((row) => row.ok).length;
     return {
       ok: trashed === results.length,
@@ -352,6 +425,7 @@ export async function trashPaths(input = {}, options = {}) {
 
   const raw = await (options.run || runPowerShell)(items);
   const results = markUnsupported(await reconcileWithDisk(raw));
+  rememberEmptiedDirs(results, input.rmdirDirs);
   const trashed = results.filter((row) => row.ok).length;
   return {
     ok: trashed === results.length,
@@ -397,13 +471,17 @@ export async function reconcileWithDisk(results) {
 }
 
 /**
- * 把镜像落点树里「已经空了」的目录从深往浅摘掉。
+ * 把「已经空了」的目录从深往浅摘掉。
  *
  * 为什么只做空目录：`fs.rmdir` 在非空时自己抛 ENOTEMPTY，所以这里没有「先列一遍再判断空不空」
  * 的竞态 —— 别人刚往里面放的文件不会被一起删掉。删不动的记 `kept`，不算失败。
  *
- * 只认 `<盘符>:\ufs\...` 且至少四段（`<盘符>` / `ufs` / `<层>` / `<年>`）：`ufs` 根、
- * 层根都不动，层以下的内容层（年、卷、镜像路径）才允许消失；别的路径一律不碰。
+ * 认两种路径，各有各的理由：
+ * - `<盘符>:\ufs\<层>\<年>\...`（至少四段）：落点镜像树是程序自己造的壳，层以下可以消失，
+ *   `ufs` 根与层根不动；
+ * - 或者落在「刚被 /api/trash 腾空的那棵目录树」里（见 `RECENTLY_EMPTIED`）：退役整棵
+ *   原生目录之后清空壳用，10 分钟内有效，没被这次删动过的原生空目录一律不碰。
+ * 其余路径（含 `C:\Users\vivia\Documents` 这类保护目录）一个都不动。
  */
 export async function rmdirEmptyDirs({ paths } = {}) {
   if (!Array.isArray(paths) || paths.length === 0) return { ok: true, removed: [], kept: [] };
@@ -417,8 +495,10 @@ export async function rmdirEmptyDirs({ paths } = {}) {
     if (!P.isAbsolute(abs)) continue;
     const k = key(abs);
     const segments = k.split('\\').filter(Boolean);
-    if (segments.length < 4) continue;
-    if (segments[1] !== 'ufs') continue;
+    // ufs 镜像树只认层以下；原生目录只认刚被这次删除腾空的那棵树，且至少三段（盘符\a\b）。
+    const inUfs = segments.length >= 4 && segments[1] === 'ufs';
+    const inEmptied = segments.length >= 3 && isEmptiedDir(abs);
+    if (!inUfs && !inEmptied) continue;
     if (seen.has(k)) continue;
     if (isProtectedPath(abs) || isInsideProtectedTree(abs)) continue;
     seen.add(k);

@@ -23,7 +23,7 @@ import {
   rankDisks,
 } from '../web/tier-placement.js';
 import { normalizeConfig, diffSpec, composeTierView } from '../web/tier-model.js';
-import { runDropCopy, runDropDir, runMigrateCopy, runMigrateDir, copyAbsolutePath, runRetireSource } from '../web/tier-actions.js';
+import { runDropCopy, runDropDir, runMigrateCopy, runMigrateDir, copyAbsolutePath, runRetireSource, runRetireDir } from '../web/tier-actions.js';
 import { copyInto, buildDestPathFromRel } from '../server/tier-copy.js';
 
 const GiB = 1024 ** 3;
@@ -725,4 +725,68 @@ test('runRetireSource：只动源文件，进回收站；失败就报错不硬�
   const bad = await runRetireSource({ item: { path: 'C:\\Users\\vivia\\a.txt', letter: 'C', name: 'a.txt' } }, { api: failing.api });
   assert.equal(bad.ok, false);
   assert.match(bad.message, /回收站拒收/);
+});
+
+test('runRetireDir：按父目录分次送回收站，全部成功再自底向上清空壳', async () => {
+  const root = 'C:\\Users\\vivia\\Docs';
+  const rows = [
+    { path: `${root}\\a.txt`, retirable: true, hashOk: true },
+    { path: `${root}\\2019\\b.txt`, retirable: true, hashOk: true },
+  ];
+  const { api, calls } = fakeApi({
+    '/api/fs/allow': {},
+    '/api/trash': (body) => ({ ok: true, trashed: body.paths.length, results: body.paths.map((p) => ({ path: p, ok: true })) }),
+    '/api/rmdir-empty': { ok: true, removed: [`${root}\\2019`, root], kept: [] },
+  });
+  const result = await runRetireDir({ dir: root, rows }, { api });
+  assert.equal(result.ok, true);
+  assert.equal(result.trashed, 2);
+  const trashes = calls.filter((call) => call.url === '/api/trash');
+  assert.equal(trashes.length, 2, '不同父目录分开送，回收站接口只收同一目录下的直接子项');
+  assert.deepEqual(trashes.map((call) => call.body.dir).sort(), [root, `${root}\\2019`].sort());
+  assert.deepEqual(trashes.flatMap((call) => call.body.paths).sort(), [`${root}\\2019\\b.txt`, `${root}\\a.txt`].sort());
+  const rmdir = calls.find((call) => call.url === '/api/rmdir-empty');
+  assert.deepEqual(rmdir.body.paths, [`${root}\\2019`, root], '深的先删，根最后；根以上不碰');
+  assert.ok(calls.indexOf(rmdir) > calls.lastIndexOf(trashes.at(-1)), '先删完文件再清目录');
+});
+
+test('runRetireDir：一组失败就停在那组，不继续删、也不清目录', async () => {
+  const root = 'C:\\Users\\vivia\\Docs';
+  const rows = [
+    { path: `${root}\\a.txt`, retirable: true, hashOk: true },
+    { path: `${root}\\2019\\b.txt`, retirable: true, hashOk: true },
+  ];
+  const { api, calls } = fakeApi({
+    '/api/fs/allow': {},
+    '/api/trash': (body) => ({ ok: false, trashed: 0, results: body.paths.map((p) => ({ path: p, ok: false, error: '回收站拒收：目标卷回收站容量不足' })) }),
+  });
+  const messages = [];
+  const bad = await runRetireDir({ dir: root, rows }, { api, status: (text, isBad) => messages.push({ text, isBad }) });
+  assert.equal(bad.ok, false);
+  assert.match(bad.message, /回收站拒收/);
+  assert.equal(calls.filter((call) => call.url === '/api/trash').length, 1, '第一组失败就停');
+  assert.ok(!calls.some((call) => call.url === '/api/rmdir-empty'), '还没删完就不许动目录');
+  assert.equal(messages.at(-1)?.isBad, true);
+});
+
+test('runRetireDir：不可点的行不送，缺路径直接报错', async () => {
+  const root = 'C:\\Users\\vivia\\Docs';
+  const { api, calls } = fakeApi({
+    '/api/fs/allow': {},
+    '/api/trash': (body) => ({ ok: true, trashed: body.paths.length, results: body.paths.map((p) => ({ path: p, ok: true })) }),
+    '/api/rmdir-empty': { ok: true, removed: [], kept: [] },
+  });
+  const result = await runRetireDir({
+    dir: root,
+    rows: [
+      { path: `${root}\\a.txt`, retirable: true, hashOk: true },
+      { path: `${root}\\b.txt`, retirable: false, hashOk: false },
+    ],
+  }, { api });
+  assert.equal(result.ok, true);
+  assert.equal(result.trashed, 1);
+  const trashes = calls.filter((call) => call.url === '/api/trash');
+  assert.deepEqual(trashes[0].body.paths, [`${root}\\a.txt`], '没核过的行不跟着整棵一起删');
+
+  await assert.rejects(() => runRetireDir({ dir: root, rows: [] }, { api }), /没有可退役的文件/);
 });
