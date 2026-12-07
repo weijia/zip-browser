@@ -17,7 +17,8 @@
   结论：**GitHub 断的时候不必等**，先落到备用仓，再回头补推 origin 并用 `ls-remote` 校验；别只用一次失败就宣布封网。
 - 2026-12-07 实测：GitHub 又是全程不通（`fetch` → `Recv failure`，`push` → `Failed to connect to github.com port 443`，21 s 超时，两个提交间隔 45 s 复测仍不通）。
   当天两个提交（`0feef9b` 副本对账、`0ccab57` 目录不存在/权限分开判）都先落到 `weijia432`（`9db60d7..0ccab57`），
-  GitHub 侧等链路恢复后补推。备用仓不是「临时凑合」——它是当天唯一能对外发布的那一份，推完记得回头补 origin。
+  GitHub 侧等链路恢复后补推（实测几分钟后再试就通了，`ca2ae6f..6ec2bc5` 一推即过，两端头一致）。
+  备用仓不是「临时凑合」——它是当天唯一能对外发布的那一份，推完记得回头补 origin。
 - Gitee 侧两条链路都可用：`weijia`（镜像方向）与 `weijia432`（备用）。
 
 ## 推荐的同步顺序
