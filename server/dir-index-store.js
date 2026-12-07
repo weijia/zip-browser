@@ -18,8 +18,13 @@ export function cacheRoot() {
 
 /** 卷 ID 用词法盘根隔离；同一盘上不同 root 由包内部的 root 键继续隔离。 */
 export function volumeIdFor(abs) {
-  const root = path.parse(String(abs || '')).root || path.sep;
+  const root = volumeRootFor(abs);
   return safeSegment(foldKey(root));
+}
+
+/** 卷根（盘根）。hash 是纯内容事实，不该跟着扫描根变。 */
+export function volumeRootFor(abs) {
+  return path.parse(path.resolve(String(abs || ''))).root || path.sep;
 }
 
 /**
@@ -32,6 +37,23 @@ export async function openScanIndex(root, options = {}, cacheDir = '') {
     cacheDir: cacheDir || cacheRoot(),
     volumeId: volumeIdFor(root),
     options: { schema: INDEX_SCHEMA, ...options },
+  });
+}
+
+/**
+ * 打开「内容哈希」索引：按卷共用一份，键里不掺扫描根、kind 或扫描选项。
+ *
+ * 哈希只由内容（size + mtime）决定，manifest 扫描、UFS 采集、复制校验、发布补算
+ * 算的是同一件事，所以必须落在同一个索引里，否则同一个文件会被反复读盘重算。
+ * 目录级增量缓存仍走 openScanIndex —— 那才需要按根与选项隔离。
+ */
+export async function openHashIndex(abs, cacheDir = '') {
+  const root = volumeRootFor(abs);
+  return openDirIndex({
+    root,
+    cacheDir: cacheDir || cacheRoot(),
+    volumeId: volumeIdFor(root),
+    options: { schema: INDEX_SCHEMA, kind: 'hash' },
   });
 }
 

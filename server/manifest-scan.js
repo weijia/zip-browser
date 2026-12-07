@@ -17,7 +17,7 @@ import path from 'node:path';
 import { HttpError } from './util.js';
 import { normalizeLocalPath, isPathAllowed } from './fs-service.js';
 import { detectTags } from './tag-rules.js';
-import { openScanIndex, cachedFileHash, rememberFileHashes } from './dir-index-store.js';
+import { openHashIndex, cachedFileHash, rememberFileHashes } from './dir-index-store.js';
 
 export const MAX_SCAN_DEPTH = 24;
 export const MAX_FILES_PER_DIR = 20000;
@@ -320,10 +320,7 @@ export async function scanPaths(paths, {
     // sizeFull 可逐根覆盖，避免「struct 要算体积」连带把 file-list 的根也递归扫一遍。
     const rootSizeFull = typeof entry.sizeFull === 'boolean' ? entry.sizeFull : sizeFull;
     const index = hash === true
-      ? await openScanIndex(abs, {
-        kind: 'manifest', hash: true, maxDepth: MAX_SCAN_DEPTH,
-        recursive: wantRecursive, sizeFull: rootSizeFull,
-      }, cacheDir).catch(() => null)
+      ? await openHashIndex(abs, cacheDir).catch(() => null)
       : null;
     const opts = {
       ...baseOpts, descend: wantRecursive || rootSizeFull, emitDepth,

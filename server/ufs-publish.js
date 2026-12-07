@@ -8,7 +8,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { HttpError } from './util.js';
 import { normalizeLocalPath, isPathAllowed } from './fs-service.js';
-import { openScanIndex, cachedFileHash, rememberFileHashes } from './dir-index-store.js';
+import { openHashIndex, cachedFileHash, rememberFileHashes } from './dir-index-store.js';
 import { ensureCacheRoot, listEntries, DATA_DIRNAME, parseDirName } from './drive-cache.js';
 import { ufsTagKey } from '../web/tags-sharded.js';
 
@@ -83,7 +83,7 @@ async function expectedHash(source, supplied) {
   if (/^[0-9a-f]{64}$/.test(given)) return given;
   const stat = await fs.stat(source).catch(() => null);
   if (!stat?.isFile()) return '';
-  const index = await openScanIndex(path.dirname(source), { kind: 'publish', hash: true }).catch(() => null);
+  const index = await openHashIndex(source).catch(() => null);
   return sha256File(source, stat, index).catch(() => '');
 }
 

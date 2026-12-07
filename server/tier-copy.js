@@ -14,7 +14,7 @@ import { createHash } from 'node:crypto';
 import { HttpError } from './util.js';
 import { normalizeLocalPath, isPathAllowed } from './fs-service.js';
 import { bundleDestSegments, TIER_ROOT_DIRNAME } from '../web/copy-store.js';
-import { openScanIndex, cachedFileHash, rememberFileHashes } from './dir-index-store.js';
+import { openHashIndex, cachedFileHash, rememberFileHashes } from './dir-index-store.js';
 
 /** 目标卷上的落脚目录名：一个层级一个子目录，不散落在盘根。 */
 export { TIER_ROOT_DIRNAME };
@@ -104,7 +104,7 @@ async function sha256File(abs) {
 
 /** 源文件 hash 优先吃本机索引；没命中才读文件，算完回填。 */
 async function sourceHash(source, stat) {
-  const index = await openScanIndex(path.dirname(source), { kind: 'tier-copy', hash: true }).catch(() => null);
+  const index = await openHashIndex(source).catch(() => null);
   const hit = await cachedFileHash(index, source, stat);
   if (hit) return String(hit).replace(/^sha256:/i, '').toLowerCase();
   const value = await sha256File(source);

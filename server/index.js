@@ -274,7 +274,11 @@ async function handleApi(req, res, url) {
   // 只接受本会话已打开过的目录，避免把任意路径的哈希变成远程探测接口。
   if (req.method === 'POST' && pathname === '/api/ufs/scan') {
     const body = await readJson(req);
-    return await streamUfsScan(req, res, body.path, { maxDepth: Number(body.maxDepth) || undefined });
+    return await streamUfsScan(req, res, body.path, {
+      maxDepth: Number(body.maxDepth) || undefined,
+      // hash:false 只采目录树与体积；hash 留给发布阶段按需补算。
+      hash: body.hash !== false,
+    });
   }
   if (req.method === 'POST' && pathname === '/api/ufs/hash') {
     const body = await readJson(req);
