@@ -50,10 +50,15 @@ before(async () => {
       ZIP_BROWSER_TOKEN: TEST_TOKEN,
       ZIP_BROWSER_VERSION_STATE: VERSION_STATE,
     },
-    stdio: 'ignore',
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
+  // 全量跑时其它测试文件在并行抢 CPU，12s 会不够；同时把子进程输出留着，
+  // 真起不来时报出原因，而不是只丢一句 "did not start"。
+  let serverLog = '';
+  server.stdout?.on('data', (chunk) => { serverLog += chunk; });
+  server.stderr?.on('data', (chunk) => { serverLog += chunk; });
   const start = Date.now();
-  while (Date.now() - start < 12000) {
+  while (Date.now() - start < 45000) {
     try {
       const response = await fetch(BASE);
       if (response.ok) return;
@@ -62,7 +67,7 @@ before(async () => {
     }
     await new Promise((resolve) => setTimeout(resolve, 120));
   }
-  throw new Error('local server did not start');
+  throw new Error(`local server did not start: ${serverLog.slice(-800)}`);
 });
 
 after(async () => {
