@@ -162,12 +162,24 @@ test('scan 的 done 一定是最后一条事件', async () => {
 });
 
 test('同一路径的不同大小写只占一条缓存', async () => {
-  const { service } = await makeService();
-  const file = path.join(tmp, 'a.txt');
-  const first = await service.hash(file);
-  const second = await service.hash(file.toLowerCase());
+  // 大小写折叠是 Service 的键规则，不能让宿主磁盘来背：真磁盘上把路径转小写，
+  // 在大小写敏感的 Linux 上会真的一无所有（mkdtemp 的随机后缀可能含大写），
+  // 在 Windows 上又永远发现不了折叠失效。用受控 source 固定输入。
+  const opened = [];
+  const source = {
+    capabilities: { dirMtime: true, fileMtime: true, ino: true, caseFold: true },
+    stat: async () => ({ kind: 'file', size: 5, mtimeMs: 1, ino: '1' }),
+    readdir: async () => [],
+    realpath: async (abs) => abs,
+    openStream: (abs) => (async function* stream() { opened.push(abs); yield Buffer.from('hello'); })(),
+  };
+  const { service } = await makeService({ source });
+  const first = await service.hash('/data/A.txt');
+  const second = await service.hash('/data/a.txt');
   assert.equal(first.source, 'computed');
   assert.equal(second.source, 'cache');
+  assert.equal(opened.length, 1, '折叠后必须命中同一条缓存，不能再读一次盘');
+  assert.equal(first.hash, second.hash);
   await service.close();
 });
 
