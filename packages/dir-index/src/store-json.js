@@ -59,6 +59,23 @@ export async function createJsonStore({ dir, io = fs } = {}) {
     return out;
   }
 
+  /**
+   * Windows 上目标分片正被另一个实例替换时，rename 会短暂 EPERM/EBUSY。
+   * 这不是数据错误，退让重试即可；多次仍失败才当 io 上报。
+   */
+  async function renameWithRetry(from, to, attempts = 5) {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await io.rename(from, to);
+        return;
+      } catch (err) {
+        const transient = err?.code === 'EPERM' || err?.code === 'EBUSY' || err?.code === 'EACCES';
+        if (!transient || attempt >= attempts - 1) throw err;
+        await new Promise((resolve) => setTimeout(resolve, 10 * (attempt + 1)));
+      }
+    }
+  }
+
   /** 用整片替换的方式写一组分片，失败则回滚已替换的分片。 */
   async function writeShards(groups) {
     const undo = [];
@@ -74,7 +91,7 @@ export async function createJsonStore({ dir, io = fs } = {}) {
         const text = `${[...map.values()].map((row) => JSON.stringify(row)).join('\n')}\n`;
         const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
         await io.writeFile(tmp, text, 'utf8');
-        await io.rename(tmp, file);
+        await renameWithRetry(tmp, file);
         undo.push({ file, previous });
         cache.set(name, map);
       }

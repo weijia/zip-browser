@@ -20,15 +20,19 @@ export function createNodeSource({ caseFold = process.platform === 'win32', capa
     async stat(absPath) {
       try {
         const st = await fsp.stat(absPath);
-        const mtimeMs = normalizeMtime(st.mtimeMs);
         if (st.isDirectory()) {
+          // 声明了没有目录 mtime 能力，就必须真的给 null，否则上层判不出 unknown。
+          const mtimeMs = caps.dirMtime === false ? null : normalizeMtime(st.mtimeMs);
           return { kind: 'dir', mtimeMs, childCount: null };
         }
+        const mtimeMs = caps.fileMtime === false ? null : normalizeMtime(st.mtimeMs);
         return {
           kind: 'file',
           size: Number(st.size) || 0,
           mtimeMs,
-          ino: Number.isFinite(Number(st.ino)) && Number(st.ino) !== 0 ? String(st.ino) : null,
+          ino: caps.ino !== false && Number.isFinite(Number(st.ino)) && Number(st.ino) !== 0
+            ? String(st.ino)
+            : null,
         };
       } catch (err) {
         throw toIndexError(err, absPath);
@@ -36,6 +40,7 @@ export function createNodeSource({ caseFold = process.platform === 'win32', capa
     },
 
     async readdir(absPath) {
+      if (caps.readdir === false) throw new IndexError('unsupported', absPath, 'readdir');
       try {
         const entries = await fsp.readdir(absPath, { withFileTypes: true });
         return entries.map((entry) => ({

@@ -42,17 +42,47 @@ const hash = await index.hashFor('/data/photos/a.jpg', { size: 1024, mtimeMs: 12
 
 其他方法：`index.rememberHash(path, stat, hash)` 在写入阶段回填单条哈希；`index.invalidate(path)` 让一个目录及其子孙失效；`index.clear()` 删除整份索引。批量回填请用 `index.write([...])` 一次提交多条文件记录——逐条调用 `rememberHash()` 会反复重写索引，大目录上很慢。
 
+## 0.2：Source / Store / Service
+
+0.2 起三层分开，行为由 Source 声明的能力决定，而不是由平台分支决定：
+
+```js
+import { createNodeSource, createJsonStore, createIndexService } from 'dir-index';
+import { createSqliteStore } from 'dir-index/sqlite';   // 需要 Node >= 22.5
+
+const service = createIndexService({
+  source: createNodeSource(),                            // 读字节、给 descriptor
+  store: await createSqliteStore({ file: '/cache/dir-index.db' }),
+  concurrency: 4,
+});
+
+await service.hash('/data/a.jpg', { priority: 'publish' });   // → { hash, source: 'cache' | 'computed' | 'coalesced' }
+const summary = await service.scan('/data', { exactSize: false });
+// summary → { dirs, files, size, failed, asOf, exact, partial }
+await service.close();
+```
+
+几条必须知道的口径：
+
+- **`unknown` 一律重算**。descriptor 里 `mtimeMs` 为 `null`（平台拿不到）时不会拿旧 hash 顶替，宁可多读一次盘。
+- **`asOf` 不是装饰**。目录 mtime 只能证明子项集合没变，证明不了文件大小没变，所以复用出来的 `summary` 一律 `exact: false` 并带 `asOf`；要精确体积就传 `exactSize: true`。
+- **错误码只有六个**：`missing | permission | io | aborted | unsupported | closed`。失败不会被伪装成"未命中"。
+- **同键并发只读一次盘**；`signal` 中止只影响本订阅者。
+- 浏览器等平台没有目录 mtime，`capabilities.dirMtime: false` 时目录缓存自动降级为每次 `readdir`，其余行为不变。
+
+旧接口 `openDirIndex()` 仍然导出，但在 0.2 周期内会被移除。
+
 ## 缓存放在哪
 
-完全由调用方的 `cacheDir` 决定。包内不会写数据同步组、项目目录或任何业务路径。不传 `cacheDir` 时退化到 `defaultCacheDir()`：Windows 用 `LOCALAPPDATA`，其他平台用 `XDG_CACHE_HOME` 或 `~/.cache`。
+完全由调用方指定：JSON 后端要 `dir`，SQLite 后端要 `file`。包内不会写数据同步组、项目目录或任何业务路径。
 
-磁盘布局：
+JSON 后端的磁盘布局：
 
 ```
-<cacheDir>/dir-index/<volumeId>/<root+options 的哈希>/
-  meta.json                 版本 / 根路径 / 选项 / 更新时间 / 分片清单
-  shards/<sha1>.json        { dirs: {...}, files: {...} }
+<dir>/shards/<sha1(key) 前两位>.jsonl    一行一条记录，写入走 .tmp + rename
 ```
+
+SQLite 后端就是一个数据库文件（另外有 WAL 产生的 `-wal` / `-shm`）。读的时候以目录里实际存在的分片为准，没有中心清单，所以并发实例之间不会互相抹掉对方写的分片。
 
 分片按相对路径第一段，避免单个 JSON 过大。写操作先落 `.tmp` 再 rename；缓存损坏或过期一律当作未命中，调用方回退全量扫描，不会抛异常。
 

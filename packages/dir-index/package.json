@@ -1,6 +1,6 @@
 {
   "name": "dir-index",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Cross-platform local directory index cache with incremental mtime checks and reusable content hashes",
   "type": "module",
   "main": "./index.js",

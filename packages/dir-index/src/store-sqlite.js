@@ -45,13 +45,13 @@ function toRecord(row) {
   return record;
 }
 
-export async function createSqliteStore({ file } = {}) {
+export async function createSqliteStore({ file, openDatabase = (target) => new DatabaseSync(target) } = {}) {
   if (!file) throw new IndexError('io', '', 'file is required');
   await fs.mkdir(path.dirname(file), { recursive: true });
 
   let db;
   try {
-    db = new DatabaseSync(file);
+    db = openDatabase(file);
     db.exec('PRAGMA journal_mode = WAL');
     db.exec('PRAGMA busy_timeout = 3000');
     db.exec(SCHEMA);

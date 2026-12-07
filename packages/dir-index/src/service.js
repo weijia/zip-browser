@@ -3,7 +3,7 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { IndexError, toIndexError } from './errors.js';
-import { judgeFile } from './freshness.js';
+import { judgeDirEntries, judgeFile } from './freshness.js';
 import { cacheKey, relPathOf, volumeIdOf, volumeRootOf } from './keys.js';
 
 const PRIORITY = { publish: 0, scan: 1, background: 2 };
@@ -147,16 +147,34 @@ export function createIndexService({ source, store, concurrency = 4, now = Date.
       assertOpen();
       const rootAbs = path.resolve(String(root || ''));
       const volumeRoot = volumeRootOf(rootAbs);
-      const summary = { dirs: 0, files: 0, size: 0, asOf: now(), exact: true, partial: false };
+      const summary = { dirs: 0, files: 0, size: 0, failed: 0, asOf: now(), exact: true, partial: false };
+      const reusedAsOf = [];
+      // 只有「递归到底」的扫描结果才是可复用的整棵子树；限深/非递归的 partial 汇总不入缓存。
+      const canonical = recursive && depth === Infinity;
       const emit = async (event) => {
         if (onEvent) await onEvent(event);
       };
+      const dirKeyOf = (abs) => cacheKey(volumeIdOf(abs), relPathOf(abs, volumeRoot, fold), fold);
 
       async function walk(abs, level) {
         if (signal?.aborted) throw new IndexError('aborted', abs);
         const info = await source.stat(abs);
         if (info.kind !== 'dir') throw new IndexError('unsupported', abs, 'not a directory');
         summary.dirs += 1;
+        const key = dirKeyOf(abs);
+
+        if (canonical && !exactSize && !refresh) {
+          const cached = await store.get(key).catch(() => null);
+          if (cached?.summary?.exact && judgeDirEntries(cached, info) === 'fresh') {
+            summary.files += cached.summary.fileCount;
+            summary.size += cached.summary.totalSize;
+            reusedAsOf.push(cached.summary.asOf ?? 0);
+            await emit({ type: 'dir', path: abs, rows: [], cached: true, asOf: cached.summary.asOf ?? null });
+            await emit({ type: 'progress', dirs: summary.dirs, files: summary.files, size: summary.size });
+            return { fileCount: cached.summary.fileCount, totalSize: cached.summary.totalSize };
+          }
+        }
+
         const children = await source.readdir(abs);
         const rows = [];
         let fileCount = 0;
@@ -165,31 +183,50 @@ export function createIndexService({ source, store, concurrency = 4, now = Date.
           if (signal?.aborted) throw new IndexError('aborted', abs);
           const childAbs = path.join(abs, child.name);
           if (child.kind === 'file') {
-            const st = await source.stat(childAbs);
-            const size = Number(st.size) || 0;
-            summary.files += 1;
-            summary.size += size;
-            fileCount += 1;
-            totalSize += size;
-            rows.push({ name: child.name, kind: 'file', size, mtimeMs: st.mtimeMs });
+            // 单项失败不中断整次扫描：以 failed 计数上报，done 仍要发出去。
+            try {
+              const st = await source.stat(childAbs);
+              const size = Number(st.size) || 0;
+              summary.files += 1;
+              summary.size += size;
+              fileCount += 1;
+              totalSize += size;
+              rows.push({ name: child.name, kind: 'file', size, mtimeMs: st.mtimeMs });
+            } catch (err) {
+              summary.failed += 1;
+              rows.push({ name: child.name, kind: 'file', failed: toIndexError(err, childAbs).code });
+            }
           } else {
             rows.push({ name: child.name, kind: 'dir' });
-            if (recursive && level < depth) await walk(childAbs, level + 1);
-            else summary.partial = true;
+            if (recursive && level < depth) {
+              const sub = await walk(childAbs, level + 1);
+              fileCount += sub.fileCount;
+              totalSize += sub.totalSize;
+            } else {
+              summary.partial = true;
+            }
           }
         }
         await emit({ type: 'dir', path: abs, rows });
-        await store.put({
-          key: cacheKey(volumeIdOf(abs), relPathOf(abs, volumeRoot, fold), fold),
-          kind: 'dir',
-          mtimeMs: info.mtimeMs,
-          summary: { fileCount, totalSize, asOf: now(), exact: true },
-          computedAt: now(),
-        }).catch(() => {});
+        if (canonical) {
+          await store.put({
+            key,
+            kind: 'dir',
+            mtimeMs: info.mtimeMs,
+            summary: { fileCount, totalSize, asOf: now(), exact: true },
+            computedAt: now(),
+          }).catch(() => {});
+        }
         await emit({ type: 'progress', dirs: summary.dirs, files: summary.files, size: summary.size });
+        return { fileCount, totalSize };
       }
 
       await walk(rootAbs, 0);
+      if (reusedAsOf.length) {
+        // 只要有子树来自缓存，整体就只能是「截至某时」的快照。
+        summary.exact = exactSize;
+        summary.asOf = Math.min(...reusedAsOf, summary.asOf);
+      }
       await emit({ type: 'done', summary });
       return summary;
     },
