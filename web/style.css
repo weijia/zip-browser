@@ -1252,3 +1252,9 @@ button.sel-pill:hover { filter: brightness(.92); }
   border: 1px solid var(--border-2); border-radius: 6px; background: var(--bg); color: var(--text-1);
 }
 .tier-alias-map { font-size: 11px; color: var(--text-3); margin-left: auto; }
+
+/* 本地行上的 UFS 标签：数据只存在 /ufs/ 的 bundle 根节点上，这里只读展示（没有 ×） */
+.ufs-tags-slot { display: inline-flex; align-items: center; gap: 3px; }
+.ufs-tags-slot:empty { display: none; }
+.tz-ufs { color: #10506b; background: #e2f1f8; border-color: #b6d9e8; }
+.tz-ufs.tz-public { color: #8a4b00; background: #fff3d6; border-color: #e8c36a; }

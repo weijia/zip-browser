@@ -1,8 +1,11 @@
-// 静态白名单守卫。
+// 静态资源守卫。
 //
-// 曾经踩过：新增 `web/tier-actions.js` 被 app.js import，但忘了加进 server/index.js 的静态白名单，
-// 浏览器拿到 404 → 整个模块图崩 → 页面永远停在「正在连接」，所有按钮失效。
-// 症状看起来像「网络断了」，根因是一个文件没进白名单，所以这里用一条测试把它锁住。
+// 曾经踩过两次：新增 `web/tier-actions.js` / `web/ufs-local-id.js` 被 app.js import，
+// 但服务端没放行，浏览器拿到 404 → 整个模块图崩 → 页面永远停在「正在连接」，
+// 而且控制台只有一行含糊的 404，看起来像「网络断了」。
+// 现在服务端按扩展名放行（isWebAsset），这里锁住两条不变式：
+// 1) 服务端仍然是「按扩展名 + 文件存在」放行，而不是回到手写白名单；
+// 2) web/ 下的文件名必须是安全的单段名（不允许带目录或特殊字符）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -13,18 +16,22 @@ const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const webDir = path.join(root, 'web');
 const serverSource = fs.readFileSync(path.join(root, 'server', 'index.js'), 'utf8');
 
-test('web/ 下每个 .js 都在静态白名单里', () => {
-  const files = fs.readdirSync(webDir).filter((name) => name.endsWith('.js'));
-  assert.ok(files.length > 10, 'web 目录扫描结果异常');
-  const missing = files.filter((name) => !serverSource.includes(`'/${name}'`));
-  assert.deepEqual(missing, [], `以下文件没进 server/index.js 静态白名单，浏览器会 404：${missing.join('、')}`);
+test('服务端按扩展名放行静态资源，而不是手写文件白名单', () => {
+  assert.match(serverSource, /async function isWebAsset/, 'server/index.js 缺少 isWebAsset');
+  assert.match(serverSource, /isWebAsset\(pathname\)/, '静态资源分支没有走 isWebAsset');
+  const bigList = [...serverSource.matchAll(/'\/[A-Za-z0-9._-]+\.js'/g)];
+  assert.ok(bigList.length < 10, `静态白名单又回来了（${bigList.length} 条），新增模块很容易漏登记`);
 });
 
-test('白名单里的文件都真实存在（防止改名后留下死条目）', () => {
-  const listed = [...serverSource.matchAll(/'(\/[A-Za-z0-9._-]+\.js)'/g)].map((match) => match[1]);
-  assert.ok(listed.length > 10, '白名单解析失败');
-  const ghosts = listed.filter((entry) => !fs.existsSync(path.join(webDir, entry.slice(1))));
-  assert.deepEqual(ghosts, [], `白名单里有不存在的文件：${ghosts.join('、')}`);
+test('web/ 下的文件名都是可被直接放行的单段名', () => {
+  const files = fs.readdirSync(webDir, { withFileTypes: true }).filter((entry) => entry.isFile());
+  assert.ok(files.length > 10, 'web 目录扫描结果异常');
+  const weird = files
+    .map((entry) => entry.name)
+    .filter((name) => !/^[A-Za-z0-9._-]+$/.test(name));
+  assert.deepEqual(weird, [], `这些文件名含有特殊字符，isWebAsset 无法放行：${weird.join('、')}`);
+  const scripts = files.map((entry) => entry.name).filter((name) => name.endsWith('.js'));
+  assert.ok(scripts.length > 10, 'web/*.js 数量异常');
 });
 
 test('app.js 的每个相对 import 都能在 web/ 找到文件', () => {

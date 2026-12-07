@@ -46,3 +46,21 @@
 - `hide` 只是本机显示用的标签，不写进 UFS。移除标签会同步从 bundle 根节点摘掉；bundle 本身不动。
 - 归档时把该对象已有的本地标签一起带进 bundle，同样跳过 `hide`。
 - 批量打标签逐项串行放进 UFS，状态栏报进度，单项失败不影响其它项；数据同步组没连上时标签只留在本地并明确提示。
+
+## 本地列表上显示已有的 UFS 标签（只读）
+
+标签的权威副本只在 `/ufs/` 的 bundle 根节点上，本地行**不再另存一份**，只做展示：
+
+- 行模板在手工标签后面留一个 `<span class="ufs-tags-slot" data-ufs-tag-path="…">` 占位；
+- `ufsTagsForLocalItems()` 用 `localBundleId()`（`web/ufs-local-id.js`，`vol:<卷ID>/<相对路径>`，与 `ufs-store` 的 `entryId` 同一口径）把本地路径换算成 bundle id，
+  在 bundle 索引里对上号后并发读根节点标签（单 id 结果缓存 60 秒）；
+- 结果按路径写进 `ufsLocalTagsByPath`，`applyUfsTagSlots()` 按当前 DOM 重填，所以列表重渲染（过滤、排序、刷新）后标签不会丢；
+- `setUfsRootTags()` 成功后清掉这两层缓存，行上的 chip 会跟着最新标签变化；
+- 数据同步组没连上时行上不显示 UFS 标签，控制台留 `[ufs-tags]` 告警，不会伪造。
+
+## 静态资源放行规则（踩坑记录）
+
+前端模块以前靠 `server/index.js` 里的手写白名单放行，新增 `web/ufs-local-id.js` 忘了登记 → 模块 404 →
+整张 ESM 图崩 → 页面停在「正在连接…」、`/api` 一个请求都没发、控制台只有一行 404，排查成本极高。
+现在改成 `isWebAsset()`：只接受 `web/` 根下的单段文件名，扩展名在 `.js/.css/.svg/.webmanifest/.png/.ico` 内且文件真实存在即放行；
+`tests/static-whitelist.test.mjs` 锁住「不能再回到手写白名单」这条不变式。

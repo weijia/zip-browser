@@ -49,6 +49,7 @@ import {
   removeBundle as removeUfsBundle,
   nodeId as ufsNodeId,
 } from './ufs-store.js';
+import { localBundleId } from './ufs-local-id.js';
 import {
   initManifestBuilder, addPickedFromItem, addFileListDir, openCopyRefForItem,
   openDirListForItem, getCachedDirSummary,
@@ -1026,6 +1027,23 @@ function manualTagChip(tag, path) {
   return `<span class="tz-manual">${esc(tag)}<button type="button" class="tz-x" data-action="row-tag-remove" data-path="${esc(path)}" data-tag="${esc(tag)}" title="移除这个自定义标签">×</button></span>`;
 }
 
+/**
+ * 本地行的 UFS 标签缓存：path → [tag…]。只缓存、不存储，
+ * 权威数据在 /ufs/ 的 bundle 根节点上。渲染时先读缓存，异步查回来再补。
+ */
+const ufsLocalTagsByPath = new Map();
+
+function ufsTagChipsHtml(tags) {
+  if (!Array.isArray(tags) || !tags.length) return '';
+  return tags
+    .map((tag) => `<span class="tz-manual tz-ufs${tag === 'public' ? ' tz-public' : ''}" title="来自 /ufs/ 快照的标签（在 UFS 树页里改）">${esc(tag)}</span>`)
+    .join('');
+}
+
+function ufsTagsSlotHtml(path) {
+  return `<span class="ufs-tags-slot" data-ufs-tag-path="${esc(path)}">${ufsTagChipsHtml(ufsLocalTagsByPath.get(path))}</span>`;
+}
+
 function dirTagsHtml(item) {
   if (!item || !item.dir) return '';
   const auto = Array.isArray(item.tags) ? item.tags : (lastDirAutoTags.get(item.path) || []);
@@ -1034,14 +1052,14 @@ function dirTagsHtml(item) {
     ...auto.map((tag) => autoTagChip(tag)),
     ...manual.map((tag) => manualTagChip(tag, item.path)),
   ].join('');
-  return `<span class="row-tags" data-tag-path="${esc(item.path)}" data-tag-kind="dir">${chips}<button type="button" class="tz-add" data-action="row-tag-add" data-path="${esc(item.path)}" title="给这个目录加自定义标签（hide 可隐藏）">+标签</button></span>`;
+  return `<span class="row-tags" data-tag-path="${esc(item.path)}" data-tag-kind="dir">${chips}${ufsTagsSlotHtml(item.path)}<button type="button" class="tz-add" data-action="row-tag-add" data-path="${esc(item.path)}" title="给这个目录加自定义标签（hide 可隐藏）">+标签</button></span>`;
 }
 
 // 文件行也支持手工标签；键与目录共用 fs:<path>，删除/新增都走同一套 annotations store。
 function fileTagsHtml(item) {
   if (!item || item.dir || !item.path) return '';
   const chips = manualTagsForDir(item.path).map((tag) => manualTagChip(tag, item.path)).join('');
-  return `<span class="row-tags" data-tag-path="${esc(item.path)}" data-tag-kind="file">${chips}<button type="button" class="tz-add" data-action="row-tag-add" data-path="${esc(item.path)}" title="给这个文件加自定义标签（hide 可隐藏）">+标签</button></span>`;
+  return `<span class="row-tags" data-tag-path="${esc(item.path)}" data-tag-kind="file">${chips}${ufsTagsSlotHtml(item.path)}<button type="button" class="tz-add" data-action="row-tag-add" data-path="${esc(item.path)}" title="给这个文件加自定义标签（hide 可隐藏）">+标签</button></span>`;
 }
 
 function itemTagsHtml(item) {
@@ -1056,6 +1074,104 @@ function refreshRowTags(path) {
       ? fileTagsHtml({ path })
       : dirTagsHtml({ dir: true, path, tags: auto });
   });
+  // 重写后 UFS 那一格是空的，补回来（archive / public 存在 /ufs/ 的 bundle 根节点上）。
+  void fillUfsTagsForRows([{ path }]);
+}
+
+/**
+ * 本地行上的 UFS 标签：数据只存在 /ufs/ 的 bundle 根节点上，这里只读展示，
+ * 不再往本地 annotations 里多存一份。按 bundleId 缓存 60 秒，写标签时清缓存。
+ */
+const UFS_TAG_CACHE_TTL = 60_000;
+const ufsRootTagsCache = new Map();
+
+async function ufsTagsForLocalItems(items) {
+  let fs = getDataGroupFs();
+  // 首屏渲染常常早于同步组连上：等一会儿再查，别把「还没连上」当成「没有标签」。
+  if (!fs) fs = await waitForDataGroupFs(15000).catch(() => null);
+  const connected = getConnectedFs();
+  if (!fs || !connected?.fp) {
+    console.warn('[ufs-tags] 数据组不可用', { fs: Boolean(fs), connected: Boolean(connected?.fp) });
+    return null;
+  }
+  const index = await loadUfsBundleIndex(fs).catch((err) => {
+    console.warn('[ufs-tags] UFS 索引读取失败', err);
+    return null;
+  });
+  if (!index || !index.size) {
+    console.warn('[ufs-tags] UFS 索引为空', { size: index?.size ?? null });
+    return null;
+  }
+  const info = await localHostInfoFor().catch(() => null);
+  const volumes = info?.volumes || {};
+  const wanted = [];
+  for (const item of items) {
+    if (!item?.path) continue;
+    const id = localBundleId(item.path, volumes);
+    if (!id || !index.has(id)) continue;
+    wanted.push({ path: item.path, id });
+  }
+  if (!wanted.length) {
+    console.warn('[ufs-tags] 没有行对上 bundle id', {
+      indexSize: index.size,
+      volumeKeys: Object.keys(volumes),
+      sampleIds: [...index.keys()].slice(0, 2),
+      samplePaths: items.slice(0, 2).map((item) => item?.path),
+    });
+  }
+  if (!wanted.length) return new Map();
+  const tags = new Map();
+  const limit = 6;
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < wanted.length) {
+      const row = wanted[cursor];
+      cursor += 1;
+      const cached = ufsRootTagsCache.get(row.id);
+      if (cached && Date.now() - cached.at < UFS_TAG_CACHE_TTL) {
+        if (cached.tags.length) tags.set(row.path, cached.tags);
+        continue;
+      }
+      // eslint-disable-next-line no-await-in-loop -- 手写并发池
+      const list = await readUfsTags(connected, row.id).then((map) => map.get('') || []).catch(() => []);
+      ufsRootTagsCache.set(row.id, { tags: list, at: Date.now() });
+      if (list.length) tags.set(row.path, list);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, wanted.length) }, worker));
+  return tags;
+}
+
+/** 按缓存把当前 DOM 里的 slot 重填一遍：行被重渲染后也能立刻恢复。 */
+function applyUfsTagSlots() {
+  document.querySelectorAll('.ufs-tags-slot[data-ufs-tag-path]').forEach((slot) => {
+    const path = slot.dataset.ufsTagPath;
+    const list = ufsLocalTagsByPath.get(path);
+    if (!list) return; // 还没查到过，保持空白，别把别处写进去的内容清掉
+    slot.innerHTML = ufsTagChipsHtml(list);
+  });
+}
+
+async function fillUfsTagsForRows(items) {
+  const slots = Array.from(document.querySelectorAll('[data-ufs-tag-path]'));
+  const paths = [...new Set([
+    ...(Array.isArray(items) ? items.map((item) => item?.path).filter(Boolean) : []),
+    ...slots.map((slot) => slot.dataset.ufsTagPath).filter(Boolean),
+  ])];
+  if (!paths.length) return;
+  const tags = await ufsTagsForLocalItems(paths.map((path) => ({ path }))).catch((err) => {
+    console.warn('[ufs-tags] 行标签查询失败', err);
+    return null;
+  });
+  if (!tags) return;
+  for (const path of paths) ufsLocalTagsByPath.set(path, tags.get(path) || []);
+  // 重新取一次 DOM：查询期间列表可能已经重渲染过，往旧节点写会丢。
+  applyUfsTagSlots();
+}
+
+// 同步组是异步连上的：连上后补一次，否则首屏那批行会一直空着。
+if (typeof window !== 'undefined') {
+  window.addEventListener('zb:host-disks-change', () => { void fillUfsTagsForRows(); });
 }
 
 function commitRowTag(path, value, kind = 'dir') {
@@ -2430,6 +2546,9 @@ async function setUfsRootTags(bundleId, { add = [], remove = [] } = {}) {
     await setUfsNodesTags(connected, bundleId, [{ rel: '', tags }], {
       host: String(HOST.host || 'zip-browser'),
     });
+    ufsRootTagsCache.delete(bundleId);
+    // 本地行上的展示也失效，下次渲染重新从 /ufs/ 拉。
+    ufsLocalTagsByPath.clear();
     ufsTagError = '';
     return true;
   } catch (err) {
@@ -2647,6 +2766,7 @@ async function archiveFromElement(element) {
     return;
   }
   if (current().kind === 'ufs' || current().kind === 'ufs-tree') render(current()).catch(showError);
+  else refreshRowTags(path);
 }
 
 /**
@@ -2690,7 +2810,8 @@ async function archiveSelectedItems(element) {
   status(done
     ? `已 archive ${done} 项到 /ufs/（文件按创建年、目录按加入年，均打 archive 标签）${failed.length ? `；${failed.length} 项失败：${failed[0]}` : ''}`
     : `archive 失败：${failed[0] || '没有可处理的项'}`, failed.length > 0);
-  if (current().kind === 'ufs' || current().kind === 'ufs-tree') render(current()).catch(showError);
+  // 批量结束后整页重列：行上的 archive chip 要跟着出现。
+  render(current()).catch(showError);
 }
 
 /** 给 bundle 根节点补标签（archive 固定带上，另可带本地已有标签），已有标签原样保留。 */
@@ -2715,7 +2836,6 @@ async function backfillArchiveTags(year) {
   let kept = 0;
   let failed = 0;
   for (const bundle of list) {
-    status(`正在补 archive 标签 ${done + kept + failed + 1}/${list.length}：${bundle.name}…`);
     try {
       // eslint-disable-next-line no-await-in-loop -- 逐项读写标签片，进度可见
       const existing = await readUfsTags(connected, bundle.id);
@@ -4452,6 +4572,9 @@ ${folders.length ? `<div class="folder-chips">${folders.map((item) => `<span cla
   resetTrashSelection();
   applyDirSizeCache();
   applyDirFilter();
+  // 缓存里已有的先立刻画上，剩下的异步补，不挡住列表首帧。
+  applyUfsTagSlots();
+  void fillUfsTagsForRows(items);
   const dirFilterInput = $('dirFilter');
   if (dirFilterInput) {
     dirFilterInput.addEventListener('input', () => {

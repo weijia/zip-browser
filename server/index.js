@@ -146,6 +146,18 @@ async function serveIndex(res) {
   res.end(body);
 }
 
+// 前端资源按扩展名直接放行：以前是手写白名单，新增模块忘了登记就会 404，
+// 整个 ESM 图崩掉、页面停在「正在连接…」且没有任何报错线索。
+// 只接受 web/ 根下的单段文件名（path.basename 已挡掉目录穿越），并且文件必须真实存在。
+const WEB_ASSET_EXT = new Set(['.js', '.css', '.svg', '.webmanifest', '.png', '.ico']);
+
+async function isWebAsset(pathname) {
+  const name = path.basename(pathname);
+  if (!name || name !== pathname.replace(/^\//, '')) return false;
+  if (!WEB_ASSET_EXT.has(path.extname(name).toLowerCase())) return false;
+  return fs.access(path.join(WEB_DIR, name)).then(() => true, () => false);
+}
+
 async function serveStatic(res, pathname) {
   const name = path.basename(pathname);
   const buffer = await fs.readFile(path.join(WEB_DIR, name));
@@ -483,7 +495,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && pathname.startsWith('/vendor/')) {
       return await serveVendor(res, pathname);
     }
-    if (req.method === 'GET' && ['/host.js', '/app.js', '/vault.js', '/vault-sync.js', '/drive-quota.js', '/style.css', '/location.js', '/update-checker.js', '/annotations-store.js', '/annotations-ui.js', '/image-viewer.js', '/manifest-export.js', '/manifest-sync.js', '/manifest-selection.js', '/hidden-dirs.js', '/manifest-payload.js', '/manifest-builder.js', '/file-list-export.js', '/zip-writer.js', '/trash-ui.js', '/drive-backends.js', '/drive-cache-store.js', '/drive-cache.js', '/manifest-volume-import.js', '/config-repo.js', '/tag-filter.js', '/ufs-nodes-reader.js', '/host-disk-merge.js', '/host-disks-panel.js', '/host-disks-browser.js', '/volume-tree.js', '/data-group-fs.js', '/device-registry-store.js', '/device-schema.js', '/device-indexes.js', '/device-store.js', '/device-autoregister.js', '/text-selection-guard.js', '/ufs-store.js', '/tags-sharded.js', '/ufs-public-publisher.js', '/copy-store.js', '/copy-view.js', '/file-copy-ui.js', '/copies-backfill.js', '/copies-lookup.js', '/tier-model.js', '/tier-placement.js', '/tier-view.js', '/tier-dom.js', '/tier-dashboard.js', '/tier-actions.js', '/manifest.webmanifest', '/icon.svg'].includes(pathname)) {
+    if (req.method === 'GET' && await isWebAsset(pathname)) {
       return await serveStatic(res, pathname);
     }
     if (pathname.startsWith('/api/')) return await handleApi(req, res, url);
