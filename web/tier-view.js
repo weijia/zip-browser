@@ -822,6 +822,15 @@ export function redundancyHtml(view) {
           : bucket.stale
             ? `<span class="tier-hint-inline" title="账上还有 ${bucket.stale} 份，盘上没有——先对账，别按账面撤">账上多 ${bucket.stale} 份（盘上没有）</span>`
             : '';
+    // 「撤这份」：每份可撤的副本给一个按钮，四个字段够拼出一条 copy record。
+    // 缺 fileKey / 盘 / 路径的老数据不出按钮——宁可不给，也不让点下去才报「缺字段」。
+    const dropButtons = (bucket.droppable > 0 ? bucket.drops : [])
+      .filter((item) => item.fileKey && item.remotePath && item.diskId && item.letter)
+      .map((item) => {
+        const abs = `${item.letter}:\\${String(item.remotePath).replace(/\//g, '\\')}`;
+        return `<button type="button" class="tier-act" data-action="tier-drop-copy" data-file-key="${esc(item.fileKey)}" data-target-id="${esc(item.diskId)}" data-remote-path="${esc(item.remotePath)}" data-letter="${esc(item.letter)}" data-size="${Number(item.size) || 0}" data-content-hash="${esc(item.contentHash || '')}" title="把 ${esc(abs)} 送进回收站（可还原），账上这一条标 deleted">撤 ${esc(item.letter)}: 这份</button>`;
+      })
+      .join('');
     return `<tr>
       <td class="tier-file" title="${esc(hover)}">${esc(label)}<span class="tier-dir-sub">${bucket.tier} · 要求 ${bucket.want} 份，实际 ${bucket.have} 份</span></td>
       <td class="num">${bucket.surplus}</td>
@@ -830,7 +839,7 @@ export function redundancyHtml(view) {
       <td class="mono">${places.length ? places.map((letter) => `${esc(letter)}:`).join(' / ') : '—'}${pathHint
         ? `
         <span class="tier-path-mini" title="${esc(pathHint)}">${esc(pathHint.split('\n')[0] || '')}</span>`
-        : ''}</td>
+        : ''}${dropButtons}</td>
       <td class="tier-reason">${note || '—'}</td>
     </tr>`;
   }).join('');
@@ -926,7 +935,7 @@ export function redundancyHtml(view) {
     ${hasRedundancyBody ? `<p class="tier-note">份数<b>按层算</b>：某一层比规则要求多出来的才算冗余，别的层缺的那份不会被这里多的抵掉；
     但撤多少还要<b>看总账</b>——撤完的副本份数不能低于规则要求的总份数，别的层还欠着时，超出来的那几份得留着挪过去，先不删。
     只列<b>核对过确实在盘上</b>的那几份；源盘上的原版算份额，但永远不进可撤集合。
-    这一块目前只做判断，撤除按钮接在执行阶段；先看清楚「多的是哪一份、在哪块盘」。</p>` : ''}
+    点「撤 X: 这份」把那份送进回收站（可还原），再把账上这条标 deleted——份数正好落到规则要求。</p>` : ''}
     ${body ? `<div class="tier-table-wrap"><table class="tier-table">
       <thead><tr><th>目录</th><th class="num">超额</th><th class="num">可撤</th><th class="num">可释放</th><th>撤哪块盘</th><th>注</th></tr></thead>
       <tbody>${body}</tbody>

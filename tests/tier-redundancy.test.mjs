@@ -722,3 +722,28 @@ test('T31 父目录行要能一次挪整棵子树：WIN系统专用 自己不占
   assert.equal((html.match(/data-action="tier-spread-move"/g) || []).length, 3);
 });
 
+
+test('T32 渲染：「撤这份」按钮带齐 fileKey / 盘 / 路径，缺字段就不出按钮', () => {
+  const base = {
+    rows: [{
+      sourceVolumeId: 'C', year: '2026', dir: 'dir', tier: 'Archive',
+      want: 2, have: 3, surplus: 1, droppable: 1, stale: 0, thin: false,
+      drop: [{
+        fileKey: 'vol:C/dir/a.bin', letter: 'I', diskId: 'vol:I',
+        remotePath: 'Archive/2026/vol_C/dir/a.bin', size: 2048, contentHash: 'a'.repeat(64),
+      }],
+    }],
+    held: [], actionableFiles: 1, droppableCopies: 1, droppableBytes: 2048,
+  };
+  const html = redundancyHtml({ redundancy: base });
+  assert.match(html, /data-action="tier-drop-copy"/, '可撤的那一份要有按钮');
+  assert.match(html, /data-file-key="vol:C\/dir\/a.bin"/, '按钮要带 fileKey，记账靠它');
+  assert.match(html, /data-target-id="vol:I"/, '按钮要带盘 id');
+  assert.match(html, /data-letter="I"/, '按钮要带盘符');
+  assert.match(html, /data-remote-path="Archive\/2026\/vol_C\/dir\/a\.bin"/);
+  assert.match(html, /撤\s*I:\s*这份/);
+
+  // 老数据没有 fileKey：宁可不给按钮，也不让人点下去才报「缺字段」。
+  const bare = { ...base, rows: [{ ...base.rows[0], drop: [{ letter: 'I', diskId: 'vol:I', remotePath: 'Archive/2026/vol_C/dir/a.bin' }] }] };
+  assert.doesNotMatch(redundancyHtml({ redundancy: bare }), /tier-drop-copy/, '缺 fileKey 时不出按钮');
+});

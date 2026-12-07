@@ -760,6 +760,8 @@ export function planRedundancy({
         // 撤不了的那条为什么撤不了：页面按原因归堆，别把「只有原版」和「账上有盘上没有」混成一句。
         heldReason: drop.length ? '' : capped > 0 ? 'capped' : stale > 0 ? 'stale' : present.length === 1 && present[0].source === true ? 'source-only' : 'other',
         drop: drop.map((item) => ({
+          // 撤单份要按 fileKey + 盘 + 路径记账，页面按钮就靠这三个字段拼出一条 record。
+          fileKey: str(diff?.fileKey),
           recordId: str(item.record?.id),
           diskId: str(item.diskId),
           letter: letterOfDisk(item.diskId),
