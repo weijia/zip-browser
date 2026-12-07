@@ -101,7 +101,9 @@ SQLite 后端就是一个数据库文件（另外有 WAL 产生的 `-wal` / `-sh
 
 ## 发布
 
-zip-browser 已按 registry 版本接入（`"dir-index": "^0.1.1"`），不再依赖 `file:` 链接。改包源码后需要发版才会进入主项目；调试阶段可临时改回 `file:packages/dir-index`。
+zip-browser 已按 registry 版本接入（`"dir-index": "^0.2.0"`），不再依赖 `file:` 链接。改包源码后需要发版才会进入主项目；调试阶段可临时改回 `file:packages/dir-index`。
+
+注意发布顺序：`0.2.0` 必须先发到 registry，主项目的 `^0.2.0` 才能装上；发之前在本机调试请用 `node_modules/dir-index` 指向 `packages/dir-index` 的 Junction，发完再还原成 registry 版本。
 
 **首次发布是新包的特殊路径**：npm 的 trusted publisher 只能配置在已经存在的包上，所以 `0.1.0` 不能直接走 OIDC。
 
@@ -109,7 +111,7 @@ zip-browser 已按 registry 版本接入（`"dir-index": "^0.1.1"`），不再�
 2. 发布成功后到 npmjs.com → Packages → `dir-index` → Settings → Trusted publishing，添加 GitHub Actions publisher：owner `weijia`、repo `zip-browser`、workflow 文件名 `dir-index.yml`，并允许 `npm publish`。
 3. 之后的版本更新 `CHANGELOG.md`、bump `package.json` 的 `version`，推送 tag `dir-index-v<version>`；workflow 会用 OIDC 发布。新配置的 trusted publisher 需要在 2 天内完成首次成功发布。
 
-`0.1.1` 已由 CI 通过 OIDC 发布成功（带 provenance 证明），后续版本照第 3 步走即可。注意 npm registry 会提示「being processed」，通常 1–3 分钟后版本才可查询。
+`0.1.1` 已由 CI 通过 OIDC 发布成功（带 provenance 证明）。`0.2.0` 的代码已就绪，推 tag `dir-index-v0.2.0` 即由同一条 workflow 发布；发布前主项目的 `^0.2.0` 只有靠本地链接才能装上。注意 npm registry 会提示「being processed」，通常 1–3 分钟后版本才可查询。
 
 若信任配置写错（owner/repo/workflow 三者任一不符），publish 步骤会直接失败；`provider` 与 `repository` 字段创建后不可编辑，只能删除重建该 publisher。
 
