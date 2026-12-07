@@ -512,6 +512,7 @@ export function planRedundancy({
   letterOf: letterOfDisk = () => '',
   onlineOf = () => null,
   freeRatioOf = () => null,
+  tierDisksOf = () => [],
 } = {}) {
   const phys = (diskId) => str(physicalKeyOf(diskId));
   const stateOf = (item) => {
@@ -523,6 +524,7 @@ export function planRedundancy({
   };
 
   const rows = [];
+  const spreadRows = [];
   const skipped = [];
   for (const diff of asArray(diffs)) {
     const spec = diff?.spec || {};
@@ -583,6 +585,70 @@ export function planRedundancy({
     const needCopies = Math.max(0, wantTotal - (sourceTier && wantByTier.has(sourceTier) ? 1 : 0));
     const haveCopies = perTier.reduce((sum, entry) => sum + entry.copies, 0);
     const budget = Math.max(0, haveCopies - needCopies);
+
+    // 同盘副本：`offsite` 的层要的不只是「份数够」，还要物理上分开。份数够了、几份却全挤在
+    // 同一块物理盘上，数量上达标、隔离上不达标——那块盘坏一次就同时丢两份。
+    // 这类既不能撤（份数不能少），也不是待写差量（份数不用补），所以单列一类。
+    for (const entry of perTier) {
+      const { tier, wanted, present } = entry;
+      if (wanted.offsite !== true) continue;
+      const wantCount = num(wanted.count, 0);
+      if (wantCount < 2) continue;
+      // 份数正好才谈得上「散得开不开」：多了是冗余（先撤），少了是待写差量（先补）。
+      if (present.length !== wantCount) continue;
+      const byPhys = new Map();
+      for (const item of present) {
+        const key = phys(item.diskId) || str(item.diskId);
+        if (!byPhys.has(key)) byPhys.set(key, []);
+        byPhys.get(key).push(item);
+      }
+      if (byPhys.size >= wantCount) continue;
+      const tierDisks = asArray(tierDisksOf(tier));
+      const tierPhys = new Set(tierDisks.map((item) => str(item.physicalKey)).filter(Boolean));
+      // 层里只登记了一块物理盘：挪无可挪，报出来只是噪音。
+      if (tierPhys.size < 2) continue;
+      const targets = tierDisks
+        .filter((item) => str(item.physicalKey) && !byPhys.has(str(item.physicalKey)))
+        .map((item) => ({ diskId: str(item.diskId), letter: letterOfDisk(item.diskId) || str(item.letter) }))
+        .sort((a, b) => a.letter.localeCompare(b.letter));
+      if (!targets.length) continue;
+      // 每块物理盘各留一份（核验时间新的优先），多出来的才是该挪走的。
+      const kept = [];
+      const move = [];
+      for (const items of byPhys.values()) {
+        const sorted = [...items].sort((a, b) => verifiedOf(b) - verifiedOf(a));
+        kept.push(sorted[0]);
+        move.push(...sorted.slice(1));
+      }
+      const placeOf = (item) => ({
+        recordId: str(item.record?.id),
+        diskId: str(item.diskId),
+        letter: letterOfDisk(item.diskId) || '',
+        remotePath: str(item.record?.remotePath),
+        size: num(item.record?.size, 0),
+        contentHash: str(item.record?.contentHash),
+      });
+      spreadRows.push({
+        fileKey: str(diff?.fileKey),
+        name: str(spec.name),
+        rel: str(spec.rel),
+        dir: str(spec.rel).replace(/\\/g, '/').split('/').slice(0, -1).join('/'),
+        dirLabel: dirLabelOf(bundleRelOf(spec.bundleId), str(spec.rel).replace(/\\/g, '/').split('/').slice(0, -1).join('/')),
+        bundleId: str(spec.bundleId),
+        bundleRel: bundleRelOf(spec.bundleId),
+        sourceVolumeId: str(spec.sourceVolumeId),
+        size: num(spec.size, 0),
+        tier,
+        want: wantCount,
+        have: present.length,
+        physicalCount: byPhys.size,
+        disks: present.map((item) => letterOfDisk(item.diskId)).filter(Boolean),
+        keep: kept.map(placeOf),
+        move: move.map(placeOf),
+        targets,
+        reason: 'same-physical-disk',
+      });
+    }
 
     const tierPlans = [];
     for (const entry of perTier) {
@@ -802,6 +868,9 @@ export function planRedundancy({
     groups: groupList,
     skipped,
     offTier,
+    // 同盘副本：份数够了但没散开。不是冗余（不能撤），只给「挪」的判断。
+    spread: spreadRows,
+    spreadCopies: spreadRows.reduce((sum, row) => sum + (row.move?.length || 0), 0),
     actionableFiles: actionable.length,
     droppableCopies: actionable.reduce((sum, file) => sum + file.droppable, 0),
     droppableBytes: actionable.reduce((sum, file) => sum + file.dropBytes, 0),

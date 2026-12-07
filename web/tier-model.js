@@ -1670,6 +1670,12 @@ export function dashboardView(input = {}) {
           const freeBytes = row ? bytesOrNull(row.freeBytes) : null;
           return sizeBytes && freeBytes != null ? freeBytes / sizeBytes : null;
         },
+        // 「同盘副本」要判断能不能真的散开：给判定层它这一层登记了哪些卷、各在哪块物理盘。
+        tierDisksOf: (tierId) => asArray(cfg.tierById.get(tierId)?.disks).map((diskId) => ({
+          diskId: str(diskId),
+          letter: letterByVolume.get(bareDiskId(diskId)) || '',
+          physicalKey: physicalOf(diskId)?.key || '',
+        })),
       });
     } catch (error) {
       degraded.push(`冗余副本算不出来：${error?.message || error}`);

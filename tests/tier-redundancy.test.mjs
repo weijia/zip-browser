@@ -456,3 +456,106 @@ test('T21 目录名取自 bundle：bundleId 里的卷内路径要接在目录前
   assert.ok(!html.includes('(bundle 根)'), '不能拿占位名顶替');
   assert.ok(html.includes('Users/vivia/Documents/WIN系统专用'), '悬停要给出完整卷内路径，别让人只凭末段猜');
 });
+
+const DISKS_WITH_SECOND_PHYSICAL = () => [
+  { diskId: 'vol:D', letter: 'D', physicalKey: 'disk#1' },
+  { diskId: 'vol:E', letter: 'E', physicalKey: 'disk#1' },
+  { diskId: 'vol:I', letter: 'I', physicalKey: 'disk#1' },
+  { diskId: 'vol:F', letter: 'F', physicalKey: 'disk#2' },
+  { diskId: 'vol:H', letter: 'H', physicalKey: 'disk#2' },
+];
+
+test('T22 同盘副本：要 2 份异地、实际 2 份都在同一块物理盘 → 出「该挪」，不是冗余', () => {
+  const diff = diffOf({
+    copies: [{ tier: 'Archive', count: 2, offsite: true }],
+    placed: [
+      placedOfSource(),
+      { tier: 'Archive', diskId: 'vol:D', record: record('cp_d', 'vol:D', 'Archive/2026/vol_C/a.txt') },
+      { tier: 'Archive', diskId: 'vol:I', record: record('cp_i', 'vol:I', 'Archive/2026/vol_C/a.txt') },
+    ],
+  });
+  const plan = planRedundancy({
+    diffs: [diff],
+    existence: allPresent(diff),
+    physicalKeyOf: phys,
+    letterOf: (id) => id.slice(4),
+    tierDisksOf: DISKS_WITH_SECOND_PHYSICAL,
+  });
+  assert.equal(plan.rows.length, 0, '份数正好等于要求，不是冗余，不能出可撤行');
+  assert.equal(plan.spread.length, 1, '份数够但挤在一块盘，必须单独报出来');
+  const row = plan.spread[0];
+  assert.equal(row.tier, 'Archive');
+  assert.equal(row.want, 2);
+  assert.equal(row.have, 2);
+  assert.equal(row.physicalCount, 1);
+  assert.deepEqual([...row.disks].sort(), ['D', 'I'], '两个盘符、同一块物理盘');
+  assert.equal(row.move.length, 1, '每块物理盘留一份，多出来的那份该挪');
+  assert.deepEqual(row.targets.map((item) => item.letter), ['F', 'H'], '同层里另一块物理盘的卷是挪去的地方');
+  assert.equal(plan.spreadCopies, 1);
+});
+
+test('T23 已经散开：2 份落在两块物理盘 → 不报同盘', () => {
+  const diff = diffOf({
+    copies: [{ tier: 'Archive', count: 2, offsite: true }],
+    placed: [
+      placedOfSource(),
+      { tier: 'Archive', diskId: 'vol:D', record: record('cp_d', 'vol:D', 'Archive/2026/vol_C/a.txt') },
+      { tier: 'Archive', diskId: 'vol:F', record: record('cp_f', 'vol:F', 'Archive/2026/vol_C/a.txt') },
+    ],
+  });
+  const plan = planRedundancy({
+    diffs: [diff],
+    existence: allPresent(diff),
+    physicalKeyOf: phys,
+    letterOf: (id) => id.slice(4),
+    tierDisksOf: DISKS_WITH_SECOND_PHYSICAL,
+  });
+  assert.equal(plan.spread.length, 0);
+  assert.equal(plan.spreadCopies, 0);
+});
+
+test('T24 挪无可挪：层里只登记了一块物理盘 → 不报无用提示', () => {
+  const diff = diffOf({
+    copies: [{ tier: 'Archive', count: 2, offsite: true }],
+    placed: [
+      placedOfSource(),
+      { tier: 'Archive', diskId: 'vol:D', record: record('cp_d', 'vol:D', 'Archive/2026/vol_C/a.txt') },
+      { tier: 'Archive', diskId: 'vol:I', record: record('cp_i', 'vol:I', 'Archive/2026/vol_C/a.txt') },
+    ],
+  });
+  const plan = planRedundancy({
+    diffs: [diff],
+    existence: allPresent(diff),
+    physicalKeyOf: phys,
+    letterOf: (id) => id.slice(4),
+    tierDisksOf: () => [
+      { diskId: 'vol:D', letter: 'D', physicalKey: 'disk#1' },
+      { diskId: 'vol:E', letter: 'E', physicalKey: 'disk#1' },
+      { diskId: 'vol:I', letter: 'I', physicalKey: 'disk#1' },
+    ],
+  });
+  assert.equal(plan.spread.length, 0, '这一层根本没有第二块物理盘，报出来也挪不动');
+});
+
+test('T25 渲染：同盘副本要单独一节，写清「同一块物理盘」和该挪到哪', () => {
+  const html = redundancyHtml({
+    redundancy: {
+      rows: [], held: [], offTier: null,
+      spread: [{
+        sourceVolumeId: 'C', bundleId: 'vol:A401-6B8F/Users/vivia/Documents/WIN系统专用',
+        bundleRel: 'Users/vivia/Documents/WIN系统专用', dir: '', dirLabel: 'WIN系统专用',
+        tier: 'Archive', want: 2, have: 2, physicalCount: 1, disks: ['D', 'I'],
+        keep: [], move: [{ diskId: 'vol:I', letter: 'I' }],
+        targets: [{ diskId: 'vol:F', letter: 'F' }, { diskId: 'vol:H', letter: 'H' }],
+      }],
+      actionableFiles: 0, droppableCopies: 0, droppableBytes: 0,
+      surplusCopies: 0, cappedCopies: 0, spreadCopies: 1,
+    },
+  });
+  assert.ok(html.includes('WIN系统专用'), '目录名要出现');
+  assert.ok(html.includes('同盘副本'), '要有单独一小节');
+  assert.ok(html.includes('同一块物理盘'), '要说清不是「两块盘」');
+  assert.ok(html.includes('挪 1 份'), '要说清动作是挪，不是撤');
+  assert.ok(html.includes('F:'), '要指出挪去哪');
+  assert.ok(html.includes('个目录同盘'), '标题里要能看见这件事');
+});

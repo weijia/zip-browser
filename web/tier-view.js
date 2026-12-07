@@ -722,8 +722,9 @@ export function redundancyHtml(view) {
   if (!plan) return '';
   const rows = Array.isArray(plan.rows) ? plan.rows : [];
   const held = Array.isArray(plan.held) ? plan.held : [];
+  const spread = Array.isArray(plan.spread) ? plan.spread : [];
   const offTierCopies = Number(plan.offTier?.copies) || 0;
-  if (!rows.length && !held.length && !offTierCopies) return '';
+  if (!rows.length && !held.length && !offTierCopies && !spread.length) return '';
 
   // 按「目录 + 层」收行：判定单位是文件，动手的单位是目录里那几份。
   const buckets = new Map();
@@ -833,8 +834,55 @@ export function redundancyHtml(view) {
     : '';
   const surplusCopies = Number(plan.surplusCopies) || 0;
   const cappedCopies = Number(plan.cappedCopies) || 0;
+
+  // 同盘副本：份数够了，但几份落在同一块物理盘上。它不是冗余（撤了份数就不够），
+  // 也不是待写差量（份数不用补）——单独一小节，只说「挪到同层的另一块盘」。
+  const spreadBuckets = new Map();
+  for (const row of spread) {
+    const key = `${row.sourceVolumeId}\u0000${row.bundleId}\u0000${row.dir}\u0000${row.tier}`;
+    if (!spreadBuckets.has(key)) {
+      spreadBuckets.set(key, {
+        label: row.dirLabel || row.dir || '(bundle 根)',
+        fullPath: [row.bundleRel, row.dir].filter(Boolean).join('/'),
+        tier: row.tier,
+        want: row.want,
+        have: row.have,
+        disks: new Set(),
+        targets: new Set(),
+        move: 0,
+      });
+    }
+    const bucket = spreadBuckets.get(key);
+    for (const letter of row.disks || []) if (letter) bucket.disks.add(letter);
+    for (const target of row.targets || []) if (target?.letter) bucket.targets.add(target.letter);
+    bucket.move += (row.move || []).length;
+  }
+  const spreadBody = [...spreadBuckets.values()].map((bucket) => {
+    const places = uniqueSorted([...bucket.disks]).map((letter) => `${esc(letter)}:`).join(' / ') || '—';
+    const targets = uniqueSorted([...bucket.targets]).map((letter) => `${esc(letter)}:`).join(' / ') || '—';
+    const targetList = uniqueSorted([...bucket.targets]).map((letter) => `${esc(letter)}:`).join('、');
+    return `<tr>
+      <td class="tier-file" title="${esc(bucket.fullPath || bucket.label)}">${esc(bucket.label)}<span class="tier-dir-sub">${esc(bucket.tier)} · 要求 ${bucket.want} 份，实际 ${bucket.have} 份</span></td>
+      <td class="num">${bucket.have}</td>
+      <td class="mono">${places}</td>
+      <td class="mono">${targets}</td>
+      <td class="tier-reason"><span class="tier-blocked" title="份数够了，但这几份在同一块物理盘上：不同盘符不等于不同硬盘，盘坏一次两份一起丢">这 ${bucket.have} 份都在<b>同一块物理盘</b>上，盘坏一次一起丢；挪 ${bucket.move} 份到 ${targetList || '同层另一块盘'} 才算真的分开</span></td>
+    </tr>`;
+  }).join('');
+
+  // 标题只说这一块真有的东西：没有冗余行就别写「0 个目录 · 超额 0 份」，
+  // 那会和后面「3 个目录同盘」读起来像两件事互相打脸。
+  const titleParts = [];
+  if (buckets.size) {
+    titleParts.push(`${buckets.size} 个目录 · 超额 ${surplusCopies} 份 · 可撤 ${plan.droppableCopies || 0} 份${cappedCopies ? ` · 其中 ${cappedCopies} 份该挪不该撤` : ''}`);
+  }
+  if (spreadBuckets.size) {
+    titleParts.push(`${spreadBuckets.size} 个目录同盘（${Number(plan.spreadCopies) || 0} 份该挪）`);
+  }
+  const titleCount = titleParts.join(' · ') || '0 个目录 · 超额 0 份 · 可撤 0 份';
+
   return `<div class="tier-block" data-tier-block="redundancy">
-    <div class="tier-block-title">冗余副本 <span class="tier-count">${buckets.size} 个目录 · 超额 ${surplusCopies} 份 · 可撤 ${plan.droppableCopies || 0} 份${cappedCopies ? ` · 其中 ${cappedCopies} 份该挪不该撤` : ''}</span></div>
+    <div class="tier-block-title">冗余副本 <span class="tier-count">${titleCount}</span></div>
     <p class="tier-note">份数<b>按层算</b>：某一层比规则要求多出来的才算冗余，别的层缺的那份不会被这里多的抵掉；
     但撤多少还要<b>看总账</b>——撤完的副本份数不能低于规则要求的总份数，别的层还欠着时，超出来的那几份得留着挪过去，先不删。
     只列<b>核对过确实在盘上</b>的那几份；源盘上的原版算份额，但永远不进可撤集合。
@@ -847,6 +895,11 @@ export function redundancyHtml(view) {
     ${mappedText ? `<p class="tier-note tier-warn">${mappedText}</p>` : ''}
     ${unmappedText ? `<p class="tier-note">${unmappedText}</p>` : ''}
     ${offTierText ? `<p class="tier-note tier-warn">${offTierText}</p>` : ''}
+    ${spreadBody ? `<div class="tier-sub-title">同盘副本 · 份数够了，但都挤在同一块物理盘（盘坏一次丢两份）</div>
+    <div class="tier-table-wrap"><table class="tier-table">
+      <thead><tr><th>目录</th><th class="num">份数</th><th>都在</th><th>可挪到</th><th>注</th></tr></thead>
+      <tbody>${spreadBody}</tbody>
+    </table></div>` : ''}
   </div>`;
 }
 
