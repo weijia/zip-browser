@@ -22,6 +22,8 @@
 - 同日稍晚（`6eb40cb`、`ba37775`、`37be0c5` 三个提交）：GitHub 仍不通，`fetch` / `ls-remote` 都是 `Recv failure: Connection was reset`，
   三次提交全部落 `weijia432`（`0ccab57..6eb40cb..ba37775..37be0c5`），本地头 = 备用仓头，GitHub 停在 `6eb40cb`。
   这一轮断得更久（>1 小时，多次复测不变），说明「先落备用仓」是常态路径而不是应急。
+- 同日更晚（archive 合并 `01f4537`）：`git push origin` 连续两次 `Recv failure: Connection was reset`，
+  `ls-remote origin` 报 443 二十秒连不上；合并提交改推 `weijia` 镜像（`9f9011f..01f4537`）成功，GitHub 侧等镜像同步或链路恢复后补验。
 - Gitee 侧两条链路都可用：`weijia`（镜像方向）与 `weijia432`（备用）。
 
 ## 推荐的同步顺序
