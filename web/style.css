@@ -1075,6 +1075,8 @@ button.sel-pill:hover { filter: brightness(.92); }
 .tier-sub-title { color: var(--text-3); font-size: 11px; margin: 8px 0 2px; }
 .tier-count { color: var(--text-3); font-weight: 400; margin-left: 6px; }
 .tier-note { margin: 0 0 6px; color: var(--text-2); font-size: 12px; line-height: 1.6; }
+/* 需要人动手的那类说明（层外副本、账实不符）：只加重颜色，不用告警红——它不是坏消息。 */
+.tier-note.tier-warn { color: var(--text-1); }
 .tier-note code { background: var(--bg); border-radius: 4px; padding: 0 4px; }
 .tier-alerts { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .tier-alert { font-size: 12px; line-height: 1.5; padding: 4px 8px; border-radius: 6px; background: var(--bg); }

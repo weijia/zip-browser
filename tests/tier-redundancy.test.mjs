@@ -5,6 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { planRedundancy } from '../web/tier-placement.js';
+import { diffSpec } from '../web/tier-model.js';
 import { redundancyHtml } from '../web/tier-view.js';
 
 function record(id, diskId, remotePath, extra = {}) {
@@ -278,4 +279,56 @@ test('T12b 渲染：只有原版落在该层，说成「原版撤不得」，不
   });
   assert.ok(html.includes('只有原版落在 Hot'), '要把原因说准');
   assert.ok(html.includes('原版撤不得'), '要给出为什么不能撤');
+});
+
+test('T13 层外副本：targetId 折算不出层的记录不收进 placed，但要单独交出来', () => {
+  // 在线配置里 Archive 层一块盘都没登记，I:/G:/D: 上的副本原本会被静默丢掉。
+  const records = [
+    { id: 'cp_i', status: 'active', targetId: 'vol:I', remotePath: 'Archive/2026/vol:C/a.txt', size: 100 },
+    { id: 'cp_d', status: 'active', targetId: 'vol:D', remotePath: 'Archive/2026/vol:C/a.txt', size: 100 },
+    { id: 'cp_x', status: 'deleted', targetId: 'vol:E', remotePath: 'Archive/2026/vol:C/a.txt', size: 100 },
+  ];
+  const index = { byFileKey: new Map([['vol:C/a.txt', records]]) };
+  // 只登记 Hot 和 Cold，Archive 空着——I:/D:/E: 都折算不出层。
+  const config = {
+    tiers: [
+      { id: 'Hot', disks: ['vol:C'] },
+      { id: 'Cold', disks: ['vol:J'] },
+    ],
+  };
+  const diff = diffSpec({
+    fileKey: 'vol:C/a.txt', name: 'a.txt', rel: 'a.txt', year: '2026',
+    bundleId: 'vol:C', sourceVolumeId: 'C', size: 100, copies: [],
+  }, index, config);
+  assert.equal(diff.offTier.length, 2, '两条 active 副本都在层外，已删的不算');
+  assert.deepEqual(diff.offTier.map((item) => item.diskId).sort(), ['vol:D', 'vol:I']);
+  assert.equal(diff.placed.length, 1, 'placed 里仍然只有原版——判定口径不变');
+});
+
+test('T14 层外副本要汇总出「几份、多大、在哪几块盘」，不参与 surplus', () => {
+  const diff = diffOf({ copies: [], placed: [placedOfSource()] });
+  diff.offTier = [
+    { diskId: 'vol:I', remotePath: 'Archive/2026/vol:C/a.txt', size: 2048 },
+    { diskId: 'vol:G', remotePath: 'Archive/2026/vol:C/a.txt', size: 2048 },
+  ];
+  const plan = planRedundancy({ diffs: [diff], existence: new Map(), physicalKeyOf: phys, letterOf: (diskId) => ({ 'vol:I': 'I', 'vol:G': 'G' })[diskId] || '' });
+  assert.equal(plan.offTier.copies, 2);
+  assert.equal(plan.offTier.bytes, 4096);
+  assert.deepEqual(plan.offTier.disks, ['G', 'I'], '盘符去重后按字典序');
+  assert.equal(plan.droppableCopies, 0, '层外的份不参与可撤计算');
+  assert.equal(plan.rows.length, 0);
+});
+
+test('T15 渲染：只有层外副本时块仍要出现，并说清「没登记层」', () => {
+  const html = redundancyHtml({
+    redundancy: {
+      rows: [], held: [],
+      offTier: { copies: 2, bytes: 4096, disks: ['G', 'I'] },
+      actionableFiles: 0, droppableCopies: 0, droppableBytes: 0,
+    },
+  });
+  assert.ok(html.includes('data-tier-block="redundancy"'), '有层外副本就不能整块消失');
+  assert.ok(html.includes('2 份'), '要写清几份');
+  assert.ok(html.includes('没登记层'), '要说明为什么不参与判定');
+  assert.ok(html.includes('G') && html.includes('I'), '要点出是哪几块盘');
 });

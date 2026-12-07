@@ -681,12 +681,29 @@ export function planRedundancy({
     .map((group) => ({ ...group, tiers: [...group.tiers] }))
     .sort((a, b) => (b.bytes - a.bytes) || a.dir.localeCompare(b.dir));
 
+  // 层外副本：账上有这几份，但它们的盘没登记层，折算不出 tier，参与不了份数判定。
+  // 单独汇总一句「有几份、多大、在哪几块盘」，否则页面上什么都看不见，用户会以为账是空的。
+  // `unmapped` 是连盘符都换不出来的（网盘、或本机不认识的卷），跟「盘符有、层没登记」不是一回事。
+  const offTier = { copies: 0, bytes: 0, disks: [], unmapped: 0 };
+  const offTierDisks = new Set();
+  for (const diff of asArray(diffs)) {
+    for (const item of asArray(diff?.offTier)) {
+      offTier.copies += 1;
+      offTier.bytes += num(item.size, 0);
+      const letter = letterOf(letterOfDisk(item.diskId) || item.letter);
+      if (letter) offTierDisks.add(letter);
+      else offTier.unmapped += 1;
+    }
+  }
+  offTier.disks = [...offTierDisks].sort();
+
   return {
     rows: surface,
     held,
     files,
     groups: groupList,
     skipped,
+    offTier,
     actionableFiles: actionable.length,
     droppableCopies: actionable.reduce((sum, file) => sum + file.droppable, 0),
     droppableBytes: actionable.reduce((sum, file) => sum + file.dropBytes, 0),

@@ -710,7 +710,8 @@ export function redundancyHtml(view) {
   if (!plan) return '';
   const rows = Array.isArray(plan.rows) ? plan.rows : [];
   const held = Array.isArray(plan.held) ? plan.held : [];
-  if (!rows.length && !held.length) return '';
+  const offTierCopies = Number(plan.offTier?.copies) || 0;
+  if (!rows.length && !held.length && !offTierCopies) return '';
 
   // 按「目录 + 层」收行：判定单位是文件，动手的单位是目录里那几份。
   const buckets = new Map();
@@ -781,6 +782,15 @@ export function redundancyHtml(view) {
     heldParts.push(`${heldBy.other.length} 条别的原因撤不了`);
   }
   const heldText = heldParts.length ? `另有 ${heldParts.join('；')}。` : '';
+  // 层外副本：账上有、但它们的盘没登记层——份数判定根本看不见它们。
+  // 不说出来，用户会以为「账上明明有几份，这里怎么是空的」。
+  const offTierDisks = Array.isArray(plan.offTier?.disks) ? plan.offTier.disks : [];
+  const offTierWhere = offTierDisks.length
+    ? `${offTierDisks.map((letter) => `${esc(letter)}:`).join('、')} 这些没登记层的盘上`
+    : '网盘或没有登记层的盘上';
+  const offTierText = offTierCopies
+    ? `另有 <b>${offTierCopies} 份副本</b>（${esc(formatBytes(Number(plan.offTier?.bytes) || 0))}）落在 ${offTierWhere}，不参与份数判定——把它们的盘登记进对应层之后才会算进来。`
+    : '';
   return `<div class="tier-block" data-tier-block="redundancy">
     <div class="tier-block-title">冗余副本 <span class="tier-count">${plan.actionableFiles || 0} 个文件 · 可撤 ${plan.droppableCopies || 0} 份 · ${esc(formatBytes(plan.droppableBytes || 0))}</span></div>
     <p class="tier-note">份数<b>按层算</b>：某一层比规则要求多出来的才算冗余，别的层缺的不会被这里多的抵掉。
@@ -791,6 +801,7 @@ export function redundancyHtml(view) {
       <tbody>${body}</tbody>
     </table></div>` : ''}
     ${heldText ? `<p class="tier-note">${heldText}</p>` : ''}
+    ${offTierText ? `<p class="tier-note tier-warn">${offTierText}</p>` : ''}
   </div>`;
 }
 

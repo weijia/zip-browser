@@ -614,6 +614,20 @@ export function diffSpec(spec, copyIndex, config, ctx = {}) {
     .filter((item) => item.tier)) {
     placed.push(record);
   }
+  // 层外副本：盘的层归属没登记，`tierOfDisk` 折算不出层。这些记录在下面 `placed` 的过滤里
+  // 会被整条丢掉——账上明明有几份、页面上却一行看不见，冗余块就会显得「什么都没有」。
+  // 判定口径不变（层外的不进 placed、不参与份数），但要单独交出来，让页面能把这件事说出来。
+  const offTier = [];
+  for (const record of records) {
+    if (!record || record.status !== 'active') continue;
+    if (tierOfDisk(record.targetId, cfg)) continue;
+    offTier.push({
+      recordId: str(record.id),
+      diskId: str(record.targetId),
+      remotePath: str(record.remotePath),
+      size: Number(record.size) || 0,
+    });
+  }
   const online = ctx.onlineDiskIds instanceof Set ? ctx.onlineDiskIds : null;
   // 物理盘：一个盘上可以有几个卷（J: 和 K: 同在一块 USB 盘上），
   // 副本按卷分身不算冗余，坏一块盘两份一起没。要求异地的层必须落在另一块物理盘上。
@@ -624,7 +638,7 @@ export function diffSpec(spec, copyIndex, config, ctx = {}) {
 
   // 证据不足就不出写动作：算错目标层最多是多写一份，算错「已有副本」会直接导致删源。
   if (spec.incomplete) {
-    return { fileKey: spec.fileKey, spec, actions: [], status: 'insufficient', placed };
+    return { fileKey: spec.fileKey, spec, actions: [], status: 'insufficient', placed, offTier };
   }
 
   const actions = [];
@@ -728,7 +742,7 @@ export function diffSpec(spec, copyIndex, config, ctx = {}) {
     status = actions.some((action) => action.offlineTarget) ? 'waiting-offline' : 'needs-copy';
   }
 
-  return { fileKey: spec.fileKey, spec, actions, status, placed };
+  return { fileKey: spec.fileKey, spec, actions, status, placed, offTier };
 }
 
 /** 汇总：文件数、字节、状态分布、目标层占用、违规计数。 */
