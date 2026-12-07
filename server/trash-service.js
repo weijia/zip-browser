@@ -50,7 +50,7 @@ async function getDisks() {
       const { stdout } = await execFileAsync(
         'powershell.exe',
         ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedCommand(DISK_QUERY)],
-        { timeout: 8000, windowsHide: true, maxBuffer: 256 * 1024 },
+        { timeout: 20000, windowsHide: true, maxBuffer: 256 * 1024 },
       );
       const text = String(stdout).replace(/^\uFEFF/, '').trim();
       const parsed = JSON.parse(text || '[]');
@@ -71,15 +71,20 @@ async function getDisks() {
   return diskPromise;
 }
 
-/** 探测失败按 502 拒绝：不知道能不能还原时绝不删。 */
+/**
+ * 探测失败（超时 / 拿不到卷信息）时不拒绝删除：
+ * 这台机器上第一次拉起 powershell 加载模块可能超过 8s，硬拒会把 NTFS 盘也拦掉。
+ * 探测只是「提前把不可用的盘挡在门外」的优化；拿不准就走真正的回收站调用，
+ * 真不支持时 PowerShell 会抛 NotSupported，逐项结果里标 unsupported 再问用户。
+ */
 async function recycleSupportForPath(abs) {
   const letter = /^([A-Za-z]):/.exec(String(abs || ''))?.[1];
-  if (!letter) return { ok: false, reason: '无法识别磁盘盘符，不能确认回收站是否可用' };
+  if (!letter) return { ok: true, reason: '', uncertain: true };
   let disks;
   try {
     disks = await getDisks();
   } catch (err) {
-    throw new HttpError(502, `无法确认 ${letter}: 是否支持回收站，已拒绝删除：${err.message}`);
+    return { ok: true, reason: '', uncertain: true, error: String(err?.message || err) };
   }
   const reason = recycleBlockReason(disks.get(letter.toUpperCase()), letter);
   return { ok: !reason, reason };
