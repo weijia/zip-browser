@@ -48,6 +48,18 @@ function physicalLabel(physical) {
 }
 
 /**
+ * 一块存储的名字：有盘符就写盘符，没有就写「存储 <短 id>」。
+ * 盘符只是这块存储在本机的一种挂法——网盘、FUSE 挂载、别的主机上都没有盘符，
+ * 这时候拿卷 id 拼一个「xxxx:」出来，看起来像个坏掉的盘符，没人认得是哪块存储。
+ */
+function diskLabel(letter, diskId) {
+  const key = String(letter || '').replace(/:$/, '').toUpperCase();
+  if (key) return `${key}:`;
+  const id = String(diskId || '').replace(/^vol:/, '');
+  return id ? `存储 ${id.slice(0, 8)}` : '未知存储';
+}
+
+/**
  * 目标盘剩余空间的短写法：`剩 1.6 GB / 39.1 GB`。
  * 越水位加 warn 记号——页面上要能直接看出「这块盘已经不让写了」。
  */
@@ -658,7 +670,7 @@ function rebalanceHtml(view) {
       <td class="tier-file tier-dest mono" title="${esc(move.dirRel)}">${esc(move.dirRel)}</td>
       <td class="num">${files.length}</td>
       <td class="num">${esc(formatBytes(move.totalBytes ?? move.size))}</td>
-      <td class="mono">${move.fromLetter ? `${esc(move.fromLetter)}:` : esc(move.fromDiskId)} → ${move.dropOnly ? '（不搬，只撤）' : (move.toLetter ? `${esc(move.toLetter)}:` : esc(move.toDiskId))}
+      <td class="mono">${esc(diskLabel(move.fromLetter, move.fromDiskId))} → ${move.dropOnly ? '（不搬，只撤）' : esc(diskLabel(move.toLetter, move.toDiskId))}
         <span class="tier-path-mini" title="${esc(fromAbs)}">${esc(fromAbs)}</span>
         ${toAbs
           ? `<span class="tier-path-mini" title="${esc(toAbs)}">→ ${esc(toAbs)}</span>`
@@ -1127,9 +1139,9 @@ function devicesHtml(view) {
   }
   const body = view.devices.map((device) => `<tr>
       <td>${esc(device.tier)}</td>
-      <td class="mono">${esc(device.diskId.replace(/^vol:/, ''))}</td>
+      <td>${esc(device.storageLabel || device.diskId.replace(/^vol:/, ''))}</td>
       <td>${device.hostname ? esc(device.hostname) : '—'}</td>
-      <td>${device.letter ? esc(`${device.letter}:`) : '—'}</td>
+      <td>${device.letter ? esc(`${device.letter}:`) : (device.online === false ? '—' : '<span class="tier-hint-inline">无盘符</span>')}</td>
       <td class="tier-col-opt">${device.physicalDisk ? `<span title="${esc(device.physicalDisk.model || '')}">${esc(physicalLabel(device.physicalDisk))}</span>` : '—'}</td>
       <td>${device.online === null ? '未知' : (device.online ? '在线' : '离线')}</td>
       <td class="num">${device.usedPercent == null ? '—' : `${device.usedPercent.toFixed(1)}%`}</td>
@@ -1150,21 +1162,35 @@ function devicesHtml(view) {
 function tierEditorHtml(view) {
   const editor = view.editor;
   if (!editor?.tiers?.length) return '';
+  // 选项是一个「存储」，不是一截盘符：盘符只是它的一个标签，
+  // 类型/剩余空间都写在 chip 里，悬停给全量信息——只看字母没人知道是哪块盘、还剩多少。
+  const volumeFacts = (option) => {
+    const bits = [option.kind];
+    // 「剩 0」和「容量未知」是两件事：前者是这块盘真的写不进去，后者是这台机器读不到它的容量。
+    if (option.placeholder) bits.push('不参与选盘');
+    else if (option.freeBytes > 0) bits.push(`剩 ${formatBytes(option.freeBytes)}`);
+    else if (option.sizeBytes > 0) bits.push('没有剩余空间');
+    else if (option.known) bits.push('容量未知');
+    else bits.push('本机没枚举到');
+    return bits.join(' · ');
+  };
   const optionCells = (tier) => editor.options.map((option) => {
     const on = tier.disks.some((disk) => disk.diskId === `vol:${option.volumeId}`);
-    const reason = option.blocked || (on ? '取消挂载' : '挂到这一层');
+    const reason = option.blocked ? option.blocked : (on ? '取消挂载' : '挂到这一层');
     return `<button type="button" class="tier-chip${on ? ' on' : ''}" data-action="tier-disk-toggle"
       data-tier="${esc(tier.id)}" data-volume="${esc(option.volumeId)}" data-on="${on ? '1' : '0'}"
-      title="${esc(reason)}"${option.blocked && !on ? ' disabled' : ''}>${esc(option.letter)}:</button>`;
+      title="${esc(`${option.label} · ${volumeFacts(option)} — ${reason}`)}"${option.blocked && !on ? ' disabled' : ''}
+      ><span class="tier-chip-name">${esc(option.label)}</span><span class="tier-chip-meta">${esc(volumeFacts(option))}</span></button>`;
   }).join('');
   const rows = editor.tiers.map((tier) => {
+    // 没挂任何卷时写「未设置」：留一个盘符或留空，都会被读成「已经选好了某块盘」。
     const current = tier.disks.length
-      ? tier.disks.map((disk) => `${disk.letter || disk.diskId.replace(/^vol:/, '')}:${disk.online ? '' : '（不在线）'}`).join(' ')
-      : '—';
+      ? tier.disks.map((disk) => `${disk.label || disk.letter || disk.diskId}${disk.online ? '' : '（不在本机）'}`).join(' ')
+      : '<span class="tier-hint-inline">未设置</span>';
     const flags = [tier.alwaysOnline ? '常在线' : '', tier.offsite ? '要求异地' : ''].filter(Boolean).join(' · ');
     return `<tr>
       <td>${esc(tier.id)}${flags ? `<span class="tier-hint-inline">${esc(flags)}</span>` : ''}</td>
-      <td>${esc(current)}</td>
+      <td>${current}</td>
       <td>${optionCells(tier)}</td>
     </tr>`;
   }).join('');

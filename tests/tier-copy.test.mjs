@@ -578,16 +578,37 @@ test('tierEditorModel：列出层与可选卷，虚拟盘不进选项', () => {
     { id: 'Archive', offsite: true, disks: [] },
   ]);
   const editor = tierEditorModel({ rawConfig: config, hostInfo: realHostInfo() });
-  assert.deepEqual(editor.options.map((o) => o.letter), ['C', 'J', 'K'], 'U: 是 1 PiB 虚拟盘，不能出现在选项里');
+  assert.deepEqual(editor.options.map((o) => o.letter), ['C', 'J', 'K', 'U'], 'U: 是 1 PiB 虚拟盘：要看得见，但排在最后且不能选');
+  const u = editor.options.find((o) => o.letter === 'U');
+  assert.equal(u.placeholder, true, '占位容量的卷要标成占位');
+  assert.match(u.blocked, /1 PiB|选盘/, '占位容量的卷不能被选成落点，理由要写在悬停里');
   const k = editor.options.find((o) => o.letter === 'K');
   assert.match(k.blocked, /只剩/, 'K: 只剩 1 MiB 的卷要标出来，不能让人误点');
   assert.equal(editor.options.find((o) => o.letter === 'C').blocked, '', '正常卷不该被拦');
   assert.equal(editor.path, 'tier/config/tier-config.json');
   const stage = editor.tiers.find((t) => t.id === 'Stage');
-  assert.deepEqual(stage.disks, [{ diskId: 'vol:A401-6B8F', letter: 'C', online: true }]);
+  assert.deepEqual(stage.disks.map((d) => ({ diskId: d.diskId, letter: d.letter, label: d.label, online: d.online })),
+    [{ diskId: 'vol:A401-6B8F', letter: 'C', label: 'C:', online: true }]);
   const archive = editor.tiers.find((t) => t.id === 'Archive');
   assert.equal(archive.offsite, true);
   assert.deepEqual(archive.disks, []);
+});
+
+test('tierEditorModel：没有盘符的卷也是一个存储，不能显示成「<卷 id>:」', () => {
+  const editor = tierEditorModel({
+    rawConfig: cfg([{ id: 'Cold', disks: ['vol:dc3088c3-1a1f-4ad5-ac81-158db3aadb6b'] }]),
+    hostInfo: realHostInfo(),
+  });
+  // 本机没枚举到的卷：仍然出现在选项里，标成存储 + 不在本机，而不是退化成盘符。
+  const option = editor.options.find((o) => o.volumeId === 'dc3088c3-1a1f-4ad5-ac81-158db3aadb6b');
+  assert.ok(option, '配置引用的卷必须出现在可选项里');
+  assert.equal(option.letter, '');
+  assert.match(option.label, /^存储 /);
+  assert.match(option.kind, /网盘|挂载/);
+  const disk = editor.tiers[0].disks[0];
+  assert.match(disk.label, /^存储 /, '当前挂载也要写存储名');
+  assert.equal(disk.letter, '');
+  assert.equal(disk.online, false);
 });
 
 test('tierEditorModel：配置里的卷不在本机时标成不在线', () => {
@@ -595,7 +616,12 @@ test('tierEditorModel：配置里的卷不在本机时标成不在线', () => {
     rawConfig: cfg([{ id: 'Cold', disks: ['vol:ZZZZ-9999'] }]),
     hostInfo: realHostInfo(),
   });
-  assert.deepEqual(editor.tiers[0].disks, [{ diskId: 'vol:ZZZZ-9999', letter: '', online: false }]);
+  const disk = editor.tiers[0].disks[0];
+  assert.deepEqual(
+    { diskId: disk.diskId, letter: disk.letter, online: disk.online },
+    { diskId: 'vol:ZZZZ-9999', letter: '', online: false },
+  );
+  assert.match(disk.label, /^存储 /, '没盘符的存储要有名字，不能是空字符串');
 });
 
 test('tierEditorModel：没有 tiers 时返回 null，不渲染空壳面板', () => {
@@ -656,6 +682,11 @@ test('层位面板渲染：已挂的按钮带 on，点上去能看出是哪一�
   assert.match(html, /data-tier="Cold"[^>]*data-volume="A401-6B8F"[^>]*data-on="0"/);
   assert.match(html, /要求异地/, 'Archive/异地这种属性要显示出来，人才能判断该不该挂');
   assert.match(html, /data-tier="Stage" data-volume="8281-15CC"[^>]*disabled/, '空间见底的 K: 按钮要置灰');
+  // 选项要能认出「这是哪块存储」：名字 + 类型/剩余，而不是只有一个字母。
+  assert.match(html, /tier-chip-name">C:</);
+  assert.match(html, /tier-chip-meta">[^<]*(本地卷|USB 盘|内置盘)/);
+  // 一层没挂任何卷时写「未设置」，不能留一个盘符或空白。
+  assert.match(html, /tier-hint-inline">未设置</, '没有挂卷的层要明确写未设置');
 });
 
 test('renderTierHtml：按目录搬按目录层级铺成树，组挂在所属目录下可整组点执行', () => {

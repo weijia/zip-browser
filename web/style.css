@@ -1176,6 +1176,11 @@ button.sel-pill:hover { filter: brightness(.92); }
 .tier-chip:hover { border-color: var(--accent); color: var(--text-1); }
 .tier-chip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
 .tier-chip[disabled] { opacity: .5; cursor: default; }
+/* 选项里先说「这是哪块存储」，再说它的类型/剩余：只有字母没人认得出是哪块盘。 */
+.tier-chip { display: inline-flex; align-items: baseline; gap: 5px; }
+.tier-chip-name { font-weight: 600; }
+.tier-chip-meta { font-size: 11px; opacity: .72; }
+.tier-chip.on .tier-chip-meta { opacity: .9; }
 @media (max-width: 640px) {
   .tier-card-value { font-size: 17px; }
   .tier-table td.tier-file { max-width: 150px; }

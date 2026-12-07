@@ -321,8 +321,13 @@ export async function runCopySubtree(groups, { api, status, onProgress, connecte
 /**
  * 编辑面板的数据：每层一行，列出「当前挂了哪些卷」和「可选的卷」。
  *
+ * 一个「卷」才是这里的存储单位：它有盘符只是本机的一种挂法，网盘、FUSE 挂载、
+ * 换台机器之后都可能没有盘符。所以选项一律以卷为主、盘符只作为它的一种标签，
+ * 容量/剩余/总线这些信息都带进选项里，别让人只看一个字母就要猜这是哪块存储。
+ *
  * 可选卷只列本机真实挂载、且有可信容量的卷——虚拟盘（≥1 PiB）和空壳卷不参与，
- * 免得点一下就把整个层指到一个假落点。
+ * 免得点一下就把整个层指到一个假落点；但配置里已经引用到的卷即使当前读不到，
+ * 也要列出来（标成「不在本机」），否则那一层会显示成一个没有来历的盘符。
  */
 export function tierEditorModel({ rawConfig, hostInfo } = {}) {
   const tiers = Array.isArray(rawConfig?.tiers) ? rawConfig.tiers : [];
@@ -335,31 +340,76 @@ export function tierEditorModel({ rawConfig, hostInfo } = {}) {
       busOfLetter.set(String(letter).replace(/:$/, '').toUpperCase(), String(disk?.busType || '').toUpperCase());
     }
   }
-  const letterOf = new Map();
+
+  /** 总线 → 人话。盘符本身不说明这是内置硬盘还是插着的数据线盘。 */
+  const kindOfBus = (bus) => {
+    if (!bus) return '本地卷';
+    if (bus.includes('USB')) return 'USB 盘';
+    if (bus.includes('NVME') || bus.includes('RAID')) return '内置盘';
+    if (bus.includes('SATA') || bus.includes('SCSI') || bus.includes('IDE')) return '本地卷';
+    return bus;
+  };
+  /** 没有盘符的卷：短 id 只用来区分，不能当成盘符写成「xxxx:」。 */
+  const storageLabel = (volumeId) => `存储 ${String(volumeId).replace(/^vol:/, '').slice(0, 8)}`;
+
+  const byVolume = new Map();
   const options = [];
   for (const [letter, volumeId] of Object.entries(volumes)) {
     if (!volumeId) continue;
+    const id = String(volumeId);
     const key = String(letter).replace(/:$/, '').toUpperCase();
     const row = usage[key] || usage[letter] || null;
     const sizeBytes = Number(row?.sizeBytes) || 0;
-    if (sizeBytes >= IMPLAUSIBLE_BYTES) continue;
-    letterOf.set(String(volumeId), key);
+    // 容量报成 ≥1 PiB 的盘（FUSE / rclone 这类网盘挂载常见）：不是假的存储，
+    // 只是容量是占位值。列出来让人看得见、认得出，但禁止把它选成落点——
+    // 拿一个假容量去算水位，选盘会算出荒唐结果。
+    const placeholder = sizeBytes >= IMPLAUSIBLE_BYTES;
     // 空间见底的卷仍然列出来，但点不动——静默隐藏会让人以为盘没插上。
     // 拿不到容量的卷（网络盘/虚拟挂载）不拦，只在悬停里说明，挂不挂由人决定。
     const freeBytes = Number(row?.freeBytes) || 0;
-    const blocked = sizeBytes > 0 && freeBytes < MIN_USABLE_BYTES
-      ? `只剩 ${Math.floor(freeBytes / 1024 ** 2)} MiB，不够放东西`
-      : '';
-    options.push({
+    const blocked = placeholder
+      ? '容量报成 ≥1 PiB（占位值），不参与选盘'
+      : (sizeBytes > 0 && freeBytes < MIN_USABLE_BYTES
+        ? `只剩 ${Math.floor(freeBytes / 1024 ** 2)} MiB，不够放东西`
+        : '');
+    const option = {
       letter: key,
-      volumeId: String(volumeId),
+      label: `${key}:`,
+      volumeId: id,
+      kind: placeholder ? '网盘 / 挂载（占位容量）' : kindOfBus(busOfLetter.get(key) || ''),
       bus: busOfLetter.get(key) || '',
-      sizeBytes,
-      freeBytes,
+      sizeBytes: placeholder ? 0 : sizeBytes,
+      freeBytes: placeholder ? 0 : freeBytes,
+      placeholder,
       blocked,
-    });
+      known: true,
+    };
+    byVolume.set(id, option);
+    options.push(option);
   }
-  options.sort((a, b) => a.letter.localeCompare(b.letter));
+
+  // 配置里引用、但本机这一轮没枚举到的卷（网盘、别的主机、没挂载的盘）：
+  // 它们仍然是一个存储，不能因为没盘符就从界面上消失、更不能退化成「<id>:」。
+  for (const tier of tiers) {
+    for (const diskId of Array.isArray(tier?.disks) ? tier.disks : []) {
+      const id = String(diskId).replace(/^vol:/, '');
+      if (!id || byVolume.has(id)) continue;
+      const option = {
+        letter: '',
+        label: storageLabel(id),
+        volumeId: id,
+        kind: '网盘 / 挂载',
+        bus: '',
+        sizeBytes: 0,
+        freeBytes: 0,
+        blocked: '',
+        known: false,
+      };
+      byVolume.set(id, option);
+      options.push(option);
+    }
+  }
+  options.sort((a, b) => (a.letter || 'zz').localeCompare(b.letter || 'zz') || a.volumeId.localeCompare(b.volumeId));
 
   return {
     path: TIER_CONFIG_PATH,
@@ -368,11 +418,18 @@ export function tierEditorModel({ rawConfig, hostInfo } = {}) {
       id: String(tier.id || ''),
       offsite: tier.offsite === true,
       alwaysOnline: tier.alwaysOnline === true,
-      disks: (Array.isArray(tier.disks) ? tier.disks : []).map((diskId) => ({
-        diskId: String(diskId),
-        letter: letterOf.get(String(diskId).replace(/^vol:/, '')) || '',
-        online: letterOf.has(String(diskId).replace(/^vol:/, '')),
-      })),
+      disks: (Array.isArray(tier.disks) ? tier.disks : []).map((diskId) => {
+        const id = String(diskId).replace(/^vol:/, '');
+        const option = byVolume.get(id);
+        return {
+          diskId: String(diskId),
+          letter: option?.letter || '',
+          label: option?.label || storageLabel(id),
+          kind: option?.kind || '网盘 / 挂载',
+          freeBytes: Number(option?.freeBytes) || 0,
+          online: Boolean(option?.known),
+        };
+      }),
     })),
   };
 }

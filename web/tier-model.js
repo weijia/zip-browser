@@ -1571,6 +1571,9 @@ export function dashboardView(input = {}) {
         diskId,
         tier: tier.id,
         letter,
+        // 盘符只是这块存储在本机的一种挂法：没盘符的网盘/挂载也要有个能认的名字，
+        // 否则页面上只剩一串卷 id，看着像「盘符坏了」。
+        storageLabel: letter ? `${letter}:` : `存储 ${bareDiskId(diskId).slice(0, 8)}`,
         online,
         hostname: hostOfVolume.get(bareDiskId(diskId).toLowerCase()) || '',
         physicalDisk: physicalOf(diskId),
