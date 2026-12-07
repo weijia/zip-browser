@@ -9,7 +9,7 @@
     "start": "node server/index.js",
     "samples": "node scripts/make-samples.js",
     "dist": "node scripts/build-dist.mjs",
-    "test": "node --import ./tests/setup-scan-cache.mjs --test tests/*.test.mjs packages/dir-index/test/*.test.mjs",
+    "test": "node --disable-warning=ExperimentalWarning --import ./tests/setup-scan-cache.mjs --test tests/*.test.mjs packages/dir-index/test/*.test.mjs",
     "android:setup": "sh scripts/android/termux-setup.sh",
     "android:start": "sh scripts/android/start.sh"
   },

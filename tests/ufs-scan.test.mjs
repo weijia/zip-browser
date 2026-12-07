@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { collectUfsTree } from '../server/ufs-scan.js';
+import { closeIndexServices } from '../server/index-service.js';
 
 function sha(text) {
   return `sha256:${crypto.createHash('sha256').update(text).digest('hex')}`;
@@ -85,6 +86,8 @@ test('collectUfsTree：第二次采集复用本机 hash 索引，不再重读文
     const third = await collectUfsTree(root, opts);
     assert.equal(third.hashReused, 1);
   } finally {
+    // 索引是 SQLite：不先关句柄，Windows 上删不掉 hash.db（EBUSY）。
+    await closeIndexServices();
     await fs.rm(root, { recursive: true, force: true });
     await fs.rm(cacheDir, { recursive: true, force: true });
   }

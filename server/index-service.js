@@ -4,10 +4,14 @@
 // 分工：dir-index 负责去重、排队、新鲜度判定；这里只负责
 // 「用哪个缓存目录」「每个卷一个实例」「失败时怎么退」。
 import path from 'node:path';
-import { createJsonStore, createNodeSource, createIndexService } from 'dir-index';
+import { createNodeSource, createIndexService } from 'dir-index';
+import { createSqliteStore } from 'dir-index/sqlite';
 import { cacheRoot, volumeIdFor, volumeRootFor } from './dir-index-store.js';
 
 const services = new Map(); // 缓存目录 + 卷 → Promise<service>
+
+// 一卷一个 SQLite 库；与同层的 `indexKey` 目录（目录扫描缓存）和平共处。
+export const HASH_DB_NAME = 'hash.db';
 
 function serviceDirFor(abs, cacheDir) {
   return path.join(cacheDir || cacheRoot(), 'dir-index', volumeIdFor(volumeRootFor(abs)));
@@ -24,7 +28,8 @@ export async function getIndexService(abs, { cacheDir = '', concurrency = 4 } = 
   if (existing) return existing;
 
   const pending = (async () => {
-    const store = await createJsonStore({ dir });
+    // 卷内所有文件的 hash 都进同一个库：一个卷一个 hash.db，不再按 sha1 前两位摊成几百个 .jsonl。
+    const store = await createSqliteStore({ file: path.join(dir, HASH_DB_NAME) });
     return createIndexService({ source: createNodeSource(), store, concurrency });
   })();
   services.set(key, pending);
