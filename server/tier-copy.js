@@ -14,6 +14,7 @@ import { createHash } from 'node:crypto';
 import { HttpError } from './util.js';
 import { normalizeLocalPath, isPathAllowed } from './fs-service.js';
 import { bundleDestSegments, TIER_ROOT_DIRNAME } from '../web/copy-store.js';
+import { openScanIndex, cachedFileHash, rememberFileHashes } from './dir-index-store.js';
 
 /** 目标卷上的落脚目录名：一个层级一个子目录，不散落在盘根。 */
 export { TIER_ROOT_DIRNAME };
@@ -101,6 +102,19 @@ async function sha256File(abs) {
   return hash.digest('hex');
 }
 
+/** 源文件 hash 优先吃本机索引；没命中才读文件，算完回填。 */
+async function sourceHash(source, stat) {
+  const index = await openScanIndex(path.dirname(source), { kind: 'tier-copy', hash: true }).catch(() => null);
+  const hit = await cachedFileHash(index, source, stat);
+  if (hit) return String(hit).replace(/^sha256:/i, '').toLowerCase();
+  const value = await sha256File(source);
+  await rememberFileHashes(index, [{
+    path: source, type: 'file', size: Number(stat.size) || 0,
+    mtime: Number(stat.mtimeMs) || 0, hash: `sha256:${value}`,
+  }]);
+  return value;
+}
+
 /**
  * 复制一个文件。
  * 返回 {ok, action, destPath, destRel, size, hash, reason}，`ok:false` 都带 action 说明卡在哪一步，
@@ -146,7 +160,7 @@ export async function copyInto({
         reason: `目标已存在且大小不同（${existing.size} ≠ ${stat.size}）`,
       };
     }
-    const [a, b] = [await sha256File(source), await sha256File(dest)];
+    const [a, b] = [await sourceHash(source, stat), await sha256File(dest)];
     if (a !== b) return { ok: false, action: 'conflict', destPath: dest, reason: '目标已存在且内容不同' };
     return { ok: true, action: 'exists', destPath: dest, destRel: finalRel, size: stat.size, hash: a };
   }
@@ -162,7 +176,7 @@ export async function copyInto({
   }
 
   const copied = await sha256File(dest);
-  const original = await sha256File(source);
+  const original = await sourceHash(source, stat);
   if (copied !== original) {
     await fs.unlink(dest).catch(() => {});
     return { ok: false, action: 'verify-failed', destPath: dest, reason: '复制后 hash 与源不一致，已删除目标文件' };

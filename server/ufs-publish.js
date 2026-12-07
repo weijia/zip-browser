@@ -3,10 +3,12 @@
 // 同卷硬链接、跨卷复制；逐文件返回，单文件失败不影响整批。
 
 import fs from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { HttpError } from './util.js';
 import { normalizeLocalPath, isPathAllowed } from './fs-service.js';
+import { openScanIndex, cachedFileHash, rememberFileHashes } from './dir-index-store.js';
 import { ensureCacheRoot, listEntries, DATA_DIRNAME, parseDirName } from './drive-cache.js';
 import { ufsTagKey } from '../web/tags-sharded.js';
 
@@ -54,9 +56,35 @@ export function sameVolume(sourceAbs, destAbs) {
   return path.parse(sourceAbs).root.toLowerCase() === path.parse(destAbs).root.toLowerCase();
 }
 
-async function sha256File(file) {
-  const buf = await fs.readFile(file);
-  return crypto.createHash('sha256').update(buf).digest('hex');
+/** 流式哈希；命中本机索引时连文件内容都不读。 */
+async function sha256File(file, stat = null, index = null) {
+  const hit = await cachedFileHash(index, file, stat);
+  if (hit) return String(hit).replace(/^sha256:/i, '').toLowerCase();
+  const hash = crypto.createHash('sha256');
+  await new Promise((resolve, reject) => {
+    const stream = createReadStream(file);
+    stream.on('error', reject);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('end', resolve);
+  });
+  const value = hash.digest('hex');
+  if (index && stat) {
+    await rememberFileHashes(index, [{
+      path: file, type: 'file', size: Number(stat.size) || 0,
+      mtime: Number(stat.mtimeMs) || 0, hash: `sha256:${value}`,
+    }]);
+  }
+  return value;
+}
+
+/** 源文件没带 hash 时，在写入阶段补算并复用缓存，用于冲突比对。 */
+async function expectedHash(source, supplied) {
+  const given = String(supplied || '').replace(/^sha256:/i, '').toLowerCase();
+  if (/^[0-9a-f]{64}$/.test(given)) return given;
+  const stat = await fs.stat(source).catch(() => null);
+  if (!stat?.isFile()) return '';
+  const index = await openScanIndex(path.dirname(source), { kind: 'publish', hash: true }).catch(() => null);
+  return sha256File(source, stat, index).catch(() => '');
 }
 
 async function writeOne(source, destAbs, preferLink) {
@@ -111,15 +139,16 @@ export async function publishFiles(body) {
       if (inside.startsWith('..') || path.isAbsolute(inside)) throw new HttpError(400, '目标路径越界');
       // 远端路径只写一次：已存在就不再写。
       // 内容一样 → skipped（重复发布同一批不重复搬字节）；内容不同 → conflict（绝不覆盖）。
+      const expected = await expectedHash(source, file.hash);
+      const hashText = expected ? `sha256:${expected}` : null;
       const destStat = await fs.stat(destAbs).catch(() => null);
       if (destStat?.isFile()) {
-        const expected = String(file.hash || '').replace(/^sha256:/i, '').toLowerCase();
         const actual = expected ? await sha256File(destAbs).catch(() => null) : null;
         if (!expected || actual === expected) {
-          results.push({ key, action: 'skipped', method: null, size: destStat.size, hash: file.hash || null });
+          results.push({ key, action: 'skipped', method: null, size: destStat.size, hash: hashText });
         } else {
           results.push({
-            key, action: 'conflict', method: null, size: destStat.size, hash: file.hash || null,
+            key, action: 'conflict', method: null, size: destStat.size, hash: hashText,
             reason: '目标路径已有不同内容的文件，拒绝覆盖',
           });
         }
@@ -128,13 +157,13 @@ export async function publishFiles(body) {
       const method = await writeOne(source, destAbs, sameVolume(source, destAbs));
       if (method === 'exists') {
         results.push({
-          key, action: 'conflict', method: null, size: 0, hash: file.hash || null,
+          key, action: 'conflict', method: null, size: 0, hash: hashText,
           reason: '目标路径在写入前已被占用，拒绝覆盖',
         });
         continue;
       }
       const destStatAfter = await fs.stat(destAbs);
-      results.push({ key, action: method === 'link' ? 'linked' : 'copied', method, size: destStatAfter.size, hash: file.hash || null });
+      results.push({ key, action: method === 'link' ? 'linked' : 'copied', method, size: destStatAfter.size, hash: hashText });
     } catch (err) {
       results.push({
         key,

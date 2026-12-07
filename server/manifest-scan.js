@@ -17,12 +17,14 @@ import path from 'node:path';
 import { HttpError } from './util.js';
 import { normalizeLocalPath, isPathAllowed } from './fs-service.js';
 import { detectTags } from './tag-rules.js';
+import { openScanIndex, cachedFileHash, rememberFileHashes } from './dir-index-store.js';
 
 export const MAX_SCAN_DEPTH = 24;
 export const MAX_FILES_PER_DIR = 20000;
 const CONCURRENCY = 8;
 const HASH_CONCURRENCY = 4;
 const HASH_CACHE_MAX = 100_000;
+const HASH_BATCH = 256;
 const DEFAULT_TIMEOUT_MS = 20_000;
 const SKIP_NAMES = new Set(['.dir-struct-id']);
 
@@ -84,12 +86,28 @@ function createLimiter(limit) {
   });
 }
 
-async function hashFile(abs, stat) {
+async function hashFile(abs, stat, opts) {
   const key = hashCacheKey(abs, stat?.size, stat?.mtime);
-  const cached = recallHash(key);
-  if (cached) return cached;
+  const cached = recallHash(key) || await cachedFileHash(opts?.index, abs, stat);
+  if (cached) {
+    rememberHash(key, cached);
+    return cached;
+  }
   const value = await sha256File(abs);
   rememberHash(key, value);
+  if (opts?.index) {
+    opts.hashBatch.push({
+      path: abs,
+      type: 'file',
+      size: Number(stat?.size) || 0,
+      mtime: Number(stat?.mtime) || 0,
+      hash: value,
+    });
+    if (opts.hashBatch.length >= HASH_BATCH) {
+      await rememberFileHashes(opts.index, opts.hashBatch);
+      opts.hashBatch.length = 0;
+    }
+  }
   return value;
 }
 
@@ -185,7 +203,7 @@ async function scanDir(abs, depth, opts, visited) {
             row.hashError = 'scan timeout';
           } else {
             try {
-              row.hash = await opts.hashLimit(() => hashFile(file.full, stat));
+              row.hash = await opts.hashLimit(() => hashFile(file.full, stat, opts));
             } catch (err) {
               row.hashError = String(err?.message || err || 'hash failed').slice(0, 160);
             }
@@ -274,7 +292,7 @@ function collectFiles(node, out, depth = 0, emitDepth = Infinity) {
  */
 export async function scanPaths(paths, {
   recursive = true, sizeFull = false, timeoutMs = DEFAULT_TIMEOUT_MS,
-  maxFiles = MAX_FILES_PER_DIR, hash = false,
+  maxFiles = MAX_FILES_PER_DIR, hash = false, cacheDir = '',
 } = {}) {
   const list = Array.isArray(paths) ? paths.slice(0, 100) : [];
   const deadline = Date.now() + Math.max(1000, Math.min(timeoutMs, 120_000));
@@ -301,8 +319,18 @@ export async function scanPaths(paths, {
     // 体积口径与展示层数解耦：只要一层也要把整棵子树走一遍才能报准 totalSize。
     // sizeFull 可逐根覆盖，避免「struct 要算体积」连带把 file-list 的根也递归扫一遍。
     const rootSizeFull = typeof entry.sizeFull === 'boolean' ? entry.sizeFull : sizeFull;
-    const opts = { ...baseOpts, descend: wantRecursive || rootSizeFull, emitDepth };
+    const index = hash === true
+      ? await openScanIndex(abs, {
+        kind: 'manifest', hash: true, maxDepth: MAX_SCAN_DEPTH,
+        recursive: wantRecursive, sizeFull: rootSizeFull,
+      }, cacheDir).catch(() => null)
+      : null;
+    const opts = {
+      ...baseOpts, descend: wantRecursive || rootSizeFull, emitDepth,
+      index, hashBatch: [],
+    };
     const node = await scanDir(abs, 0, opts, new Set());
+    await rememberFileHashes(index, opts.hashBatch);
     roots.push(serializeTree(node, 0, emitDepth));
     collectSummaries(node, summaries);
     const gathered = [];
