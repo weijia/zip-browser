@@ -326,13 +326,14 @@ test('T15 渲染：只有层外副本时块仍要出现，并说清「没登记�
   const html = redundancyHtml({
     redundancy: {
       rows: [], held: [],
-      offTier: { copies: 2, bytes: 4096, disks: ['G', 'I'] },
+      offTier: { copies: 2, bytes: 4096, disks: ['G', 'I'], mappedCopies: 2, mappedBytes: 4096, unmappedCopies: 0, unmappedBytes: 0 },
       actionableFiles: 0, droppableCopies: 0, droppableBytes: 0,
     },
   });
   assert.ok(html.includes('data-tier-block="redundancy"'), '有层外副本就不能整块消失');
   assert.ok(html.includes('2 份'), '要写清几份');
-  assert.ok(html.includes('没登记层'), '要说明为什么不参与判定');
+  assert.ok(html.includes('有盘符'), '要说清是「有盘符但没登记层」，不是网盘');
+  assert.ok(html.includes('没登记进任何层'), '要说明为什么不参与判定');
   assert.ok(html.includes('G') && html.includes('I'), '要点出是哪几块盘');
 });
 
@@ -364,13 +365,17 @@ test('T17 总账夹取：2 份全在 Archive、规则要 Cold×1 + Archive×1 �
     ],
   });
   const plan = planRedundancy({ diffs: [diff], existence: allPresent(diff), physicalKeyOf: phys });
-  assert.equal(plan.rows.length, 0, '一份都不许撤，不出可操作行');
-  const archive = plan.held.find((row) => row.tier === 'Archive');
-  assert.ok(archive, 'Archive 多 1 份要报出来');
+  assert.equal(plan.rows.length, 1, '要出只读行：让人看见这类目录账面多一份，只是不能撤');
+  const archive = plan.rows[0];
+  assert.equal(archive.tier, 'Archive');
   assert.equal(archive.surplus, 1, 'Archive 确实多 1 份');
   assert.equal(archive.droppable, 0);
-  assert.equal(archive.heldReason, 'capped', '撤不了的原因要说得准：是总数不够，不是「只有原版」或幽灵');
-  assert.equal(plan.groups.length, 0);
+  assert.equal(archive.capped, 1);
+  assert.deepEqual(archive.cappedTo, [{ tier: 'Cold', missing: 1, have: 0 }], '要写明是哪一层欠着，页面才说得出该挪去哪');
+  assert.equal(plan.held.length, 1, 'capped 已进表格，剩下的只有 Hot 上那份原版');
+  assert.equal(plan.held[0].heldReason, 'source-only');
+  assert.equal(plan.droppableCopies, 0);
+  assert.equal(plan.groups.length, 0, '没有可撤份数就不出带按钮的目录组');
 });
 
 test('T18 原版占名额：规则要 Hot×1 + Cold×1、原版在 Hot 时，需求那 1 份副本已经由原版顶上', () => {
@@ -393,14 +398,61 @@ test('T19 渲染：被总账卡住的行写清「别层还欠着」，可撤那�
   const html = redundancyHtml({
     redundancy: {
       rows: [{
-        sourceVolumeId: 'C', year: '2026', dir: 'dir', tier: 'Archive',
-        want: 1, have: 2, surplus: 1, droppable: 0, capped: 1, stale: 0, thin: false, drop: [],
+        sourceVolumeId: 'C', year: '2026', dir: '', dirLabel: 'WIN系统专用',
+        bundleId: 'vol:A401-6B8F/Users/vivia/Documents/WIN系统专用',
+        bundleRel: 'Users/vivia/Documents/WIN系统专用',
+        tier: 'Archive',
+        want: 1, have: 2, surplus: 1, droppable: 0, capped: 1, cappedTo: [{ tier: 'Cold', missing: 1, have: 0 }],
+        stale: 0, thin: false, drop: [],
       }],
       held: [],
       offTier: null,
-      actionableFiles: 0, droppableCopies: 0, droppableBytes: 0,
+      actionableFiles: 0, droppableCopies: 0, droppableBytes: 0, surplusCopies: 1, cappedCopies: 1,
     },
   });
-  assert.ok(html.includes('还欠着'), '要说明为什么明明超额却撤不了');
+  assert.ok(html.includes('WIN系统专用'), '目录名必须出现——这正是用户找不到它的原因');
+  assert.ok(!html.includes('(bundle 根)'), 'bundle 根不能只剩一个占位名，那正是人认不出自己目录的原因');
+  assert.ok(html.includes('Cold 还欠 1 份'), '要说清是哪一层欠着');
+  assert.ok(html.includes('该挪过去'), '要说清多出来那份的正当去处');
+  assert.ok(html.includes('其中 1 份该挪不该撤'), '标题不能只写「可撤 0 份」，那会被读成没有冗余');
   assert.ok(html.includes('要求 1 份，实际 2 份'), '份数仍要摆出来');
+});
+
+test('T20 渲染：层外副本拆两句——有盘符没登记层的能修，网盘的不用管', () => {
+  const html = redundancyHtml({
+    redundancy: {
+      rows: [], held: [],
+      offTier: {
+        copies: 550, bytes: 9000, disks: ['I'],
+        mappedCopies: 5, mappedBytes: 4000, unmappedCopies: 545, unmappedBytes: 5000,
+      },
+      actionableFiles: 0, droppableCopies: 0, droppableBytes: 0, surplusCopies: 0, cappedCopies: 0,
+    },
+  });
+  assert.ok(html.includes('5 份') && html.includes('I:'), '有盘符的那几份要单独说，并点出盘符');
+  assert.ok(html.includes('没登记进任何层'), '要说清这是配置缺口、勾一下就能修');
+  assert.ok(html.includes('545 份'), '网盘那份要单独说');
+  assert.ok(html.includes('不用管'), '网盘副本不该被当成要处理的问题');
+});
+
+test('T21 目录名取自 bundle：bundleId 里的卷内路径要接在目录前，否则只剩「(bundle 根)」', () => {
+  const diff = diffOf({
+    copies: [{ tier: 'Cold', count: 1 }, { tier: 'Archive', count: 1 }],
+    placed: [
+      placedOfSource(),
+      { tier: 'Archive', diskId: 'vol:I', record: record('cp_i', 'vol:I', 'Archive/2026/vol_C/a.txt') },
+      { tier: 'Archive', diskId: 'vol:D', record: record('cp_d', 'vol:D', 'Archive/2026/vol_C/a.txt') },
+    ],
+    rel: 'WIN安装教程.doc',
+  });
+  diff.spec.bundleId = 'vol:A401-6B8F/Users/vivia/Documents/WIN系统专用';
+  const plan = planRedundancy({ diffs: [diff], existence: allPresent(diff), physicalKeyOf: phys });
+  const archive = plan.rows.find((row) => row.tier === 'Archive');
+  assert.ok(archive, 'Archive 2 份、规则要 1 份 → 必须出一行');
+  assert.equal(archive.bundleRel, 'Users/vivia/Documents/WIN系统专用');
+  assert.equal(archive.dirLabel, 'WIN系统专用', 'bundle 根那行要写 bundle 名');
+  const html = redundancyHtml({ redundancy: plan });
+  assert.ok(html.includes('WIN系统专用'), '页面上要能看见这个目录名');
+  assert.ok(!html.includes('(bundle 根)'), '不能拿占位名顶替');
+  assert.ok(html.includes('Users/vivia/Documents/WIN系统专用'), '悬停要给出完整卷内路径，别让人只凭末段猜');
 });

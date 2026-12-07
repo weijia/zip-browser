@@ -705,6 +705,18 @@ function reconcileHtml(view) {
  * 这里不给按钮——对着一条假记录点「撤」，撤的是空气。
  * 原版（源盘上那一份）永远不在这一块里：它算份额，但不进可撤集合。
  */
+/**
+ * 「还有哪一层欠着」的短句。capped 行最需要的就是这一句：告诉人这份该挪去哪，
+ * 而不是只说「不能撤」。拿不到具体层名时退成一句笼统的话，不能空着。
+ */
+function cappedToText(map) {
+  const parts = [...(map instanceof Map ? map.entries() : [])]
+    .filter(([, missing]) => Number(missing) > 0)
+    .sort((a, b) => String(a[0]).localeCompare(String(b[0])))
+    .map(([tier, missing]) => `${esc(tier)} 还欠 ${Number(missing)} 份`);
+  return parts.length ? parts.join('、') : '别的层还欠着';
+}
+
 export function redundancyHtml(view) {
   const plan = view.redundancy;
   if (!plan) return '';
@@ -716,17 +728,20 @@ export function redundancyHtml(view) {
   // 按「目录 + 层」收行：判定单位是文件，动手的单位是目录里那几份。
   const buckets = new Map();
   for (const row of rows) {
-    const key = `${row.sourceVolumeId}\u0000${row.year}\u0000${row.dir}\u0000${row.tier}`;
+    const key = `${row.sourceVolumeId}\u0000${row.bundleId}\u0000${row.year}\u0000${row.dir}\u0000${row.tier}`;
     if (!buckets.has(key)) {
       buckets.set(key, {
         key,
         dir: row.dir,
+        label: row.dirLabel || row.dir || '(bundle 根)',
+        fullPath: [row.bundleRel, row.dir].filter(Boolean).join('/'),
         tier: row.tier,
         want: row.want,
         have: row.have,
         surplus: 0,
         droppable: 0,
         capped: 0,
+        cappedTo: new Map(),
         bytes: 0,
         stale: 0,
         thin: false,
@@ -739,6 +754,11 @@ export function redundancyHtml(view) {
     bucket.capped += Number(row.capped) || 0;
     bucket.stale += row.stale;
     bucket.thin = bucket.thin || row.thin === true;
+    for (const want of row.cappedTo || []) {
+      const tier = String(want?.tier || '');
+      if (!tier) continue;
+      bucket.cappedTo.set(tier, (bucket.cappedTo.get(tier) || 0) + Number(want.missing || 0));
+    }
     for (const item of row.drop || []) {
       bucket.bytes += Number(item.size || 0);
       bucket.drops.push(item);
@@ -746,25 +766,30 @@ export function redundancyHtml(view) {
   }
 
   const body = [...buckets.values()].map((bucket) => {
-    const label = bucket.dir || '(bundle 根)';
+    const label = bucket.label || '(bundle 根)';
+    const hover = bucket.fullPath ? `${bucket.fullPath}（bundle 内相对路径）` : label;
     const places = uniqueSorted(bucket.drops.map((item) => item.letter).filter(Boolean));
     const pathHint = bucket.drops.slice(0, 2).map((item) => `${item.letter ? `${item.letter}:` : item.diskId}\\${String(item.remotePath).replace(/\//g, '\\')}`).join('\n');
     const note = bucket.thin
       ? `<span class="tier-blocked" title="份数够了，但几份挤在同一块物理盘上，坏了会一起丢——这时撤只会更薄">同盘，先别撤</span>`
       : bucket.capped
-        ? `<span class="tier-blocked" title="这一层的超额里有一部分得留着挪去还欠着的那层：撤完的总份数不能低于规则要求的份数">${bucket.droppable ? `另有 ${bucket.capped} 份得留着挪过去` : '别的层还欠着，撤了就低于规则要的总份数'}</span>`
+        ? `<span class="tier-blocked" title="这一层的超额里有一部分得留着挪去还欠着的那层：撤完的总份数不能低于规则要求的份数">${bucket.droppable
+          ? `另有 ${bucket.capped} 份得留着挪过去`
+          : `${cappedToText(bucket.cappedTo)}，多出来的 ${bucket.capped} 份该挪过去——撤了就低于规则要的总份数`}</span>`
         : bucket.droppable
           ? (bucket.stale ? `<span class="tier-hint-inline" title="账上还有 ${bucket.stale} 份，盘上没有——撤之前先对账，别把账面的份数当成手里的备份">另有 ${bucket.stale} 份只在账上</span>` : '')
           : bucket.stale
             ? `<span class="tier-hint-inline" title="账上还有 ${bucket.stale} 份，盘上没有——先对账，别按账面撤">账上多 ${bucket.stale} 份（盘上没有）</span>`
             : '';
     return `<tr>
-      <td class="tier-file" title="${esc(label)}">${esc(label)}<span class="tier-dir-sub">${bucket.tier} · 要求 ${bucket.want} 份，实际 ${bucket.have} 份</span></td>
+      <td class="tier-file" title="${esc(hover)}">${esc(label)}<span class="tier-dir-sub">${bucket.tier} · 要求 ${bucket.want} 份，实际 ${bucket.have} 份</span></td>
       <td class="num">${bucket.surplus}</td>
       <td class="num">${bucket.droppable || '—'}</td>
       <td class="num">${bucket.bytes ? esc(formatBytes(bucket.bytes)) : '—'}</td>
-      <td class="mono">${places.length ? places.map((letter) => `${esc(letter)}:`).join(' / ') : '—'}
-        <span class="tier-path-mini" title="${esc(pathHint)}">${esc(pathHint.split('\n')[0] || '')}</span></td>
+      <td class="mono">${places.length ? places.map((letter) => `${esc(letter)}:`).join(' / ') : '—'}${pathHint
+        ? `
+        <span class="tier-path-mini" title="${esc(pathHint)}">${esc(pathHint.split('\n')[0] || '')}</span>`
+        : ''}</td>
       <td class="tier-reason">${note || '—'}</td>
     </tr>`;
   }).join('');
@@ -790,16 +815,26 @@ export function redundancyHtml(view) {
   }
   const heldText = heldParts.length ? `另有 ${heldParts.join('；')}。` : '';
   // 层外副本：账上有、但它们的盘没登记层——份数判定根本看不见它们。
-  // 不说出来，用户会以为「账上明明有几份，这里怎么是空的」。
+  // 分两句说：「有盘符没登记层」是配置缺口（勾一下盘就回来），「没有盘符」是网盘目标
+  // （本来就没有盘符，永远不进份数判定）。合成一个数字，等于把该修的和修不了的说成一件事。
   const offTierDisks = Array.isArray(plan.offTier?.disks) ? plan.offTier.disks : [];
-  const offTierWhere = offTierDisks.length
-    ? `${offTierDisks.map((letter) => `${esc(letter)}:`).join('、')} 这些没登记层的盘上`
-    : '网盘或没有登记层的盘上';
-  const offTierText = offTierCopies
-    ? `另有 <b>${offTierCopies} 份副本</b>（${esc(formatBytes(Number(plan.offTier?.bytes) || 0))}）落在 ${offTierWhere}，不参与份数判定——把它们的盘登记进对应层之后才会算进来。`
+  const mappedCopies = Number(plan.offTier?.mappedCopies) || 0;
+  const unmappedCopies = Number(plan.offTier?.unmappedCopies) || 0;
+  // 旧数据没有拆分字段时退回总量，别把整句吞掉。
+  const legacyCopies = mappedCopies || unmappedCopies ? 0 : offTierCopies;
+  const mappedText = mappedCopies && offTierDisks.length
+    ? `另有 <b>${mappedCopies} 份副本</b>（${esc(formatBytes(Number(plan.offTier?.mappedBytes) || 0))}）落在 ${offTierDisks.map((letter) => `${esc(letter)}:`).join('、')}——这几块盘<b>有盘符、但没登记进任何层</b>，所以算不进份数；把它们勾进对应层，这些副本立刻参与判定。`
     : '';
+  const unmappedText = unmappedCopies
+    ? `另有 <b>${unmappedCopies} 份副本</b>（${esc(formatBytes(Number(plan.offTier?.unmappedBytes) || 0))}）写的是网盘目标，没有盘符，本来就不进份数判定——这里不用管它。`
+    : '';
+  const offTierText = legacyCopies
+    ? `另有 <b>${legacyCopies} 份副本</b>（${esc(formatBytes(Number(plan.offTier?.bytes) || 0))}）落在没有登记层的盘上，不参与份数判定。`
+    : '';
+  const surplusCopies = Number(plan.surplusCopies) || 0;
+  const cappedCopies = Number(plan.cappedCopies) || 0;
   return `<div class="tier-block" data-tier-block="redundancy">
-    <div class="tier-block-title">冗余副本 <span class="tier-count">${plan.actionableFiles || 0} 个文件 · 可撤 ${plan.droppableCopies || 0} 份 · ${esc(formatBytes(plan.droppableBytes || 0))}</span></div>
+    <div class="tier-block-title">冗余副本 <span class="tier-count">${buckets.size} 个目录 · 超额 ${surplusCopies} 份 · 可撤 ${plan.droppableCopies || 0} 份${cappedCopies ? ` · 其中 ${cappedCopies} 份该挪不该撤` : ''}</span></div>
     <p class="tier-note">份数<b>按层算</b>：某一层比规则要求多出来的才算冗余，别的层缺的那份不会被这里多的抵掉；
     但撤多少还要<b>看总账</b>——撤完的副本份数不能低于规则要求的总份数，别的层还欠着时，超出来的那几份得留着挪过去，先不删。
     只列<b>核对过确实在盘上</b>的那几份；源盘上的原版算份额，但永远不进可撤集合。
@@ -809,6 +844,8 @@ export function redundancyHtml(view) {
       <tbody>${body}</tbody>
     </table></div>` : ''}
     ${heldText ? `<p class="tier-note">${heldText}</p>` : ''}
+    ${mappedText ? `<p class="tier-note tier-warn">${mappedText}</p>` : ''}
+    ${unmappedText ? `<p class="tier-note">${unmappedText}</p>` : ''}
     ${offTierText ? `<p class="tier-note tier-warn">${offTierText}</p>` : ''}
   </div>`;
 }
