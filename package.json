@@ -15,9 +15,9 @@
   },
   "dependencies": {
     "@zip.js/zip.js": "^2.24.0",
+    "dir-index": "^0.1.1",
     "hash-wasm": "^4.13.0",
     "kdbxweb": "^2.1.1",
-    "dir-index": "file:packages/dir-index",
     "zen-fs-config": "file:vendor/zen-fs-config-0.11.6.tgz",
     "zen-fs-config-ui": "^0.6.6",
     "zen-fs-sync": "^0.4.20"

@@ -71,15 +71,16 @@ const hash = await index.hashFor('/data/photos/a.jpg', { size: 1024, mtimeMs: 12
 
 ## 发布
 
-目前包在 zip-browser 仓库内以 `file:packages/dir-index` 接入，改源码即时生效。
+zip-browser 已按 registry 版本接入（`"dir-index": "^0.1.1"`），不再依赖 `file:` 链接。改包源码后需要发版才会进入主项目；调试阶段可临时改回 `file:packages/dir-index`。
 
 **首次发布是新包的特殊路径**：npm 的 trusted publisher 只能配置在已经存在的包上，所以 `0.1.0` 不能直接走 OIDC。
 
 1. 在 `packages/dir-index` 下执行 `npm login`，然后 `npm publish`，按提示完成 2FA。这一步会在 npm 上创建包记录。
 2. 发布成功后到 npmjs.com → Packages → `dir-index` → Settings → Trusted publishing，添加 GitHub Actions publisher：owner `weijia`、repo `zip-browser`、workflow 文件名 `dir-index.yml`，并允许 `npm publish`。
 3. 之后的版本更新 `CHANGELOG.md`、bump `package.json` 的 `version`，推送 tag `dir-index-v<version>`；workflow 会用 OIDC 发布。新配置的 trusted publisher 需要在 2 天内完成首次成功发布。
-4. 发布成功后，把 zip-browser 的依赖从 `file:packages/dir-index` 改为 `"dir-index": "^<version>"` 并重新安装。
 
-因为 `0.1.0` 已被首次手动发布占用，第一次验证 OIDC 请用 `0.1.1` 或更高版本。如果确实希望首次也由 CI 发布，可以临时使用带 bypass 2FA 的 granular token，发布成功后立即改用 OIDC 并撤销 token。
+`0.1.1` 已由 CI 通过 OIDC 发布成功（带 provenance 证明），后续版本照第 3 步走即可。注意 npm registry 会提示「being processed」，通常 1–3 分钟后版本才可查询。
+
+若信任配置写错（owner/repo/workflow 三者任一不符），publish 步骤会直接失败；`provider` 与 `repository` 字段创建后不可编辑，只能删除重建该 publisher。
 
 workflow 使用 GitHub OIDC trusted publishing（Node 24 / npm 11.5.1，`id-token: write`），不需要也不能再依赖 `NPM_TOKEN`。provenance 由 npm 自动生成。
