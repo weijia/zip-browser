@@ -375,6 +375,8 @@ button.danger:hover:not(:disabled) { background: #a32d2d; }
 .trash-selected-btn { font-size: 12px; padding: 4px 12px; color: #a32d2d; border-color: #e7b6b6; }
 .trash-selected-btn:hover:not(:disabled) { background: #fcebeb; }
 .trash-hint { font-size: 11px; color: var(--text-3); }
+/* 勾选工具栏里的批量标签输入：跟按钮同高，别撑满整行。 */
+.trash-toolbar #selectionTagInput { flex: 0 1 200px; max-width: 220px; font-size: 12px; padding: 5px 8px; }
 .trash-col-check { width: 34px; }
 .trash-col-action { width: 62px; }
 .trash-check, .trash-all-label input { cursor: pointer; accent-color: var(--accent); }

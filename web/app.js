@@ -10,7 +10,7 @@ import { initAnnotations, onRender, getAnnotationStore } from './annotations-ui.
 import { addTag, removeTag, rememberPath, listTags, keyForTarget } from './annotations-store.js';
 import { tagEntries, matchTagEntries, tagCounts, filterTagCounts, pickTagForQuery } from './tag-filter.js';
 import { initVault, openVault, openVaultForPassword, saveZipPassword, getVaultSessionId, getDefaultPassword, openDefaultPasswordModal } from './vault.js';
-import { initManifestSync, scheduleSync, fetchLocalHostInfo, getDataGroupFs, getConnectedFs, getActiveDataGroup, waitForDataGroupFs } from './manifest-sync.js';
+import { initManifestSync, scheduleSync, fetchLocalHostInfo, getDataGroupFs, getConnectedFs, getActiveDataGroup, waitForDataGroupFs, syncState } from './manifest-sync.js';
 import { readUfsTags, setUfsNodeTags, setUfsNodesTags, readNetDriveTags, setNetDriveTag, setNetDriveTags, readVolumeTags, setVolumeTags } from './tags-sharded.js';
 import { installPublisherCommand, runPublicPublish, readPublishHistory, setPublicTarget, resolveSource as ufsResolveSource, volumeLetters as ufsVolumeLetters } from './ufs-public-publisher.js';
 import { initDriveCache } from './drive-cache.js';
@@ -45,6 +45,7 @@ import {
   readBundleMeta as readUfsBundleMeta,
   writeBundle as writeUfsBundle,
   archiveYearOf as ufsArchiveYear,
+  mergeNodeTags,
   removeBundle as removeUfsBundle,
   nodeId as ufsNodeId,
 } from './ufs-store.js';
@@ -1026,6 +1027,14 @@ function commitRowTag(path, value, kind = 'dir') {
   dirTagAnnoData = null;
   refreshRowTags(path);
   if (tags.some(isHideTag)) void render(current()).catch(showError);
+  // 打标签也是「放进 /ufs/」的触发点：本地标签先落地，UFS 那边异步补，失败只提示不阻断。
+  void syncTagsIntoUfs(path, tags, { dir: kind === 'dir' }).then((res) => {
+    if (res?.ok === false) {
+      status(`标签已保存到本地；${res.reason}，这条暂未写入 /ufs/`, true);
+      return;
+    }
+    if (res?.created) status(`已放进 /ufs/${res.result.year}/ 并写入标签：${tags.join('、')}`);
+  }).catch(() => {});
 }
 
 function removeRowTag(path, tag) {
@@ -1036,6 +1045,75 @@ function removeRowTag(path, tag) {
   dirTagAnnoData = null;
   refreshRowTags(path);
   if (isHideTag(tag)) void render(current()).catch(showError);
+  // 这个对象已经在 /ufs/ 里就同步摘掉同一个标签；没归档过就什么都不用做。
+  void removeTagsFromUfs(path, [tag]).catch(() => {});
+}
+
+/**
+ * 批量打标签：把工具栏输入框里的标签一次加到所有勾选项上。
+ * 与行内「+标签」用同一份 annotations store，一次 mutate 写完再重列一次目录。
+ */
+async function tagSelectedItems() {
+  const input = $('selectionTagInput');
+  const tags = String(input?.value || '').split(/[,，、]+/).map((tag) => tag.trim()).filter(Boolean).slice(0, 8);
+  const items = selectedItems();
+  if (!items.length) {
+    status('没有选中项', true);
+    return;
+  }
+  if (!tags.length) {
+    status('先在输入框里填标签名，多个用逗号分隔', true);
+    input?.focus();
+    return;
+  }
+  const store = getAnnotationStore();
+  if (!store) {
+    status('标签存储还没就绪，等数据组同步后再试', true);
+    return;
+  }
+  store.mutate((data) => {
+    let next = data;
+    for (const item of items) {
+      const key = dirTagKey(item.path);
+      next = rememberPath(next, key, {
+        kind: item.dir ? 'dir' : 'file',
+        path: item.path,
+        label: item.name || winBasename(item.path) || item.path,
+      });
+      for (const tag of tags) next = addTag(next, key, tag);
+    }
+    return next;
+  });
+  if (input) input.value = '';
+  dirTagAnnoData = null;
+  const ufsTags = tags.filter((tag) => !isHideTag(tag));
+  const fs = ufsTags.length ? getDataGroupFs() : null;
+  if (ufsTags.length && !fs) {
+    const reason = String(syncState()?.reason || '数据同步组未连接');
+    status(`已给 ${items.length} 项加标签：${tags.join('、')}；${reason}，暂未写入 /ufs/`, true);
+    if (current().kind === 'dir') await render(current());
+    return;
+  }
+  // 每一项依次放进 /ufs/（没归档过的先建 bundle），逐项报进度，单项失败不影响其它项。
+  let placed = 0;
+  const failed = [];
+  for (const item of items) {
+    if (!fs) break;
+    status(`正在放入 /ufs/ ${placed + failed.length + 1}/${items.length}：${item.name}…`);
+    try {
+      // eslint-disable-next-line no-await-in-loop -- 串行写入，进度要能看见
+      const res = await syncTagsIntoUfs(item.path, ufsTags, { dir: Boolean(item.dir) });
+      if (res?.ok === false) failed.push(`${item.name}：${res.reason}`);
+      else placed += 1;
+    } catch (err) {
+      failed.push(`${item.name}：${err?.message || err}`);
+    }
+  }
+  const head = `已给 ${items.length} 项加标签：${tags.join('、')}`;
+  status(fs
+    ? `${head}；已放进 /ufs/ ${placed} 项${failed.length ? `，${failed.length} 项失败：${failed[0]}` : ''}`
+    : head, failed.length > 0);
+  if (current().kind === 'dir') await render(current());
 }
 
 function openRowTagInput(button) {
@@ -1842,14 +1920,35 @@ let ufsTreeView = null;
 // UFS 页「发布历史」面板状态；面板挂在 #ufsPublishHistory，重绘 UFS 页不会丢失展开项。
 let publishHistoryState = { open: false, loaded: false, loading: false, error: '', rows: [], expanded: new Set() };
 let ufsFilterQuery = '';
+/** setUfsRootTags 上次失败的原因，用来把「标签没写进去」说清楚而不是静默。 */
+let ufsTagError = '';
 
 function ufsYearPath(year) {
   return `${UFS_ROOT}/${year}`;
 }
 
+// 数据组后端掉线时 repo.getAppDataGroup() / group.flush() 可能一直不 settle。
+// 催同步只是尽力而为，不能让它把 archive / 打标签整条链路卡死，所以都限时；
+// 一次超时就当这一分钟内后端不可用，后面的写入不再在这里空等。
+const UFS_FLUSH_TIMEOUT = 3000;
+let ufsFlushDownUntil = 0;
+
+function ufsTimeout(promise, ms) {
+  return Promise.race([
+    Promise.resolve(promise).catch(() => null),
+    new Promise((resolve) => setTimeout(() => resolve(null), ms)),
+  ]);
+}
+
 async function flushUfs() {
-  const group = await getActiveDataGroup().catch(() => null);
-  if (group && typeof group.flush === 'function') await group.flush().catch(() => {});
+  if (Date.now() < ufsFlushDownUntil) return;
+  const group = await ufsTimeout(getActiveDataGroup(), UFS_FLUSH_TIMEOUT);
+  if (!group || typeof group.flush !== 'function') {
+    ufsFlushDownUntil = Date.now() + 60_000;
+    return;
+  }
+  const done = await ufsTimeout(group.flush().then(() => true), UFS_FLUSH_TIMEOUT);
+  if (!done) ufsFlushDownUntil = Date.now() + 60_000;
 }
 
 function ufsLocalStateText(state, type = 'dir') {
@@ -1932,7 +2031,7 @@ function ufsRowHtml(entry) {
   </div>`;
 }
 
-function ufsBundleRowHtml(bundle, state) {
+function ufsBundleRowHtml(bundle, state, tags = []) {
   const summary = bundle.summary || {};
   const meta = [
     ufsSourceWhere(bundle.source),
@@ -1945,10 +2044,46 @@ function ufsBundleRowHtml(bundle, state) {
   return `<div class="ufs-row ufs-bundle-row" data-action="ufs-bundle" data-path="${esc(bundle.bundlePath)}" style="display:flex;align-items:center;gap:8px;padding:8px 4px;border-bottom:1px solid var(--border);cursor:pointer">
     <span class="icon ${bundle.type === 'file' ? 'icon-file' : 'icon-dir'}"></span>
     <span class="ufs-name" style="font-size:13px">${esc(bundle.name)}</span>
+    ${ufsListTagChips(tags)}
     ${ufsLocalStateBadge(state, bundle.type)}
     <span class="ufs-meta" style="flex:1;min-width:0;font-size:10px;color:var(--text-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(meta)}">${esc(meta)}</span>
     <button type="button" data-action="ufs-bundle-remove" data-path="${esc(bundle.bundlePath)}" title="只删除这个 UFS bundle，不碰原目录">移出</button>
   </div>`;
+}
+
+/** 年份页行上的标签只读展示（archive / public …），不加 × 按钮，点行照样进快照树。 */
+function ufsListTagChips(tags) {
+  const list = Array.isArray(tags) ? tags : [];
+  if (!list.length) return '';
+  const chips = list.map((tag) => {
+    const cls = tag === 'public' ? 'tz-manual tz-public' : 'tz-manual';
+    return `<span class="${cls}">${esc(tag)}</span>`;
+  }).join('');
+  return `<span class="ufs-row-tags ufs-list-tags" title="整份快照标签：${esc(list.join('、'))}">${chips}</span>`;
+}
+
+/**
+ * 年份页要显示每个 bundle 根节点的标签（archive / public …）。
+ * 标签一个 bundle 一片，读不到就当没有，绝不阻断列表；返回 null 表示整层读不到。
+ */
+async function ufsTagsForBundles(bundles) {
+  const connected = getConnectedFs();
+  if (!connected?.fp) return null;
+  const out = new Map();
+  if (!bundles.length) return out;
+  const limit = 6;
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < bundles.length) {
+      const bundle = bundles[cursor];
+      cursor += 1;
+      // eslint-disable-next-line no-await-in-loop -- 手写并发池，顺序无关
+      const tags = await readUfsTags(connected, bundle.id).then((map) => map.get('') || []).catch(() => []);
+      if (tags.length) out.set(bundle.id, tags);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, bundles.length) }, worker));
+  return out;
 }
 
 /**
@@ -1958,8 +2093,15 @@ function ufsBundleRowHtml(bundle, state) {
 async function waitUfsFs() {
   let fs = getDataGroupFs();
   if (fs) return fs;
+  const reason = String(syncState()?.reason || '');
+  // 没有配置数据组时不用等：直接返回 null，让页面把原因写出来。
+  if (reason.includes('未找到')) {
+    ufsBlockedReason = reason;
+    return null;
+  }
   status('等待数据同步组就绪…');
-  fs = await waitForDataGroupFs(30000).catch(() => null);
+  fs = await waitForDataGroupFs(5000).catch(() => null);
+  if (!fs) ufsBlockedReason = String(syncState()?.reason || '');
   return fs;
 }
 
@@ -1971,7 +2113,8 @@ async function renderUfs(target) {
   if (!fs) {
     ufsView = { path, entries: [], bundles: [] };
     stage.innerHTML = `<h2 class="stage-title">UFS · 虚拟网盘</h2>
-      <p class="stage-hint">数据同步组还没就绪，/ufs/ 的索引暂时读不到。连接建立后刷新即可。</p>`;
+      <p class="stage-hint">/ufs/ 读不到：${esc(ufsBlockedReason || '数据同步组未就绪')}。在「更多 → 同步收藏」里连上数据组后刷新本页。</p>`;
+    status(ufsBlockedReason ? `UFS 读不到：${ufsBlockedReason}` : '数据同步组还没就绪', true);
     return;
   }
   if (path === UFS_ROOT || path === '/ufs/') {
@@ -1998,12 +2141,20 @@ async function renderUfs(target) {
   ]);
   const states = await ufsLocalStatesForSources(bundleInfo.bundles.map((bundle) => bundle.source));
   const bundles = bundleInfo.bundles.map((bundle, index) => ({ ...bundle, localState: states[index] }));
+  const bundleTags = await ufsTagsForBundles(bundles);
   ufsView = { path, entries: legacy.entries, bundles };
   const total = bundles.length + legacy.entries.length;
+  const tagHint = bundleTags === null
+    ? ' · 标签读不到（数据同步组未连接）'
+    : '';
+  const untagged = bundleTags ? bundles.filter((bundle) => !(bundleTags.get(bundle.id) || []).length).length : 0;
+  const backfill = untagged
+    ? `<p class="stage-hint"><button type="button" data-action="ufs-backfill-archive" data-year="${esc(year)}" title="早期 archive 因为同步卡住没写上标签，这里只补 /ufs 里的标签，不动本地文件">给本页 ${untagged} 个没有标签的 bundle 补写 archive 标签</button></p>`
+    : '';
   stage.innerHTML = `<h2 class="stage-title">UFS · ${esc(year)}</h2>
-    <p class="stage-hint">${bundles.length} 个 bundle${legacy.entries.length ? ` · ${legacy.entries.length} 条旧分片条目` : ''}${bundleInfo.broken ? ` · ${bundleInfo.broken} 份 bundle 读取失败` : ''}。bundle 点开是只读快照树；本机来源可用时可从树页打开实时位置。</p>
-    ${ufsPublishControlsHtml()}
-    ${total ? `${bundles.map((bundle) => ufsBundleRowHtml(bundle, bundle.localState)).join('')}${legacy.entries.map((entry) => ufsRowHtml(entry)).join('')}` : '<p class="stage-hint">这一年还没有条目。</p>'}`;
+    <p class="stage-hint">${bundles.length} 个 bundle${legacy.entries.length ? ` · ${legacy.entries.length} 条旧分片条目` : ''}${bundleInfo.broken ? ` · ${bundleInfo.broken} 份 bundle 读取失败` : ''}${tagHint}。bundle 点开是只读快照树；本机来源可用时可从树页打开实时位置。</p>
+    ${ufsPublishControlsHtml()}${backfill}
+    ${total ? `${bundles.map((bundle) => ufsBundleRowHtml(bundle, bundle.localState, bundleTags?.get(bundle.id) || [])).join('')}${legacy.entries.map((entry) => ufsRowHtml(entry)).join('')}` : '<p class="stage-hint">这一年还没有条目。</p>'}`;
   renderPublishHistoryPanel();
 }
 
@@ -2169,11 +2320,145 @@ async function hashUfsFile(path) {
 /** 取写 /ufs/ 用的数据组连接；首屏还没连上时等一会儿，别直接丢一次写入。 */
 async function ufsWriteFs() {
   let fs = getDataGroupFs();
-  if (!fs) {
-    status('等待数据同步组就绪…');
-    fs = await waitForDataGroupFs(30000);
+  if (fs) return fs;
+  const reason = String(syncState()?.reason || '');
+  // 压根没有数据组时等多久都不会变：直接带着原因返回，别让界面停在「等待」上。
+  if (reason.includes('未找到')) {
+    ufsBlockedReason = reason;
+    return null;
   }
+  status('等待数据同步组就绪…');
+  fs = await waitForDataGroupFs(5000);
+  if (!fs) ufsBlockedReason = String(syncState()?.reason || '');
   return fs;
+}
+
+/** 上一次取数据组失败的原因，给状态栏拼提示用。 */
+let ufsBlockedReason = '';
+
+/** 数据组不可用时的统一提示文案：说清为什么、去哪儿连。 */
+function ufsBlockedText(action) {
+  const reason = ufsBlockedReason || String(syncState()?.reason || '数据同步组未连接');
+  return `${action}没有执行：${reason}（「更多 → 同步收藏」里连接一个数据组）`;
+}
+
+/**
+ * 已经存在的 bundle 索引（entryId → 年份/路径）。
+ * 打标签时先查这里：对象已经在 UFS 里就只补标签，不重新 hash 一遍整棵树。
+ * 会话内建一次，新写入的 bundle 会即时登记，避免同一批操作里重复扫描。
+ */
+let ufsBundleIndex = null;
+
+async function loadUfsBundleIndex(fs) {
+  if (ufsBundleIndex) return ufsBundleIndex;
+  const map = new Map();
+  const years = await listUfsBundleYears(fs).catch(() => []);
+  for (const row of Array.isArray(years) ? years : []) {
+    const listed = await listUfsBundles(fs, row.year).catch(() => null);
+    for (const bundle of listed?.bundles || []) {
+      if (!bundle?.id) continue;
+      map.set(bundle.id, { year: row.year, path: bundle.bundlePath || null });
+    }
+  }
+  ufsBundleIndex = map;
+  return map;
+}
+
+/** 写 bundle 根节点的标签片：并集追加，remove 里的按不区分大小写删掉。 */
+async function setUfsRootTags(bundleId, { add = [], remove = [] } = {}) {
+  const connected = getConnectedFs();
+  if (!connected?.fp || !bundleId) {
+    ufsTagError = connected?.blockReason || '数据同步组未连接';
+    return false;
+  }
+  try {
+    const existing = await readUfsTags(connected, bundleId);
+    const { tags, changed } = mergeNodeTags(existing.get('') || [], { add, remove });
+    if (!changed) {
+      ufsTagError = '';
+      return true;
+    }
+    await setUfsNodesTags(connected, bundleId, [{ rel: '', tags }], {
+      host: String(HOST.host || 'zip-browser'),
+    });
+    ufsTagError = '';
+    return true;
+  } catch (err) {
+    ufsTagError = String(err?.message || err || '写标签片失败');
+    return false;
+  }
+}
+
+/**
+ * 把一个本地文件/目录放进 /ufs/，再把标签并到 bundle 根节点。
+ * 已有 bundle 就复用（不重复扫描），没有才按归档口径新建；打标签和 archive 共用。
+ */
+async function ensureUfsForPath(fs, { path, name, dir, mtime = null, btime = null, size = null, tags = [] }) {
+  if (!fs) throw new Error('数据同步组未就绪');
+  const global = await localVolumeForPath(path);
+  if (!global) throw new Error(`无法生成全局路径：${path} 所在磁盘没有卷 ID`);
+  const now = Date.now();
+  const entry = makeUfsEntry({
+    name,
+    type: dir ? 'dir' : 'file',
+    source: volumeSource(global.volumeId, global.rel),
+    addedAt: now,
+    mtime: dir ? null : mtime,
+    size: dir ? null : (Number.isFinite(Number(size)) ? Number(size) : null),
+  }, now);
+
+  const index = await loadUfsBundleIndex(fs);
+  let result = null;
+  let summary = null;
+  if (!index.has(entry.id)) {
+    const collected = await collectUfsPayload({ path, name, dir, mtime, size });
+    summary = collected.summary;
+    const year = ufsArchiveYear(entry, collected.birthtime || btime);
+    status(`正在把 ${name} 放入 /ufs/${year}/…`);
+    result = await writeUfsBundle(fs, entry, collected.nodes, { now, summary, year });
+    index.set(entry.id, { year: result.year, path: result.path });
+  }
+  const tagged = await setUfsRootTags(entry.id, { add: tags });
+  if (result) await flushUfs();
+  return { entry, result, summary, created: Boolean(result), tagged };
+}
+
+/**
+ * 打标签顺带放进 /ufs/。`hide` 是本地显示用的标签，不写进 UFS。
+ * 数据组没连上就不硬等，返回 no-fs 让调用方明确提示「只存在本地」。
+ */
+async function syncTagsIntoUfs(path, tags, { dir = false } = {}) {
+  const list = (Array.isArray(tags) ? tags : [])
+    .map((tag) => String(tag ?? '').trim())
+    .filter((tag) => tag && !isHideTag(tag));
+  if (!path || !list.length) return { ok: true, skipped: true };
+  const fs = getDataGroupFs();
+  if (!fs) return { ok: false, reason: String(syncState()?.reason || '数据同步组未连接') };
+  try {
+    const res = await ensureUfsForPath(fs, { path, name: winBasename(path) || path, dir, tags: list });
+    if (!res?.tagged) return { ...res, ok: false, reason: '标签片没写进去（数据组未连接）' };
+    return { ...res, ok: true };
+  } catch (err) {
+    return { ok: false, reason: String(err?.message || err) };
+  }
+}
+
+/** 从 /ufs/ 的 bundle 根节点摘掉标签；对象不在 UFS 里就直接跳过。 */
+async function removeTagsFromUfs(path, tags) {
+  const list = (Array.isArray(tags) ? tags : []).map((tag) => String(tag ?? '').trim()).filter(Boolean);
+  if (!path || !list.length) return false;
+  const fs = getDataGroupFs();
+  if (!fs) return false;
+  const global = await localVolumeForPath(path).catch(() => null);
+  if (!global) return false;
+  const bundleId = makeUfsEntry({
+    name: winBasename(path) || path,
+    type: 'file',
+    source: volumeSource(global.volumeId, global.rel),
+  }).id;
+  const index = await loadUfsBundleIndex(fs).catch(() => null);
+  if (!index?.has(bundleId)) return false;
+  return setUfsRootTags(bundleId, { remove: list });
 }
 
 /** 采集一个本地文件/目录的 UFS 节点：目录走流式扫描，文件只算 hash。 */
@@ -2216,7 +2501,7 @@ async function collectUfsPayload({ path, name, dir, mtime, size }) {
 async function addUfsFromElement(element) {
   const fs = await ufsWriteFs();
   if (!fs) {
-    status('数据同步组还没就绪，暂时不能加入 /ufs/', true);
+    status(ufsBlockedText('加入 /ufs/'), true);
     return;
   }
   const path = element.dataset.path || '';
@@ -2254,28 +2539,13 @@ async function addUfsFromElement(element) {
 }
 
 /**
- * 「archive」：把单个文件/目录收进 /ufs/，并给 bundle 根节点打 archive 标签。
- *
- * 与「+ufs」的唯一区别是年份口径：文件按自己的创建时间落年份目录；
- * 目录整棵子树仍留在一个 bundle 里，年份用加入年（不按子文件拆年）。
+ * 单个对象的 archive 核心：采集 → 按口径定年份 → 写 bundle → 打 archive 标签。
+ * 文件按自己的创建时间落年份目录；目录整棵子树仍留在一个 bundle 里，年份用加入年。
+ * 行内菜单和批量 archive 共用这一份逻辑。
  */
-async function archiveFromElement(element) {
-  const fs = await ufsWriteFs();
-  if (!fs) {
-    status('数据同步组还没就绪，暂时不能 archive', true);
-    return;
-  }
-  const path = element.dataset.path || '';
-  const name = element.dataset.name || winBasename(path);
-  const dir = element.dataset.dir === '1';
-  const mtime = Number(element.dataset.mtime) || null;
-  const listedBtime = Number(element.dataset.btime) || null;
-  const size = element.dataset.size === '' ? null : Number(element.dataset.size);
+async function archiveOne(fs, { path, name, dir, mtime = null, btime = null, size = null }) {
   const global = await localVolumeForPath(path);
-  if (!global) {
-    status(`无法生成全局路径：${path} 所在磁盘没有卷 ID`, true);
-    return;
-  }
+  if (!global) throw new Error(`无法生成全局路径：${path} 所在磁盘没有卷 ID`);
   const now = Date.now();
   const entry = makeUfsEntry({
     name,
@@ -2287,36 +2557,133 @@ async function archiveFromElement(element) {
   }, now);
 
   const { nodes, summary, birthtime } = await collectUfsPayload({ path, name, dir, mtime, size });
-  const year = ufsArchiveYear(entry, birthtime || listedBtime);
+  const year = ufsArchiveYear(entry, birthtime || btime);
 
   status(dir
     ? `正在 archive 到 /ufs/${year}/：${summary.dirs} 个目录 / ${summary.files} 个文件 / ${formatSize(summary.size)}…`
     : `正在 archive 到 /ufs/${year}/：${String(nodes[0]?.hash || name)}…`);
   const result = await writeUfsBundle(fs, entry, nodes, { now, summary, year });
+  if (ufsBundleIndex) ufsBundleIndex.set(entry.id, { year: result.year, path: result.path });
+  // 归档时把本地已有的标签一起带进 bundle（hide 只是本机显示用，不写）。
+  const localTags = manualTagsForDir(path).filter((tag) => !isHideTag(tag));
+  // 先写标签再催同步：flush 只是尽力而为，卡住在它上面会连标签都写不进去。
+  const tagged = await tagArchivedBundle(entry.id, localTags);
   await flushUfs();
-  const tagged = await tagArchivedBundle(entry.id);
-  const text = dir
-    ? `已 archive 到 /ufs/${result.year}/${name}：${summary.dirs} 个目录 / ${summary.files} 个文件 / ${formatSize(summary.size)}${summary.partial ? '（部分不可读）' : ''}`
-    : `已 archive 到 /ufs/${result.year}/${name}：${String(nodes[0]?.hash || '')}`;
-  status(`${text}${tagged ? '，已打 archive 标签' : '，archive 标签未写入（数据组未连接）'}`, Boolean(summary.partial));
+  return { entry, result, nodes, summary, tagged };
+}
+
+/** 行内「⋯ → archive」：读 dataset，转给 archiveOne，再把结果写进状态栏。 */
+async function archiveFromElement(element) {
+  const fs = await ufsWriteFs();
+  if (!fs) {
+    status(ufsBlockedText('archive'), true);
+    return;
+  }
+  const path = element.dataset.path || '';
+  const name = element.dataset.name || winBasename(path);
+  const dir = element.dataset.dir === '1';
+  const mtime = Number(element.dataset.mtime) || null;
+  const btime = Number(element.dataset.btime) || null;
+  const size = element.dataset.size === '' ? null : Number(element.dataset.size);
+  try {
+    const { result, nodes, summary, tagged } = await archiveOne(fs, {
+      path, name, dir, mtime, btime, size,
+    });
+    const text = dir
+      ? `已 archive 到 /ufs/${result.year}/${name}：${summary.dirs} 个目录 / ${summary.files} 个文件 / ${formatSize(summary.size)}${summary.partial ? '（部分不可读）' : ''}`
+      : `已 archive 到 /ufs/${result.year}/${name}：${String(nodes[0]?.hash || '')}`;
+    status(`${text}${tagged ? '，已打 archive 标签' : `，archive 标签未写入${ufsTagError ? `（${ufsTagError}）` : '（数据组未连接）'}`}`, Boolean(summary.partial));
+  } catch (err) {
+    status(`archive 失败：${err?.message || err}`, true);
+    return;
+  }
   if (current().kind === 'ufs' || current().kind === 'ufs-tree') render(current()).catch(showError);
 }
 
-/** 给 bundle 根节点补一个 archive 标签，已有标签原样保留。 */
-async function tagArchivedBundle(bundleId) {
-  const connected = getConnectedFs();
-  if (!connected?.fp || !bundleId) return false;
-  try {
-    const existing = await readUfsTags(connected, bundleId);
-    const tags = existing.get('') || [];
-    if (tags.some((tag) => String(tag).toLowerCase() === 'archive')) return true;
-    await setUfsNodesTags(connected, bundleId, [{ rel: '', tags: [...tags, 'archive'] }], {
-      host: String(HOST.host || 'zip-browser'),
-    });
-    return true;
-  } catch {
-    return false;
+/**
+ * 批量 archive：勾选里的每一项各自成一个 bundle（一个对象一个 bundle，不合并）。
+ * 串行执行并在状态栏报进度；单项失败不影响后面的项。
+ */
+async function archiveSelectedItems(element) {
+  const items = selectedItems();
+  if (!items.length) {
+    status('没有选中项');
+    return;
   }
+  const fs = await ufsWriteFs();
+  if (!fs) {
+    status(ufsBlockedText('archive'), true);
+    return;
+  }
+  if (element) element.disabled = true;
+  let done = 0;
+  const failed = [];
+  try {
+    for (const item of items) {
+      status(`正在 archive ${done + failed.length + 1}/${items.length}：${item.name}…`);
+      try {
+        // eslint-disable-next-line no-await-in-loop -- 逐项写入，进度要能看见，失败也不连累后面
+        await archiveOne(fs, {
+          path: item.path,
+          name: item.name,
+          dir: Boolean(item.dir),
+          mtime: Number(item.mtime) || null,
+          size: Number.isFinite(Number(item.size)) ? Number(item.size) : null,
+        });
+        done += 1;
+      } catch (err) {
+        failed.push(`${item.name}：${err?.message || err}`);
+      }
+    }
+  } finally {
+    resetTrashSelection();
+  }
+  status(done
+    ? `已 archive ${done} 项到 /ufs/（文件按创建年、目录按加入年，均打 archive 标签）${failed.length ? `；${failed.length} 项失败：${failed[0]}` : ''}`
+    : `archive 失败：${failed[0] || '没有可处理的项'}`, failed.length > 0);
+  if (current().kind === 'ufs' || current().kind === 'ufs-tree') render(current()).catch(showError);
+}
+
+/** 给 bundle 根节点补标签（archive 固定带上，另可带本地已有标签），已有标签原样保留。 */
+async function tagArchivedBundle(bundleId, extra = []) {
+  return setUfsRootTags(bundleId, { add: [...(Array.isArray(extra) ? extra : []), 'archive'] });
+}
+
+/**
+ * 早期 archive 因为 flush 卡住没写上标签：把本页还没有根标签的 bundle 补一个 archive。
+ * 只动 /ufs 里的标签，不碰本地文件，也不改 bundle 内容。有标签的一律跳过。
+ */
+async function backfillArchiveTags(year) {
+  const bundles = Array.isArray(ufsView?.bundles) ? ufsView.bundles : [];
+  const list = bundles.filter((bundle) => !String(year) || String(bundle.year ?? year) === String(year));
+  const connected = getConnectedFs();
+  if (!connected?.fp) {
+    status('标签补不上：数据同步组未连接', true);
+    return;
+  }
+  let done = 0;
+  let kept = 0;
+  let failed = 0;
+  for (const bundle of list) {
+    status(`正在补 archive 标签 ${done + kept + failed + 1}/${list.length}：${bundle.name}…`);
+    try {
+      // eslint-disable-next-line no-await-in-loop -- 逐项读写标签片，进度可见
+      const existing = await readUfsTags(connected, bundle.id);
+      if ((existing.get('') || []).length) {
+        kept += 1;
+        continue;
+      }
+      // eslint-disable-next-line no-await-in-loop -- 同上
+      const ok = await tagArchivedBundle(bundle.id);
+      if (ok) done += 1;
+      else failed += 1;
+    } catch {
+      failed += 1;
+    }
+  }
+  await flushUfs();
+  status(`已补 archive 标签 ${done} 个${kept ? `，原有 ${kept} 个有标签跳过` : ''}${failed ? `，${failed} 个失败${ufsTagError ? `（${ufsTagError}）` : ''}` : ''}`, failed > 0);
+  if (current().kind === 'ufs') render(current()).catch(showError);
 }
 
 async function openUfsEntry(entry) {
@@ -2851,7 +3218,7 @@ async function renderUfsTree(target) {
   stage.innerHTML = `<h2 class="stage-title">UFS · 目录树</h2><p class="stage-hint">正在连接数据同步组…</p>`;
   const fs = await waitUfsFs();
   if (!fs) {
-    stage.innerHTML = `<h2 class="stage-title">UFS · 目录树</h2><p class="stage-hint">数据同步组还没就绪，暂时读不到这个 bundle。连接建立后刷新即可。</p>`;
+    stage.innerHTML = `<h2 class="stage-title">UFS · 目录树</h2><p class="stage-hint">这个 bundle 读不到：${esc(ufsBlockedReason || '数据同步组未就绪')}。在「更多 → 同步收藏」里连上数据组后刷新。</p>`;
     return;
   }
   const bundle = await readUfsBundle(fs, target.path);
@@ -2991,6 +3358,8 @@ async function removeUfsBundleByPath(path) {
   if (!fs || !path) return;
   const removed = await removeUfsBundle(fs, path);
   await flushUfs();
+  // bundle 没了，索引里的登记也要失效，否则后面打标签会以为它还在 UFS 里。
+  if (removed) ufsBundleIndex = null;
   status(removed ? '已从 /ufs/ 移出这个目录 bundle' : '没有找到对应的 bundle');
   if (current().kind === 'ufs-tree') {
     const year = /^\/ufs\/(\d{4})\//.exec(path)?.[1];
@@ -4774,6 +5143,18 @@ document.addEventListener('click', async (event) => {
   }
   if (action === 'selection-add-dirs') {
     addSelectedToDirList();
+    return;
+  }
+  if (action === 'selection-archive') {
+    await archiveSelectedItems(element);
+    return;
+  }
+  if (action === 'ufs-backfill-archive') {
+    await backfillArchiveTags(element.dataset.year || '');
+    return;
+  }
+  if (action === 'selection-tag-add') {
+    await tagSelectedItems();
     return;
   }
   if (action === 'selection-clear') {

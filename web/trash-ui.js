@@ -9,6 +9,8 @@ export const TRASH_BATCH = 10;
 
 let deps = null;
 let pending = [];
+// 本次确认是「删到回收站」还是「用户已同意永久删除」。两种模式共用同一个弹窗。
+let pendingPermanent = false;
 let busy = false;
 const selected = new Map(); // path -> { name, dir }
 
@@ -31,7 +33,7 @@ function isPosixHost() {
 }
 
 function trashHintText(batch) {
-  return `勾选后可加入文件列表或目录清单；删除仅限本目录、移入回收站，每批最多 ${batch} 项`;
+  return `勾选后可打标签、archive、加入文件列表或目录清单；删除仅限本目录、移入回收站，每批最多 ${batch} 项`;
 }
 
 export function initTrash(options) {
@@ -72,13 +74,21 @@ function currentSelection() {
   return Array.from(selected.values()).filter((item) => sameDir(item.parent, dir));
 }
 
+/** 被文件名过滤隐藏的行不参与「全选」；测试用的假 DOM 没有 closest，按可见处理。 */
+function isHiddenByFilter(box) {
+  return typeof box?.closest === 'function' && Boolean(box.closest('.filtered-out'));
+}
+
 function updateToolbar() {
   const count = $('trashCount');
   const currentCount = $('trashCurrentCount');
   const dirCount = $('selectionDirCount');
+  const archiveCount = $('selectionArchiveCount');
   const btn = $('trashSelectedBtn');
   const addFiles = $('selectionAddFilesBtn');
   const addDirs = $('selectionAddDirsBtn');
+  const archiveBtn = $('selectionArchiveBtn');
+  const tagBtn = $('selectionTagBtn');
   const clearBtn = $('selectionClearBtn');
   const all = $('trashAll');
   const current = currentSelection();
@@ -86,12 +96,16 @@ function updateToolbar() {
   if (count) count.textContent = String(selected.size);
   if (currentCount) currentCount.textContent = String(current.length);
   if (dirCount) dirCount.textContent = String(dirs);
+  if (archiveCount) archiveCount.textContent = String(selected.size);
   if (btn) btn.disabled = busy || !canRemove() || current.length === 0;
   if (addFiles) addFiles.disabled = busy || selected.size === 0;
   if (addDirs) addDirs.disabled = busy || dirs === 0;
+  if (archiveBtn) archiveBtn.disabled = busy || selected.size === 0;
+  if (tagBtn) tagBtn.disabled = busy || selected.size === 0;
   if (clearBtn) clearBtn.disabled = busy || selected.size === 0;
   if (all) {
-    const boxes = Array.from(document.querySelectorAll('.trash-check'));
+    // 与「全选」口径一致：只统计当前可见（未被过滤隐藏）的行。
+    const boxes = Array.from(document.querySelectorAll('.trash-check')).filter((box) => !isHiddenByFilter(box));
     all.checked = boxes.length > 0 && boxes.every((box) => selected.has(box.dataset.path));
     all.indeterminate = !all.checked && boxes.some((box) => selected.has(box.dataset.path));
   }
@@ -109,6 +123,9 @@ export function trashToolbarHtml() {
     <span class="trash-selected-count">已选 <span id="trashCount">0</span> 项</span>
     <button id="selectionAddFilesBtn" type="button" class="selection-add-btn" data-action="selection-add-files" title="把选中的目录按下一层子目录、选中的文件直接加入文件列表" disabled>+ 文件列表</button>
     <button id="selectionAddDirsBtn" type="button" class="selection-add-btn" data-action="selection-add-dirs" title="把选中的目录加入目录清单" disabled>+ 目录清单（<span id="selectionDirCount">0</span>）</button>
+    <button id="selectionArchiveBtn" type="button" class="selection-add-btn" data-action="selection-archive" title="把选中的文件/目录逐个 archive 到 /ufs/：文件按创建时间、目录按加入年，各自一个 bundle 并打 archive 标签" disabled>archive（<span id="selectionArchiveCount">0</span>）</button>
+    <input id="selectionTagInput" class="ufs-batch-tag-input" type="text" maxlength="128" placeholder="标签名，多个用逗号分隔" autocomplete="off" spellcheck="false">
+    <button id="selectionTagBtn" type="button" class="selection-add-btn" data-action="selection-tag-add" title="给勾选的文件/目录批量加自定义标签（hide 可隐藏）" disabled>打标签</button>
     ${canRemove() ? '<button id="trashSelectedBtn" type="button" class="trash-selected-btn" data-action="trash-selected" disabled>删除（<span id="trashCurrentCount">0</span>）</button>' : ''}
     <button id="selectionClearBtn" type="button" class="selection-clear-btn" data-action="selection-clear" disabled>清空</button>
     <button id="manifestClearBtn" type="button" class="selection-clear-btn" data-action="manifest-clear" title="清空目录清单和文件列表的全部选择，不影响当前目录里的勾选">清空清单</button>
@@ -139,9 +156,10 @@ export function trashChipControls(item) {
   return canRemove() ? deleteButtonHtml(item, 'trash-chip-x', '×') : '';
 }
 
-function openConfirm(items) {
+function openConfirm(items, { permanent = false } = {}) {
   if (!deps || !items.length || busy) return;
   pending = items;
+  pendingPermanent = permanent;
   const list = $('trashList');
   const count = $('trashCountText');
   const modal = $('trashModal');
@@ -151,6 +169,24 @@ function openConfirm(items) {
     <span class="trash-kind">${item.dir ? '文件夹' : '文件'}</span>
     <code>${esc(item.path)}</code>
   </div>`).join('');
+  // 永久删除模式：换掉标题、警示与说明，按钮改成不可逆的措辞。
+  const title = $('trashTitle');
+  if (title) title.textContent = permanent ? '确认永久删除' : (title.dataset.default || '确认删除到回收站');
+  $('trashWarning')?.classList.toggle('hidden', permanent);
+  $('trashWarningPermanent')?.classList.toggle('hidden', !permanent);
+  $('trashNote')?.classList.toggle('hidden', permanent);
+  $('trashNotePermanent')?.classList.toggle('hidden', !permanent);
+  const mode = $('trashModeText');
+  if (mode) {
+    mode.textContent = permanent
+      ? '，会直接删除、不进回收站，删掉后无法还原'
+      : '，删除后本工具不提供还原，请到 Windows 回收站操作';
+  }
+  const confirm = $('trashConfirm');
+  if (confirm) {
+    confirm.textContent = permanent ? '永久删除' : (confirm.dataset.default || '删除到回收站');
+    confirm.disabled = false;
+  }
   modal.classList.remove('hidden');
 }
 
@@ -158,6 +194,7 @@ function closeModal() {
   const modal = $('trashModal');
   if (modal) modal.classList.add('hidden');
   pending = [];
+  pendingPermanent = false;
   const btn = $('trashConfirm');
   if (btn) btn.disabled = false;
 }
@@ -165,12 +202,15 @@ function closeModal() {
 async function executeTrash() {
   if (!deps || !pending.length || busy) return;
   const items = pending.slice();
+  const permanent = pendingPermanent;
   const dir = deps.getDir();
   busy = true;
   const confirmBtn = $('trashConfirm');
   if (confirmBtn) confirmBtn.disabled = true;
   updateToolbar();
   const results = [];
+  let offerPermanent = [];
+  let unsupportedReason = '';
   try {
     if (!dir) throw new Error(isPosixHost() ? '当前不在目录内，无法删除' : '当前不在磁盘目录，无法删除');
     for (let offset = 0; offset < items.length; offset += TRASH_BATCH) {
@@ -178,31 +218,47 @@ async function executeTrash() {
       // eslint-disable-next-line no-await-in-loop -- 分批必须串行，且每批失败即停
       const data = await deps.api('/api/trash', {
         method: 'POST',
-        body: JSON.stringify({ dir, paths: chunk.map((item) => item.path) }),
+        body: JSON.stringify({ dir, paths: chunk.map((item) => item.path), permanent }),
       });
-      results.push(...(Array.isArray(data.results) ? data.results : []));
+      const rows = Array.isArray(data.results) ? data.results : [];
+      results.push(...rows);
+      if (data.unsupported) {
+        // 盘上没有回收站：不硬删，回到确认框问一次，由用户决定是否永久删除。
+        const flagged = new Set(rows.filter((row) => row.unsupported).map((row) => row.path));
+        offerPermanent = chunk.filter((item) => flagged.has(item.path));
+        unsupportedReason = String(data.reason || rows.find((row) => row.unsupported)?.error || '').trim();
+        break;
+      }
       if (!data.ok) break; // 有一项失败就停止后续批次，避免扩大影响面
     }
     const ok = results.filter((row) => row.ok).length;
     const failed = results.filter((row) => !row.ok);
-    if (ok) {
-      deps.status(isPosixHost()
-        ? `已删除 ${ok} 项${failed.length ? `，${failed.length} 项失败：${failed[0].error || '未知原因'}` : '（删除由服务端按存储能力执行）'}`
-        : `已把 ${ok} 项移入回收站${failed.length ? `，${failed.length} 项失败：${failed[0].error || '未知原因'}` : '，可在 Windows 回收站还原'}`,
-        failed.length > 0);
+    if (offerPermanent.length) {
+      deps.status(`这些项目无法放入回收站${unsupportedReason ? `：${unsupportedReason}` : ''}，文件未被删除`, true);
+    } else if (ok) {
+      const failNote = failed.length ? `，${failed.length} 项失败：${failed[0].error || '未知原因'}` : '';
+      deps.status(permanent
+        ? `已永久删除 ${ok} 项，不进回收站、无法还原${failNote}`
+        : (isPosixHost()
+          ? `已删除 ${ok} 项${failNote || '（删除由服务端按存储能力执行）'}`
+          : `已把 ${ok} 项移入回收站${failNote || '，可在 Windows 回收站还原'}`),
+      failed.length > 0);
     } else {
-      deps.status(`删除未成功：${failed[0]?.error || '回收站没有接受这些项目'}`, true);
+      deps.status(permanent
+        ? `永久删除未成功：${failed[0]?.error || '没有文件被删除'}`
+        : `删除未成功：${failed[0]?.error || '回收站没有接受这些项目'}`, true);
     }
   } catch (err) {
-    deps.status(`删除失败：${err.message || err}`, true);
+    deps.status(`${permanent ? '永久删除' : '删除'}失败：${err.message || err}`, true);
   } finally {
     busy = false;
     closeModal();
-    // 只移除本批删除项，其他目录里的勾选继续保留。
-    for (const item of items) selected.delete(item.path);
-    updateToolbar();
+    // 只清掉真正删掉的勾选；失败项留着，用户可以改走永久删除或重试。
+    for (const row of results) if (row.ok) selected.delete(row.path);
     // 无论成功失败都重列目录，以磁盘真实状态为准（回收站可能已删掉部分项）
     deps.refresh();
+    updateToolbar();
+    if (offerPermanent.length) openConfirm(offerPermanent, { permanent: true });
   }
 }
 
@@ -225,7 +281,8 @@ export async function handleTrashAction(action, element) {
     }
     case 'trash-all': {
       const check = element.checked;
-      const boxes = Array.from(document.querySelectorAll('.trash-check'));
+      // 有过滤时「全选」只覆盖当前可见的结果，别把被过滤掉的行也勾上。
+      const boxes = Array.from(document.querySelectorAll('.trash-check')).filter((box) => !isHiddenByFilter(box));
       for (const box of boxes) {
         box.checked = check;
         const item = {

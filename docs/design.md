@@ -46,7 +46,7 @@
 | `server/content.js` / `image-viewer.js` / `markdown.js` | 单文件内容响应、图片查看器外壳、Markdown 渲染 |
 | `server/thumb.js` | 缩略图与归档封面；`sharp` 可选，缺模块退占位图 |
 | `server/explorer-service.js` | 调起系统资源管理器；只调外壳、不拼命令行 |
-| `server/trash-service.js` | 删除到回收站；系统目录整棵禁删 |
+| `server/trash-service.js` | 删除到回收站；系统目录整棵禁删；没有回收站的卷先拦下、用户确认后才永久删除 |
 
 ### 2.3 归档
 
@@ -317,6 +317,15 @@ bundle 这一段**按原本的层级铺开**，不是压成一个 key：`vol:BED
 所以 `trashPaths()` 在 PowerShell 返回后再回盘上核对一次（`reconcileWithDisk`）：
 报成功但文件还在 → 判失败，提示「这块盘/这个目录现在删不掉东西，先查有没有备份、同步或杀毒软件在保护它」；
 报失败但文件已经没了 → 按成功算。调用方拿到的才是「盘上真实发生了没有」。
+
+**回收站不可用时问一句，绝不硬删**（2026-12-07）：U 盘、网络盘、光驱，以及 exFAT / FAT32
+这类没有回收站的文件系统上，`SendToRecycleBin` 要么报「这个系统不支持该功能」，要么干脆把删除
+降级成永久删除。所以 `/api/trash` 先查卷属性（`Win32_LogicalDisk.DriveType` + `FileSystem`，
+只有本地固定盘 + NTFS/ReFS 才算有回收站），判定不可用时一项都不动，返回 `unsupported:true`
+和原因；PowerShell 抛出的「不支持」类错误也归一到同一个标记。前端收到后弹出第二个确认框，
+把标题、警示与按钮换成「永久删除」的措辞；用户点确认才带 `permanent:true` 再请求一次，服务端
+走 `fs.rm` 逐项删除，路径安全规则（受保护目录、直接子项、符号链接）一条不减，只放开卷能力与
+1 GiB 上限。
 
 页面上是「磁盘均衡」块（`data-tier-block="rebalance"`）：每块到/超水位的盘一行
 （盘 / 已用 / 上限 / 要腾 / 计划「搬 N 个目录（M 份，X）」+ 前三个目录名 / 操作），

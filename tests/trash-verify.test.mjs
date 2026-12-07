@@ -8,8 +8,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-import { reconcileWithDisk } from '../server/trash-service.js';
+import { reconcileWithDisk, trashPaths, recycleBlockReason, isRecyclableFileSystem } from '../server/trash-service.js';
+import { allowDirectory } from '../server/fs-service.js';
+
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 async function tempFile() {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'zipb-trash-verify-'));
@@ -53,4 +57,66 @@ test('成功就是成功、失败就是失败：核对不改变本来一致的�
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }
+});
+
+test('回收站可用性：只有本地固定盘 + NTFS/ReFS 才算有回收站', () => {
+  assert.equal(recycleBlockReason({ driveType: 3, fileSystem: 'NTFS' }, 'C'), '');
+  assert.equal(recycleBlockReason({ driveType: 3, fileSystem: 'ReFS' }, 'C'), '');
+  assert.match(recycleBlockReason({ driveType: 3, fileSystem: 'exFAT' }, 'D'), /文件系统 exFAT 不支持回收站/);
+  assert.match(recycleBlockReason({ driveType: 3, fileSystem: 'FAT32' }, 'D'), /不支持回收站/);
+  assert.match(recycleBlockReason({ driveType: 2, fileSystem: 'NTFS' }, 'E'), /不是本地固定磁盘/);
+  assert.match(recycleBlockReason({ driveType: 4, fileSystem: 'NTFS' }, 'Z'), /不是本地固定磁盘/);
+  assert.match(recycleBlockReason(null, 'Q'), /读不到这块盘的属性/);
+  assert.equal(isRecyclableFileSystem('ntfs'), true);
+  assert.equal(isRecyclableFileSystem('exfat'), false);
+});
+
+test('盘不支持回收站时一项都不动，返回 unsupported 让前端去问', async () => {
+  const dir = path.join(ROOT, 'tests', `.trash-unsupported-${process.pid}`);
+  await fs.mkdir(dir, { recursive: true });
+  const file = path.join(dir, 'keep.txt');
+  await fs.writeFile(file, 'x');
+  allowDirectory(dir);
+  try {
+    const result = await trashPaths(
+      { dir, paths: [file] },
+      // 模拟 PowerShell 报「这个系统不支持该功能」
+      { run: async (items) => items.map((item) => ({ path: item.p, ok: false, error: '这个系统不支持该功能。' })) },
+    );
+    assert.equal(result.unsupported, true);
+    assert.equal(result.trashed, 0);
+    assert.equal(result.results[0].unsupported, true);
+    assert.ok(await fs.stat(file), '不支持回收站时不能把文件删掉');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('permanent:true 直接删掉文件和目录，不走回收站', async () => {
+  const dir = path.join(ROOT, 'tests', `.trash-permanent-${process.pid}`);
+  await fs.mkdir(path.join(dir, 'sub'), { recursive: true });
+  const file = path.join(dir, 'a.txt');
+  const nested = path.join(dir, 'sub', 'b.txt');
+  await fs.writeFile(file, 'a');
+  await fs.writeFile(nested, 'b');
+  allowDirectory(dir);
+  try {
+    const result = await trashPaths({ dir, paths: [file, path.join(dir, 'sub')], permanent: true });
+    assert.equal(result.permanent, true);
+    assert.equal(result.ok, true);
+    assert.equal(result.trashed, 2);
+    await assert.rejects(() => fs.stat(file), /ENOENT/);
+    await assert.rejects(() => fs.stat(path.join(dir, 'sub')), /ENOENT/);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('永久删除仍然受保护路径约束', async () => {
+  const windows = `${process.env.SystemDrive || 'C:'}\\Windows`;
+  allowDirectory(windows);
+  await assert.rejects(
+    () => trashPaths({ dir: windows, paths: [`${windows}\\notepad.exe`], permanent: true }),
+    /受保护/,
+  );
 });

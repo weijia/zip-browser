@@ -345,10 +345,15 @@ async function handleApi(req, res, url) {
     return json(res, 200, cancelScanJob(jobId));
   }
 
-  // 唯一的写操作：把当前目录的直接子项送进 Windows 回收站（可还原），不做永久删除。
+  // 写操作：把当前目录的直接子项送进 Windows 回收站（可还原）。
+  // permanent:true 是用户在「这块盘没有回收站」确认后的显式永久删除，不进回收站。
   if (req.method === 'POST' && pathname === '/api/trash') {
     const body = await readJson(req);
-    return json(res, 200, await trashPaths({ dir: body.dir, paths: body.paths }));
+    return json(res, 200, await trashPaths({
+      dir: body.dir,
+      paths: body.paths,
+      permanent: body.permanent === true,
+    }));
   }
 
   // 只调起系统资源管理器（GUI），不读写文件内容、不执行用户提供的命令。

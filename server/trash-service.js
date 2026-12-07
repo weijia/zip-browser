@@ -15,7 +15,7 @@ export const MAX_TRASH_BATCH = 10;
 /** 超过回收站配额的文件可能被 Windows 直接永久删除，先挡住。 */
 export const MAX_RECYCLE_FILE_BYTES = 1024 ** 3;
 const POWERSHELL_TIMEOUT_MS = 30_000;
-const DRIVE_TYPE_QUERY = 'Get-CimInstance Win32_LogicalDisk | Select-Object DeviceID,DriveType | ConvertTo-Json -Compress';
+const DISK_QUERY = 'Get-CimInstance Win32_LogicalDisk | Select-Object DeviceID,DriveType,FileSystem | ConvertTo-Json -Compress';
 
 function encodedCommand(script) {
   return Buffer.from(script, 'utf16le').toString('base64');
@@ -24,13 +24,32 @@ function encodedCommand(script) {
 /** Win32_LogicalDisk.DriveType：3 = 本地固定磁盘，其它都不可靠（可移动 2 / 网络 4 / 光驱 5 / RAM 6）。 */
 export const isRecyclableDriveType = (type) => Number(type) === 3;
 
-let driveTypePromise = null;
-async function getDriveTypes() {
-  if (!driveTypePromise) {
-    driveTypePromise = (async () => {
+/** 回收站只存在于 NTFS / ReFS。FAT32、exFAT 上 Windows 会跳过回收站直接永久删除。 */
+export const isRecyclableFileSystem = (name) => ['NTFS', 'REFS'].includes(String(name || '').trim().toUpperCase());
+
+/**
+ * 这块卷能不能真的用回收站；返回 '' 表示可以，否则返回给用户看的原因。
+ * 判定不看命令返回码——不可用的卷上「移入回收站」可能直接变成永久删除。
+ */
+export function recycleBlockReason(info, letter = '') {
+  const prefix = letter ? `${letter}: ` : '';
+  if (!info) return `${prefix}读不到这块盘的属性，无法确认回收站是否可用`;
+  if (!isRecyclableDriveType(info.driveType)) {
+    return `${prefix}不是本地固定磁盘（可移动盘 / 网络盘 / 光驱没有回收站）`;
+  }
+  if (!isRecyclableFileSystem(info.fileSystem)) {
+    return `${prefix}文件系统 ${info.fileSystem || '未知'} 不支持回收站（只有 NTFS / ReFS 有）`;
+  }
+  return '';
+}
+
+let diskPromise = null;
+async function getDisks() {
+  if (!diskPromise) {
+    diskPromise = (async () => {
       const { stdout } = await execFileAsync(
         'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedCommand(DRIVE_TYPE_QUERY)],
+        ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedCommand(DISK_QUERY)],
         { timeout: 8000, windowsHide: true, maxBuffer: 256 * 1024 },
       );
       const text = String(stdout).replace(/^\uFEFF/, '').trim();
@@ -38,28 +57,32 @@ async function getDriveTypes() {
       const rows = Array.isArray(parsed) ? parsed : [parsed];
       const map = new Map(rows
         .filter((row) => row && row.DeviceID)
-        .map((row) => [String(row.DeviceID).toUpperCase().replace(/:$/, ''), Number(row.DriveType)]));
+        .map((row) => [String(row.DeviceID).toUpperCase().replace(/:$/, ''), {
+          driveType: Number(row.DriveType),
+          fileSystem: String(row.FileSystem || ''),
+        }]));
       if (!map.size) throw new Error('no logical disks reported');
       return map;
     })().catch((err) => {
-      driveTypePromise = null; // 允许下次重试
+      diskPromise = null; // 允许下次重试
       throw err;
     });
   }
-  return driveTypePromise;
+  return diskPromise;
 }
 
-async function assertRecyclableVolume(letter) {
-  let types;
+/** 探测失败按 502 拒绝：不知道能不能还原时绝不删。 */
+async function recycleSupportForPath(abs) {
+  const letter = /^([A-Za-z]):/.exec(String(abs || ''))?.[1];
+  if (!letter) return { ok: false, reason: '无法识别磁盘盘符，不能确认回收站是否可用' };
+  let disks;
   try {
-    types = await getDriveTypes();
+    disks = await getDisks();
   } catch (err) {
-    // 探测不了就拒绝，绝不在「不知道能不能还原」的情况下删除。
     throw new HttpError(502, `无法确认 ${letter}: 是否支持回收站，已拒绝删除：${err.message}`);
   }
-  if (!isRecyclableDriveType(types.get(letter.toUpperCase()))) {
-    throw new HttpError(400, `${letter}: 不是本地固定磁盘，Windows 可能把删除变成永久删除，已拒绝`);
-  }
+  const reason = recycleBlockReason(disks.get(letter.toUpperCase()), letter);
+  return { ok: !reason, reason };
 }
 
 function key(value) {
@@ -133,8 +156,11 @@ function assertDeletable(abs) {
  * 1. dir 必须是在本次会话里通过 /api/list 打开过的目录；
  * 2. 每个目标必须是 dir 的直接子项（不能靠 ../ 越权删别处）；
  * 3. 盘根、系统/用户特殊目录、程序自身关键目录、符号链接一律拒绝。
+ *
+ * permanent 为 true 时跳过回收站相关的限制（卷能力、单文件 1 GiB 上限），
+ * 路径安全约束一条不减。
  */
-export async function validateTrashTargets(dirInput, pathsInput) {
+export async function validateTrashTargets(dirInput, pathsInput, { permanent = false } = {}) {
   if (!Array.isArray(pathsInput) || pathsInput.length === 0) {
     throw new HttpError(400, '没有选择要删除的项目');
   }
@@ -143,10 +169,9 @@ export async function validateTrashTargets(dirInput, pathsInput) {
   }
   const dir = normalizeLocalPath(dirInput);
   if (!isPathAllowed(dir)) throw new HttpError(403, '该目录未在当前会话中打开，拒绝删除');
-  // 所有目标都是 dir 的直接子项，必然同盘；先确认这个卷确实有回收站。
+  // 所有目标都是 dir 的直接子项，必然同盘。
   const letter = /^([A-Za-z]):/.exec(dir)?.[1];
-  if (!letter) throw new HttpError(400, '无法识别磁盘盘符');
-  await assertRecyclableVolume(letter);
+  if (!letter && !permanent) throw new HttpError(400, '无法识别磁盘盘符');
 
   const dirKey = key(dir);
   const seen = new Set();
@@ -169,7 +194,8 @@ export async function validateTrashTargets(dirInput, pathsInput) {
     }
     if (stat.isSymbolicLink()) throw new HttpError(400, `不支持删除链接或重解析点：${abs}`);
     if (!stat.isDirectory() && !stat.isFile()) throw new HttpError(400, `不是普通文件或目录：${abs}`);
-    if (stat.isFile() && stat.size > MAX_RECYCLE_FILE_BYTES) {
+    // 1 GiB 上限只为回收站服务：永久删除没有配额问题，不拦。
+    if (!permanent && stat.isFile() && stat.size > MAX_RECYCLE_FILE_BYTES) {
       throw new HttpError(400, `文件超过 1 GiB，回收站可能拒收并转为永久删除：${abs}`);
     }
     seen.add(targetKey);
@@ -250,19 +276,75 @@ async function runPowerShell(items) {
   }
 }
 
-/** options.run 仅供测试注入，生产永远走真实 PowerShell。 */
-export async function trashPaths(input, options = {}) {
-  if (process.platform !== 'win32' && !options.run) {
-    throw new HttpError(501, '删除到回收站目前仅支持 Windows');
+/** 回收站用不了时统一回一种结果，让前端好判断「要不要问用户永久删除」。 */
+function unsupportedResult(items, reason) {
+  return {
+    ok: false,
+    trashed: 0,
+    failed: items.length,
+    unsupported: true,
+    reason,
+    results: items.map((item) => ({ path: item.p, ok: false, unsupported: true, error: reason })),
+  };
+}
+
+/** PowerShell 的「这个系统不支持该功能」/ NotSupported 之类，一律标成 unsupported。 */
+const UNSUPPORTED_RE = /不支持|not supported|0x80070032|找不到回收站|没有回收站|recycle ?bin/i;
+
+function markUnsupported(results) {
+  return results.map((row) => (
+    row.ok || !UNSUPPORTED_RE.test(row.error || '') ? row : { ...row, unsupported: true }
+  ));
+}
+
+/** 永久删除：直接 fs.rm，不经过回收站。路径安全已在 validateTrashTargets 里校验过。 */
+async function permanentDelete(items) {
+  const out = [];
+  for (const item of items) {
+    try {
+      // 目录连同内容一起删；force:false 保证「盘上已经没有」时如实报错，交给回盘核对处理。
+      // eslint-disable-next-line no-await-in-loop -- 逐项删除，单项失败不影响其它项
+      await fs.rm(item.p, { recursive: Boolean(item.d), force: false, maxRetries: 0 });
+      out.push({ path: item.p, ok: true, error: '' });
+    } catch (err) {
+      out.push({ path: item.p, ok: false, error: String(err?.message || err) });
+    }
   }
-  const { items } = await validateTrashTargets(input?.dir, input?.paths);
+  return out;
+}
+
+/** options.run / options.runPermanent 仅供测试注入，生产永远走真实删除。 */
+export async function trashPaths(input = {}, options = {}) {
+  const permanent = Boolean(input.permanent);
+  const { dir, items } = await validateTrashTargets(input.dir, input.paths, { permanent });
+
+  if (permanent) {
+    const raw = await (options.runPermanent || permanentDelete)(items);
+    const results = await reconcileWithDisk(raw);
+    const trashed = results.filter((row) => row.ok).length;
+    return {
+      ok: trashed === results.length,
+      trashed,
+      failed: results.length - trashed,
+      permanent: true,
+      results,
+    };
+  }
+
+  if (process.platform !== 'win32' && !options.run) {
+    return unsupportedResult(items, '当前系统没有 Windows 回收站');
+  }
+  const support = await recycleSupportForPath(dir);
+  if (!support.ok) return unsupportedResult(items, support.reason);
+
   const raw = await (options.run || runPowerShell)(items);
-  const results = await reconcileWithDisk(raw);
+  const results = markUnsupported(await reconcileWithDisk(raw));
   const trashed = results.filter((row) => row.ok).length;
   return {
     ok: trashed === results.length,
     trashed,
     failed: results.length - trashed,
+    unsupported: results.some((row) => row.unsupported),
     results,
   };
 }

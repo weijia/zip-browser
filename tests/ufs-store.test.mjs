@@ -275,3 +275,25 @@ test('writeBundle：显式 year 覆盖时写进指定年份目录，meta 仍是�
   assert.equal(meta.addedAt, now);
   assert.ok(!fs.files.has('/ufs/2026/ufs-20261207-093000-666666.jsonl'));
 });
+
+test('mergeNodeTags：并集追加、大小写不敏感去重、remove 删除且保留原顺序', () => {
+  const first = mod.mergeNodeTags(['archive'], { add: ['工作', 'Archive'] });
+  assert.deepEqual(first.tags, ['archive', '工作']);
+  assert.equal(first.changed, true);
+
+  const merged = mod.mergeNodeTags(['archive', '工作'], { add: ['2026', '工作'] });
+  assert.deepEqual(merged.tags, ['archive', '工作', '2026']);
+
+  const removed = mod.mergeNodeTags(['archive', 'PUBLIC', '2026'], { remove: ['public'] });
+  assert.deepEqual(removed.tags, ['archive', '2026']);
+  assert.equal(removed.changed, true);
+
+  // 没有实际变化时 changed 为 false，调用方可以跳过写入。
+  const same = mod.mergeNodeTags(['archive'], { add: ['archive'], remove: ['nope'] });
+  assert.deepEqual(same.tags, ['archive']);
+  assert.equal(same.changed, false);
+
+  // 脏数据：空白、null、重复项都不进结果。
+  const dirty = mod.mergeNodeTags([' ', null, 'a', 'a'], { add: ['', 'b'] });
+  assert.deepEqual(dirty.tags, ['a', 'b']);
+});

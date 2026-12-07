@@ -176,6 +176,34 @@ export function archiveYearOf(entry, birthtime) {
   return yearOf(birthtime) || yearOf(entry?.mtime) || bundleYear(entry);
 }
 
+/**
+ * 合并节点标签：add 里的标签按不区分大小写去重后追加，remove 里的标签删掉。
+ * 保留已有顺序；返回 tags 与 changed，调用方据此跳过无意义的写入。
+ */
+export function mergeNodeTags(existing, { add = [], remove = [] } = {}) {
+  const norm = (value) => String(value ?? '').trim();
+  const drops = new Set(
+    (Array.isArray(remove) ? remove : []).map(norm).filter(Boolean).map((tag) => tag.toLowerCase()),
+  );
+  const tags = [];
+  const push = (tag) => {
+    const text = norm(tag);
+    if (!text) return;
+    const lower = text.toLowerCase();
+    if (tags.some((item) => item.toLowerCase() === lower)) return;
+    tags.push(text);
+  };
+  for (const tag of Array.isArray(existing) ? existing : []) {
+    const text = norm(tag);
+    if (!text || drops.has(text.toLowerCase())) continue;
+    push(text);
+  }
+  for (const tag of Array.isArray(add) ? add : []) push(tag);
+  const before = (Array.isArray(existing) ? existing : []).map(norm).filter(Boolean);
+  const changed = before.length !== tags.length || before.some((tag, index) => tag !== tags[index]);
+  return { tags, changed };
+}
+
 export function bundleFileName(now = Date.now(), random = Math.random()) {
   const date = new Date(now);
   const stamp = `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-`
