@@ -12,8 +12,18 @@ const execFileAsync = promisify(execFile);
 
 /** 单次最多处理 10 项：误勾选时把影响面控制在最小。 */
 export const MAX_TRASH_BATCH = 10;
-/** 超过回收站配额的文件可能被 Windows 直接永久删除，先挡住。 */
-export const MAX_RECYCLE_FILE_BYTES = 1024 ** 3;
+/**
+ * 这里**不再**按文件大小前置拦截。
+ *
+ * 曾经拍过一个「超过 1 GiB 就拒」的阈值，理由是怕回收站装不下、被 Windows 降级成永久删除。
+ * 真机上这个阈值把正常搬运全堵死了：一块盘的回收站配额是 9.3 GiB，2.25 GiB 的包本来能好好进去，
+ * 结果「搬目录」复制完却删不掉旧文件，留下永久尾巴。
+ *
+ * 现在交给回收站自己判：`DeleteFile/DeleteDirectory` 用的是
+ * `SendToRecycleBin + UICancelOption.ThrowException`，装不下会抛异常而不是弹框永久删；
+ * 抛出来的错误原样返回给前端。再加上 `reconcileWithDisk` 回盘核对（报成功但文件还在 → 判失败），
+ * 这两道已经足够，不需要自己再定一个拍脑袋的上限。
+ */
 const POWERSHELL_TIMEOUT_MS = 30_000;
 const DISK_QUERY = 'Get-CimInstance Win32_LogicalDisk | Select-Object DeviceID,DriveType,FileSystem | ConvertTo-Json -Compress';
 
@@ -162,7 +172,7 @@ function assertDeletable(abs) {
  * 2. 每个目标必须是 dir 的直接子项（不能靠 ../ 越权删别处）；
  * 3. 盘根、系统/用户特殊目录、程序自身关键目录、符号链接一律拒绝。
  *
- * permanent 为 true 时跳过回收站相关的限制（卷能力、单文件 1 GiB 上限），
+ * permanent 为 true 时跳过回收站相关的限制（卷能力探测），
  * 路径安全约束一条不减。
  */
 export async function validateTrashTargets(dirInput, pathsInput, { permanent = false } = {}) {
@@ -199,10 +209,8 @@ export async function validateTrashTargets(dirInput, pathsInput, { permanent = f
     }
     if (stat.isSymbolicLink()) throw new HttpError(400, `不支持删除链接或重解析点：${abs}`);
     if (!stat.isDirectory() && !stat.isFile()) throw new HttpError(400, `不是普通文件或目录：${abs}`);
-    // 1 GiB 上限只为回收站服务：永久删除没有配额问题，不拦。
-    if (!permanent && stat.isFile() && stat.size > MAX_RECYCLE_FILE_BYTES) {
-      throw new HttpError(400, `文件超过 1 GiB，回收站可能拒收并转为永久删除：${abs}`);
-    }
+    // 不按文件大小前置拦截：回收站装不下时 DeleteFile 走 UICancelOption.ThrowException，
+    // 会抛异常而不是弹框永久删除；再由 reconcileWithDisk 回盘核对。
     seen.add(targetKey);
     items.push({ i: items.length, p: abs, d: stat.isDirectory() });
   }
@@ -386,4 +394,51 @@ export async function reconcileWithDisk(results) {
     }
   }
   return fixed;
+}
+
+/**
+ * 把镜像落点树里「已经空了」的目录从深往浅摘掉。
+ *
+ * 为什么只做空目录：`fs.rmdir` 在非空时自己抛 ENOTEMPTY，所以这里没有「先列一遍再判断空不空」
+ * 的竞态 —— 别人刚往里面放的文件不会被一起删掉。删不动的记 `kept`，不算失败。
+ *
+ * 只认 `<盘符>:\ufs\...` 且至少四段（`<盘符>` / `ufs` / `<层>` / `<年>`）：`ufs` 根、
+ * 层根都不动，层以下的内容层（年、卷、镜像路径）才允许消失；别的路径一律不碰。
+ */
+export async function rmdirEmptyDirs({ paths } = {}) {
+  if (!Array.isArray(paths) || paths.length === 0) return { ok: true, removed: [], kept: [] };
+  if (paths.length > MAX_TRASH_BATCH * 20) {
+    throw new HttpError(400, `一次最多清理 ${MAX_TRASH_BATCH * 20} 个目录，请分批`);
+  }
+  const seen = new Set();
+  const list = [];
+  for (const raw of paths) {
+    const abs = normalizeLocalPath(raw);
+    if (!P.isAbsolute(abs)) continue;
+    const k = key(abs);
+    const segments = k.split('\\').filter(Boolean);
+    if (segments.length < 4) continue;
+    if (segments[1] !== 'ufs') continue;
+    if (seen.has(k)) continue;
+    if (isProtectedPath(abs) || isInsideProtectedTree(abs)) continue;
+    seen.add(k);
+    list.push(abs);
+  }
+  // 深的先删：父目录要等子目录空出来才可能变空。
+  list.sort((a, b) => key(b).split('\\').length - key(a).split('\\').length);
+  const removed = [];
+  const kept = [];
+  for (const abs of list) {
+    try {
+      await fs.rmdir(abs);
+      removed.push(abs);
+    } catch (error) {
+      const code = String(error?.code || '');
+      kept.push({
+        path: abs,
+        reason: code === 'ENOTEMPTY' || code === 'EEXIST' ? '非空' : (code || error?.message || '删不掉'),
+      });
+    }
+  }
+  return { ok: true, removed, kept };
 }

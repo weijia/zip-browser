@@ -685,7 +685,43 @@ async function trashFilesUnder(api, letter, items = []) {
       }
     }
   }
+  if (trashed.length) {
+    // 文件走了，镜像目录可能整个变空壳：顺手从深往浅摘掉，只删空的。
+    await pruneEmptyDirs(api, letter, trashed.map((item) => item.remotePath));
+  }
   return { trashed, failures };
+}
+
+/**
+ * 删完文件之后，把镜像落点里因此变空的目录从深往浅摘掉。
+ *
+ * 只做收尾：清不掉（非空 / 权限）一律当没事，绝不因为清目录失败去改动作的成败。
+ * 候选路径都在 `<盘符>:\ufs\` 下，服务端还会再校验一次段数与位置。
+ */
+async function pruneEmptyDirs(api, letter, remotePaths = []) {
+  const upper = String(letter || '').replace(/:.*$/, '').toUpperCase();
+  if (!upper || !remotePaths.length) return { removed: [] };
+  const candidates = [];
+  const seen = new Set();
+  for (const remotePath of remotePaths) {
+    const parts = String(remotePath || '').replace(/\\/g, '/').split('/').filter(Boolean);
+    // 从文件的父目录一路往上，到 <层>/<年> 为止；层根和 ufs 根本身不动。
+    for (let depth = parts.length - 1; depth >= 2; depth -= 1) {
+      const rel = parts.slice(0, depth).join('/');
+      const abs = `${upper}:\\ufs\\${rel.replace(/\//g, '\\')}`;
+      const k = abs.toLowerCase();
+      if (seen.has(k)) continue;
+      seen.add(k);
+      candidates.push(abs);
+    }
+  }
+  if (!candidates.length) return { removed: [] };
+  try {
+    const result = await api('/api/rmdir-empty', { method: 'POST', body: JSON.stringify({ paths: candidates }) });
+    return { removed: Array.isArray(result?.removed) ? result.removed : [] };
+  } catch {
+    return { removed: [] };
+  }
 }
 
 /** 一句话概括回收站结果：成功多少、第一个失败原因。 */
@@ -747,6 +783,7 @@ export async function runDropCopy({ record, letter } = {}, { api, status, connec
   }
   const message = `已撤掉 ${name}（${targetId}），记录标 deleted，空间回到回收站之后才算真正释放`;
   if (typeof status === 'function') status(message);
+  await pruneEmptyDirs(api, letter, [remotePath]);
   return { ok: true, record: rec, records: [rec], message };
 }
 

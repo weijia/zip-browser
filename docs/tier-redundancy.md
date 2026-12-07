@@ -342,3 +342,26 @@ Hitachi」。现在本机卷以 `physicalDisks` 实测为准（序列号 → 注
 往下按 `relDir` 分段，`apps` 自然收成一个节点。`subtreeGroups` 的路径匹配同步改成
 `vol:<卷>/<relDir>`，否则「搬这棵子树」会失配。
 
+### 11.6 「撤 X: 这份」入口 + 空目录收尾（2026-12-07 夜）
+
+**撤单份的入口。** 冗余副本块原来只把「撤哪块盘」写出来，那列只有盘符和路径文字，
+`runDropCopy` 从上线起就没接过按钮——用户问到「在哪撤」时，页面上一个可点的地方都没有。
+现在可撤的每一份给一个 `data-action="tier-drop-copy"` 按钮（`tier-view.js` `dropButtons`），
+带齐 `file-key / target-id / remote-path / letter / size / content-hash`；
+`planRedundancy` 的 `drop.map` 补了 `fileKey`（原来缺这个字段，`runDropCopy` 必报缺字段）。
+缺 `fileKey` 的老数据**不出按钮**，宁可不给也不让人点下去才失败。
+
+**空目录收尾。** 落点路径是 `<盘>/ufs/<层>/<年>/<vol_卷>/<卷内完整路径>`，删掉文件之后
+这一长串镜像目录全留在盘上，而账上只记文件、不记目录，页面上看不出来。
+现在删完文件顺手清：
+
+- `server/trash-service.js` `rmdirEmptyDirs` + `POST /api/rmdir-empty`。只认
+  `<盘符>:\ufs\...` 且至少四段（盘符/ufs/层/年），`ufs` 根与层根不动；
+  用 `fs.rmdir` 自己判空（非空抛 `ENOTEMPTY`），所以没有「先列一遍再判断」的竞态，
+  别人刚放进去的文件不会被顺手删掉。删不动的记 `kept` + 原因，不算失败。
+- `web/tier-actions.js` `pruneEmptyDirs`：从每个删掉的文件的 `remotePath` 往上生成候选
+  （到 `<层>/<年>` 为止），从深到浅交给服务端；接在 `trashFilesUnder`（搬目录、撤目录）
+  与 `runDropCopy`（撤单份）之后。清目录失败只在内部吞掉，绝不反过来把搬/撤判成失败。
+
+实测：I: 上 8 个空目录一次清完，只剩 `I:\ufs\Archive` 层根；对 D: 同一串路径调用
+返回 0 删除 / 5 个「非空」，3 个文件 2375.3 MB 一个没动。

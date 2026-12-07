@@ -30,6 +30,7 @@ import {
   setTierAlias,
   removeTierAlias,
   runDropDir,
+  runDropCopy,
   runDropDisk,
   runRebalanceDisk,
   runMigrateDir,
@@ -177,10 +178,18 @@ export function initTierDashboard(options = {}) {
       });
       return;
     }
-    const dropCopyButton = event.target?.closest?.('[data-action="tier-drop-dir"]');
+    const dropCopyButton = event.target?.closest?.('[data-action="tier-drop-copy"]');
     if (dropCopyButton) {
       event.preventDefault();
-      runSingleDrop(dropCopyButton).catch((error) => {
+      runSingleDropCopy(dropCopyButton).catch((error) => {
+        if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
+      });
+      return;
+    }
+    const dropDirButton = event.target?.closest?.('[data-action="tier-drop-dir"]');
+    if (dropDirButton) {
+      event.preventDefault();
+      runSingleDrop(dropDirButton).catch((error) => {
         if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
       });
       return;
@@ -717,6 +726,45 @@ async function runSingleMigrate(button) {
     await renderTierDashboard({ kind: 'tier', path: '/refresh' });
   }
   if (!result.ok && typeof hooks.status === 'function') hooks.status(result.message, true);
+}
+
+/** 冗余副本块里单份「撤 I: 这份」：文件进回收站，账上那条标 deleted。 */
+async function runSingleDropCopy(button) {
+  if (button.dataset.running === '1') return;
+  const data = button.dataset;
+  const record = {
+    fileKey: data.fileKey || '',
+    targetId: data.targetId || '',
+    remotePath: data.remotePath || '',
+    size: Number(data.size) || 0,
+    contentHash: data.contentHash || '',
+    remoteName: String(data.remotePath || '').split('/').pop() || '',
+  };
+  const letter = String(data.letter || '').replace(/:$/, '').toUpperCase();
+  if (!record.fileKey || !record.targetId || !record.remotePath || !letter) {
+    if (typeof hooks.status === 'function') hooks.status('这条撤除计划缺字段，刷新一下再看', true);
+    return;
+  }
+  const name = record.remoteName || record.fileKey;
+  if (!confirmDestructive(`撤掉 ${letter}: 上的 ${name}？\n\n文件进回收站（可还原），账上这条标 deleted；份数正好落到规则要求。`)) return;
+  button.dataset.running = '1';
+  button.disabled = true;
+  const label = button.textContent;
+  let result;
+  try {
+    result = await runDropCopy({ record, letter }, { api: hooks.api, status: hooks.status });
+  } finally {
+    button.dataset.running = '';
+    button.disabled = false;
+    button.textContent = label;
+  }
+  const records = Array.isArray(result?.records) ? result.records : [];
+  const view = await refreshInPlace({ rereadFacts: true, records, message: result?.message || '', bad: result?.ok === false });
+  if (!view) {
+    cache = null;
+    await renderTierDashboard({ kind: 'tier', path: '/refresh' });
+  }
+  if (result && !result.ok && typeof hooks.status === 'function') hooks.status(result.message, true);
 }
 
 /** 计划表里单个目录「撤这个目录」。 */
