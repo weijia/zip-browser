@@ -1,0 +1,162 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { createNodeSource } from '../src/source-node.js';
+import { createJsonStore } from '../src/store-json.js';
+import { createIndexService } from '../src/service.js';
+import { IndexError } from '../src/errors.js';
+
+const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'di-svc-'));
+await fs.writeFile(path.join(tmp, 'a.txt'), 'hello');
+await fs.mkdir(path.join(tmp, 'sub'));
+await fs.writeFile(path.join(tmp, 'sub', 'b.txt'), 'world!');
+await fs.writeFile(path.join(tmp, 'c.txt'), 'ccc');
+
+test.after(async () => { await fs.rm(tmp, { recursive: true, force: true }); });
+
+async function makeService(overrides = {}) {
+  const store = overrides.store || await createJsonStore({
+    dir: await fs.mkdtemp(path.join(os.tmpdir(), 'di-svc-cache-')),
+  });
+  const source = overrides.source || createNodeSource();
+  return { service: createIndexService({ source, store, ...overrides }), store };
+}
+
+/** 计数包装：统计真正被读取的文件次数，可注入延迟制造并发窗口。 */
+function countingSource({ delayMs = 0 } = {}) {
+  const real = createNodeSource();
+  const calls = { opens: 0 };
+  return {
+    capabilities: real.capabilities,
+    calls,
+    stat: real.stat,
+    readdir: real.readdir,
+    realpath: real.realpath,
+    openStream(abs, opts) {
+      calls.opens += 1;
+      const inner = real.openStream(abs, opts);
+      return (async function* delayed() {
+        if (delayMs) await new Promise((resolve) => setTimeout(resolve, delayMs));
+        yield* inner;
+      })();
+    },
+  };
+}
+
+test('同键并发只读一次盘，第二个标记 coalesced', async () => {
+  const source = countingSource({ delayMs: 30 });
+  const { service } = await makeService({ source });
+  const file = path.join(tmp, 'a.txt');
+  const [a, b] = await Promise.all([service.hash(file), service.hash(file)]);
+  assert.equal(source.calls.opens, 1);
+  assert.deepEqual([a.source, b.source].sort(), ['coalesced', 'computed']);
+  assert.equal(a.hash, b.hash);
+  await service.close();
+});
+
+test('mtime 未知时重算，不返回旧 hash', async () => {
+  const { service, store } = await makeService();
+  const file = path.join(tmp, 'a.txt');
+  const first = await service.hash(file);
+  const noMtime = createNodeSource();
+  const blind = { ...noMtime, stat: async (abs) => ({ ...(await noMtime.stat(abs)), mtimeMs: null }) };
+  const second = createIndexService({ source: blind, store });
+  const result = await second.hash(file);
+  assert.equal(result.source, 'computed');
+  assert.equal(result.hash, first.hash);
+  assert.equal(second.stats().computed, 1);
+  await second.close();
+  await service.close();
+});
+
+test('同键两订阅者，一个 abort 另一个仍拿到结果', async () => {
+  const source = countingSource({ delayMs: 30 });
+  const { service } = await makeService({ source });
+  const file = path.join(tmp, 'a.txt');
+  const ac = new AbortController();
+  const first = service.hash(file, { signal: ac.signal });
+  const second = service.hash(file);
+  ac.abort();
+  await assert.rejects(first, (err) => err instanceof IndexError && err.code === 'aborted');
+  const ok = await second;
+  assert.match(ok.hash, /^sha256:[0-9a-f]{64}$/);
+  await service.close();
+});
+
+test('优先级：publish 先于 background 出队', async () => {
+  const order = [];
+  const real = createNodeSource();
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let statCalls = 0;
+  const source = {
+    capabilities: real.capabilities,
+    stat: async (abs) => { const st = await real.stat(abs); statCalls += 1; return st; },
+    readdir: real.readdir,
+    realpath: real.realpath,
+    openStream(abs, opts) {
+      return (async function* blocked() {
+        await gate;
+        yield* real.openStream(abs, opts);
+      })();
+    },
+  };
+  const { service } = await makeService({ source, concurrency: 1 });
+  const a = path.join(tmp, 'a.txt');
+  const b = path.join(tmp, 'sub', 'b.txt');
+  const c = path.join(tmp, 'c.txt');
+  const blocker = service.hash(a, { priority: 'scan' });
+  const background = service.hash(b, { priority: 'background' }).then(() => order.push('background'));
+  const publish = service.hash(c, { priority: 'publish' }).then(() => order.push('publish'));
+  while (statCalls < 3) await new Promise((resolve) => setTimeout(resolve, 5));
+  await new Promise((resolve) => setImmediate(resolve));
+  release();
+  await Promise.all([blocker, background, publish]);
+  assert.deepEqual(order, ['publish', 'background']);
+  await service.close();
+});
+
+test('store 打不开时退化为 computed，不抛错', async () => {
+  const broken = {
+    get: async () => { throw new Error('broken store'); },
+    put: async () => { throw new Error('broken store'); },
+    putMany: async () => { throw new Error('broken store'); },
+    byHash: async () => [],
+    evict: async () => 0,
+    stats: () => ({ entries: 0, hits: 0, misses: 0, rejected: 0 }),
+    close: async () => {},
+  };
+  const { service } = await makeService({ store: broken });
+  const result = await service.hash(path.join(tmp, 'a.txt'));
+  assert.equal(result.source, 'computed');
+  await service.close();
+});
+
+test('scan 的 done 一定是最后一条事件', async () => {
+  const { service } = await makeService();
+  const events = [];
+  const summary = await service.scan(tmp, { onEvent: (event) => { events.push(event); } });
+  assert.equal(events.at(-1).type, 'done');
+  assert.equal(summary.files, 3);
+  assert.equal(summary.size, 14);
+  assert.equal(summary.dirs, 2);
+  await service.close();
+});
+
+test('同一路径的不同大小写只占一条缓存', async () => {
+  const { service } = await makeService();
+  const file = path.join(tmp, 'a.txt');
+  const first = await service.hash(file);
+  const second = await service.hash(file.toLowerCase());
+  assert.equal(first.source, 'computed');
+  assert.equal(second.source, 'cache');
+  await service.close();
+});
+
+test('close 之后 hash 抛 closed', async () => {
+  const { service } = await makeService();
+  await service.close();
+  await assert.rejects(service.hash(path.join(tmp, 'a.txt')), (err) => err.code === 'closed');
+});
