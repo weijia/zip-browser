@@ -5,6 +5,7 @@
 - `write()` 只重写变更过的分片，批量提交不再反复落盘全部分片。
 - 补充 npm 发布元数据与 `dir-index` GitHub Actions（测试 + tag 发布）。
 - 发布改为 npm OIDC trusted publishing；修复 tag 推送未触发 workflow 的问题。
+- 修正首次发布说明：新包必须先手动发布创建包记录，之后才能配置 trusted publisher。
 
 ## 0.1.0
 

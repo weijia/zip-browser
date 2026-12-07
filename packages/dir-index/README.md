@@ -71,12 +71,15 @@ const hash = await index.hashFor('/data/photos/a.jpg', { size: 1024, mtimeMs: 12
 
 ## 发布
 
-目前包在 zip-browser 仓库内以 `file:packages/dir-index` 接入，改源码即时生效。发布到 npm 的步骤：
+目前包在 zip-browser 仓库内以 `file:packages/dir-index` 接入，改源码即时生效。
 
-1. 首次发布前在 npmjs.com 的 `dir-index` 包设置 → Trusted publishing 里添加 GitHub Actions publisher：owner `weijia`、repo `zip-browser`、workflow 文件名 `dir-index.yml`，并允许 `npm publish`。不需要 `NPM_TOKEN`。
-2. 更新 `CHANGELOG.md`，bump `package.json` 的 `version`。
-3. 本地跑 `npm test --prefix packages/dir-index` 与 `npm pack --dry-run`。
-4. 推送 tag `dir-index-v<version>`，或在 GitHub Actions 手动触发 `dir-index` 并勾选 publish。tag 版本必须与包版本一致。
-5. 发布成功后，把 zip-browser 的依赖从 `file:packages/dir-index` 改为 `"dir-index": "^<version>"` 并重新安装。
+**首次发布是新包的特殊路径**：npm 的 trusted publisher 只能配置在已经存在的包上，所以 `0.1.0` 不能直接走 OIDC。
+
+1. 在 `packages/dir-index` 下执行 `npm login`，然后 `npm publish`，按提示完成 2FA。这一步会在 npm 上创建包记录。
+2. 发布成功后到 npmjs.com → Packages → `dir-index` → Settings → Trusted publishing，添加 GitHub Actions publisher：owner `weijia`、repo `zip-browser`、workflow 文件名 `dir-index.yml`，并允许 `npm publish`。
+3. 之后的版本更新 `CHANGELOG.md`、bump `package.json` 的 `version`，推送 tag `dir-index-v<version>`；workflow 会用 OIDC 发布。新配置的 trusted publisher 需要在 2 天内完成首次成功发布。
+4. 发布成功后，把 zip-browser 的依赖从 `file:packages/dir-index` 改为 `"dir-index": "^<version>"` 并重新安装。
+
+因为 `0.1.0` 已被首次手动发布占用，第一次验证 OIDC 请用 `0.1.1` 或更高版本。如果确实希望首次也由 CI 发布，可以临时使用带 bypass 2FA 的 granular token，发布成功后立即改用 OIDC 并撤销 token。
 
 workflow 使用 GitHub OIDC trusted publishing（Node 24 / npm 11.5.1，`id-token: write`），不需要也不能再依赖 `NPM_TOKEN`。provenance 由 npm 自动生成。
