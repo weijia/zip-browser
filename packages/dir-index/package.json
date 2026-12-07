@@ -5,7 +5,8 @@
   "type": "module",
   "main": "./index.js",
   "exports": {
-    ".": "./index.js"
+    ".": "./index.js",
+    "./sqlite": "./src/store-sqlite.js"
   },
   "files": [
     "index.js",
@@ -40,7 +41,7 @@
     "hash"
   ],
   "scripts": {
-    "test": "node --test test/*.test.mjs",
+    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.mjs",
     "prepublishOnly": "npm test"
   }
 }

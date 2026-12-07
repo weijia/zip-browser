@@ -3,26 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { IndexError } from './errors.js';
-import { normalizeMtime } from './freshness.js';
-
-const HASH_RE = /^sha256:[0-9a-f]{64}$/;
-
-function validateRecord(record) {
-  if (!record || typeof record.key !== 'string' || !record.key.includes('|')) return 'key';
-  if (record.kind !== 'file' && record.kind !== 'dir') return 'kind';
-  if (normalizeMtime(record.mtimeMs) === null) return 'mtime';
-  if (record.kind === 'file') {
-    const size = Number(record.size);
-    if (!Number.isFinite(size) || size < 0) return 'size';
-    if (record.hash != null && !HASH_RE.test(String(record.hash))) return 'hash';
-  }
-  if (record.summary) {
-    const { fileCount, totalSize, asOf } = record.summary;
-    const ok = [fileCount, totalSize, asOf].every((value) => Number.isFinite(Number(value)));
-    if (!ok) return 'summary';
-  }
-  return null;
-}
+import { normalizeRecord, validateRecord } from './record.js';
 
 function shardNameOf(key) {
   const hex = crypto.createHash('sha1').update(String(key)).digest('hex');
@@ -135,11 +116,7 @@ export async function createJsonStore({ dir, io = fs } = {}) {
           counters.rejected += 1;
           continue;
         }
-        rows.push({
-          ...record,
-          mtimeMs: normalizeMtime(record.mtimeMs),
-          computedAt: Number(record.computedAt) > 0 ? Number(record.computedAt) : Date.now(),
-        });
+        rows.push(normalizeRecord(record));
       }
       if (!rows.length) return;
       const groups = new Map();
