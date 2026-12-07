@@ -15,6 +15,9 @@
   当时 `weijia432` 备用仓已落后 42 个提交（`main = 9ac3624`），直接 `git push https://gitee.com/weijia432/zip-browser.git HEAD:main`
   成功（`9ac3624..9db60d7`）；约 3 分钟后再推 `origin` 就通了（`b3ae4b0..9db60d7`），两个远端头一致。
   结论：**GitHub 断的时候不必等**，先落到备用仓，再回头补推 origin 并用 `ls-remote` 校验；别只用一次失败就宣布封网。
+- 2026-12-07 实测：GitHub 又是全程不通（`fetch` → `Recv failure`，`push` → `Failed to connect to github.com port 443`，21 s 超时，两个提交间隔 45 s 复测仍不通）。
+  当天两个提交（`0feef9b` 副本对账、`0ccab57` 目录不存在/权限分开判）都先落到 `weijia432`（`9db60d7..0ccab57`），
+  GitHub 侧等链路恢复后补推。备用仓不是「临时凑合」——它是当天唯一能对外发布的那一份，推完记得回头补 origin。
 - Gitee 侧两条链路都可用：`weijia`（镜像方向）与 `weijia432`（备用）。
 
 ## 推荐的同步顺序
