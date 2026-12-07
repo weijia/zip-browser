@@ -574,15 +574,26 @@ function pickDirSummary(data, path) {
   return null;
 }
 
+function dirSizeAsOfText(info) {
+  const asOf = Number(info?.asOf);
+  if (!(asOf > 0)) return '';
+  const when = new Date(asOf);
+  const pad = (value) => String(value).padStart(2, '0');
+  return `${pad(when.getMonth() + 1)}-${pad(when.getDate())} ${pad(when.getHours())}:${pad(when.getMinutes())}`;
+}
+
 function dirSizeDetail(info) {
   const files = Number(info.fileCount) || 0;
   const partial = Boolean(info.partial || info.incomplete || info.sizePartial);
-  return `${files.toLocaleString('zh-CN')} 个文件 · 逻辑大小 ${sizeText(info.totalSize)} · 占用 ${sizeText(info.totalSizeOnDisk)}${partial ? ' · 部分不可读' : ''}`;
+  // exact=false 表示数字来自索引回放或汇总缓存，只是「截至那一刻」的快照。
+  const asOf = info.exact === false ? dirSizeAsOfText(info) : '';
+  const snapshot = info.exact === false ? ` · 快照${asOf ? `，截至 ${asOf}` : ''}（双击可精确重算）` : '';
+  return `${files.toLocaleString('zh-CN')} 个文件 · 逻辑大小 ${sizeText(info.totalSize)} · 占用 ${sizeText(info.totalSizeOnDisk)}${partial ? ' · 部分不可读' : ''}${snapshot}`;
 }
 
 function dirSizeCompact(info) {
   const files = Number(info.fileCount) || 0;
-  return `${files.toLocaleString('zh-CN')} 个文件 · ${sizeText(info.totalSize)}`;
+  return `${files.toLocaleString('zh-CN')} 个文件 · ${sizeText(info.totalSize)}${info.exact === false ? ' · 快照' : ''}`;
 }
 
 function paintDirSizeElement(element, value) {
@@ -591,15 +602,18 @@ function paintDirSizeElement(element, value) {
     element.textContent = '计算中…';
     element.title = '正在递归统计目录体积';
     element.classList.add('size-pending');
+    element.classList.remove('size-snapshot');
   } else if (value === 'error') {
     element.textContent = '大小读取失败';
     element.title = '目录体积读取失败，可稍后重试';
     element.classList.remove('size-pending');
+    element.classList.remove('size-snapshot');
   } else if (value && typeof value === 'object') {
     element.textContent = dirSizeCompact(value);
     element.title = dirSizeDetail(value);
     element.classList.remove('size-pending');
     element.classList.add('size-known');
+    element.classList.toggle('size-snapshot', value.exact === false);
   }
 }
 
@@ -634,6 +648,8 @@ function applyDirSizeCache() {
 }
 
 let activeDirSizeJob = null;
+// 明确要求「现在的体积」的目录：轮到它时带 exactSize，绕开所有缓存复用。
+const dirSizeExactQueue = new Set();
 
 async function flushDirSizeQueue() {
   if (dirSizeRunning || !dirSizeQueue.size) return;
@@ -642,6 +658,7 @@ async function flushDirSizeQueue() {
   const [next] = dirSizeQueue;
   dirSizeQueue.delete(next);
   const paths = [next];
+  const exactSize = dirSizeExactQueue.delete(next);
   dirSizeRunning = true;
   let jobId = '';
   let sawDone = false;
@@ -658,6 +675,7 @@ async function flushDirSizeQueue() {
       body: JSON.stringify({
         paths: paths.map((path) => ({ path })),
         timeoutMs: 0,
+        ...(exactSize ? { exactSize: true } : {}),
       }),
     });
     jobId = started?.jobId || '';
@@ -675,6 +693,8 @@ async function flushDirSizeQueue() {
               totalSize: Number(item.totalSize) || 0,
               totalSizeOnDisk: Number(item.totalSizeOnDisk) || 0,
               partial: Boolean(item.partial),
+              exact: item.exact !== false,
+              asOf: Number(item.asOf) || 0,
             });
             changed = true;
           }
@@ -709,6 +729,8 @@ async function flushDirSizeQueue() {
                 totalSize: Number(result.totalSize) || 0,
                 totalSizeOnDisk: Number(result.totalSizeOnDisk) || 0,
                 partial: Boolean(result.partial || result.incomplete || result.sizePartial),
+                exact: result.exact !== false,
+                asOf: Number(result.asOf) || 0,
               });
             } else if (!(cachedDirSize(path) && typeof cachedDirSize(path) === 'object')) {
               dirSizeCache.set(path, 'error');
@@ -761,6 +783,7 @@ function cancelActiveDirSizeScan(clearQueue = false) {
     // 离开这棵目录树就把还没轮到的目录丢掉，别在别的页面上继续压磁盘。
     for (const path of dirSizeQueue) {
       if (dirSizeCache.get(path) === 'pending') dirSizeCache.delete(path);
+      dirSizeExactQueue.delete(path);
     }
     dirSizeQueue.clear();
   }
@@ -793,6 +816,29 @@ function requestDirSize(path, name, notify = false) {
   updateDirSizeDisplays(path);
   scheduleDirSizeFlush();
 }
+
+// 快照上的双击：明确要「现在的体积」，绕开索引回放和汇总缓存。
+function requestDirSizeExact(path, name, notify = true) {
+  if (!path) return;
+  dirSizeCache.delete(path);
+  dirSizeCache.set(path, 'pending');
+  dirSizeExactQueue.add(path);
+  dirSizeQueue.add(path);
+  if (notify) dirSizeNotify.set(path, name || path);
+  updateDirSizeDisplays(path);
+  scheduleDirSizeFlush();
+}
+
+document.addEventListener('dblclick', (event) => {
+  const cell = event.target?.closest?.('.dir-size-cell[data-size-path]');
+  if (!cell) return;
+  const path = cell.dataset.sizePath;
+  const value = cachedDirSize(path);
+  // 只有快照需要重算；已经精确的值再双击没有意义。
+  if (!value || typeof value !== 'object' || value.exact === false) {
+    requestDirSizeExact(path, '', true);
+  }
+});
 
 // 「全选」：把当前页所有目录行排进队列。队列本身一次只跑一个目录，
 // 所以这里是「全部都要算，但一个一个来」，不会同时压目标磁盘。

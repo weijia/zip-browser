@@ -332,6 +332,7 @@ async function handleApi(req, res, url) {
     const body = await readJson(req);
     const result = await startScanJob(body.paths, {
       refresh: body.refresh === true,
+      exactSize: body.exactSize === true,
       timeoutMs: Number(body.timeoutMs) || 0,
       maxDepth: Number(body.maxDepth) || undefined,
     });

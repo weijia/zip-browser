@@ -486,6 +486,8 @@ button.danger:hover:not(:disabled) { background: #a32d2d; }
 .dir-size-cell { min-width: 128px; white-space: normal; line-height: 1.45; }
 .dir-size-cell.size-pending { color: var(--text-3); }
 .dir-size-cell.size-known { color: var(--text); }
+/* 快照值：数字来自缓存，不是此刻实测，用弱一点的颜色区分。 */
+.dir-size-cell.size-snapshot { color: var(--text-2); font-style: italic; }
 .ex-open { margin-left: 6px; font-size: 11px; line-height: 1.4; padding: 1px 7px; color: #5f4b8b; background: #f2eefb; border: 1px solid #ddd3f0; border-radius: 99px; cursor: pointer; vertical-align: middle; }
 .ex-open:hover { background: #e7dffa; }
 .thumb-card .dl-add, .folder-chip .dl-add, .folder-chip .ex-open { position: relative; z-index: 2; }
