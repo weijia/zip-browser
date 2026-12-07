@@ -669,3 +669,39 @@ test('同一份计划点「撤」时只看被删的那一头，不把计划里�
   assert.equal(asDrop.some((line) => line.startsWith('到：')), false, '撤的时候不能说会搬到 E:');
   assert.equal(describeMoves([move], { asDrop: true }), '· Archive/2026/vol_A401-6B8F　1 份 · 2 KiB　G: 上只撤');
 });
+
+test('runDropCopy：删完文件顺手清镜像空目录，候选从深到浅且只碰 ufs', async () => {
+  const { connected } = fakeConnected();
+  const record = {
+    fileKey: 'vol:A401/x/a.bin',
+    targetId: 'vol:58D0',
+    remotePath: 'Archive/2026/vol_A401/x/a.bin',
+    contentHash: 'a'.repeat(64),
+    size: 100,
+    remoteName: 'a.bin',
+    targetKind: 'volume',
+  };
+  const { api, calls } = fakeApi({
+    '/api/fs/allow': {},
+    '/api/trash': { ok: true, trashed: 1, results: [{ path: 'G:\\ufs\\Archive\\2026\\vol_A401\\x\\a.bin', ok: true }] },
+    '/api/rmdir-empty': { ok: true, removed: [], kept: [] },
+  });
+  const result = await runDropCopy({ record, letter: 'G' }, { api, connected });
+  assert.equal(result.ok, true);
+
+  const prune = calls.find((call) => call.url === '/api/rmdir-empty');
+  assert.ok(prune, '删完要把变空的镜像目录收掉');
+  assert.equal(prune.body.paths[0], 'G:\\ufs\\Archive\\2026\\vol_A401\\x', '最深的父目录排第一');
+  assert.equal(prune.body.paths.at(-1), 'G:\\ufs\\Archive\\2026', '最深只到 <层>/<年>，层根与 ufs 根不动');
+  assert.ok(prune.body.paths.every((p) => p.startsWith('G:\\ufs\\')), '只碰落点树');
+  // 清目录失败不能反过来把这次撤除判成失败。
+  const failing = fakeApi({
+    '/api/fs/allow': {},
+    '/api/trash': { ok: true, trashed: 1, results: [{ path: 'x', ok: true }] },
+    '/api/rmdir-empty': () => { throw new Error('清目录炸了'); },
+  });
+  const fresh = fakeConnected();
+  const stillOk = await runDropCopy({ record, letter: 'G' }, { api: failing.api, connected: fresh.connected });
+  assert.equal(stillOk.ok, true, '清目录只是收尾，不能影响撤除结果');
+  assert.equal(fresh.writes.length, 1);
+});

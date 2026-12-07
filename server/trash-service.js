@@ -395,3 +395,50 @@ export async function reconcileWithDisk(results) {
   }
   return fixed;
 }
+
+/**
+ * 把镜像落点树里「已经空了」的目录从深往浅摘掉。
+ *
+ * 为什么只做空目录：`fs.rmdir` 在非空时自己抛 ENOTEMPTY，所以这里没有「先列一遍再判断空不空」
+ * 的竞态 —— 别人刚往里面放的文件不会被一起删掉。删不动的记 `kept`，不算失败。
+ *
+ * 只认 `<盘符>:\ufs\...` 且至少四段（`<盘符>` / `ufs` / `<层>` / `<年>`）：`ufs` 根、
+ * 层根都不动，层以下的内容层（年、卷、镜像路径）才允许消失；别的路径一律不碰。
+ */
+export async function rmdirEmptyDirs({ paths } = {}) {
+  if (!Array.isArray(paths) || paths.length === 0) return { ok: true, removed: [], kept: [] };
+  if (paths.length > MAX_TRASH_BATCH * 20) {
+    throw new HttpError(400, `一次最多清理 ${MAX_TRASH_BATCH * 20} 个目录，请分批`);
+  }
+  const seen = new Set();
+  const list = [];
+  for (const raw of paths) {
+    const abs = normalizeLocalPath(raw);
+    if (!P.isAbsolute(abs)) continue;
+    const k = key(abs);
+    const segments = k.split('\\').filter(Boolean);
+    if (segments.length < 4) continue;
+    if (segments[1] !== 'ufs') continue;
+    if (seen.has(k)) continue;
+    if (isProtectedPath(abs) || isInsideProtectedTree(abs)) continue;
+    seen.add(k);
+    list.push(abs);
+  }
+  // 深的先删：父目录要等子目录空出来才可能变空。
+  list.sort((a, b) => key(b).split('\\').length - key(a).split('\\').length);
+  const removed = [];
+  const kept = [];
+  for (const abs of list) {
+    try {
+      await fs.rmdir(abs);
+      removed.push(abs);
+    } catch (error) {
+      const code = String(error?.code || '');
+      kept.push({
+        path: abs,
+        reason: code === 'ENOTEMPTY' || code === 'EEXIST' ? '非空' : (code || error?.message || '删不掉'),
+      });
+    }
+  }
+  return { ok: true, removed, kept };
+}

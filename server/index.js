@@ -26,7 +26,7 @@ import { handleContent } from './content.js';
 import { handleThumb } from './thumb.js';
 import { getVersionInfo } from './version.js';
 import { getHostInfo } from './hostinfo.js';
-import { trashPaths } from './trash-service.js';
+import { trashPaths, rmdirEmptyDirs } from './trash-service.js';
 import {
   readCache, saveEntry as saveDriveEntry, updateEntry as updateDriveEntry,
   deleteEntry as deleteDriveEntry, ensureCacheRoot, ensureDataDir,
@@ -359,6 +359,13 @@ async function handleApi(req, res, url) {
       paths: body.paths,
       permanent: body.permanent === true,
     }));
+  }
+
+  // 写操作：把镜像落点树里已经空了的目录摘掉（只删空目录，非空一律跳过）。
+  // 搬/撤之后留下的空壳靠这个收尾，不动任何文件。
+  if (req.method === 'POST' && pathname === '/api/rmdir-empty') {
+    const body = await readJson(req);
+    return json(res, 200, await rmdirEmptyDirs({ paths: body.paths }));
   }
 
   // 只调起系统资源管理器（GUI），不读写文件内容、不执行用户提供的命令。
