@@ -490,13 +490,16 @@ function asArray(value) {
  * 只算「多出来的」，不算「不够的」——不够是 `diffSpec` 的 `write` 队列，两件事不能混在一个块里，
  * 否则「搬」和「删」会挨着出现在同一屏，点错一次的代价完全不同。
  *
- * 三条硬约束（每条都对应一次真实数据）：
+ * 四条硬约束（每条都对应一次真实数据）：
  * 1. **先核对存在性，再排序。** 账上写着 G: 有一份、盘上其实没有，这是常态；
  *    若先按「不同物理盘优先」排序，幽灵恰好是唯一落在另一块物理盘上的那份，会被优先保留，
  *    真副本反被判成多余。所以只有 `present` 的才进排序，`ghost` / `unknown` 只计数不参与。
  * 2. **原版算份额，但永不进可撤集合。** 源盘上的原版算它自己那一层的一份，
  *    顶不了别的层；`want` 里没有这一层时它只是账面超额，`droppable` 恒为 0。
  * 3. **份数够但不够散 ≠ 冗余。** 要求异地却不满足时标 `thin`，`droppable` 也归零——撤只会更薄。
+ * 4. **总账夹取：撤完不能低于规则要求的副本份数。** 每层独立算超额只是候选，
+ *    真正能撤几份还要看总账：`want` 记的是副本份数（原版不算），别层欠着的部分要先留给「挪」。
+ *    3 份全挤在 Archive、规则要 Cold×1 + Archive×1 时只能撤 1；2 份全在 Archive 时一份都不能撤。
  *
  * 纯函数：不读盘、不写盘。存在性由调用方（已按目录 `list` 过一遍的对账结果）以
  * `existence: Map<recordId, 'present' | 'ghost' | 'unknown'>` 传入；不传时一律按 `unknown`，
@@ -547,12 +550,47 @@ export function planRedundancy({
     }
 
     const tiers = [...new Set([...wantByTier.keys(), ...placedByTier.keys()])];
+    const onlineRank = (diskId) => (onlineOf(diskId) === true ? 0 : onlineOf(diskId) === false ? 1 : 2);
+    const verifiedOf = (item) => num(item.record?.verifiedAt, 0);
+    const freeOf = (diskId) => {
+      const value = freeRatioOf(diskId);
+      return value == null ? -1 : num(value, -1);
+    };
+    const pathRankOf = (item, tierValue) => (str(item.record?.remotePath).split('/')[0] === tierValue ? 0 : 1);
+
+    // 每层先各自算清「账上几份、够不够」，再统一夹一刀总账。
+    const perTier = [];
     for (const tier of tiers) {
       const wanted = wantByTier.get(tier) || { tier, count: 0, offsite: false };
       const items = (placedByTier.get(tier) || []).map((item) => ({ item, state: stateOf(item) }));
       const present = items.filter((entry) => entry.state === 'present').map((entry) => entry.item);
       const stale = items.filter((entry) => entry.state !== 'present').length;
-      const have = present.length;
+      perTier.push({
+        tier,
+        wanted,
+        present,
+        stale,
+        have: present.length,
+        copies: present.filter((item) => item.source !== true).length,
+      });
+    }
+
+    // 总账夹取：`want` 记的是「副本」份数，原版不算副本；原版所在层本身要份数时，那个名额才由原版占掉。
+    // 只按单层超额会多撤：某一层欠着的时候，别层多出来的那几份正是该挪过去还债的，删了就更还不上了。
+    const sourceItem = asArray(diff?.placed).find((item) => item?.source === true);
+    const sourceTier = str(sourceItem?.tier);
+    const wantTotal = [...wantByTier.values()].reduce((sum, want) => sum + num(want.count, 0), 0);
+    const needCopies = Math.max(0, wantTotal - (sourceTier && wantByTier.has(sourceTier) ? 1 : 0));
+    const haveCopies = perTier.reduce((sum, entry) => sum + entry.copies, 0);
+    const budget = Math.max(0, haveCopies - needCopies);
+
+    const tierPlans = [];
+    for (const entry of perTier) {
+      const tier = entry.tier;
+      const wanted = entry.wanted;
+      const present = entry.present;
+      const stale = entry.stale;
+      const have = entry.have;
       const surplus = Math.max(0, have - wanted.count);
       if (!surplus) continue;
 
@@ -561,13 +599,7 @@ export function planRedundancy({
       const keepCount = Math.min(wanted.count, present.length);
       const kept = [];
       const rest = [...present];
-      const onlineRank = (diskId) => (onlineOf(diskId) === true ? 0 : onlineOf(diskId) === false ? 1 : 2);
-      const verifiedOf = (item) => num(item.record?.verifiedAt, 0);
-      const pathRank = (item) => (str(item.record?.remotePath).split('/')[0] === tier ? 0 : 1);
-      const freeOf = (diskId) => {
-        const value = freeRatioOf(diskId);
-        return value == null ? -1 : num(value, -1);
-      };
+      const pathRank = (item) => pathRankOf(item, tier);
       const prefer = (a, b) => {
         if (a.source !== b.source) return a.source ? -1 : 1;
         const used = new Set(kept.map((item) => phys(item.diskId)).filter(Boolean));
@@ -590,8 +622,37 @@ export function planRedundancy({
 
       const perDisk = new Set(present.map((item) => phys(item.diskId)).filter(Boolean));
       const thin = wanted.offsite === true && wanted.count >= 2 && perDisk.size < wanted.count;
-      const drop = thin ? [] : rest.filter((item) => !item.source);
+      // 候选只是「层内多出来的」；最终撤几份由上面那把总账预算再卡一刀——预算小于候选，说明别层还欠着。
+      const candidates = thin ? [] : rest.filter((item) => !item.source);
+      tierPlans.push({ tier, wanted, present, stale, have, surplus, thin, kept, candidates, drop: [] });
+    }
 
+    // 只能撤预算里那几份时先撤谁：拿不准在不在的 → 离线的 → 核过但旧的 → 占着更满的盘 → 路径不在本层目录里的。
+    // 跟保留优先级反着来：留下的挑最该留的，撤掉的挑最不该留的。
+    const dropCandidates = [];
+    for (const plan of tierPlans) for (const item of plan.candidates) dropCandidates.push({ plan, item });
+    dropCandidates.sort((a, b) => {
+      const left = a.item;
+      const right = b.item;
+      if (onlineRank(left.diskId) !== onlineRank(right.diskId)) return onlineRank(right.diskId) - onlineRank(left.diskId);
+      if (verifiedOf(left) !== verifiedOf(right)) return verifiedOf(left) - verifiedOf(right);
+      if (pathRankOf(left, a.plan.tier) !== pathRankOf(right, b.plan.tier)) {
+        return pathRankOf(right, b.plan.tier) - pathRankOf(left, a.plan.tier);
+      }
+      if (freeOf(left.diskId) !== freeOf(right.diskId)) return freeOf(left.diskId) - freeOf(right.diskId);
+      return str(left.record?.remotePath).localeCompare(str(right.record?.remotePath));
+    });
+    let allow = budget;
+    for (const entry of dropCandidates) {
+      if (allow <= 0) break;
+      entry.plan.drop.push(entry.item);
+      allow -= 1;
+    }
+
+    for (const plan of tierPlans) {
+      const { tier, wanted, present, stale, have, surplus, thin, kept } = plan;
+      const drop = plan.drop;
+      const capped = plan.candidates.length - drop.length;
       rows.push({
         fileKey: str(diff?.fileKey),
         name: str(spec.name),
@@ -609,8 +670,9 @@ export function planRedundancy({
         droppable: drop.length,
         thin,
         stale,
+        capped,
         // 撤不了的那条为什么撤不了：页面按原因归堆，别把「只有原版」和「账上有盘上没有」混成一句。
-        heldReason: drop.length ? '' : stale > 0 ? 'stale' : present.length === 1 && present[0].source === true ? 'source-only' : 'other',
+        heldReason: drop.length ? '' : capped > 0 ? 'capped' : stale > 0 ? 'stale' : present.length === 1 && present[0].source === true ? 'source-only' : 'other',
         drop: drop.map((item) => ({
           recordId: str(item.record?.id),
           diskId: str(item.diskId),

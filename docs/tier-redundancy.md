@@ -35,7 +35,10 @@ placed      = [source 项（如果有）+ status === 'active' 且能折算出 ti
 want(tier)  = Σ spec.copies[tier].count
 have(tier)  = |{ p ∈ placed : p.tier === tier }|        // 含 source，但 source 只算在它自己那块盘所属的层
 surplus(tier) = max(0, have(tier) − want(tier))
-droppable(tier) = surplus(tier) 里真实可撤的份数         // source 永不计入
+needCopies  = Σ want(tier) − (原版所在层本身要份数 ? 1 : 0)   // want 记的是副本份数，原版不算副本
+haveCopies  = |{ p ∈ placed : p 不是原版 }|
+budget      = max(0, haveCopies − needCopies)                 // 总账：这一轮最多能撤几份
+droppable(tier) = surplus(tier) 的候选里被 budget 允许撤的那几份 // source 永不计入
 ```
 
 **源盘上的原版算不算：算一份，但只算在它自己所在的层。**
@@ -53,8 +56,12 @@ C: 登记在 `Hot`，所以 `WIN系统专用` 的 3 个原版顶的是 `Hot` 的
 
 四条硬规则：
 
-1. **按层算，不做全局差。** `want = Archive×2`、`have = Archive×1 + Hot×2` 时全局相等，但 Archive 缺一份、Hot 多两份。
-   只有 `have(tier) > want(tier)` 的那个层出 `drop`。
+1. **按层算超额，但按总账封顶。** `want = Archive×2`、`have = Archive×1 + Hot×2` 时全局相等，
+   但 Archive 缺一份、Hot 多两份——不能因为「总数一样」就当没事，只有 `have(tier) > want(tier)` 的层才出候选。
+   反过来也不能只按层撤：`want = Cold×1 + Archive×1`、`have = Archive×3` 时 Archive 账面多 2 份，
+   可 Cold 一份都没有——撤 2 份就只剩 1 份副本，低于规则要的 2 份，C: 上那份原版也补不上。
+   所以 `droppable ≤ min(Σsurplus, haveCopies − needCopies)`；被总账卡住的那几份标 `capped`，
+   页面写「得留着挪过去」，它本来就是该 `write` 到欠账那层的那一份。
 2. **幽灵不算份额。** `status ∈ {missing, deleted, conflict, failed, skipped}` 一律不进 `have`
    （`diffSpec:610-612` 已经是这个口径，判定要复用，不许换成 `byFileKey.length`——`copiesOf`
    （`tier-model.js:1350`）就是把所有状态都数进去了，那列数字偏大）。
@@ -218,11 +225,11 @@ P0 已落地（`7865bc6`），全量 578 例 577 过 1 skip 0 fail：
 
 | 位置 | 做了什么 |
 |---|---|
-| `web/tier-placement.js` | `planRedundancy()`：按层判定 + K1~K6 贪心保留集；`heldReason` 区分「只有原版」与「账上有盘上没有」 |
+| `web/tier-placement.js` | `planRedundancy()`：按层判定 + 总账夹取 + K1~K6 贪心保留集；`heldReason` 区分「只有原版」「账上有盘上没有」「得留着挪」 |
 | `web/tier-model.js` | `dashboardView` / `composeTierView` 产出 `redundancy`，`redundancyExistence` 透传 |
-| `web/tier-view.js` | `redundancyHtml()`：目录行六列；撤不了的按原因归堆成一句话 |
+| `web/tier-view.js` | `redundancyHtml()`：目录行六列；撤不了的按原因归堆成一句话；`capped` 行写「得留着挪过去」 |
 | `web/tier-dashboard.js` | `probeCopyExistence()`：按父目录分组 list，缺失=`ghost`、读不到或 size 不符=`unknown` |
-| `tests/tier-redundancy.test.mjs` | 15 例（含 T10b 原因分类、T11/T12/T12b 渲染） |
+| `tests/tier-redundancy.test.mjs` | 22 例（含 T10b 原因分类、T11/T12/T12b/T19 渲染、T16/T17 总账夹取、T18 原版占名额） |
 
 用 12-06 快照 + 真盘核对跑真实数据的结果：可撤 0 份、85 条「只有原版落在 Hot」。
 `WIN系统专用` 正是 2 份合规（G: 那条是幽灵，不参与份额），与实测一致。
@@ -241,3 +248,16 @@ P1 / P2 未开始；`copiesOf` 与 `have` 的统计口径差异也还没合。
 用在线配置 + 12-06 快照跑出来的：**554 份、9.23 GiB，落在 D:/G:/I:**；
 换成完整的快照配置则是 **545 份、2.27 GiB、没有盘符**（`Cold` 空 + 网盘两条），
 说明这批层外副本主要是配置缺层，不是账本坏了。
+
+### 11.2 总账夹取（2026-12-07）
+
+原来的 `droppable` 只按单层 `surplus` 算，`have=Archive×3`、`want=Cold×1 + Archive×1` 时会判「可撤 2 份」——
+撤完只剩 1 份副本，比规则要的 2 份还少。补法（`tier-placement.js:578-585`）：
+
+- `needCopies = Σ want − (原版所在层本身要份数 ? 1 : 0)`，`want` 记的是副本份数，原版不算副本；
+- `haveCopies` 只数副本，`budget = max(0, haveCopies − needCopies)`；
+- 每层仍按 K1~K6 挑保留集，剩下的进候选；**再按 `budget` 封顶**，撤谁先按「拿不准在不在 → 离线 → 核验旧 → 盘更满 → 路径不合层」排序（`:630-650`）；
+- 没被预算放行的候选标 `capped`，`heldReason='capped'`，页面写「得留着挪过去」。
+
+用「在线配置 + 补回 Archive 6 块盘」的临时配置重跑：`WIN系统专用` 3 个文件从「3 条各撤 1 份」变成
+**0 份可撤、3 条 `capped`**——`Cold`(J:) 上 0 份，多出来的那份该 `write` 到 J:，不是删。

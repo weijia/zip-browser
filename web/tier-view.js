@@ -726,6 +726,7 @@ export function redundancyHtml(view) {
         have: row.have,
         surplus: 0,
         droppable: 0,
+        capped: 0,
         bytes: 0,
         stale: 0,
         thin: false,
@@ -735,6 +736,7 @@ export function redundancyHtml(view) {
     const bucket = buckets.get(key);
     bucket.surplus += row.surplus;
     bucket.droppable += row.droppable;
+    bucket.capped += Number(row.capped) || 0;
     bucket.stale += row.stale;
     bucket.thin = bucket.thin || row.thin === true;
     for (const item of row.drop || []) {
@@ -749,11 +751,13 @@ export function redundancyHtml(view) {
     const pathHint = bucket.drops.slice(0, 2).map((item) => `${item.letter ? `${item.letter}:` : item.diskId}\\${String(item.remotePath).replace(/\//g, '\\')}`).join('\n');
     const note = bucket.thin
       ? `<span class="tier-blocked" title="份数够了，但几份挤在同一块物理盘上，坏了会一起丢——这时撤只会更薄">同盘，先别撤</span>`
-      : bucket.droppable
-        ? (bucket.stale ? `<span class="tier-hint-inline" title="账上还有 ${bucket.stale} 份，盘上没有——撤之前先对账，别把账面的份数当成手里的备份">另有 ${bucket.stale} 份只在账上</span>` : '')
-        : bucket.stale
-          ? `<span class="tier-hint-inline" title="账上还有 ${bucket.stale} 份，盘上没有——先对账，别按账面撤">账上多 ${bucket.stale} 份（盘上没有）</span>`
-          : '';
+      : bucket.capped
+        ? `<span class="tier-blocked" title="这一层的超额里有一部分得留着挪去还欠着的那层：撤完的总份数不能低于规则要求的份数">${bucket.droppable ? `另有 ${bucket.capped} 份得留着挪过去` : '别的层还欠着，撤了就低于规则要的总份数'}</span>`
+        : bucket.droppable
+          ? (bucket.stale ? `<span class="tier-hint-inline" title="账上还有 ${bucket.stale} 份，盘上没有——撤之前先对账，别把账面的份数当成手里的备份">另有 ${bucket.stale} 份只在账上</span>` : '')
+          : bucket.stale
+            ? `<span class="tier-hint-inline" title="账上还有 ${bucket.stale} 份，盘上没有——先对账，别按账面撤">账上多 ${bucket.stale} 份（盘上没有）</span>`
+            : '';
     return `<tr>
       <td class="tier-file" title="${esc(label)}">${esc(label)}<span class="tier-dir-sub">${bucket.tier} · 要求 ${bucket.want} 份，实际 ${bucket.have} 份</span></td>
       <td class="num">${bucket.surplus}</td>
@@ -765,15 +769,18 @@ export function redundancyHtml(view) {
     </tr>`;
   }).join('');
 
-  const heldBy = { sourceOnly: [], stale: [], other: [] };
+  const heldBy = { sourceOnly: [], stale: [], capped: [], other: [] };
   for (const row of held) {
-    const bucket = row.heldReason === 'source-only' ? heldBy.sourceOnly : row.heldReason === 'stale' ? heldBy.stale : heldBy.other;
-    bucket.push(row);
+    const key = row.heldReason === 'source-only' ? 'sourceOnly' : row.heldReason === 'stale' ? 'stale' : row.heldReason === 'capped' ? 'capped' : 'other';
+    heldBy[key].push(row);
   }
   const tiersOf = (list) => uniqueSorted(list.map((row) => row.tier)).map((tier) => esc(tier)).join('、');
   const heldParts = [];
   if (heldBy.sourceOnly.length) {
     heldParts.push(`${heldBy.sourceOnly.length} 条只有原版落在 ${tiersOf(heldBy.sourceOnly)}（规则不要求这一层，原版撤不得）`);
+  }
+  if (heldBy.capped.length) {
+    heldParts.push(`${heldBy.capped.length} 条超额得留着挪去别的层（撤了就不够规则要的总份数）`);
   }
   if (heldBy.stale.length) {
     heldParts.push(`${heldBy.stale.length} 条账上有、盘上没核到（先去对账）`);
@@ -793,7 +800,8 @@ export function redundancyHtml(view) {
     : '';
   return `<div class="tier-block" data-tier-block="redundancy">
     <div class="tier-block-title">冗余副本 <span class="tier-count">${plan.actionableFiles || 0} 个文件 · 可撤 ${plan.droppableCopies || 0} 份 · ${esc(formatBytes(plan.droppableBytes || 0))}</span></div>
-    <p class="tier-note">份数<b>按层算</b>：某一层比规则要求多出来的才算冗余，别的层缺的不会被这里多的抵掉。
+    <p class="tier-note">份数<b>按层算</b>：某一层比规则要求多出来的才算冗余，别的层缺的那份不会被这里多的抵掉；
+    但撤多少还要<b>看总账</b>——撤完的副本份数不能低于规则要求的总份数，别的层还欠着时，超出来的那几份得留着挪过去，先不删。
     只列<b>核对过确实在盘上</b>的那几份；源盘上的原版算份额，但永远不进可撤集合。
     这一块目前只做判断，撤除按钮接在执行阶段；先看清楚「多的是哪一份、在哪块盘」。</p>
     ${body ? `<div class="tier-table-wrap"><table class="tier-table">
