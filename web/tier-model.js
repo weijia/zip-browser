@@ -1497,6 +1497,56 @@ export function dashboardView(input = {}) {
     });
   }
 
+  // 副本对账：账上写着 active、盘上未必还有。
+  // 只按「本机的卷」聚合：网盘（net:…）不是本机路径，没法用 /api/list 核对；
+  // 没有盘符的卷一律按「未挂载」处理——对账时跳过，宁可漏判，也不能把「盘没插」
+  // 当成「文件没了」，一张 deleted 记错会把真的那份副本从账上抹掉。
+  const reconcile = { disks: [], records: 0, bytes: 0 };
+  if (copyIndex?.byId instanceof Map) {
+    const per = new Map();
+    for (const record of copyIndex.byId.values()) {
+      if (!record || record.status !== 'active') continue;
+      const diskId = str(record.targetId);
+      if (!diskId.startsWith('vol:')) continue;
+      const letter = letterByVolume.get(bareDiskId(diskId)) || '';
+      let row = per.get(diskId);
+      if (!row) {
+        row = {
+          diskId,
+          letter,
+          mounted: Boolean(letter),
+          tier: tierOfDisk(diskId, cfg) || '',
+          diskRecords: 0,
+          files: new Set(),
+          bytes: 0,
+        };
+        per.set(diskId, row);
+      }
+      row.diskRecords += 1;
+      row.files.add(str(record.fileKey));
+      row.bytes += num(record.size, 0);
+    }
+    reconcile.disks = [...per.values()]
+      .map((row) => ({
+        diskId: row.diskId,
+        letter: row.letter,
+        mounted: row.mounted,
+        tier: row.tier,
+        records: row.diskRecords,
+        files: row.files.size,
+        bytes: row.bytes,
+      }))
+      // 能核对的排前面（那才是能动手的），同组内按体积从大到小。
+      .sort((a, b) => (Number(b.mounted) - Number(a.mounted)) || (b.bytes - a.bytes));
+    reconcile.records = reconcile.disks.reduce((sum, row) => sum + row.records, 0);
+    reconcile.bytes = reconcile.disks.reduce((sum, row) => sum + row.bytes, 0);
+  }
+  for (const row of reconcile.disks) {
+    if (row.mounted || !row.records) continue;
+    // 没挂载不是错，但它意味着这些记录现在核对不了，页面必须说清而不是显示「全部正常」。
+    degraded.push(`${row.diskId} 当前没有盘符，账上 ${row.records} 份副本无法核对`);
+  }
+
   const files = diffs.map((item) => ({
     fileKey: item.fileKey,
     name: item.spec?.name || '',
@@ -1536,6 +1586,7 @@ export function dashboardView(input = {}) {
     queue,
     groups,
     rebalance,
+    reconcile,
     files,
     summary,
     tiers: cfg.tiers.map((tier) => ({

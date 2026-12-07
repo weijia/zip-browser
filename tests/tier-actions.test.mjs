@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { runMigrateDir, runDropDir } from '../web/tier-actions.js';
+import { runMigrateDir, runDropDir, runReconcileDisk } from '../web/tier-actions.js';
 import { readCopyRecords } from '../web/copy-store.js';
 
 /** 一个够 appendShard 用的数据组假实现：真写进临时目录，后面能读回来核对。 */
@@ -127,4 +127,123 @@ test('runDropDir：撤一个嵌套目录，也按父目录分组删并标 delete
   const records = await readCopyRecords(connected, 'vol:58D0-CCB4');
   assert.equal(records.length, 3);
   assert.ok(records.every((record) => record.status === 'deleted'));
+});
+
+/**
+ * 假 /api/list：按目录返回预先摆好的条目，目录不存在就抛（服务端实测是 404）。
+ * 键统一小写，因为 Windows 路径不分大小写。
+ */
+function fakeListApi(tree = {}) {
+  const calls = [];
+  const lower = (value) => String(value).replace(/\//g, '\\').toLowerCase();
+  const byDir = new Map(Object.entries(tree).map(([dir, items]) => [lower(dir), items]));
+  const api = async (url, init = {}) => {
+    calls.push({ url, body: init.body ? JSON.parse(init.body) : {} });
+    if (url === '/api/fs/allow') return { ok: true };
+    const match = /^\/api\/list\?path=(.+)$/.exec(url);
+    if (!match) throw new Error(`未知接口 ${url}`);
+    const abs = lower(decodeURIComponent(match[1]));
+    const entries = byDir.get(abs);
+    if (!entries) {
+      const error = new Error('未找到');
+      error.status = 404;
+      throw error;
+    }
+    return { path: abs, items: entries };
+  };
+  return { api, calls };
+}
+
+const reconcileRecord = (name, { size = 1024, dir = 'Archive/2026/vol_A401-6B8F/Users/vivia/Documents/WIN系统专用' } = {}) => ({
+  fileKey: `vol:A401-6B8F/Users/vivia/Documents/WIN系统专用/${name}`,
+  contentHash: 'sha256:aa',
+  size,
+  targetId: 'vol:58D0-CCB4',
+  targetKind: 'volume',
+  remotePath: `${dir}/${name}`,
+  status: 'active',
+});
+
+test('runReconcileDisk：父目录在、文件确实不在 → 只给这一条写 deleted', async () => {
+  const { connected } = await tempGroup();
+  const dirAbs = 'g:\\ufs\\Archive\\2026\\vol_A401-6B8F\\Users\\vivia\\Documents\\WIN系统专用';
+  // 盘上只剩 a.doc，且大小与账上一致；b.mp4 已经不在了。
+  const { api, calls } = fakeListApi({
+    'g:\\ufs': [{ name: 'Archive', dir: true }],
+    [dirAbs]: [{ name: 'a.doc', dir: false, size: 1024 }],
+  });
+  const records = [reconcileRecord('a.doc'), reconcileRecord('b.mp4')];
+
+  const result = await runReconcileDisk({ diskId: 'vol:58D0-CCB4', letter: 'G', records }, { api, connected });
+  assert.equal(result.ok, true, result.message);
+  assert.equal(result.missing, 1);
+  assert.match(result.message, /1 条判为盘上已不在/);
+  assert.match(result.message, /1 条仍在盘上/);
+
+  const written = await readCopyRecords(connected, 'vol:58D0-CCB4');
+  assert.equal(written.length, 1, '只有确实不在的那一条记账');
+  assert.equal(written[0].status, 'deleted');
+  assert.equal(written[0].remotePath, records[1].remotePath);
+
+  // 一个目录只 list 一次，不是逐文件 stat。
+  const listCalls = calls.filter((call) => call.url.startsWith('/api/list'));
+  assert.equal(listCalls.length, 2, `根 + 一个父目录，实际 ${listCalls.length}`);
+});
+
+test('runReconcileDisk：父目录读不到就不动账（宁可漏判，不能把移走的目录当删掉）', async () => {
+  const { connected } = await tempGroup();
+  // 根在，但父目录整个没了（用户整目录删除/改名都长这样）。
+  const { api } = fakeListApi({ 'g:\\ufs': [{ name: 'Archive', dir: true }] });
+  const result = await runReconcileDisk({
+    diskId: 'vol:58D0-CCB4',
+    letter: 'G',
+    records: [reconcileRecord('a.doc'), reconcileRecord('b.mp4')],
+  }, { api, connected });
+
+  assert.equal(result.ok, false, '有读不到的目录就不能报「全部核对完」');
+  assert.equal(result.missing, 0);
+  assert.match(result.message, /2 条目录读不到/);
+  const written = await readCopyRecords(connected, 'vol:58D0-CCB4');
+  assert.equal(written.length, 0, '目录读不到时一条 deleted 都不能写');
+});
+
+test('runReconcileDisk：盘没挂载、或 <盘符>:\\ufs 读不到，整盘跳过', async () => {
+  const { connected } = await tempGroup();
+  const records = [reconcileRecord('a.doc')];
+
+  const noLetter = await runReconcileDisk({ diskId: 'vol:58D0-CCB4', letter: '', records }, {
+    api: fakeListApi({}).api,
+    connected,
+  });
+  assert.equal(noLetter.ok, false);
+  assert.match(noLetter.message, /没有盘符/);
+
+  // 盘符还在，但卷已经换成另一块（\ufs 根不存在）：也不能把文件判成没了。
+  const wrongVolume = await runReconcileDisk({ diskId: 'vol:58D0-CCB4', letter: 'G', records }, {
+    api: fakeListApi({}).api,
+    connected,
+  });
+  assert.equal(wrongVolume.ok, false);
+  assert.match(wrongVolume.message, /读不到 G:\\ufs/);
+  const written = await readCopyRecords(connected, 'vol:58D0-CCB4');
+  assert.equal(written.length, 0);
+});
+
+test('runReconcileDisk：同名文件大小变了不标 deleted（内容已经换人了）', async () => {
+  const { connected } = await tempGroup();
+  const dirAbs = 'g:\\ufs\\Archive\\2026\\vol_A401-6B8F\\Users\\vivia\\Documents\\WIN系统专用';
+  const { api } = fakeListApi({
+    'g:\\ufs': [{ name: 'Archive', dir: true }],
+    [dirAbs]: [{ name: 'a.doc', dir: false, size: 2048 }],
+  });
+  const result = await runReconcileDisk({
+    diskId: 'vol:58D0-CCB4',
+    letter: 'G',
+    records: [reconcileRecord('a.doc', { size: 1024 })],
+  }, { api, connected });
+
+  assert.equal(result.missing, 0);
+  assert.match(result.message, /1 条同名但大小不符/);
+  const written = await readCopyRecords(connected, 'vol:58D0-CCB4');
+  assert.equal(written.length, 0);
 });

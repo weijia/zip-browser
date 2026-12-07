@@ -33,6 +33,7 @@ import {
   runDropDisk,
   runRebalanceDisk,
   runMigrateDir,
+  runReconcileDisk,
 } from './tier-actions.js';
 import { renderTierHtml, tierSidebarHtml, tierBlocks, when, formatBytes, TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH } from './tier-view.js';
 import { describeMove, describeMoves } from './tier-placement.js';
@@ -151,6 +152,14 @@ export function initTierDashboard(options = {}) {
     if (migrateDirButton) {
       event.preventDefault();
       runSingleMigrate(migrateDirButton).catch((error) => {
+        if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
+      });
+      return;
+    }
+    const reconcileButton = event.target?.closest?.('[data-action="tier-reconcile-disk"]');
+    if (reconcileButton) {
+      event.preventDefault();
+      runDiskReconcile(reconcileButton).catch((error) => {
         if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
       });
       return;
@@ -454,6 +463,49 @@ async function runDiskDrop(button) {
       status: hooks.status,
       onProgress: ({ done, total }) => { button.textContent = `第 ${done + 1}/${total} 个目录…`; },
     });
+  } finally {
+    button.dataset.running = '';
+    button.disabled = false;
+    button.textContent = label;
+  }
+  const view = await refreshInPlace({ rereadFacts: true, records: result.records, message: result.message });
+  if (!view) {
+    cache = null;
+    await renderTierDashboard({ kind: 'tier', path: '/refresh' });
+  }
+  if (!result.ok && typeof hooks.status === 'function') hooks.status(result.message, true);
+}
+
+/**
+ * 「副本对账」：只核对，不动文件。
+ *
+ * 确认框里先把「拿多少条记录去核、体积多大」说清——这一步不会删任何文件，
+ * 但会往账本追加 deleted，写错了副本数就少一份，所以同样要先问一句。
+ */
+async function runDiskReconcile(button) {
+  if (button.dataset.running === '1') return;
+  const diskId = button.dataset.diskId || '';
+  const letter = String(button.dataset.letter || '').replace(/:$/, '').toUpperCase();
+  const index = lastSnapshot?.copyIndex;
+  const records = index?.byId instanceof Map
+    ? [...index.byId.values()].filter((record) => record && record.status === 'active' && String(record.targetId) === diskId)
+    : [];
+  if (!records.length) {
+    if (typeof hooks.status === 'function') hooks.status('账上这块盘已经没有 active 记录，刷新一下再看', true);
+    return;
+  }
+  if (!letter) {
+    if (typeof hooks.status === 'function') hooks.status(`${diskId} 现在没有盘符，插上这块盘再对`, true);
+    return;
+  }
+  const bytes = records.reduce((sum, record) => sum + (Number(record.size) || 0), 0);
+  if (!confirmDestructive(`对账 ${letter}:？\n\n拿账上这 ${records.length} 条 active 记录（${formatBytes(bytes)}）去 ${letter}: 上逐个核对。\n\n只会把「父目录还在、文件确实不在」的记录标 deleted（只改账，不删文件）。盘没挂载、目录读不到的一律不动。`)) return;
+  button.dataset.running = '1';
+  button.disabled = true;
+  const label = button.textContent;
+  let result;
+  try {
+    result = await runReconcileDisk({ diskId, letter, records }, { api: hooks.api, status: hooks.status });
   } finally {
     button.dataset.running = '';
     button.disabled = false;

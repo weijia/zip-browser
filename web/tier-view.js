@@ -652,6 +652,49 @@ function rebalanceHtml(view) {
   </div>`;
 }
 
+/**
+ * 副本对账：账上有、盘上未必有。
+ *
+ * 只干一件事：把「卷还是那块卷、父目录还在、文件确实不在」的记录标成 deleted。
+ * 盘没挂载、根目录不在、父目录读不到，一律算「无法核对」——不写账。
+ * 记错一条 deleted，比留着一条幽灵记录危险得多：副本数会凭空少一份。
+ */
+function reconcileHtml(view) {
+  const rows = Array.isArray(view.reconcile?.disks) ? view.reconcile.disks : [];
+  if (!rows.length) return '';
+  const total = Number(view.reconcile.records || 0);
+  const totalBytes = Number(view.reconcile.bytes || 0);
+  const body = rows.map((row) => {
+    const runText = row.letter ? `${esc(row.letter)}:` : esc(row.diskId);
+    const tierText = row.tier || '未登记';
+    const trigger = row.mounted
+      ? `<button type="button" class="tv-mini tier-run" data-action="tier-reconcile-disk"
+          data-disk-id="${esc(row.diskId)}" data-letter="${esc(row.letter)}"
+          title="拿账上这 ${row.records} 条去 ${esc(row.letter)}: 上逐个核；只有「父目录在、文件不在」才标 deleted，盘没挂载或目录读不到一律不动账">对账这块盘</button>`
+      : '<span class="tier-hint-inline">没有盘符，跳过</span>';
+    return `<tr>
+      <td class="mono">${runText}<span class="tier-hint-inline">${esc(tierText)}</span></td>
+      <td class="num">${row.records}</td>
+      <td class="num">${row.files}</td>
+      <td class="num">${esc(formatBytes(row.bytes))}</td>
+      <td>${row.mounted
+        ? `拿账上的绝对路径去 ${esc(row.letter)}:\\${esc(TIER_ROOT_DIRNAME)}\\… 逐个核对`
+        : '这块盘现在没挂载：账上的记录一条都不动，插上盘再对'}</td>
+      <td class="tier-action">${trigger}</td>
+    </tr>`;
+  }).join('');
+  return `<div class="tier-block" data-tier-block="reconcile">
+    <div class="tier-block-title">副本对账 <span class="tier-count">账上 ${total} 条 active · ${esc(formatBytes(totalBytes))} · ${rows.length} 块盘</span></div>
+    <p class="tier-note">账本只认<b>盘上的事实</b>：文件被你在资源管理器里删掉、目录被整体移走之后，记录还会一直是 active，副本数就会虚高。
+    对账只做一件事——<b>卷还是那块卷、父目录还在、文件确实不在</b>，才把这条记录标 deleted（只改账，不删文件、不复制）。
+    盘没挂载、<span class="mono">\\${esc(TIER_ROOT_DIRNAME)}</span> 根不在、父目录读不到，一律算「无法核对」，一条都不改：宁可漏判，也不能把「盘没插」当成「文件没了」。</p>
+    <div class="tier-table-wrap"><table class="tier-table">
+      <thead><tr><th>盘</th><th class="num">账上记录</th><th class="num">文件数</th><th class="num">体积</th><th>怎么核</th><th class="tier-action-head">操作</th></tr></thead>
+      <tbody>${body}</tbody>
+    </table></div>
+  </div>`;
+}
+
 function devicesHtml(view) {
   if (!view.devices?.length) {
     return `<div class="tier-block" data-tier-block="devices"><div class="tier-block-title">盘与层</div><p class="tier-note">配置里还没有登记任何盘。</p></div>`;
@@ -896,7 +939,7 @@ export function renderTierHtml(view) {
     <div class="stage-scroll tier-scroll">
       ${view.missingConfig ? '' : cardsHtml(view)}
       ${fleetHtml(view)}
-      ${view.missingConfig ? missingConfigHtml(view) : `${alertsHtml(view)}${groupsHtml(view)}${rebalanceHtml(view)}${queueHtml(view)}${devicesHtml(view)}`}
+      ${view.missingConfig ? missingConfigHtml(view) : `${alertsHtml(view)}${groupsHtml(view)}${rebalanceHtml(view)}${reconcileHtml(view)}${queueHtml(view)}${devicesHtml(view)}`}
       ${tierEditorHtml(view)}
       ${view.missingConfig ? '' : `${rulesHtml(view)}${labelsHtml(view)}${aliasHtml(view)}`}
     </div>`;
@@ -915,6 +958,7 @@ export function tierBlocks(view) {
     alerts: view.missingConfig ? '' : alertsHtml(view),
     groups: view.missingConfig ? '' : groupsHtml(view),
     rebalance: view.missingConfig ? '' : rebalanceHtml(view),
+    reconcile: view.missingConfig ? '' : reconcileHtml(view),
     queue: view.missingConfig ? '' : queueHtml(view),
     devices: view.missingConfig ? '' : devicesHtml(view),
     editor: tierEditorHtml(view),

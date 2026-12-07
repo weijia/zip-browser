@@ -1011,6 +1011,151 @@ export async function runDropDir(move = {}, deps = {}) {
   return { ok: failures.length === 0, records, message };
 }
 
+/**
+ * 副本对账：拿账上这块盘的 active 记录，去盘上逐个核对「文件还在不在」。
+ *
+ * 只做一件事：**卷还是那块卷、父目录还在、文件确实不在** → 写一条 deleted。
+ * 三层判定缺一不可，任何一层含糊都算「无法核对」，一条都不改：
+ * - 没有盘符 = 盘没挂载，直接退出（盘符会被别的卷复用，不能拿字母当身份）；
+ * - `<盘符>:\ufs` 读不到 = 卷不对或根不在，整盘跳过；
+ * - 父目录读不到 = 目录被改名/整体移走，这份文件的下落说不清，跳过。
+ *
+ * 从不删文件、从不复制：这是「账跟不上盘」的修补，不是清理动作。
+ */
+export async function runReconcileDisk(disk = {}, deps = {}) {
+  const { api, status, connected } = deps;
+  if (typeof api !== 'function') throw new Error('缺少 api 通道，无法执行');
+  const diskId = String(disk.diskId || '');
+  const letter = String(disk.letter || '').replace(/:$/, '').trim().toUpperCase();
+  if (!diskId) throw new Error('不知道要对哪块盘');
+  if (!letter) {
+    const message = `${diskId} 现在没有盘符（没挂载），一条记录都不动`;
+    if (typeof status === 'function') status(message);
+    return { ok: false, checked: 0, missing: 0, records: [], message };
+  }
+  const records = (Array.isArray(disk.records) ? disk.records : [])
+    .filter((record) => record && record.status === 'active'
+      && String(record.targetId) === diskId && record.remotePath);
+  if (!records.length) {
+    return { ok: true, checked: 0, missing: 0, records: [], message: `${letter}: 上没有需要核对的记录` };
+  }
+
+  // 按父目录分组：一次 list 拿一个目录的全部条目，比逐文件 stat 快，也不会打成请求风暴。
+  const groups = new Map();
+  for (const record of records) {
+    const abs = copyAbsolutePath(letter, record.remotePath);
+    if (!abs) continue;
+    const cut = abs.lastIndexOf('\\');
+    const dirAbs = cut > 2 ? abs.slice(0, cut) : abs;
+    const key = dirAbs.toLowerCase();
+    if (!groups.has(key)) groups.set(key, { dir: dirAbs, items: [] });
+    groups.get(key).items.push({ record, abs });
+  }
+  if (!groups.size) {
+    return { ok: true, checked: 0, missing: 0, records: [], message: '这些记录没有可用的落点路径，没法核' };
+  }
+
+  const rootAbs = `${letter}:\\${TIER_ROOT_DIRNAME}`;
+  try {
+    await api('/api/fs/allow', {
+      method: 'POST',
+      body: JSON.stringify({ paths: [rootAbs, ...new Set([...groups.values()].map((group) => group.dir))] }),
+    });
+    await api(`/api/list?path=${encodeURIComponent(rootAbs)}`);
+  } catch (error) {
+    const message = `读不到 ${rootAbs}（${error?.message || error}）——这块盘现在的卷可能不是账上那一块，${records.length} 条记录一条都不动`;
+    if (typeof status === 'function') status(message, true);
+    return { ok: false, checked: 0, missing: 0, records: [], message };
+  }
+
+  const missing = [];      // 父目录在、名字确实不在 → 可以标 deleted
+  const unreadable = [];   // 目录读不到 → 说不清，不动账
+  const changed = [];      // 名字在但大小/类型对不上 → 内容已经换人，也不动账
+  for (const group of groups.values()) {
+    let items;
+    try {
+      const listing = await api(`/api/list?path=${encodeURIComponent(group.dir)}`);
+      items = Array.isArray(listing?.items) ? listing.items : [];
+    } catch (error) {
+      for (const item of group.items) {
+        unreadable.push({ ...item, dir: group.dir, reason: `目录读不到（${error?.message || error}）` });
+      }
+      continue;
+    }
+    const files = new Map();
+    for (const entry of items) {
+      if (entry?.dir) continue;
+      files.set(String(entry?.name || '').toLowerCase(), entry);
+    }
+    for (const item of group.items) {
+      const name = String(item.abs.split('\\').pop() || '').toLowerCase();
+      const hit = files.get(name);
+      if (!hit) {
+        missing.push({ ...item, dir: group.dir });
+        continue;
+      }
+      const size = Number(item.record.size);
+      const actual = Number(hit.size);
+      if (Number.isFinite(size) && size > 0 && Number.isFinite(actual) && actual !== size) {
+        changed.push({ ...item, dir: group.dir, reason: `同名文件大小变了（账上 ${size}｜盘上 ${actual}）` });
+        continue;
+      }
+      unreadable.push({ ...item, dir: group.dir, reason: '文件还在，不用动' , present: true });
+    }
+  }
+
+  const present = unreadable.filter((item) => item.present);
+  const unknown = unreadable.filter((item) => !item.present);
+  let deletedRecords = [];
+  if (missing.length) {
+    const conn = connected || getConnectedFs();
+    if (!conn?.fp) {
+      const message = `核对完：${missing.length} 条确实不在盘上，但数据组未就绪，没有记账`;
+      if (typeof status === 'function') status(message, true);
+      return { ok: false, checked: records.length, missing: missing.length, records: [], message, missingItems: missing };
+    }
+    const rows = missing
+      .map((item) => makeCopyRecord({
+        fileKey: item.record.fileKey,
+        contentHash: item.record.contentHash,
+        size: item.record.size,
+        targetId: diskId,
+        targetKind: item.record.targetKind || 'volume',
+        remotePath: item.record.remotePath,
+        status: 'deleted',
+      }))
+      .filter(Boolean);
+    try {
+      await appendCopyRecords(conn, { targetId: diskId, records: rows });
+      deletedRecords = rows;
+    } catch (error) {
+      const message = `${missing.length} 条确实不在盘上，但记账失败：${error?.message || error}`;
+      if (typeof status === 'function') status(message, true);
+      return { ok: false, checked: records.length, missing: missing.length, records: [], message, missingItems: missing };
+    }
+  }
+
+  const bytes = missing.reduce((sum, item) => sum + (Number(item.record.size) || 0), 0);
+  const parts = [];
+  if (missing.length) parts.push(`${missing.length} 条判为盘上已不在，已标 deleted（${formatMoved(bytes)}）`);
+  else parts.push('没有需要标 deleted 的记录');
+  if (present.length) parts.push(`${present.length} 条仍在盘上`);
+  if (changed.length) parts.push(`${changed.length} 条同名但大小不符，没动`);
+  if (unknown.length) parts.push(`${unknown.length} 条目录读不到，没动`);
+  const message = `对账 ${letter}:：${parts.join('；')}`;
+  if (typeof status === 'function') status(message, changed.length > 0 || unknown.length > 0);
+  return {
+    ok: unknown.length === 0,
+    checked: records.length,
+    missing: missing.length,
+    records: deletedRecords,
+    message,
+    missingItems: missing,
+    unknownItems: unknown,
+    changedItems: changed,
+  };
+}
+
 function formatMoved(bytes) {
   const value = Number(bytes) || 0;
   if (value >= 1024 ** 3) return `${(value / 1024 ** 3).toFixed(2)} GiB`;

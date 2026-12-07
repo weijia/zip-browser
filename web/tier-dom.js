@@ -4,7 +4,7 @@
 // 在真浏览器里跑一遍「改一块、别的块和用户状态都留着」。dashboard 那边只管调用。
 
 /** 页面上的块，按这个顺序决定「新出现的一块该插在哪」。 */
-export const TIER_BLOCK_ORDER = ['cards', 'fleet', 'alerts', 'groups', 'queue', 'devices', 'editor', 'rules', 'labels', 'alias'];
+export const TIER_BLOCK_ORDER = ['cards', 'fleet', 'alerts', 'groups', 'rebalance', 'reconcile', 'queue', 'devices', 'editor', 'rules', 'labels', 'alias'];
 
 /** 折叠状态按「路径」记，不按 d1/d2 这种序号：规则一改行序就变，序号会串味。 */
 export function createDirState() {

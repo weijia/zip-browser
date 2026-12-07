@@ -266,6 +266,46 @@ test('看板：水位超阈值出告警，缺 hostinfo 明确降级', async () =
   assert.ok(bare.alerts.some((alert) => alert.code === 'stage.watermark') === false);
 });
 
+test('看板：副本对账只按本机卷聚合，没挂载的和网盘分开算', async () => {
+  const config = await loadConfig();
+  const diffs = [];
+  const records = [
+    { fileKey: 'vol:vol-hot/a.doc', targetId: 'vol:58D0-CCB4', status: 'active', size: 100 },
+    { fileKey: 'vol:vol-hot/b.mp4', targetId: 'vol:58D0-CCB4', status: 'active', size: 200 },
+    // 同一条文件同一块盘的第二条记录（历史重复），不能算成两份文件。
+    { fileKey: 'vol:vol-hot/a.doc', targetId: 'vol:58D0-CCB4', status: 'active', size: 100 },
+    { fileKey: 'vol:vol-hot/a.doc', targetId: 'vol:9FFF-1111', status: 'active', size: 100 },
+    { fileKey: 'vol:vol-hot/a.doc', targetId: 'net:webdav-2', status: 'active', size: 100 },
+    { fileKey: 'vol:vol-hot/a.doc', targetId: 'vol:58D0-CCB4', status: 'deleted', size: 100 },
+  ];
+  const index = {
+    byId: new Map(records.map((record, position) => [`cp_${position}`, record])),
+    byFileKey: new Map(),
+  };
+  const view = dashboardView({
+    config,
+    diffs,
+    hostInfo: { volumes: { G: '58D0-CCB4' }, volumeUsage: { G: { usedPercent: 0.5, sizeBytes: 1000, freeBytes: 500 } } },
+    copyIndex: index,
+  });
+
+  const g = view.reconcile.disks.find((row) => row.diskId === 'vol:58D0-CCB4');
+  assert.equal(g.mounted, true);
+  assert.equal(g.records, 3, 'deleted 那条不算，重复记录算 3 条记录');
+  assert.equal(g.files, 2, '两条记录落在同一个文件上，文件数只有 2');
+  assert.equal(g.bytes, 400);
+
+  // 没有盘符的卷照样列出来，但标成未挂载，并说清「核对不了」。
+  const offline = view.reconcile.disks.find((row) => row.diskId === 'vol:9FFF-1111');
+  assert.equal(offline.mounted, false);
+  assert.ok(view.degraded.some((line) => /vol:9FFF-1111.*无法核对/.test(line)));
+
+  // 网盘不是本机路径，不参与对账（对账靠 /api/list 读本地盘）。
+  assert.equal(view.reconcile.disks.some((row) => row.diskId.startsWith('net:')), false);
+  // 能核对的排前面。
+  assert.equal(view.reconcile.disks[0].diskId, 'vol:58D0-CCB4');
+});
+
 test('composeTierView：缺配置时只报缺配置，不编造数字', async () => {
   const view = composeTierView({ rawConfig: null, files: [{ fileKey: 'vol:x/a', size: 1 }], bundles: [], degraded: ['数据同步组未就绪'] });
   assert.equal(view.missingConfig, true);
