@@ -295,12 +295,12 @@ test('runDropCopy：先删文件再写 deleted 记录；回收站失败就不动
 
   const badRoutes = fakeApi({
     '/api/fs/allow': {},
-    '/api/trash': { ok: false, trashed: 0, results: [{ path: 'x', ok: false, error: '文件超过 1 GiB' }] },
+    '/api/trash': { ok: false, trashed: 0, results: [{ path: 'x', ok: false, error: '回收站拒收：目标卷回收站容量不足' }] },
   });
   const fresh = fakeConnected();
   const bad = await runDropCopy({ record, letter: 'G' }, { api: badRoutes.api, connected: fresh.connected });
   assert.equal(bad.ok, false);
-  assert.match(bad.message, /超过 1 GiB/);
+  assert.match(bad.message, /回收站拒收/);
   assert.equal(fresh.writes.length, 0, '删失败时不能写 deleted，否则账本说没、文件还在');
 });
 
@@ -481,11 +481,11 @@ test('runDropDir：回收站一项都没接受时不动账本', async () => {
   const files = [{ fileKey: 'vol:A401/x/p/a.bin', remotePath: 'Archive/x/p/a.bin', name: 'a.bin', size: 120, contentHash: 'a'.repeat(64) }];
   const { api } = fakeApi({
     '/api/fs/allow': {},
-    '/api/trash': { ok: false, trashed: 0, results: [{ path: 'x', ok: false, error: '文件超过 1 GiB' }] },
+    '/api/trash': { ok: false, trashed: 0, results: [{ path: 'x', ok: false, error: '回收站拒收：目标卷回收站容量不足' }] },
   });
   const result = await runDropDir({ dirRel: 'Archive/x/p', fromDiskId: 'vol:58D0', fromLetter: 'G', files }, { api, connected });
   assert.equal(result.ok, false);
-  assert.match(result.message, /超过 1 GiB/);
+  assert.match(result.message, /回收站拒收/);
   assert.equal(writes.length, 0);
 });
 

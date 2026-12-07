@@ -426,8 +426,8 @@
     </div>
     <p class="trash-warning" id="trashWarning">⚠️ 以下项目会被移入 Windows 回收站；<strong>文件夹会连同内部全部内容一起移动</strong>，回收站一旦清空数据将无法恢复。请核对完整路径。</p>
     <p class="trash-warning hidden" id="trashWarningPermanent">⚠️ 这些项目所在磁盘<b>没有可用的回收站</b>（exFAT / FAT32 移动盘、网络盘、光驱等），无法移入回收站。继续将<b>永久删除</b>，删除后无法从任何地方还原。</p>
-    <p class="modal-note" id="trashNote">U 盘 / 网络盘 / 光驱与超过 1 GiB 的单个文件会被拦下，不会悄悄变成永久删除；确认后可以改为直接永久删除。超过 1 GiB 的单个文件请到资源管理器手动处理。</p>
-    <p class="modal-note hidden" id="trashNotePermanent">永久删除不走回收站，也不受 1 GiB 上限约束；受保护目录与目录外路径的限制照旧。</p>
+    <p class="modal-note" id="trashNote">U 盘 / 网络盘 / 光驱上没有可用的回收站，会被拦下，不会悄悄变成永久删除；确认后可以改为直接永久删除。单个文件大小不限，回收站装不下时会直接报错。</p>
+    <p class="modal-note hidden" id="trashNotePermanent">永久删除不走回收站；受保护目录与目录外路径的限制照旧。</p>
     <p>共 <strong id="trashCountText">0</strong> 项<span id="trashModeText">，删除后本工具不提供还原，请到 Windows 回收站操作</span>。</p>
     <div id="trashList" class="trash-list"></div>
     <div class="modal-actions">
