@@ -13,11 +13,12 @@ import {
   capacityOf,
   placementPolicy,
   planRebalance,
+  planRedundancy,
   pickPlacement,
   rankDisks,
 } from './tier-placement.js';
 
-export { capacityOf, placementPolicy, planRebalance };
+export { capacityOf, placementPolicy, planRebalance, planRedundancy };
 
 export const TIER_LABEL_PREFIXES = { ret: 'ret:', use: 'use:', size: 'size:', sec: 'sec:' };
 
@@ -792,7 +793,7 @@ export function composeTierView(input = {}) {
       volumeUsage,
     }));
   }
-  const view = dashboardView({ config, diffs, hostInfo: input.hostInfo, copyIndex: index, generatedAt: input.generatedAt, fleet, layoutByLetter: input.layoutByLetter });
+  const view = dashboardView({ config, diffs, hostInfo: input.hostInfo, copyIndex: index, generatedAt: input.generatedAt, fleet, layoutByLetter: input.layoutByLetter, redundancyExistence: input.redundancyExistence });
   view.degraded = [...new Set([...degraded, ...view.degraded])];
   view.bundles = bundles;
   view.configErrors = config.errors;
@@ -1636,6 +1637,31 @@ export function dashboardView(input = {}) {
     });
   }
 
+  // 冗余副本：同一内容在某一层上的份数超过规则要求。和再平衡分开算——
+  // 再平衡是「盘满 → 搬到同层别的盘」，这块是「份数多 → 撤掉多余的」，两件事不能混成一个块。
+  // 存在性由调用方核对后传进来（`redundancyExistence`）；不传就只算账面、一份都不许撤。
+  let redundancy = { rows: [], held: [], files: [], groups: [], skipped: [], actionableFiles: 0, droppableCopies: 0, droppableBytes: 0, staleCopies: 0 };
+  if (copyIndex?.byId instanceof Map) {
+    try {
+      redundancy = planRedundancy({
+        diffs,
+        existence: input.redundancyExistence instanceof Map ? input.redundancyExistence : null,
+        physicalKeyOf: (diskId) => physicalOf(diskId)?.key || '',
+        letterOf: (diskId) => letterByVolume.get(bareDiskId(diskId)) || '',
+        onlineOf: (diskId) => (hostInfo ? Boolean(letterByVolume.get(bareDiskId(diskId))) : null),
+        freeRatioOf: (diskId) => {
+          const letter = letterByVolume.get(bareDiskId(diskId));
+          const row = letter ? usage[letter] : null;
+          const sizeBytes = row ? bytesOrNull(row.sizeBytes) : null;
+          const freeBytes = row ? bytesOrNull(row.freeBytes) : null;
+          return sizeBytes && freeBytes != null ? freeBytes / sizeBytes : null;
+        },
+      });
+    } catch (error) {
+      degraded.push(`冗余副本算不出来：${error?.message || error}`);
+    }
+  }
+
   // 副本对账：账上写着 active、盘上未必还有。
   // 只按「本机的卷」聚合：网盘（net:…）不是本机路径，没法用 /api/list 核对；
   // 没有盘符的卷一律按「未挂载」处理——对账时跳过，宁可漏判，也不能把「盘没插」
@@ -1731,6 +1757,7 @@ export function dashboardView(input = {}) {
     queue,
     groups,
     rebalance,
+    redundancy,
     reconcile,
     layout,
     files,

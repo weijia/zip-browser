@@ -1098,6 +1098,8 @@ button.sel-pill:hover { filter: brightness(.92); }
 .tier-table tr.tier-dir-row.tier-dir-root td { background: rgba(127, 127, 127, .13); }
 .tier-table tr.tier-dir-row b { font-weight: 600; }
 .tier-table .tier-dir-meta { color: var(--text-3); font-size: 11px; margin-left: 8px; }
+/* 冗余副本的目录行：目录名一行，规则要求与实际份数另起一行——挤在一行会把「撤哪块盘」顶出去。 */
+.tier-table .tier-dir-sub { display: block; color: var(--text-3); font-size: 11px; margin-top: 2px; }
 /* 折叠三角：默认朝下，折叠时转 -90°，纯 CSS，不换图标。 */
 .tier-dir-toggle { background: none; border: 0; padding: 0 4px 0 0; color: var(--text-3); font-size: 10px; cursor: pointer; transition: transform .12s ease; }
 .tier-dir-toggle.collapsed { transform: rotate(-90deg); }

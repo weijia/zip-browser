@@ -480,6 +480,220 @@ function letterOf(letter) {
   return str(letter).replace(/:$/, '').toUpperCase();
 }
 
+function asArray(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+/**
+ * 冗余副本：同一份内容在某一层上的份数，超过了规则要求的份数。
+ *
+ * 只算「多出来的」，不算「不够的」——不够是 `diffSpec` 的 `write` 队列，两件事不能混在一个块里，
+ * 否则「搬」和「删」会挨着出现在同一屏，点错一次的代价完全不同。
+ *
+ * 三条硬约束（每条都对应一次真实数据）：
+ * 1. **先核对存在性，再排序。** 账上写着 G: 有一份、盘上其实没有，这是常态；
+ *    若先按「不同物理盘优先」排序，幽灵恰好是唯一落在另一块物理盘上的那份，会被优先保留，
+ *    真副本反被判成多余。所以只有 `present` 的才进排序，`ghost` / `unknown` 只计数不参与。
+ * 2. **原版算份额，但永不进可撤集合。** 源盘上的原版算它自己那一层的一份，
+ *    顶不了别的层；`want` 里没有这一层时它只是账面超额，`droppable` 恒为 0。
+ * 3. **份数够但不够散 ≠ 冗余。** 要求异地却不满足时标 `thin`，`droppable` 也归零——撤只会更薄。
+ *
+ * 纯函数：不读盘、不写盘。存在性由调用方（已按目录 `list` 过一遍的对账结果）以
+ * `existence: Map<recordId, 'present' | 'ghost' | 'unknown'>` 传入；不传时一律按 `unknown`，
+ * 也就是「只算得出来多少份，一份都不许撤」。
+ */
+export function planRedundancy({
+  diffs = [],
+  existence = null,
+  physicalKeyOf = () => '',
+  letterOf: letterOfDisk = () => '',
+  onlineOf = () => null,
+  freeRatioOf = () => null,
+} = {}) {
+  const phys = (diskId) => str(physicalKeyOf(diskId));
+  const stateOf = (item) => {
+    if (item.source) return 'present';
+    const id = str(item.record?.id);
+    if (!id) return 'unknown';
+    if (!(existence instanceof Map)) return 'unknown';
+    return existence.get(id) || 'unknown';
+  };
+
+  const rows = [];
+  const skipped = [];
+  for (const diff of asArray(diffs)) {
+    const spec = diff?.spec || {};
+    if (diff?.status === 'insufficient' || spec.incomplete) {
+      skipped.push({ fileKey: str(diff?.fileKey), reason: '所在 bundle 不完整或缺少 hash，不判断达标' });
+      continue;
+    }
+    const wantByTier = new Map();
+    for (const want of asArray(spec.copies)) {
+      const tier = str(want?.tier);
+      if (!tier) continue;
+      const previous = wantByTier.get(tier);
+      wantByTier.set(tier, {
+        tier,
+        count: (previous?.count || 0) + num(want?.count, 0),
+        offsite: previous?.offsite === true || want?.offsite === true,
+      });
+    }
+    const placedByTier = new Map();
+    for (const item of asArray(diff.placed)) {
+      const tier = str(item?.tier);
+      if (!tier) continue;
+      if (!placedByTier.has(tier)) placedByTier.set(tier, []);
+      placedByTier.get(tier).push(item);
+    }
+
+    const tiers = [...new Set([...wantByTier.keys(), ...placedByTier.keys()])];
+    for (const tier of tiers) {
+      const wanted = wantByTier.get(tier) || { tier, count: 0, offsite: false };
+      const items = (placedByTier.get(tier) || []).map((item) => ({ item, state: stateOf(item) }));
+      const present = items.filter((entry) => entry.state === 'present').map((entry) => entry.item);
+      const stale = items.filter((entry) => entry.state !== 'present').length;
+      const have = present.length;
+      const surplus = Math.max(0, have - wanted.count);
+      if (!surplus) continue;
+
+      // 保留集：想留几份就挑几份，剩下的才是候选。K1 源 → K2 新物理盘 → K3 在线 → K4 核过
+      // → K5 路径合规则 → K6 目标盘空 → 平局按 remotePath，保证同一份数据每次算出来一样。
+      const keepCount = Math.min(wanted.count, present.length);
+      const kept = [];
+      const rest = [...present];
+      const onlineRank = (diskId) => (onlineOf(diskId) === true ? 0 : onlineOf(diskId) === false ? 1 : 2);
+      const verifiedOf = (item) => num(item.record?.verifiedAt, 0);
+      const pathRank = (item) => (str(item.record?.remotePath).split('/')[0] === tier ? 0 : 1);
+      const freeOf = (diskId) => {
+        const value = freeRatioOf(diskId);
+        return value == null ? -1 : num(value, -1);
+      };
+      const prefer = (a, b) => {
+        if (a.source !== b.source) return a.source ? -1 : 1;
+        const used = new Set(kept.map((item) => phys(item.diskId)).filter(Boolean));
+        const aNew = used.has(phys(a.diskId)) ? 1 : 0;
+        const bNew = used.has(phys(b.diskId)) ? 1 : 0;
+        if (aNew !== bNew) return aNew - bNew;
+        if (onlineRank(a.diskId) !== onlineRank(b.diskId)) return onlineRank(a.diskId) - onlineRank(b.diskId);
+        if (verifiedOf(a) !== verifiedOf(b)) return verifiedOf(b) - verifiedOf(a);
+        if (pathRank(a) !== pathRank(b)) return pathRank(a) - pathRank(b);
+        if (freeOf(a.diskId) !== freeOf(b.diskId)) return freeOf(b.diskId) - freeOf(a.diskId);
+        return str(a.record?.remotePath).localeCompare(str(b.record?.remotePath));
+      };
+      while (kept.length < keepCount && rest.length) {
+        let best = 0;
+        for (let index = 1; index < rest.length; index += 1) {
+          if (prefer(rest[index], rest[best], kept) < 0) best = index;
+        }
+        kept.push(rest.splice(best, 1)[0]);
+      }
+
+      const perDisk = new Set(present.map((item) => phys(item.diskId)).filter(Boolean));
+      const thin = wanted.offsite === true && wanted.count >= 2 && perDisk.size < wanted.count;
+      const drop = thin ? [] : rest.filter((item) => !item.source);
+
+      rows.push({
+        fileKey: str(diff?.fileKey),
+        name: str(spec.name),
+        rel: str(spec.rel),
+        dir: str(spec.rel).replace(/\\/g, '/').split('/').slice(0, -1).join('/'),
+        year: str(spec.year),
+        bundleId: str(spec.bundleId),
+        sourceVolumeId: str(spec.sourceVolumeId),
+        size: num(spec.size, 0),
+        tier,
+        want: wanted.count,
+        offsite: wanted.offsite === true,
+        have,
+        surplus,
+        droppable: drop.length,
+        thin,
+        stale,
+        // 撤不了的那条为什么撤不了：页面按原因归堆，别把「只有原版」和「账上有盘上没有」混成一句。
+        heldReason: drop.length ? '' : stale > 0 ? 'stale' : present.length === 1 && present[0].source === true ? 'source-only' : 'other',
+        drop: drop.map((item) => ({
+          recordId: str(item.record?.id),
+          diskId: str(item.diskId),
+          letter: letterOfDisk(item.diskId),
+          remotePath: str(item.record?.remotePath),
+          size: num(item.record?.size, 0),
+          contentHash: str(item.record?.contentHash),
+        })),
+        keep: kept.map((item) => ({
+          diskId: str(item.diskId),
+          letter: letterOfDisk(item.diskId),
+          remotePath: str(item.record?.remotePath),
+          source: item.source === true,
+        })),
+      });
+    }
+  }
+
+  // 按文件收拢：一个文件在几层上都有多余，页面只占一行。
+  const byFile = new Map();
+  for (const row of rows) {
+    if (!byFile.has(row.fileKey)) byFile.set(row.fileKey, { fileKey: row.fileKey, name: row.name, rel: row.rel, dir: row.dir, year: row.year, bundleId: row.bundleId, sourceVolumeId: row.sourceVolumeId, size: row.size, tiers: [] });
+    byFile.get(row.fileKey).tiers.push(row);
+  }
+  const files = [...byFile.values()];
+  for (const file of files) {
+    file.droppable = file.tiers.reduce((sum, row) => sum + row.droppable, 0);
+    file.surplus = file.tiers.reduce((sum, row) => sum + row.surplus, 0);
+    file.stale = file.tiers.reduce((sum, row) => sum + row.stale, 0);
+    file.thin = file.tiers.some((row) => row.thin);
+    file.dropBytes = file.tiers.reduce((sum, row) => sum + row.drop.reduce((bytes, item) => bytes + item.size, 0), 0);
+    file.status = file.droppable > 0 ? 'redundant' : file.surplus > 0 ? (file.stale > 0 ? 'stale' : 'locked') : 'ok';
+  }
+  const actionable = files.filter((file) => file.droppable > 0);
+  // 页面只展开「真能撤」和「份数够但不够散」两类；「账上多、盘上没有」和「只有原版」都属于
+  // 说得出但不能动手的，单独放 held，供空态与提示条用，别混进可操作列表。
+  const surface = rows.filter((row) => row.droppable > 0 || row.thin);
+  const held = rows.filter((row) => row.droppable === 0 && !row.thin && row.surplus > 0);
+
+  // 按目录聚合：人对「哪一批该清」的直觉是目录，判定仍是文件。
+  const groups = new Map();
+  for (const row of rows) {
+    if (!row.droppable) continue;
+    const key = `${row.sourceVolumeId}\u0000${row.year}\u0000${row.dir}`;
+    if (!groups.has(key)) {
+      groups.set(key, {
+        key,
+        name: row.dir.split('/').pop() || row.dir || '(根目录)',
+        dir: row.dir,
+        year: row.year,
+        bundleId: row.bundleId,
+        sourceVolumeId: row.sourceVolumeId,
+        files: 0,
+        copies: 0,
+        surplus: 0,
+        bytes: 0,
+        tiers: new Set(),
+      });
+    }
+    const group = groups.get(key);
+    group.files += 1;
+    group.copies += row.droppable;
+    group.surplus += row.surplus;
+    group.bytes += row.drop.reduce((sum, item) => sum + item.size, 0);
+    group.tiers.add(row.tier);
+  }
+  const groupList = [...groups.values()]
+    .map((group) => ({ ...group, tiers: [...group.tiers] }))
+    .sort((a, b) => (b.bytes - a.bytes) || a.dir.localeCompare(b.dir));
+
+  return {
+    rows: surface,
+    held,
+    files,
+    groups: groupList,
+    skipped,
+    actionableFiles: actionable.length,
+    droppableCopies: actionable.reduce((sum, file) => sum + file.droppable, 0),
+    droppableBytes: actionable.reduce((sum, file) => sum + file.dropBytes, 0),
+    staleCopies: rows.reduce((sum, row) => sum + row.stale, 0),
+  };
+}
+
 function absOfDir(letter, dirRel, root) {
   const drive = letterOf(letter);
   const rel = str(dirRel).replace(/\\/g, '/');

@@ -1045,6 +1045,72 @@ async function readRawConfigBestEffort(degraded = []) {
   return null;
 }
 
+/**
+ * 核对每条 active 副本还在不在盘上：按父目录分组，一个目录只 list 一次。
+ *
+ * 只读，不 hash（size 对得上就够了；hash 是写入时校验的事）。
+ * 盘没挂载、目录读不到、条目对不上大小，一律 `unknown`——绝不把「读不到」当成「文件没了」，
+ * 那会让冗余判断去删一份其实还在的副本。
+ */
+async function probeCopyExistence(records, hostInfo, { maxDirs = 300 } = {}) {
+  const existence = new Map();
+  const letterByVolume = new Map();
+  for (const [letter, volumeId] of Object.entries(hostInfo?.volumes || {})) {
+    if (volumeId) letterByVolume.set(String(volumeId).replace(/^vol:/i, '').toLowerCase(), letter);
+  }
+  const groups = new Map();
+  const roots = new Set();
+  for (const record of records) {
+    if (!record || record.status !== 'active' || !record.remotePath) continue;
+    const bare = String(record.targetId || '').replace(/^vol:/i, '').toLowerCase();
+    const letter = letterByVolume.get(bare);
+    if (!letter) {
+      existence.set(record.id, 'unknown');
+      continue;
+    }
+    const abs = `${letter}:\\${TIER_ROOT_DIRNAME}\\${String(record.remotePath).replace(/\//g, '\\')}`;
+    const cut = abs.lastIndexOf('\\');
+    const dir = cut > 3 ? abs.slice(0, cut) : abs;
+    const key = `${letter}|${dir}`.toLowerCase();
+    if (!groups.has(key)) groups.set(key, { dir, items: [] });
+    groups.get(key).items.push({ id: record.id, name: abs.slice(cut + 1), size: record.size });
+    roots.add(`${letter}:\\${TIER_ROOT_DIRNAME}`);
+  }
+  if (!groups.size) return existence;
+  try {
+    await hooks.api('/api/fs/allow', { method: 'POST', body: JSON.stringify({ paths: [...roots] }) });
+  } catch {
+    // 放行失败下面会逐目录报错，全部落 unknown，不动任何判断。
+  }
+  const dirs = [...groups.values()].slice(0, maxDirs);
+  const listing = new Map();
+  await Promise.allSettled(dirs.map(async (group) => {
+    try {
+      const res = await hooks.api(`/api/list?path=${encodeURIComponent(group.dir)}`);
+      listing.set(group.dir.toLowerCase(), Array.isArray(res?.items) ? res.items : null);
+    } catch {
+      listing.set(group.dir.toLowerCase(), null);
+    }
+  }));
+  for (const group of dirs) {
+    const items = listing.get(group.dir.toLowerCase());
+    for (const item of group.items) {
+      if (!items) {
+        existence.set(item.id, 'unknown');
+        continue;
+      }
+      const hit = items.find((entry) => !entry?.dir && String(entry?.name || '').toLowerCase() === String(item.name).toLowerCase());
+      if (!hit) {
+        existence.set(item.id, 'ghost');
+        continue;
+      }
+      const sizeOk = item.size == null || hit.size == null || Number(hit.size) === Number(item.size);
+      existence.set(item.id, sizeOk ? 'present' : 'unknown');
+    }
+  }
+  return existence;
+}
+
 async function loadSnapshot({ configOverride = null } = {}) {
   const degraded = [];
   const connected = getConnectedFs();
@@ -1175,7 +1241,16 @@ async function loadSnapshot({ configOverride = null } = {}) {
   // 落点结构最后读：它依赖 hostInfo 的「卷 → 盘符」才知道每块层盘的根路径。
   const layouts = await loadTierLayouts({ rawConfig, hostInfo });
   degraded.push(...layouts.degraded);
-  return { rawConfig, files, bundles, copyIndex, hostInfo, identity, degraded, layoutByLetter: layouts.byLetter };
+  // 冗余副本要先知道「这一份到底还在不在盘上」，否则账上多一份就会去撤一份真的。
+  let redundancyExistence = null;
+  if (copyIndex?.byId instanceof Map) {
+    try {
+      redundancyExistence = await probeCopyExistence([...copyIndex.byId.values()], hostInfo);
+    } catch (error) {
+      degraded.push(`核对副本是否还在盘上失败：${error?.message || error}（冗余判断只算账面，不给撤）`);
+    }
+  }
+  return { rawConfig, files, bundles, copyIndex, hostInfo, identity, degraded, layoutByLetter: layouts.byLetter, redundancyExistence };
 }
 
 export async function renderTierDashboard(options = {}) {

@@ -699,6 +699,103 @@ function reconcileHtml(view) {
 }
 
 /**
+ * 冗余副本：某一层上的份数超过了规则要求的份数，多出来的那些可以撤。
+ *
+ * 只列<b>核对过确实在盘上</b>的那些；账上有、盘上没有的标「幽灵」，归副本对账去处理，
+ * 这里不给按钮——对着一条假记录点「撤」，撤的是空气。
+ * 原版（源盘上那一份）永远不在这一块里：它算份额，但不进可撤集合。
+ */
+export function redundancyHtml(view) {
+  const plan = view.redundancy;
+  if (!plan) return '';
+  const rows = Array.isArray(plan.rows) ? plan.rows : [];
+  const held = Array.isArray(plan.held) ? plan.held : [];
+  if (!rows.length && !held.length) return '';
+
+  // 按「目录 + 层」收行：判定单位是文件，动手的单位是目录里那几份。
+  const buckets = new Map();
+  for (const row of rows) {
+    const key = `${row.sourceVolumeId}\u0000${row.year}\u0000${row.dir}\u0000${row.tier}`;
+    if (!buckets.has(key)) {
+      buckets.set(key, {
+        key,
+        dir: row.dir,
+        tier: row.tier,
+        want: row.want,
+        have: row.have,
+        surplus: 0,
+        droppable: 0,
+        bytes: 0,
+        stale: 0,
+        thin: false,
+        drops: [],
+      });
+    }
+    const bucket = buckets.get(key);
+    bucket.surplus += row.surplus;
+    bucket.droppable += row.droppable;
+    bucket.stale += row.stale;
+    bucket.thin = bucket.thin || row.thin === true;
+    for (const item of row.drop || []) {
+      bucket.bytes += Number(item.size || 0);
+      bucket.drops.push(item);
+    }
+  }
+
+  const body = [...buckets.values()].map((bucket) => {
+    const label = bucket.dir || '(bundle 根)';
+    const places = uniqueSorted(bucket.drops.map((item) => item.letter).filter(Boolean));
+    const pathHint = bucket.drops.slice(0, 2).map((item) => `${item.letter ? `${item.letter}:` : item.diskId}\\${String(item.remotePath).replace(/\//g, '\\')}`).join('\n');
+    const note = bucket.thin
+      ? `<span class="tier-blocked" title="份数够了，但几份挤在同一块物理盘上，坏了会一起丢——这时撤只会更薄">同盘，先别撤</span>`
+      : bucket.droppable
+        ? (bucket.stale ? `<span class="tier-hint-inline" title="账上还有 ${bucket.stale} 份，盘上没有——撤之前先对账，别把账面的份数当成手里的备份">另有 ${bucket.stale} 份只在账上</span>` : '')
+        : bucket.stale
+          ? `<span class="tier-hint-inline" title="账上还有 ${bucket.stale} 份，盘上没有——先对账，别按账面撤">账上多 ${bucket.stale} 份（盘上没有）</span>`
+          : '';
+    return `<tr>
+      <td class="tier-file" title="${esc(label)}">${esc(label)}<span class="tier-dir-sub">${bucket.tier} · 要求 ${bucket.want} 份，实际 ${bucket.have} 份</span></td>
+      <td class="num">${bucket.surplus}</td>
+      <td class="num">${bucket.droppable || '—'}</td>
+      <td class="num">${bucket.bytes ? esc(formatBytes(bucket.bytes)) : '—'}</td>
+      <td class="mono">${places.length ? places.map((letter) => `${esc(letter)}:`).join(' / ') : '—'}
+        <span class="tier-path-mini" title="${esc(pathHint)}">${esc(pathHint.split('\n')[0] || '')}</span></td>
+      <td class="tier-reason">${note || '—'}</td>
+    </tr>`;
+  }).join('');
+
+  const heldBy = { sourceOnly: [], stale: [], other: [] };
+  for (const row of held) {
+    const bucket = row.heldReason === 'source-only' ? heldBy.sourceOnly : row.heldReason === 'stale' ? heldBy.stale : heldBy.other;
+    bucket.push(row);
+  }
+  const tiersOf = (list) => uniqueSorted(list.map((row) => row.tier)).map((tier) => esc(tier)).join('、');
+  const heldParts = [];
+  if (heldBy.sourceOnly.length) {
+    heldParts.push(`${heldBy.sourceOnly.length} 条只有原版落在 ${tiersOf(heldBy.sourceOnly)}（规则不要求这一层，原版撤不得）`);
+  }
+  if (heldBy.stale.length) {
+    heldParts.push(`${heldBy.stale.length} 条账上有、盘上没核到（先去对账）`);
+  }
+  if (heldBy.other.length) {
+    heldParts.push(`${heldBy.other.length} 条别的原因撤不了`);
+  }
+  const heldText = heldParts.length ? `另有 ${heldParts.join('；')}。` : '';
+  return `<div class="tier-block" data-tier-block="redundancy">
+    <div class="tier-block-title">冗余副本 <span class="tier-count">${plan.actionableFiles || 0} 个文件 · 可撤 ${plan.droppableCopies || 0} 份 · ${esc(formatBytes(plan.droppableBytes || 0))}</span></div>
+    <p class="tier-note">份数<b>按层算</b>：某一层比规则要求多出来的才算冗余，别的层缺的不会被这里多的抵掉。
+    只列<b>核对过确实在盘上</b>的那几份；源盘上的原版算份额，但永远不进可撤集合。
+    这一块目前只做判断，撤除按钮接在执行阶段；先看清楚「多的是哪一份、在哪块盘」。</p>
+    ${body ? `<div class="tier-table-wrap"><table class="tier-table">
+      <thead><tr><th>目录</th><th class="num">超额</th><th class="num">可撤</th><th class="num">可释放</th><th>撤哪块盘</th><th>注</th></tr></thead>
+      <tbody>${body}</tbody>
+    </table></div>` : ''}
+    ${heldText ? `<p class="tier-note">${heldText}</p>` : ''}
+  </div>`;
+}
+
+
+/**
  * 落点结构：`<盘符>:\ufs\<层>\<年>\vol_<源卷>\<rel>` 在盘上到底长成了什么样。
  *
  * 这是唯一一块直接对着盘列目录的视图——其他块都在讲「计划」和「账」。
@@ -1050,7 +1147,7 @@ export function renderTierHtml(view) {
     <div class="stage-scroll tier-scroll">
       ${view.missingConfig ? '' : cardsHtml(view)}
       ${fleetHtml(view)}
-      ${view.missingConfig ? missingConfigHtml(view) : `${alertsHtml(view)}${groupsHtml(view)}${rebalanceHtml(view)}${reconcileHtml(view)}${layoutSummaryHtml(view)}${queueHtml(view)}${devicesHtml(view)}`}
+      ${view.missingConfig ? missingConfigHtml(view) : `${alertsHtml(view)}${groupsHtml(view)}${rebalanceHtml(view)}${redundancyHtml(view)}${reconcileHtml(view)}${layoutSummaryHtml(view)}${queueHtml(view)}${devicesHtml(view)}`}
       ${tierEditorHtml(view)}
       ${view.missingConfig ? '' : `${rulesHtml(view)}${labelsHtml(view)}${aliasHtml(view)}`}
     </div>`;
@@ -1069,6 +1166,7 @@ export function tierBlocks(view) {
     alerts: view.missingConfig ? '' : alertsHtml(view),
     groups: view.missingConfig ? '' : groupsHtml(view),
     rebalance: view.missingConfig ? '' : rebalanceHtml(view),
+    redundancy: view.missingConfig ? '' : redundancyHtml(view),
     reconcile: view.missingConfig ? '' : reconcileHtml(view),
     layout: view.missingConfig ? '' : layoutSummaryHtml(view),
     queue: view.missingConfig ? '' : queueHtml(view),
