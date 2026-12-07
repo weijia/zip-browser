@@ -1,0 +1,46 @@
+{
+  "name": "dir-index",
+  "version": "0.1.1",
+  "description": "Cross-platform local directory index cache with incremental mtime checks and reusable content hashes",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js"
+  },
+  "files": [
+    "index.js",
+    "src",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT",
+  "sideEffects": false,
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/weijia/zip-browser.git",
+    "directory": "packages/dir-index"
+  },
+  "homepage": "https://github.com/weijia/zip-browser/tree/main/packages/dir-index#readme",
+  "bugs": {
+    "url": "https://github.com/weijia/zip-browser/issues"
+  },
+  "keywords": [
+    "directory",
+    "index",
+    "cache",
+    "incremental",
+    "mtime",
+    "hash"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "prepublishOnly": "npm test"
+  }
+}

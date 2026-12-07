@@ -1,0 +1,406 @@
+// 冗余副本：多出来的那份副本能不能识别、能不能撤、会不会误伤原版。
+//
+// 只测四类会出事的地方：份数按层算不按全局算、幽灵副本不参与份额、原版永不进可撤集合、
+// 撤完的总份数不能低于规则要求（别层欠着时只能撤到「够总数」为止）。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { planRedundancy } from '../web/tier-placement.js';
+import { diffSpec } from '../web/tier-model.js';
+import { redundancyHtml } from '../web/tier-view.js';
+
+function record(id, diskId, remotePath, extra = {}) {
+  return { id, status: 'active', targetId: diskId, remotePath, size: 100, verifiedAt: 0, contentHash: 'sha256:x', ...extra };
+}
+
+function placedOfSource(diskId = 'vol:C') {
+  return { tier: 'Hot', diskId, source: true, record: null };
+}
+
+function diffOf({ fileKey = 'vol:C/a.txt', copies = [], placed = [], rel = 'a.txt', status = 'satisfied' } = {}) {
+  return {
+    fileKey,
+    status,
+    spec: {
+      name: rel.split('/').pop(),
+      rel,
+      year: '2026',
+      bundleId: 'vol:C',
+      sourceVolumeId: 'C',
+      size: 100,
+      copies,
+    },
+    placed,
+  };
+}
+
+/** 全部 present：测试里默认盘上都在，需要造幽灵时单独给 existence。 */
+function allPresent(diff) {
+  const map = new Map();
+  for (const item of diff.placed) {
+    if (item.record?.id) map.set(item.record.id, 'present');
+  }
+  return map;
+}
+
+const phys = (diskId) => ({ 'vol:D': 'disk#1', 'vol:E': 'disk#1', 'vol:I': 'disk#1', 'vol:G': 'disk#2', 'vol:H': 'disk#2', 'vol:F': 'disk#2', 'vol:C': 'disk#0' })[diskId] || diskId;
+
+test('T1 三层两份：多出来的那一份被识别，保留两份', () => {
+  const diff = diffOf({
+    copies: [{ tier: 'Archive', count: 2, offsite: true }],
+    placed: [
+      placedOfSource(),
+      { tier: 'Archive', diskId: 'vol:I', record: record('cp_i', 'vol:I', 'Archive/2026/vol_C/a.txt') },
+      { tier: 'Archive', diskId: 'vol:D', record: record('cp_d', 'vol:D', 'Archive/2026/vol_C/a.txt') },
+      { tier: 'Archive', diskId: 'vol:G', record: record('cp_g', 'vol:G', 'Archive/2026/vol_C/a.txt') },
+    ],
+  });
+  const plan = planRedundancy({ diffs: [diff], existence: allPresent(diff), physicalKeyOf: phys });
+  assert.equal(plan.rows.length, 1);
+  const row = plan.rows[0];
+  assert.equal(row.tier, 'Archive');
+  assert.equal(row.want, 2);
+  assert.equal(row.have, 3);
+  assert.equal(row.surplus, 1);
+  assert.equal(row.droppable, 1);
+  // 三份在三块物理盘上：I/D 同盘、G 另一块，保留集要先各占一块 → I/D 之一 + G，被撤的是 D 或 I。
+  assert.equal(row.drop.length, 1);
+  assert.ok(['vol:D', 'vol:I'].includes(row.drop[0].diskId), `被撤的应是同物理盘上的那一份，实际 ${row.drop[0].diskId}`);
+});
+
+test('T2 按层算：Archive 缺的那份不会被 Hot 的多余抵掉，但也只许撤到「总数不缺」为止', () => {
+  const diff = diffOf({
+    copies: [{ tier: 'Archive', count: 2 }],
+    placed: [
+      placedOfSource(),
+      { tier: 'Archive', diskId: 'vol:I', record: record('cp_i', 'vol:I', 'Archive/2026/vol_C/a.txt') },
+      { tier: 'Hot', diskId: 'vol:H', record: record('cp_h', 'vol:H', 'Hot/2026/vol_C/a.txt') },
+      { tier: 'Hot', diskId: 'vol:F', record: record('cp_f', 'vol:F', 'Hot/2026/vol_C/a.txt') },
+    ],
+  });
+  const plan = planRedundancy({ diffs: [diff], existence: allPresent(diff), physicalKeyOf: phys });
+  const archive = plan.rows.find((row) => row.tier === 'Archive');
+  const hot = plan.rows.find((row) => row.tier === 'Hot');
+  assert.equal(archive, undefined, 'Archive 只有 1 份、差 1 份，不该出现在冗余里，也不该被 Hot 的多余抵成多余');
+  assert.equal(hot.surplus, 3, 'Hot 要求 0 份，账上 2 份副本 + C: 原版 = 3 份超额');
+  assert.equal(hot.droppable, 1, 'Archive 还欠 1 份 → 只许撤 1 份，另一份得留着挪过去');
+  assert.equal(hot.capped, 1, '被总账卡住的那份要标出来，别让人以为还能再撤');
+  assert.equal(plan.droppableCopies, 1);
+});
+
+test('T3 幽灵不算份额：存在性不是 present 的那条不参与', () => {
+  const diff = diffOf({
+    copies: [{ tier: 'Archive', count: 2 }],
+    placed: [
+      placedOfSource(),
+      { tier: 'Archive', diskId: 'vol:I', record: record('cp_i', 'vol:I', 'Archive/2026/vol_C/a.txt') },
+      { tier: 'Archive', diskId: 'vol:D', record: record('cp_d', 'vol:D', 'Archive/2026/vol_C/a.txt') },
+      { tier: 'Archive', diskId: 'vol:G', record: record('cp_g', 'vol:G', 'Archive/2026/vol_C/a.txt') },
+    ],
+  });
+  const existence = new Map([['cp_i', 'present'], ['cp_d', 'present'], ['cp_g', 'ghost']]);
+  const plan = planRedundancy({ diffs: [diff], existence, physicalKeyOf: phys });
+  assert.equal(plan.rows.length, 0, '真实只有 2 份，正好等于要求，不该出冗余行');
+  assert.equal(plan.droppableCopies, 0);
+});
+
+test('T4 证据不足：bundle 不完整时一条都不判', () => {
+  const diff = diffOf({ copies: [{ tier: 'Archive', count: 1 }], placed: [placedOfSource()], status: 'insufficient' });
+  diff.spec.incomplete = true;
+  const plan = planRedundancy({ diffs: [diff], existence: allPresent(diff) });
+  assert.equal(plan.rows.length, 0);
+  assert.equal(plan.skipped.length, 1);
+});
+
+test('T5 保留优先级：源先留、再按物理盘分散、再核验时间', () => {
+  const diff = diffOf({
+    copies: [{ tier: 'Archive', count: 2 }],
+    placed: [
+      placedOfSource(),
+      { tier: 'Archive', diskId: 'vol:D', record: record('cp_d', 'vol:D', 'Archive/2026/vol_C/a.txt', { verifiedAt: 10 }) },
+      { tier: 'Archive', diskId: 'vol:I', record: record('cp_i', 'vol:I', 'Archive/2026/vol_C/a.txt', { verifiedAt: 99 }) },
+      { tier: 'Archive', diskId: 'vol:G', record: record('cp_g', 'vol:G', 'Archive/2026/vol_C/a.txt', { verifiedAt: 5 }) },
+    ],
+  });
+  const plan = planRedundancy({ diffs: [diff], existence: allPresent(diff), physicalKeyOf: phys });
+  const row = plan.rows[0];
+  // I 和 D 同在盘#1：先留核验更新的 I，再留另一块物理盘上的 G；同盘的 D 被撤。
+  assert.deepEqual(row.keep.map((item) => item.diskId).sort(), ['vol:G', 'vol:I']);
+  assert.deepEqual(row.drop.map((item) => item.diskId), ['vol:D']);
+});
+
+test('T5b 平局按 remotePath 字典序，结果稳定', () => {
+  const diff = diffOf({
+    copies: [{ tier: 'Archive', count: 1 }],
+    placed: [
+      placedOfSource(),
+      { tier: 'Archive', diskId: 'vol:G', record: record('cp_g', 'vol:G', 'Archive/2026/vol_C/b.txt') },
+      { tier: 'Archive', diskId: 'vol:H', record: record('cp_h', 'vol:H', 'Archive/2026/vol_C/a.txt') },
+    ],
+  });
+  const first = planRedundancy({ diffs: [diff], existence: allPresent(diff), physicalKeyOf: phys });
+  const second = planRedundancy({ diffs: [diff], existence: allPresent(diff), physicalKeyOf: phys });
+  assert.deepEqual(first.rows[0].drop, second.rows[0].drop);
+  assert.equal(first.rows[0].drop.length, 1);
+});
+
+test('T6 份数够但不够散：标 thin，不产生可撤动作', () => {
+  const diff = diffOf({
+    copies: [{ tier: 'Archive', count: 2, offsite: true }],
+    placed: [
+      placedOfSource(),
+      { tier: 'Archive', diskId: 'vol:I', record: record('cp_i', 'vol:I', 'Archive/2026/vol_C/a.txt') },
+      { tier: 'Archive', diskId: 'vol:D', record: record('cp_d', 'vol:D', 'Archive/2026/vol_C/a.txt') },
+      { tier: 'Archive', diskId: 'vol:E', record: record('cp_e', 'vol:E', 'Archive/2026/vol_C/a.txt') },
+    ],
+  });
+  // I/D/E 都在盘#1，要求异地却没满足 → 三份都不该撤
+  const plan = planRedundancy({ diffs: [diff], existence: allPresent(diff), physicalKeyOf: phys });
+  const row = plan.rows[0];
+  assert.equal(row.surplus, 1);
+  assert.equal(row.thin, true);
+  assert.equal(row.droppable, 0);
+  assert.equal(plan.groups.length, 0);
+});
+
+test('T7 没有核对过存在性：只报账，不给撤', () => {
+  const diff = diffOf({
+    copies: [{ tier: 'Archive', count: 2 }],
+    placed: [
+      placedOfSource(),
+      { tier: 'Archive', diskId: 'vol:I', record: record('cp_i', 'vol:I', 'Archive/2026/vol_C/a.txt') },
+      { tier: 'Archive', diskId: 'vol:D', record: record('cp_d', 'vol:D', 'Archive/2026/vol_C/a.txt') },
+      { tier: 'Archive', diskId: 'vol:G', record: record('cp_g', 'vol:G', 'Archive/2026/vol_C/a.txt') },
+    ],
+  });
+  const plan = planRedundancy({ diffs: [diff], existence: null, physicalKeyOf: phys });
+  assert.equal(plan.rows.length, 0, '一份都没有核对过 → have=0，连 surplus 都算不出来');
+});
+
+test('T8 原版永不进可撤集合：want=0 时只有原版，不列行', () => {
+  const diff = diffOf({ copies: [{ tier: 'Archive', count: 2 }], placed: [placedOfSource()] });
+  const plan = planRedundancy({ diffs: [diff], existence: allPresent(diff), physicalKeyOf: phys });
+  const hot = plan.held.find((row) => row.tier === 'Hot');
+  assert.ok(hot, '账面 Hot 多 1 份（原版），要算得出来');
+  assert.equal(hot.surplus, 1);
+  assert.equal(hot.droppable, 0, '但那 1 份是原版，撤不了');
+  assert.equal(plan.rows.length, 0, '不可撤的不进可操作列表');
+  assert.equal(plan.files.find((file) => file.fileKey === diff.fileKey).status, 'locked');
+  assert.equal(plan.groups.length, 0);
+});
+
+test('T9 分组：同一目录下的冗余按目录收拢，按字节降序', () => {
+  const small = diffOf({
+    fileKey: 'vol:C/dir/a.txt',
+    rel: 'dir/a.txt',
+    copies: [{ tier: 'Archive', count: 1 }],
+    placed: [
+      placedOfSource(),
+      { tier: 'Archive', diskId: 'vol:I', record: record('cp_a1', 'vol:I', 'Archive/2026/vol_C/dir/a.txt') },
+      { tier: 'Archive', diskId: 'vol:G', record: record('cp_a2', 'vol:G', 'Archive/2026/vol_C/dir/a.txt') },
+    ],
+  });
+  const big = diffOf({
+    fileKey: 'vol:C/dir/b.bin',
+    rel: 'dir/b.bin',
+    copies: [{ tier: 'Archive', count: 1 }],
+    placed: [
+      placedOfSource(),
+      { tier: 'Archive', diskId: 'vol:I', record: record('cp_b1', 'vol:I', 'Archive/2026/vol_C/dir/b.bin', { size: 900 }) },
+      { tier: 'Archive', diskId: 'vol:G', record: record('cp_b2', 'vol:G', 'Archive/2026/vol_C/dir/b.bin', { size: 900 }) },
+    ],
+  });
+  const existence = new Map([['cp_a1', 'present'], ['cp_a2', 'present'], ['cp_b1', 'present'], ['cp_b2', 'present']]);
+  const plan = planRedundancy({ diffs: [small, big], existence, physicalKeyOf: phys });
+  assert.equal(plan.groups.length, 1, '同一目录收成一组');
+  assert.equal(plan.groups[0].dir, 'dir');
+  assert.equal(plan.groups[0].files, 2);
+  assert.equal(plan.groups[0].copies, 2);
+  assert.equal(plan.actionableFiles, 2);
+});
+
+test('T10 源在那份也在：want 含 Hot 时原版直接占一个名额', () => {
+  const diff = diffOf({
+    copies: [{ tier: 'Hot', count: 1 }],
+    placed: [placedOfSource()],
+  });
+  const plan = planRedundancy({ diffs: [diff], existence: allPresent(diff), physicalKeyOf: phys });
+  assert.equal(plan.rows.length, 0, 'Hot 要 1 份、原版就是那 1 份，没有多余');
+});
+
+test('T10b 撤不了要分得清原因：只有原版 / 账上有盘上没有', () => {
+  const sourceOnly = diffOf({ copies: [], placed: [placedOfSource()] });
+  const planA = planRedundancy({ diffs: [sourceOnly], existence: new Map(), physicalKeyOf: phys });
+  assert.equal(planA.held.length, 1, '原版落在不需要的层上，算超额但撤不了');
+  assert.equal(planA.held[0].heldReason, 'source-only');
+
+  const ghost = diffOf({
+    copies: [],
+    placed: [
+      placedOfSource(),
+      { tier: 'Hot', diskId: 'vol:G', record: record('cp_g', 'vol:G', 'Hot/2026/vol_C/a.txt') },
+    ],
+  });
+  const planB = planRedundancy({ diffs: [ghost], existence: new Map([['cp_g', 'ghost']]), physicalKeyOf: phys });
+  assert.equal(planB.rows.length, 0, '幽灵不该出可撤行');
+  assert.equal(planB.held[0].heldReason, 'stale');
+});
+
+test('T11 渲染：目录行写清「要几份、实际几份」，可撤那份点出盘符', () => {
+  const plan = {
+    rows: [{
+      sourceVolumeId: 'C', year: '2026', dir: 'dir', tier: 'Archive',
+      want: 2, have: 3, surplus: 1, droppable: 1, stale: 0, thin: false,
+      drop: [{ letter: 'D', diskId: 'vol:D', remotePath: 'Archive/2026/vol_C/dir/a.bin', size: 2048 }],
+    }],
+    held: [],
+    actionableFiles: 1,
+    droppableCopies: 1,
+    droppableBytes: 2048,
+  };
+  const html = redundancyHtml({ redundancy: plan });
+  assert.ok(html.includes('data-tier-block="redundancy"'), '块要有自己的标识，才能被 paint 单独替换');
+  assert.ok(html.includes('dir'), '目录名要出现');
+  assert.ok(html.includes('要求 2 份，实际 3 份'), '要写清规则要求与实际份数');
+  assert.ok(html.includes('D:'), '要指出撤的是哪块盘');
+  assert.ok(!html.includes('撤不了'), '没有 held 就不该出那句解释');
+});
+
+test('T12 渲染：只有账面超额、一份都撤不了时，不出表只出解释', () => {
+  const html = redundancyHtml({
+    redundancy: { rows: [], held: [{ tier: 'Archive' }, { tier: 'Archive' }], actionableFiles: 0, droppableCopies: 0, droppableBytes: 0 },
+  });
+  assert.ok(html.includes('撤不了'), '要说清为什么这一块没有按钮');
+  assert.ok(html.includes('2 条'), '要说清有几条');
+  assert.ok(!html.includes('<table'), '一条都撤不了就别摆空表');
+  assert.equal(redundancyHtml({}), '', '没有冗余计算就整块不出');
+});
+
+test('T12b 渲染：只有原版落在该层，说成「原版撤不得」，不说成「账上多」', () => {
+  const html = redundancyHtml({
+    redundancy: { rows: [], held: [{ tier: 'Hot', heldReason: 'source-only' }], actionableFiles: 0, droppableCopies: 0, droppableBytes: 0 },
+  });
+  assert.ok(html.includes('只有原版落在 Hot'), '要把原因说准');
+  assert.ok(html.includes('原版撤不得'), '要给出为什么不能撤');
+});
+
+test('T13 层外副本：targetId 折算不出层的记录不收进 placed，但要单独交出来', () => {
+  // 在线配置里 Archive 层一块盘都没登记，I:/G:/D: 上的副本原本会被静默丢掉。
+  const records = [
+    { id: 'cp_i', status: 'active', targetId: 'vol:I', remotePath: 'Archive/2026/vol:C/a.txt', size: 100 },
+    { id: 'cp_d', status: 'active', targetId: 'vol:D', remotePath: 'Archive/2026/vol:C/a.txt', size: 100 },
+    { id: 'cp_x', status: 'deleted', targetId: 'vol:E', remotePath: 'Archive/2026/vol:C/a.txt', size: 100 },
+  ];
+  const index = { byFileKey: new Map([['vol:C/a.txt', records]]) };
+  // 只登记 Hot 和 Cold，Archive 空着——I:/D:/E: 都折算不出层。
+  const config = {
+    tiers: [
+      { id: 'Hot', disks: ['vol:C'] },
+      { id: 'Cold', disks: ['vol:J'] },
+    ],
+  };
+  const diff = diffSpec({
+    fileKey: 'vol:C/a.txt', name: 'a.txt', rel: 'a.txt', year: '2026',
+    bundleId: 'vol:C', sourceVolumeId: 'C', size: 100, copies: [],
+  }, index, config);
+  assert.equal(diff.offTier.length, 2, '两条 active 副本都在层外，已删的不算');
+  assert.deepEqual(diff.offTier.map((item) => item.diskId).sort(), ['vol:D', 'vol:I']);
+  assert.equal(diff.placed.length, 1, 'placed 里仍然只有原版——判定口径不变');
+});
+
+test('T14 层外副本要汇总出「几份、多大、在哪几块盘」，不参与 surplus', () => {
+  const diff = diffOf({ copies: [], placed: [placedOfSource()] });
+  diff.offTier = [
+    { diskId: 'vol:I', remotePath: 'Archive/2026/vol:C/a.txt', size: 2048 },
+    { diskId: 'vol:G', remotePath: 'Archive/2026/vol:C/a.txt', size: 2048 },
+  ];
+  const plan = planRedundancy({ diffs: [diff], existence: new Map(), physicalKeyOf: phys, letterOf: (diskId) => ({ 'vol:I': 'I', 'vol:G': 'G' })[diskId] || '' });
+  assert.equal(plan.offTier.copies, 2);
+  assert.equal(plan.offTier.bytes, 4096);
+  assert.deepEqual(plan.offTier.disks, ['G', 'I'], '盘符去重后按字典序');
+  assert.equal(plan.droppableCopies, 0, '层外的份不参与可撤计算');
+  assert.equal(plan.rows.length, 0);
+});
+
+test('T15 渲染：只有层外副本时块仍要出现，并说清「没登记层」', () => {
+  const html = redundancyHtml({
+    redundancy: {
+      rows: [], held: [],
+      offTier: { copies: 2, bytes: 4096, disks: ['G', 'I'] },
+      actionableFiles: 0, droppableCopies: 0, droppableBytes: 0,
+    },
+  });
+  assert.ok(html.includes('data-tier-block="redundancy"'), '有层外副本就不能整块消失');
+  assert.ok(html.includes('2 份'), '要写清几份');
+  assert.ok(html.includes('没登记层'), '要说明为什么不参与判定');
+  assert.ok(html.includes('G') && html.includes('I'), '要点出是哪几块盘');
+});
+
+test('T16 总账夹取：3 份全挤在 Archive、规则要 Cold×1 + Archive×1 时只能撤 1 份', () => {
+  const diff = diffOf({
+    copies: [{ tier: 'Cold', count: 1 }, { tier: 'Archive', count: 1 }],
+    placed: [
+      placedOfSource(),
+      { tier: 'Archive', diskId: 'vol:I', record: record('cp_i', 'vol:I', 'Archive/2026/vol_C/a.txt') },
+      { tier: 'Archive', diskId: 'vol:D', record: record('cp_d', 'vol:D', 'Archive/2026/vol_C/a.txt') },
+      { tier: 'Archive', diskId: 'vol:G', record: record('cp_g', 'vol:G', 'Archive/2026/vol_C/a.txt') },
+    ],
+  });
+  const plan = planRedundancy({ diffs: [diff], existence: allPresent(diff), physicalKeyOf: phys });
+  const row = plan.rows.find((item) => item.tier === 'Archive');
+  assert.equal(row.surplus, 2, 'Archive 要求 1 份、实际 3 份 → 账面多 2 份');
+  assert.equal(row.droppable, 1, 'Cold 一份都没有：再撤一份就不够规则要的 2 份副本了');
+  assert.equal(row.capped, 1);
+  assert.equal(plan.droppableCopies, 1, '这一轮只能给出 1 份可撤');
+});
+
+test('T17 总账夹取：2 份全在 Archive、规则要 Cold×1 + Archive×1 时一份都不能撤', () => {
+  const diff = diffOf({
+    copies: [{ tier: 'Cold', count: 1 }, { tier: 'Archive', count: 1 }],
+    placed: [
+      placedOfSource(),
+      { tier: 'Archive', diskId: 'vol:I', record: record('cp_i', 'vol:I', 'Archive/2026/vol_C/a.txt') },
+      { tier: 'Archive', diskId: 'vol:D', record: record('cp_d', 'vol:D', 'Archive/2026/vol_C/a.txt') },
+    ],
+  });
+  const plan = planRedundancy({ diffs: [diff], existence: allPresent(diff), physicalKeyOf: phys });
+  assert.equal(plan.rows.length, 0, '一份都不许撤，不出可操作行');
+  const archive = plan.held.find((row) => row.tier === 'Archive');
+  assert.ok(archive, 'Archive 多 1 份要报出来');
+  assert.equal(archive.surplus, 1, 'Archive 确实多 1 份');
+  assert.equal(archive.droppable, 0);
+  assert.equal(archive.heldReason, 'capped', '撤不了的原因要说得准：是总数不够，不是「只有原版」或幽灵');
+  assert.equal(plan.groups.length, 0);
+});
+
+test('T18 原版占名额：规则要 Hot×1 + Cold×1、原版在 Hot 时，需求那 1 份副本已经由原版顶上', () => {
+  const diff = diffOf({
+    copies: [{ tier: 'Hot', count: 1 }, { tier: 'Cold', count: 1 }],
+    placed: [
+      placedOfSource(),
+      { tier: 'Cold', diskId: 'vol:J', record: record('cp_j1', 'vol:J', 'Cold/2026/vol_C/a.txt') },
+      { tier: 'Cold', diskId: 'vol:K', record: record('cp_j2', 'vol:K', 'Cold/2026/vol_C/a.txt') },
+    ],
+  });
+  const plan = planRedundancy({ diffs: [diff], existence: allPresent(diff), physicalKeyOf: phys });
+  const cold = plan.rows.find((row) => row.tier === 'Cold');
+  assert.equal(cold.surplus, 1);
+  assert.equal(cold.droppable, 1, 'Hot 那个名额原版已经占掉，需要的副本只有 1 份 → 多出来那份可以撤');
+  assert.equal(cold.capped, 0);
+});
+
+test('T19 渲染：被总账卡住的行写清「别层还欠着」，可撤那列不给数字', () => {
+  const html = redundancyHtml({
+    redundancy: {
+      rows: [{
+        sourceVolumeId: 'C', year: '2026', dir: 'dir', tier: 'Archive',
+        want: 1, have: 2, surplus: 1, droppable: 0, capped: 1, stale: 0, thin: false, drop: [],
+      }],
+      held: [],
+      offTier: null,
+      actionableFiles: 0, droppableCopies: 0, droppableBytes: 0,
+    },
+  });
+  assert.ok(html.includes('还欠着'), '要说明为什么明明超额却撤不了');
+  assert.ok(html.includes('要求 1 份，实际 2 份'), '份数仍要摆出来');
+});

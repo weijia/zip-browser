@@ -9,12 +9,13 @@
     "start": "node server/index.js",
     "samples": "node scripts/make-samples.js",
     "dist": "node scripts/build-dist.mjs",
-    "test": "node --test tests/*.test.mjs",
+    "test": "node --test tests/*.test.mjs packages/dir-index/test/*.test.mjs",
     "android:setup": "sh scripts/android/termux-setup.sh",
     "android:start": "sh scripts/android/start.sh"
   },
   "dependencies": {
     "@zip.js/zip.js": "^2.24.0",
+    "dir-index": "^0.1.1",
     "hash-wasm": "^4.13.0",
     "kdbxweb": "^2.1.1",
     "zen-fs-config": "file:vendor/zen-fs-config-0.11.6.tgz",

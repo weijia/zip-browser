@@ -58,3 +58,34 @@ test('collectUfsTree：读不到的目录标记 partial，不伪造 0 个文件'
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test('collectUfsTree：第二次采集复用本机 hash 索引，不再重读文件内容', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'zb-ufs-cache-'));
+  const cacheDir = path.join(os.tmpdir(), `zb-ufs-cache-data-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  try {
+    await fs.mkdir(path.join(root, 'sub'));
+    await fs.writeFile(path.join(root, 'a.txt'), 'abc');
+    await fs.writeFile(path.join(root, 'sub', 'b.txt'), 'hello');
+
+    const opts = { onEvent: () => {}, cacheDir };
+    const first = await collectUfsTree(root, opts);
+    assert.equal(first.hashFailed, 0);
+    assert.equal(first.hashReused, 0);
+
+    const second = await collectUfsTree(root, opts);
+    assert.equal(second.hashReused, 2);
+    assert.equal(second.files, 2);
+    assert.equal(second.size, 8);
+
+    const indexDir = path.join(cacheDir, 'dir-index');
+    assert.ok((await fs.stat(indexDir)).isDirectory(), '哈希缓存只落本机目录');
+
+    // 内容改写后 mtime 变化，必须重算而不是吃旧 hash。
+    await fs.writeFile(path.join(root, 'a.txt'), 'changed');
+    const third = await collectUfsTree(root, opts);
+    assert.equal(third.hashReused, 1);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(cacheDir, { recursive: true, force: true });
+  }
+});

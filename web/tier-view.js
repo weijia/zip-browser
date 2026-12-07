@@ -267,7 +267,10 @@ function groupsHtml(view) {
   };
   const emitNode = (node, depth, hidden, parentKey, bundleId, relDir) => {
     const key = parentKey ? `${parentKey}/${node.name}` : `g:${node.name}`;
-    const collapsed = !hidden && depth > 0 && node.files >= AUTO_COLLAPSE_FILES;
+    // 缺省一律收起来：这一页是「看一眼哪里不对」的，进来先看到骨架（bundle / 顶层目录），
+    // 要点开才铺开细节；想一次看全就点块标题上的「全展开」。
+    const hasChildren = node.children.size > 0 || node.groups.length > 0;
+    const collapsed = !hidden && hasChildren;
     const full = node.isBundle ? (String(node.name).replace(/^vol:[^/]+\//, '') || '（bundle 根目录）') : node.name;
     const parts = String(full).split('/').filter(Boolean);
     const label = parts.length > 3 ? `…/${parts.slice(-2).join('/')}` : full;
@@ -347,8 +350,9 @@ function groupsHtml(view) {
   for (const root of [...roots.values()].sort(bySizeThenName)) emitNode(root, 0, false, '', String(root.name), '');
   const runnable = groups.filter((group) => group.executable).length;
   return `<div class="tier-block" data-tier-block="groups">
-    <div class="tier-block-title">按目录搬 <span class="tier-count">${groups.length} 组 · 可点执行 ${runnable} · 共 ${view.queue.length} 个文件</span></div>
-    <p class="tier-note">按目录层级铺开：bundle → 子目录 → 这一层要搬的组，点三角可折叠。
+    <div class="tier-block-title">按目录搬 <span class="tier-count">${groups.length} 组 · 可点执行 ${runnable} · 共 ${view.queue.length} 个文件</span>
+      <button type="button" class="tv-mini tier-dir-all" style="float:right" data-action="tier-dir-all" data-mode="expand" title="把这一块的目录树一次全部展开（只动 DOM，不发请求）">全展开</button></div>
+    <p class="tier-note">按目录层级铺开：bundle → 子目录 → 这一层要搬的组，<b>缺省全部折叠</b>，点三角才展开。
     目录行上的「文件 / 体积」是整棵子树的合计（含不可执行文件），小字写「几组、其中几组可执行」；
     「目标路径 / 目标盘」只有子树里全部一致时才写具体值，混了层或盘就写「N 个不同落点」，具体清单在鼠标悬停。
     父目录自己就算没有待写文件，只要子目录里有，也能点这一行上的「搬这棵子树」——一次串行跑完它下面的所有组，
@@ -440,9 +444,9 @@ function queueBodyHtml(rows) {
     // 「这一层目录是谁」用路径当身份，不用 d1/d2 这种序号：规则一改，行序和序号都会变，
     // 而路径不会。折叠状态靠它才留得住。
     const key = parentKey ? `${parentKey}/${node.name}` : String(node.name);
-    // 大目录默认收起来：1500 行一次铺满屏幕，人反而找不到自己那几行。
-    // 最外层的 bundle 不收，否则一进来只剩几行标题，像数据没了。
-    const collapsed = !hidden && depth > 0 && node.files >= AUTO_COLLAPSE_FILES;
+    // 与「按目录搬」一个口径：缺省全收起，先看骨架。1500 行一次铺满屏幕，人反而找不到自己那几行。
+    const hasChildren = node.children.size > 0 || node.rows.length > 0;
+    const collapsed = !hidden && hasChildren;
     out.push(dirRowHtml(node, depth, hidden, collapsed, key, parentKey));
     const childHidden = hidden || collapsed;
     emitFiles(node, depth + 1, childHidden, key);
@@ -457,9 +461,6 @@ function queueBodyHtml(rows) {
   }
   return out.join('');
 }
-
-/** 子树文件数到这个量级就默认折叠，单看着数字决定要不要展开。 */
-const AUTO_COLLAPSE_FILES = 100;
 
 /** 别名编辑的维度顺序：固定成 ret→use→size→sec，页面上每次都一样。 */
 const ALIAS_PREVIEW_ORDER = ['ret', 'use', 'size', 'sec'];
@@ -537,9 +538,10 @@ function queueHtml(view) {
   const body = queueBodyHtml(rows);
   const runnable = (view.queue || []).filter((row) => row.executable).length;
   return `<div class="tier-block" data-tier-block="queue">
-    <div class="tier-block-title">待写动作 <span class="tier-count">${view.queue.length} 条${view.queue.length > rows.length ? `，显示前 ${rows.length}` : ''} · 可点执行 ${runnable}</span></div>
+    <div class="tier-block-title">待写动作 <span class="tier-count">${view.queue.length} 条${view.queue.length > rows.length ? `，显示前 ${rows.length}` : ''} · 可点执行 ${runnable}</span>
+      <button type="button" class="tv-mini tier-dir-all" style="float:right" data-action="tier-dir-all" data-mode="expand" title="把这一块的目录树一次全部展开（只动 DOM，不发请求）">全展开</button></div>
     <p class="tier-note">逐文件明细按真实目录层级展开：bundle → 子目录 → 文件，目录行上是整棵子树的文件数与体积，
-    点目录前的三角可以折叠。判定仍然逐文件（同一目录可能混层），但摆法和实际搬运一致。</p>
+    <b>缺省全部折叠</b>，点三角展开（或点标题右上角的「全展开」）。判定仍然逐文件（同一目录可能混层），但摆法和实际搬运一致。</p>
     <div class="tier-table-wrap"><table class="tier-table">
       <thead><tr><th>文件</th><th class="num">体积</th><th>迁往</th><th>目标盘</th><th>加密</th><th class="num">已有副本</th><th>依据</th><th class="tier-action-head">操作</th></tr></thead>
       <tbody>${body}</tbody>
@@ -697,42 +699,166 @@ function reconcileHtml(view) {
 }
 
 /**
+ * 冗余副本：某一层上的份数超过了规则要求的份数，多出来的那些可以撤。
+ *
+ * 只列<b>核对过确实在盘上</b>的那些；账上有、盘上没有的标「幽灵」，归副本对账去处理，
+ * 这里不给按钮——对着一条假记录点「撤」，撤的是空气。
+ * 原版（源盘上那一份）永远不在这一块里：它算份额，但不进可撤集合。
+ */
+export function redundancyHtml(view) {
+  const plan = view.redundancy;
+  if (!plan) return '';
+  const rows = Array.isArray(plan.rows) ? plan.rows : [];
+  const held = Array.isArray(plan.held) ? plan.held : [];
+  const offTierCopies = Number(plan.offTier?.copies) || 0;
+  if (!rows.length && !held.length && !offTierCopies) return '';
+
+  // 按「目录 + 层」收行：判定单位是文件，动手的单位是目录里那几份。
+  const buckets = new Map();
+  for (const row of rows) {
+    const key = `${row.sourceVolumeId}\u0000${row.year}\u0000${row.dir}\u0000${row.tier}`;
+    if (!buckets.has(key)) {
+      buckets.set(key, {
+        key,
+        dir: row.dir,
+        tier: row.tier,
+        want: row.want,
+        have: row.have,
+        surplus: 0,
+        droppable: 0,
+        capped: 0,
+        bytes: 0,
+        stale: 0,
+        thin: false,
+        drops: [],
+      });
+    }
+    const bucket = buckets.get(key);
+    bucket.surplus += row.surplus;
+    bucket.droppable += row.droppable;
+    bucket.capped += Number(row.capped) || 0;
+    bucket.stale += row.stale;
+    bucket.thin = bucket.thin || row.thin === true;
+    for (const item of row.drop || []) {
+      bucket.bytes += Number(item.size || 0);
+      bucket.drops.push(item);
+    }
+  }
+
+  const body = [...buckets.values()].map((bucket) => {
+    const label = bucket.dir || '(bundle 根)';
+    const places = uniqueSorted(bucket.drops.map((item) => item.letter).filter(Boolean));
+    const pathHint = bucket.drops.slice(0, 2).map((item) => `${item.letter ? `${item.letter}:` : item.diskId}\\${String(item.remotePath).replace(/\//g, '\\')}`).join('\n');
+    const note = bucket.thin
+      ? `<span class="tier-blocked" title="份数够了，但几份挤在同一块物理盘上，坏了会一起丢——这时撤只会更薄">同盘，先别撤</span>`
+      : bucket.capped
+        ? `<span class="tier-blocked" title="这一层的超额里有一部分得留着挪去还欠着的那层：撤完的总份数不能低于规则要求的份数">${bucket.droppable ? `另有 ${bucket.capped} 份得留着挪过去` : '别的层还欠着，撤了就低于规则要的总份数'}</span>`
+        : bucket.droppable
+          ? (bucket.stale ? `<span class="tier-hint-inline" title="账上还有 ${bucket.stale} 份，盘上没有——撤之前先对账，别把账面的份数当成手里的备份">另有 ${bucket.stale} 份只在账上</span>` : '')
+          : bucket.stale
+            ? `<span class="tier-hint-inline" title="账上还有 ${bucket.stale} 份，盘上没有——先对账，别按账面撤">账上多 ${bucket.stale} 份（盘上没有）</span>`
+            : '';
+    return `<tr>
+      <td class="tier-file" title="${esc(label)}">${esc(label)}<span class="tier-dir-sub">${bucket.tier} · 要求 ${bucket.want} 份，实际 ${bucket.have} 份</span></td>
+      <td class="num">${bucket.surplus}</td>
+      <td class="num">${bucket.droppable || '—'}</td>
+      <td class="num">${bucket.bytes ? esc(formatBytes(bucket.bytes)) : '—'}</td>
+      <td class="mono">${places.length ? places.map((letter) => `${esc(letter)}:`).join(' / ') : '—'}
+        <span class="tier-path-mini" title="${esc(pathHint)}">${esc(pathHint.split('\n')[0] || '')}</span></td>
+      <td class="tier-reason">${note || '—'}</td>
+    </tr>`;
+  }).join('');
+
+  const heldBy = { sourceOnly: [], stale: [], capped: [], other: [] };
+  for (const row of held) {
+    const key = row.heldReason === 'source-only' ? 'sourceOnly' : row.heldReason === 'stale' ? 'stale' : row.heldReason === 'capped' ? 'capped' : 'other';
+    heldBy[key].push(row);
+  }
+  const tiersOf = (list) => uniqueSorted(list.map((row) => row.tier)).map((tier) => esc(tier)).join('、');
+  const heldParts = [];
+  if (heldBy.sourceOnly.length) {
+    heldParts.push(`${heldBy.sourceOnly.length} 条只有原版落在 ${tiersOf(heldBy.sourceOnly)}（规则不要求这一层，原版撤不得）`);
+  }
+  if (heldBy.capped.length) {
+    heldParts.push(`${heldBy.capped.length} 条超额得留着挪去别的层（撤了就不够规则要的总份数）`);
+  }
+  if (heldBy.stale.length) {
+    heldParts.push(`${heldBy.stale.length} 条账上有、盘上没核到（先去对账）`);
+  }
+  if (heldBy.other.length) {
+    heldParts.push(`${heldBy.other.length} 条别的原因撤不了`);
+  }
+  const heldText = heldParts.length ? `另有 ${heldParts.join('；')}。` : '';
+  // 层外副本：账上有、但它们的盘没登记层——份数判定根本看不见它们。
+  // 不说出来，用户会以为「账上明明有几份，这里怎么是空的」。
+  const offTierDisks = Array.isArray(plan.offTier?.disks) ? plan.offTier.disks : [];
+  const offTierWhere = offTierDisks.length
+    ? `${offTierDisks.map((letter) => `${esc(letter)}:`).join('、')} 这些没登记层的盘上`
+    : '网盘或没有登记层的盘上';
+  const offTierText = offTierCopies
+    ? `另有 <b>${offTierCopies} 份副本</b>（${esc(formatBytes(Number(plan.offTier?.bytes) || 0))}）落在 ${offTierWhere}，不参与份数判定——把它们的盘登记进对应层之后才会算进来。`
+    : '';
+  return `<div class="tier-block" data-tier-block="redundancy">
+    <div class="tier-block-title">冗余副本 <span class="tier-count">${plan.actionableFiles || 0} 个文件 · 可撤 ${plan.droppableCopies || 0} 份 · ${esc(formatBytes(plan.droppableBytes || 0))}</span></div>
+    <p class="tier-note">份数<b>按层算</b>：某一层比规则要求多出来的才算冗余，别的层缺的那份不会被这里多的抵掉；
+    但撤多少还要<b>看总账</b>——撤完的副本份数不能低于规则要求的总份数，别的层还欠着时，超出来的那几份得留着挪过去，先不删。
+    只列<b>核对过确实在盘上</b>的那几份；源盘上的原版算份额，但永远不进可撤集合。
+    这一块目前只做判断，撤除按钮接在执行阶段；先看清楚「多的是哪一份、在哪块盘」。</p>
+    ${body ? `<div class="tier-table-wrap"><table class="tier-table">
+      <thead><tr><th>目录</th><th class="num">超额</th><th class="num">可撤</th><th class="num">可释放</th><th>撤哪块盘</th><th>注</th></tr></thead>
+      <tbody>${body}</tbody>
+    </table></div>` : ''}
+    ${heldText ? `<p class="tier-note">${heldText}</p>` : ''}
+    ${offTierText ? `<p class="tier-note tier-warn">${offTierText}</p>` : ''}
+  </div>`;
+}
+
+
+/**
  * 落点结构：`<盘符>:\ufs\<层>\<年>\vol_<源卷>\<rel>` 在盘上到底长成了什么样。
  *
  * 这是唯一一块直接对着盘列目录的视图——其他块都在讲「计划」和「账」。
  * 每块盘一行根，下面按真实层级展开；目录行上的份数/体积是整棵子树的合计，
  * 小字写「账上几条 / 几份没记账」，对不上就直接标出来（那是账与盘脱节的地方）。
+ *
+ * 独立成页（数据组没连上也能看），所以 tier 可能为空——那时标「未登记」，
+ * 不能留一个「 · D:」这样缺半边的标题。
  */
-function layoutHtml(view) {
+export function layoutHtml(view) {
   const rows = Array.isArray(view.layout?.disks) ? view.layout.disks : [];
   if (!rows.length) return '';
   const totals = view.layout.totals || {};
   const body = [];
+  const numCell = (value) => (value == null ? '—' : String(value));
+  const ledgerOff = rows.length > 0 && rows.every((disk) => disk.ledger === false);
   for (const disk of rows) {
     const rootKey = `l:${disk.letter || disk.diskId}`;
     const rootAbs = disk.letter ? `${disk.letter}:\\${TIER_ROOT_DIRNAME}` : '';
     if (!disk.exists) {
       body.push(`<tr class="tier-dir-row tier-dir-root" data-dir-key="${esc(rootKey)}">
-        <td class="tier-file" style="padding-left:8px"><b>${esc(disk.tier)} · ${esc(disk.letter || disk.diskId)}</b>
-          <span class="tier-dir-meta">还没有 ${esc(rootAbs || '落点根目录')}——这块盘还没被这一层写过</span></td>
-        <td class="num">0</td><td class="num">—</td><td class="num">${disk.records}</td>
-        <td class="tier-reason">账上 ${disk.records} 条 active</td>
+        <td class="tier-file" style="padding-left:8px"><b>${esc(disk.tier || '未登记')} · ${esc(disk.letter || disk.diskId || '?')}</b>
+          <span class="tier-dir-meta">还没有 ${esc(rootAbs || '落点根目录')}——这块盘还没被写过</span></td>
+        <td class="num">0</td><td class="num">—</td><td class="num">${numCell(disk.records)}</td>
+        <td class="tier-reason">${disk.records ? `账上 ${disk.records} 条 active` : '—'}</td>
       </tr>`);
       continue;
     }
-    const ghostText = disk.ghost == null ? '清单不全，不算' : `${disk.ghost} 条账上有盘上无`;
+    // 三种「没有结论」要分开说：账没读到 / 清单不全 / 真的差了几条。
+    const ghostText = disk.ghost == null
+      ? (disk.ledger === false ? '没有账本，不算' : '清单不全，不算')
+      : `${disk.ghost} 条账上有盘上无`;
     body.push(`<tr class="tier-dir-row tier-dir-root" data-dir-key="${esc(rootKey)}" data-parent-key="">
       <td class="tier-file" style="padding-left:8px">
         <button type="button" class="tier-dir-toggle" data-action="tier-dir-toggle" data-dir-key="${esc(rootKey)}"
           data-collapsed="0" aria-expanded="true" title="展开 / 折叠">▾</button>
-        <b>${esc(disk.tier)} · ${esc(disk.letter)}:</b>
+        <b>${esc(disk.tier || '未登记')} · ${esc(disk.letter)}:</b>
         <span class="tier-dir-meta mono">${esc(rootAbs)}</span>
         <button type="button" class="tv-mini" data-action="tier-open-dir" data-path="${esc(rootAbs)}"
           title="在资源管理器打开 ${esc(rootAbs)}">打开</button>
       </td>
       <td class="num">${disk.files}</td>
       <td class="num">${esc(formatBytes(disk.bytes))}</td>
-      <td class="num">${disk.records}</td>
+      <td class="num">${numCell(disk.records)}</td>
       <td class="tier-reason">${disk.unrecorded ? `<b>${disk.unrecorded} 份没记账</b>（${esc(formatBytes(disk.unrecordedBytes))}）· ` : ''}${esc(ghostText)}${disk.truncated ? ' · 清单被截断' : ''}</td>
     </tr>`);
     for (const dir of disk.dirs) {
@@ -740,7 +866,8 @@ function layoutHtml(view) {
       const parentRel = dir.rel.includes('/') ? dir.rel.slice(0, dir.rel.lastIndexOf('/')) : '';
       const parentKey = parentRel ? `${rootKey}/${parentRel}` : rootKey;
       const bits = [];
-      if (dir.records || dir.files) bits.push(`账上 ${dir.records} 条`);
+      if (dir.records == null) bits.push('账上 —');
+      else if (dir.records || dir.files) bits.push(`账上 ${dir.records} 条`);
       if (dir.unrecorded) bits.push(`${dir.unrecorded} 份没记账`);
       if (dir.ghost) bits.push(`${dir.ghost} 条账上有盘上无`);
       if (dir.partial) bits.push('没读全');
@@ -752,7 +879,7 @@ function layoutHtml(view) {
         </td>
         <td class="num">${dir.files}</td>
         <td class="num">${esc(formatBytes(dir.bytes))}</td>
-        <td class="num">${dir.records}</td>
+        <td class="num">${numCell(dir.records)}</td>
         <td class="tier-reason">${esc(bits.join(' · ') || '—')}</td>
       </tr>`);
     }
@@ -760,7 +887,7 @@ function layoutHtml(view) {
   const note = `规则只有一个：落点是 <span class="mono">&lt;盘符&gt;:\\${esc(TIER_ROOT_DIRNAME)}\\&lt;层&gt;\\&lt;年&gt;\\vol_&lt;源卷&gt;\\&lt;原相对路径&gt;</span>，
     盘上的目录形状就是这条约定的结果，数据组里并不存在一份「落点清单」。
     目录行上的份数/体积是整棵子树的合计；小字里的「没记账」= 盘上有、账上没有（任何规则都看不见它），
-    「账上有盘上无」= 该对账了。这块只读：不复制、不删除、不改账。`;
+    「账上有盘上无」= 该对账了。这块只读：不复制、不删除、不改账。${ledgerOff ? ' 这次没读到副本账，账上那两列一律显示 —，不是 0。' : ''}`;
   return `<div class="tier-block" data-tier-block="layout">
     <div class="tier-block-title">落点结构 <span class="tier-count">${rows.length} 块盘 · ${totals.withRoot || 0} 块有 ufs 根 · ${totals.files || 0} 份 · ${esc(formatBytes(totals.bytes || 0))}${totals.unrecorded ? ` · ${totals.unrecorded} 份没记账` : ''}</span></div>
     <p class="tier-note">${note}</p>
@@ -768,6 +895,30 @@ function layoutHtml(view) {
       <thead><tr><th>目录</th><th class="num">文件</th><th class="num">体积</th><th class="num">账上</th><th>与账的差</th></tr></thead>
       <tbody>${body.join('')}</tbody>
     </table></div>
+  </div>`;
+}
+
+/**
+ * 分层页里只留一行摘要 + 入口。
+ *
+ * 完整那棵树已经搬到「此电脑 → 分层落点」独立页（那里只读盘、不依赖数据组）。
+ * 同一份结构在两处各画一遍，迟早有一处漏改；这里只给结论，要看细节点进去。
+ */
+function layoutSummaryHtml(view) {
+  const layout = view.layout || {};
+  const rows = Array.isArray(layout.disks) ? layout.disks : [];
+  const totals = layout.totals || {};
+  const bits = [`${totals.withRoot || 0}/${rows.length} 块盘有 ufs 根`, `${totals.files || 0} 份`, formatBytes(totals.bytes || 0)];
+  if (totals.unrecorded) bits.push(`${totals.unrecorded} 份没记账`);
+  if (totals.ghost) bits.push(`${totals.ghost} 条账上有盘上无`);
+  return `<div class="tier-block" data-tier-block="layout">
+    <div class="tier-block-title">落点结构 <span class="tier-count">${esc(bits.join(' · '))}</span></div>
+    <p class="tier-note">盘上的目录形状就是 <span class="mono">&lt;盘符&gt;:\\${esc(TIER_ROOT_DIRNAME)}\\&lt;层&gt;\\&lt;年&gt;\\vol_&lt;源卷&gt;\\&lt;原相对路径&gt;</span> 的结果，数据组里并没有一份「落点清单」。
+    完整结构已独立成页（此电脑 → 分层落点）：那一页只读盘，<b>数据组没连上也能看</b>，所以挪出去了，不再挤在这一页里。</p>
+    <div class="tier-label-row">
+      <button type="button" class="tv-mini" data-action="tier-open-layout">打开落点结构</button>
+      <span class="tier-hint-inline">只读：不复制、不删除、不改账</span>
+    </div>
   </div>`;
 }
 
@@ -1015,7 +1166,7 @@ export function renderTierHtml(view) {
     <div class="stage-scroll tier-scroll">
       ${view.missingConfig ? '' : cardsHtml(view)}
       ${fleetHtml(view)}
-      ${view.missingConfig ? missingConfigHtml(view) : `${alertsHtml(view)}${groupsHtml(view)}${rebalanceHtml(view)}${reconcileHtml(view)}${layoutHtml(view)}${queueHtml(view)}${devicesHtml(view)}`}
+      ${view.missingConfig ? missingConfigHtml(view) : `${alertsHtml(view)}${groupsHtml(view)}${rebalanceHtml(view)}${redundancyHtml(view)}${reconcileHtml(view)}${layoutSummaryHtml(view)}${queueHtml(view)}${devicesHtml(view)}`}
       ${tierEditorHtml(view)}
       ${view.missingConfig ? '' : `${rulesHtml(view)}${labelsHtml(view)}${aliasHtml(view)}`}
     </div>`;
@@ -1034,8 +1185,9 @@ export function tierBlocks(view) {
     alerts: view.missingConfig ? '' : alertsHtml(view),
     groups: view.missingConfig ? '' : groupsHtml(view),
     rebalance: view.missingConfig ? '' : rebalanceHtml(view),
+    redundancy: view.missingConfig ? '' : redundancyHtml(view),
     reconcile: view.missingConfig ? '' : reconcileHtml(view),
-    layout: view.missingConfig ? '' : layoutHtml(view),
+    layout: view.missingConfig ? '' : layoutSummaryHtml(view),
     queue: view.missingConfig ? '' : queueHtml(view),
     devices: view.missingConfig ? '' : devicesHtml(view),
     editor: tierEditorHtml(view),

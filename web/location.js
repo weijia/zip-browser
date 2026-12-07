@@ -44,6 +44,7 @@ export function compactTarget(target) {
   if (target.kind === 'hd') return { k: 'hd', p: target.path || '' };
   if (target.kind === 'ufs') return { k: 'ufs', p: target.path || '/ufs' };
   if (target.kind === 'tier') return { k: 'tier', p: target.path || '/' };
+  if (target.kind === 'layout') return { k: 'layout', p: '/' };
   if (target.kind === 'ufs-tree') return { k: 'ufs-tree', p: target.path || '' };
   if (target.kind === 'dir') return { k: 'dir', p: target.path };
   if (target.kind === 'file-detail') {
@@ -102,6 +103,7 @@ export function localTargetFromCompact(snap) {
   if (snap.k === 'hd') return { kind: 'hd', path: snap.p || '' };
   if (snap.k === 'ufs') return { kind: 'ufs', path: snap.p || '/ufs' };
   if (snap.k === 'tier') return { kind: 'tier', path: snap.p || '/' };
+  if (snap.k === 'layout') return { kind: 'layout', path: '/' };
   if (snap.k === 'ufs-tree' && typeof snap.p === 'string' && snap.p) {
     return { kind: 'ufs-tree', path: snap.p };
   }

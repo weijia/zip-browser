@@ -13,11 +13,12 @@ import {
   capacityOf,
   placementPolicy,
   planRebalance,
+  planRedundancy,
   pickPlacement,
   rankDisks,
 } from './tier-placement.js';
 
-export { capacityOf, placementPolicy, planRebalance };
+export { capacityOf, placementPolicy, planRebalance, planRedundancy };
 
 export const TIER_LABEL_PREFIXES = { ret: 'ret:', use: 'use:', size: 'size:', sec: 'sec:' };
 
@@ -613,6 +614,20 @@ export function diffSpec(spec, copyIndex, config, ctx = {}) {
     .filter((item) => item.tier)) {
     placed.push(record);
   }
+  // 层外副本：盘的层归属没登记，`tierOfDisk` 折算不出层。这些记录在下面 `placed` 的过滤里
+  // 会被整条丢掉——账上明明有几份、页面上却一行看不见，冗余块就会显得「什么都没有」。
+  // 判定口径不变（层外的不进 placed、不参与份数），但要单独交出来，让页面能把这件事说出来。
+  const offTier = [];
+  for (const record of records) {
+    if (!record || record.status !== 'active') continue;
+    if (tierOfDisk(record.targetId, cfg)) continue;
+    offTier.push({
+      recordId: str(record.id),
+      diskId: str(record.targetId),
+      remotePath: str(record.remotePath),
+      size: Number(record.size) || 0,
+    });
+  }
   const online = ctx.onlineDiskIds instanceof Set ? ctx.onlineDiskIds : null;
   // 物理盘：一个盘上可以有几个卷（J: 和 K: 同在一块 USB 盘上），
   // 副本按卷分身不算冗余，坏一块盘两份一起没。要求异地的层必须落在另一块物理盘上。
@@ -623,7 +638,7 @@ export function diffSpec(spec, copyIndex, config, ctx = {}) {
 
   // 证据不足就不出写动作：算错目标层最多是多写一份，算错「已有副本」会直接导致删源。
   if (spec.incomplete) {
-    return { fileKey: spec.fileKey, spec, actions: [], status: 'insufficient', placed };
+    return { fileKey: spec.fileKey, spec, actions: [], status: 'insufficient', placed, offTier };
   }
 
   const actions = [];
@@ -727,7 +742,7 @@ export function diffSpec(spec, copyIndex, config, ctx = {}) {
     status = actions.some((action) => action.offlineTarget) ? 'waiting-offline' : 'needs-copy';
   }
 
-  return { fileKey: spec.fileKey, spec, actions, status, placed };
+  return { fileKey: spec.fileKey, spec, actions, status, placed, offTier };
 }
 
 /** 汇总：文件数、字节、状态分布、目标层占用、违规计数。 */
@@ -792,7 +807,7 @@ export function composeTierView(input = {}) {
       volumeUsage,
     }));
   }
-  const view = dashboardView({ config, diffs, hostInfo: input.hostInfo, copyIndex: index, generatedAt: input.generatedAt, fleet, layoutByLetter: input.layoutByLetter });
+  const view = dashboardView({ config, diffs, hostInfo: input.hostInfo, copyIndex: index, generatedAt: input.generatedAt, fleet, layoutByLetter: input.layoutByLetter, redundancyExistence: input.redundancyExistence });
   view.degraded = [...new Set([...degraded, ...view.degraded])];
   view.bundles = bundles;
   view.configErrors = config.errors;
@@ -1202,10 +1217,15 @@ function dirOfPath(filePath) {
  * `ghost` = 账上有、盘上没有（对账要处理的那一类）。
  * 册子被截断（深度/条目上限）或这块盘读不全时，`ghost` 一律置 null：
  * 「没列到」不等于「不存在」，这里不能编一个 0。
+ *
+ * 没有账本（数据组没连上）时同理：`records`/`unrecorded` 都给 null，不是 0。
+ * 盘上一份文件在账上一个字也没有，这句话只有在「账真的读过」时才有意义。
  */
 export function layoutModel({ disks = [], layoutByLetter = {}, copyIndex = null } = {}) {
+  // 账本是否可用：null / 空对象都算「没读过账」，与「读过、一条都没有」区分开。
+  const hasLedger = copyIndex?.byId instanceof Map;
   const recordsByDisk = new Map();
-  if (copyIndex?.byId instanceof Map) {
+  if (hasLedger) {
     for (const record of copyIndex.byId.values()) {
       if (!record || record.status !== 'active') continue;
       const diskId = str(record.targetId);
@@ -1231,14 +1251,15 @@ export function layoutModel({ disks = [], layoutByLetter = {}, copyIndex = null 
       truncated: Boolean(layout?.truncated),
       files: num(layout?.totals?.files, 0),
       bytes: num(layout?.totals?.bytes, 0),
-      records: records.length,
+      records: hasLedger ? records.length : null,
+      ledger: hasLedger,
       dirs: [],
-      unrecorded: 0,
-      unrecordedBytes: 0,
+      unrecorded: hasLedger ? 0 : null,
+      unrecordedBytes: hasLedger ? 0 : null,
       ghost: null,
     };
     totals.disks += 1;
-    totals.records += records.length;
+    if (hasLedger) totals.records += records.length;
     if (layout?.exists) {
       totals.withRoot += 1;
       totals.files += row.files;
@@ -1249,15 +1270,9 @@ export function layoutModel({ disks = [], layoutByLetter = {}, copyIndex = null 
       const recordSet = new Set(records.map((record) => normPath(record.remotePath)));
       // 盘上有、账上没有：这些文件不会被任何规则看见（既不算副本、也不会被搬/撤）。
       const unrecordedFiles = fileList.filter((file) => !recordSet.has(normPath(file.rel)));
-      row.unrecorded = unrecordedFiles.length;
-      row.unrecordedBytes = unrecordedFiles.reduce((sum, file) => sum + file.size, 0);
-      // 账上有、盘上没有：清单不全时不给结论（null），免得把「没列到」说成「不存在」。
-      row.ghost = row.truncated ? null : records.filter((record) => !fileSet.has(normPath(record.remotePath))).length;
-      totals.unrecorded += row.unrecorded;
-      totals.unrecordedBytes += row.unrecordedBytes;
-      if (row.ghost != null) totals.ghost += row.ghost;
 
       // 目录摊平：父目录一定排在子目录前面，渲染层直接按 depth 缩进就行。
+      // 这一步与账无关——没有账本时，盘上的形状照样要看得见。
       const flat = [];
       const byRel = new Map();
       const walk = (node) => {
@@ -1268,7 +1283,7 @@ export function layoutModel({ disks = [], layoutByLetter = {}, copyIndex = null 
           files: num(node?.files, 0),
           bytes: num(node?.bytes, 0),
           partial: node?.partial === true,
-          records: 0,
+          records: hasLedger ? 0 : null,
           unrecorded: 0,
           ghost: null,
         };
@@ -1277,36 +1292,47 @@ export function layoutModel({ disks = [], layoutByLetter = {}, copyIndex = null 
         for (const child of asArray(node?.dirs)) walk(child);
       };
       for (const child of asArray(layout?.tree?.dirs)) walk(child);
-      // 目录上的账：按 remotePath 前缀算，跑不到子串误判（`/a` 不能吃到 `/ab/x`）。
-      for (const item of flat) {
-        const prefix = `${normPath(item.rel)}/`;
-        item.records = records.filter((record) => {
-          const path = normPath(record.remotePath);
-          return path === normPath(item.rel) || path.startsWith(prefix);
-        }).length;
-      }
-      // 目录上「没记账」：每个漏账文件往它的父目录链上各加一次。
-      for (const file of unrecordedFiles) {
-        let parent = normPath(file.rel);
-        const cut = parent.lastIndexOf('/');
-        parent = cut > 0 ? parent.slice(0, cut) : '';
-        let guard = 0;
-        while (parent && guard < 32) {
-          guard += 1;
-          const node = byRel.get(parent);
-          if (node) node.unrecorded += 1;
-          const up = parent.lastIndexOf('/');
-          parent = up > 0 ? parent.slice(0, up) : '';
-        }
-      }
-      if (!row.truncated) {
+
+      if (hasLedger) {
+        row.unrecorded = unrecordedFiles.length;
+        row.unrecordedBytes = unrecordedFiles.reduce((sum, file) => sum + file.size, 0);
+        // 账上有、盘上没有：清单不全时不给结论（null），免得把「没列到」说成「不存在」。
+        row.ghost = row.truncated ? null : records.filter((record) => !fileSet.has(normPath(record.remotePath))).length;
+        totals.unrecorded += row.unrecorded;
+        totals.unrecordedBytes += row.unrecordedBytes;
+        if (row.ghost != null) totals.ghost += row.ghost;
+
+        // 目录上的账：按 remotePath 前缀算，跑不到子串误判（`/a` 不能吃到 `/ab/x`）。
         for (const item of flat) {
           const prefix = `${normPath(item.rel)}/`;
-          item.ghost = records.filter((record) => {
+          item.records = records.filter((record) => {
             const path = normPath(record.remotePath);
-            if (!(path === normPath(item.rel) || path.startsWith(prefix))) return false;
-            return !fileSet.has(path);
+            return path === normPath(item.rel) || path.startsWith(prefix);
           }).length;
+        }
+        // 目录上「没记账」：每个漏账文件往它的父目录链上各加一次。
+        for (const file of unrecordedFiles) {
+          let parent = normPath(file.rel);
+          const cut = parent.lastIndexOf('/');
+          parent = cut > 0 ? parent.slice(0, cut) : '';
+          let guard = 0;
+          while (parent && guard < 32) {
+            guard += 1;
+            const node = byRel.get(parent);
+            if (node) node.unrecorded += 1;
+            const up = parent.lastIndexOf('/');
+            parent = up > 0 ? parent.slice(0, up) : '';
+          }
+        }
+        if (!row.truncated) {
+          for (const item of flat) {
+            const prefix = `${normPath(item.rel)}/`;
+            item.ghost = records.filter((record) => {
+              const path = normPath(record.remotePath);
+              if (!(path === normPath(item.rel) || path.startsWith(prefix))) return false;
+              return !fileSet.has(path);
+            }).length;
+          }
         }
       }
       row.dirs = flat;
@@ -1625,6 +1651,31 @@ export function dashboardView(input = {}) {
     });
   }
 
+  // 冗余副本：同一内容在某一层上的份数超过规则要求。和再平衡分开算——
+  // 再平衡是「盘满 → 搬到同层别的盘」，这块是「份数多 → 撤掉多余的」，两件事不能混成一个块。
+  // 存在性由调用方核对后传进来（`redundancyExistence`）；不传就只算账面、一份都不许撤。
+  let redundancy = { rows: [], held: [], files: [], groups: [], skipped: [], actionableFiles: 0, droppableCopies: 0, droppableBytes: 0, staleCopies: 0 };
+  if (copyIndex?.byId instanceof Map) {
+    try {
+      redundancy = planRedundancy({
+        diffs,
+        existence: input.redundancyExistence instanceof Map ? input.redundancyExistence : null,
+        physicalKeyOf: (diskId) => physicalOf(diskId)?.key || '',
+        letterOf: (diskId) => letterByVolume.get(bareDiskId(diskId)) || '',
+        onlineOf: (diskId) => (hostInfo ? Boolean(letterByVolume.get(bareDiskId(diskId))) : null),
+        freeRatioOf: (diskId) => {
+          const letter = letterByVolume.get(bareDiskId(diskId));
+          const row = letter ? usage[letter] : null;
+          const sizeBytes = row ? bytesOrNull(row.sizeBytes) : null;
+          const freeBytes = row ? bytesOrNull(row.freeBytes) : null;
+          return sizeBytes && freeBytes != null ? freeBytes / sizeBytes : null;
+        },
+      });
+    } catch (error) {
+      degraded.push(`冗余副本算不出来：${error?.message || error}`);
+    }
+  }
+
   // 副本对账：账上写着 active、盘上未必还有。
   // 只按「本机的卷」聚合：网盘（net:…）不是本机路径，没法用 /api/list 核对；
   // 没有盘符的卷一律按「未挂载」处理——对账时跳过，宁可漏判，也不能把「盘没插」
@@ -1720,6 +1771,7 @@ export function dashboardView(input = {}) {
     queue,
     groups,
     rebalance,
+    redundancy,
     reconcile,
     layout,
     files,

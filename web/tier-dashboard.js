@@ -13,7 +13,7 @@ import { readCopyRecordsFromGroups, buildCopyIndex, TIER_ROOT_DIRNAME } from './
 import { readCopiesAll } from './copies-lookup.js';
 import { hostDisksCachedDoc } from './host-disks-panel.js';
 import { createDeviceRegistryStore } from './device-registry-store.js';
-import { composeTierView, resolveNodeTags, fileKeyForNode, matrixModel, subtreeGroups } from './tier-model.js';
+import { composeTierView, resolveNodeTags, fileKeyForNode, matrixModel, subtreeGroups, layoutModel } from './tier-model.js';
 import {
   runCopyAction,
   runCopyGroup,
@@ -35,7 +35,7 @@ import {
   runMigrateDir,
   runReconcileDisk,
 } from './tier-actions.js';
-import { renderTierHtml, tierSidebarHtml, tierBlocks, when, formatBytes, TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH } from './tier-view.js';
+import { renderTierHtml, tierSidebarHtml, tierBlocks, layoutHtml, esc, when, formatBytes, TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH } from './tier-view.js';
 import { describeMove, describeMoves } from './tier-placement.js';
 import {
   patchTierStage,
@@ -78,10 +78,31 @@ export function initTierDashboard(options = {}) {
       });
       return;
     }
+    // 落点结构已经独立成页：分层页里那行摘要只负责把人送过去。
+    const openLayout = event.target?.closest?.('[data-action="tier-open-layout"]');
+    if (openLayout) {
+      event.preventDefault();
+      if (typeof hooks.navigate === 'function') hooks.navigate({ kind: 'layout' });
+      return;
+    }
+    const layoutRefresh = event.target?.closest?.('[data-action="layout-refresh"]');
+    if (layoutRefresh) {
+      event.preventDefault();
+      renderLayoutPage().catch((error) => {
+        if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
+      });
+      return;
+    }
     const dirToggle = event.target?.closest?.('[data-action="tier-dir-toggle"]');
     if (dirToggle) {
       event.preventDefault();
       toggleDirRow(dirToggle);
+      return;
+    }
+    const dirAll = event.target?.closest?.('[data-action="tier-dir-all"]');
+    if (dirAll) {
+      event.preventDefault();
+      toggleAllDirRows(dirAll);
       return;
     }
     const genButton = event.target?.closest?.('[data-action="tier-gen-config"]');
@@ -297,6 +318,23 @@ function toggleDirRow(button) {
 /** 折叠状态按路径记（详见 tier-dom.js）：规则一改行序全变，序号对不上，路径能对上。 */
 function syncDirRows(table) {
   applyDirRows(table, dirState);
+}
+
+/**
+ * 块标题上的「全展开 / 全折叠」：把这一块里所有能折的目录键写进 dirState 再同步一次。
+ * 表格每行都带 data-dir-key 的才是目录行；写进去的键在下次重绘时优先于渲染期的缺省值，
+ * 所以整页刷新了也不会弹回折叠。
+ */
+function toggleAllDirRows(button) {
+  const table = button.closest('[data-tier-block]')?.querySelector('table.tier-table');
+  if (!table) return;
+  const expand = button.dataset.mode !== 'collapse';
+  for (const row of table.querySelectorAll('tr[data-dir-key]')) {
+    dirState.set(row.dataset.dirKey, !expand);
+  }
+  syncDirRows(table);
+  button.dataset.mode = expand ? 'collapse' : 'expand';
+  button.textContent = expand ? '全折叠' : '全展开';
 }
 
 /** 页面上的一条动作被点中：执行 → 重读快照，让这条从「待写」里消失。 */
@@ -990,6 +1028,89 @@ async function loadTierLayouts({ rawConfig, hostInfo } = {}) {
   return { byLetter, degraded };
 }
 
+/**
+ * 读分层配置：数据组里的 tier-config.json（没有就试旧路径）。
+ * 读不到不算错——「落点结构」那一页不依赖配置，缺了只是少一层「这盘属于哪一层」的标注。
+ */
+async function readRawConfigBestEffort(degraded = []) {
+  const connected = getConnectedFs();
+  if (!connected?.fp) return null;
+  for (const candidate of CONFIG_FALLBACKS) {
+    try {
+      return JSON.parse(await connected.fp.readFile(candidate, 'utf8'));
+    } catch (error) {
+      if (error?.code && error.code !== 'ENOENT') degraded.push(`读配置失败：${candidate}（${error.code}）`);
+    }
+  }
+  return null;
+}
+
+/**
+ * 核对每条 active 副本还在不在盘上：按父目录分组，一个目录只 list 一次。
+ *
+ * 只读，不 hash（size 对得上就够了；hash 是写入时校验的事）。
+ * 盘没挂载、目录读不到、条目对不上大小，一律 `unknown`——绝不把「读不到」当成「文件没了」，
+ * 那会让冗余判断去删一份其实还在的副本。
+ */
+async function probeCopyExistence(records, hostInfo, { maxDirs = 300 } = {}) {
+  const existence = new Map();
+  const letterByVolume = new Map();
+  for (const [letter, volumeId] of Object.entries(hostInfo?.volumes || {})) {
+    if (volumeId) letterByVolume.set(String(volumeId).replace(/^vol:/i, '').toLowerCase(), letter);
+  }
+  const groups = new Map();
+  const roots = new Set();
+  for (const record of records) {
+    if (!record || record.status !== 'active' || !record.remotePath) continue;
+    const bare = String(record.targetId || '').replace(/^vol:/i, '').toLowerCase();
+    const letter = letterByVolume.get(bare);
+    if (!letter) {
+      existence.set(record.id, 'unknown');
+      continue;
+    }
+    const abs = `${letter}:\\${TIER_ROOT_DIRNAME}\\${String(record.remotePath).replace(/\//g, '\\')}`;
+    const cut = abs.lastIndexOf('\\');
+    const dir = cut > 3 ? abs.slice(0, cut) : abs;
+    const key = `${letter}|${dir}`.toLowerCase();
+    if (!groups.has(key)) groups.set(key, { dir, items: [] });
+    groups.get(key).items.push({ id: record.id, name: abs.slice(cut + 1), size: record.size });
+    roots.add(`${letter}:\\${TIER_ROOT_DIRNAME}`);
+  }
+  if (!groups.size) return existence;
+  try {
+    await hooks.api('/api/fs/allow', { method: 'POST', body: JSON.stringify({ paths: [...roots] }) });
+  } catch {
+    // 放行失败下面会逐目录报错，全部落 unknown，不动任何判断。
+  }
+  const dirs = [...groups.values()].slice(0, maxDirs);
+  const listing = new Map();
+  await Promise.allSettled(dirs.map(async (group) => {
+    try {
+      const res = await hooks.api(`/api/list?path=${encodeURIComponent(group.dir)}`);
+      listing.set(group.dir.toLowerCase(), Array.isArray(res?.items) ? res.items : null);
+    } catch {
+      listing.set(group.dir.toLowerCase(), null);
+    }
+  }));
+  for (const group of dirs) {
+    const items = listing.get(group.dir.toLowerCase());
+    for (const item of group.items) {
+      if (!items) {
+        existence.set(item.id, 'unknown');
+        continue;
+      }
+      const hit = items.find((entry) => !entry?.dir && String(entry?.name || '').toLowerCase() === String(item.name).toLowerCase());
+      if (!hit) {
+        existence.set(item.id, 'ghost');
+        continue;
+      }
+      const sizeOk = item.size == null || hit.size == null || Number(hit.size) === Number(item.size);
+      existence.set(item.id, sizeOk ? 'present' : 'unknown');
+    }
+  }
+  return existence;
+}
+
 async function loadSnapshot({ configOverride = null } = {}) {
   const degraded = [];
   const connected = getConnectedFs();
@@ -999,14 +1120,7 @@ async function loadSnapshot({ configOverride = null } = {}) {
   if (!connected?.fp) {
     degraded.push('数据同步组未就绪，读不到配置与副本事实');
   } else if (!rawConfig) {
-    for (const candidate of CONFIG_FALLBACKS) {
-      try {
-        rawConfig = JSON.parse(await connected.fp.readFile(candidate, 'utf8'));
-        break;
-      } catch (error) {
-        if (error?.code && error.code !== 'ENOENT') degraded.push(`读配置失败：${candidate}（${error.code}）`);
-      }
-    }
+    rawConfig = await readRawConfigBestEffort(degraded);
   }
 
   const files = [];
@@ -1127,7 +1241,16 @@ async function loadSnapshot({ configOverride = null } = {}) {
   // 落点结构最后读：它依赖 hostInfo 的「卷 → 盘符」才知道每块层盘的根路径。
   const layouts = await loadTierLayouts({ rawConfig, hostInfo });
   degraded.push(...layouts.degraded);
-  return { rawConfig, files, bundles, copyIndex, hostInfo, identity, degraded, layoutByLetter: layouts.byLetter };
+  // 冗余副本要先知道「这一份到底还在不在盘上」，否则账上多一份就会去撤一份真的。
+  let redundancyExistence = null;
+  if (copyIndex?.byId instanceof Map) {
+    try {
+      redundancyExistence = await probeCopyExistence([...copyIndex.byId.values()], hostInfo);
+    } catch (error) {
+      degraded.push(`核对副本是否还在盘上失败：${error?.message || error}（冗余判断只算账面，不给撤）`);
+    }
+  }
+  return { rawConfig, files, bundles, copyIndex, hostInfo, identity, degraded, layoutByLetter: layouts.byLetter, redundancyExistence };
 }
 
 export async function renderTierDashboard(options = {}) {
@@ -1155,6 +1278,154 @@ export async function renderTierDashboard(options = {}) {
       });
   }
   paint(await loading);
+}
+
+/**
+ * 落点结构的独立页（`此电脑 → 分层落点`）。
+ *
+ * 与分层页最大的不同：这里枚举的是 `\/api/drives` 里的**每一块盘**，不是配置里登记的层盘。
+ * 理由是落点本来就长在盘上——一块没登记进配置的盘，`X:\ufs` 里照样可能有东西；
+ * 只在配置里找，就永远看不见「已经不在配置里、但盘上还留着副本」的盘。
+ * 层名只是「配置里登记过就顺手标上」，没登记就写「未登记」。
+ *
+ * 也因此这一页只依赖 `/api/drives` + `/api/hostinfo` + 每盘一次 `/api/tier/layout`，
+ * 不读 ufs 快照；数据组没连上也照样能看，只是「账上 / 与账的差」两列失去意义。
+ */
+async function loadLayoutFacts() {
+  const degraded = [];
+  const drives = [];
+  if (typeof hooks.api !== 'function') return { layout: layoutModel(), degraded: ['没有可用的 api 通道，读不到本机磁盘'], connected: false };
+
+  try {
+    const res = await hooks.api('/api/drives');
+    for (const drive of Array.isArray(res?.drives) ? res.drives : []) {
+      const letter = String(drive?.letter || '').replace(/:$/, '').toUpperCase();
+      // 网络映射盘不做：落点是本机盘上的目录，一块网盘的 `X:\ufs` 既不是这里写的，
+      // 逐个 stat 还可能卡住整页。网盘该走独立维度，等那件事定了再说。
+      if (drive?.kind === '网络映射') continue;
+      if (letter) drives.push({ letter, label: drive.label || drive.kind || '' });
+    }
+  } catch (error) {
+    degraded.push(`取磁盘列表失败：${error?.message || error}`);
+  }
+
+  let hostInfo = null;
+  if (typeof hooks.api === 'function') {
+    try {
+      hostInfo = await hooks.api('/api/hostinfo');
+    } catch (error) {
+      degraded.push(`取 /api/hostinfo 失败：${error?.message || error}（卷 ID 与层标注缺失，盘上结构仍可读）`);
+    }
+  }
+  lastHostInfo = hostInfo;
+
+  const rawConfig = await readRawConfigBestEffort(degraded);
+  const connected = getConnectedFs();
+  let copyIndex = null;
+  if (connected?.fp) {
+    try {
+      copyIndex = (await readCopiesAll({ connected, config: rawConfig })).index;
+    } catch (error) {
+      degraded.push(`读副本记录失败：${error?.message || error}（「账上」列会显示为 0，不代表真的没有副本）`);
+    }
+  } else {
+    degraded.push('数据同步组未就绪：只看得到盘上的事实，「账上 / 与账的差」两列没有依据');
+  }
+
+  // 放行根目录这一步顺带回答了「这块盘上到底有没有 ufs」：
+  // allowPaths 对每个路径 stat 一次，ok:false 就是不存在——比先 GET 再猜 403 的含义可靠。
+  const roots = drives.map((drive) => `${drive.letter}:\\${TIER_ROOT_DIRNAME}`);
+  const existsByLetter = new Map();
+  if (roots.length) {
+    try {
+      const res = await hooks.api('/api/fs/allow', { method: 'POST', body: JSON.stringify({ paths: roots }) });
+      for (const item of Array.isArray(res?.results) ? res.results : []) {
+        const letter = /^([A-Za-z]):/.exec(String(item?.path || ''))?.[1]?.toUpperCase();
+        if (letter) existsByLetter.set(letter, item.ok === true);
+      }
+    } catch (error) {
+      degraded.push(`放行落点根目录失败：${error?.message || error}（下面可能整盘显示「还没有 ufs」，那只是没放行）`);
+    }
+  }
+
+  const byLetter = {};
+  for (const drive of drives) {
+    // 已知不存在的根直接用空结构，不再发请求；发出去也只会拿到 403。
+    if (existsByLetter.get(drive.letter) === false) {
+      byLetter[drive.letter] = { exists: false, truncated: false, totals: { files: 0, bytes: 0 }, tree: { dirs: [] }, files: [] };
+    }
+  }
+  const targets = drives.filter((drive) => existsByLetter.get(drive.letter) !== false);
+  const results = await Promise.allSettled(targets.map(async (drive) => {
+    const root = `${drive.letter}:\\${TIER_ROOT_DIRNAME}`;
+    byLetter[drive.letter] = await hooks.api(`/api/tier/layout?path=${encodeURIComponent(root)}`);
+  }));
+  for (const result of results) {
+    if (result.status === 'rejected') degraded.push(`读落点结构失败：${result.reason?.message || result.reason}`);
+  }
+
+  // 卷 ID → 层：只为了在表里标出「这块盘是 Archive 还是没登记」。
+  const tierByDisk = new Map();
+  for (const tier of Array.isArray(rawConfig?.tiers) ? rawConfig.tiers : []) {
+    for (const diskId of Array.isArray(tier?.disks) ? tier.disks : []) {
+      tierByDisk.set(String(diskId).replace(/^vol:/i, '').toUpperCase(), String(tier?.id || ''));
+    }
+  }
+  const disks = drives.map((drive) => {
+    const diskId = hostInfo?.volumes?.[drive.letter] || '';
+    return {
+      letter: drive.letter,
+      diskId,
+      tier: tierByDisk.get(String(diskId).replace(/^vol:/i, '').toUpperCase()) || '',
+    };
+  });
+
+  return {
+    layout: layoutModel({ disks, layoutByLetter: byLetter, copyIndex }),
+    degraded,
+    hostInfo,
+    rawConfig,
+    connected: Boolean(connected?.fp),
+  };
+}
+
+function paintLayoutPage(view) {
+  const stage = document.getElementById('stage');
+  if (!stage) return;
+  const totals = view.layout?.totals || {};
+  const disks = Array.isArray(view.layout?.disks) ? view.layout.disks : [];
+  const sidebar = document.getElementById('sidebar');
+  if (sidebar) {
+    sidebar.innerHTML = `<div class="side-title">落点结构</div>
+      <div class="side-empty">${disks.length} 块盘 · ${totals.withRoot || 0} 块有 ufs 根</div>
+      <div class="side-empty">${totals.files || 0} 份 · ${formatBytes(totals.bytes || 0)}</div>
+      <div class="side-empty">${view.connected ? '副本账已读，能跟盘上对' : '数据组未就绪：只有盘上事实'}</div>
+      <div class="side-empty">只读：不复制、不删除、不改账。</div>`;
+  }
+  const degradedHtml = Array.isArray(view.degraded) && view.degraded.length
+    ? `<div class="tier-block"><div class="tier-block-title">降级 <span class="tier-count">${view.degraded.length} 项</span></div>
+        <p class="tier-note">${view.degraded.map((line) => esc(line)).join('<br>')}</p></div>`
+    : '';
+  stage.innerHTML = `<div class="stage-tools tier-tools">
+      <span class="tier-tools-title">落点结构</span>
+      <span class="tier-tools-sub">${esc(view.hostInfo?.host || '本机')} · 读到 ${esc(when(view.generatedAt))}</span>
+      <button type="button" class="tv-mini" data-action="layout-refresh">重读</button>
+    </div>
+    <div class="stage-scroll tier-scroll">${degradedHtml}${layoutHtml(view)}</div>`;
+  // 与分层页同一套：这一页也是「工具条 + 一个 .stage-scroll」，不进 list-mode 滚轮会被吞掉。
+  stage.classList.add('list-mode');
+  for (const table of stage.querySelectorAll('.tier-table')) applyDirRows(table, dirState);
+}
+
+export async function renderLayoutPage() {
+  const stage = document.getElementById('stage');
+  if (stage) {
+    stage.innerHTML = `<div class="stage-tools tier-tools"><span class="tier-tools-title">落点结构</span><span class="tier-tools-sub">正在读每块盘的 \\${TIER_ROOT_DIRNAME}…</span></div>
+      <div class="stage-scroll tier-scroll"><div class="tier-block"><p class="tier-note">逐盘列 <span class="mono">&lt;盘符&gt;:\\${TIER_ROOT_DIRNAME}</span>：只读目录，不 hash、不读文件内容。</p></div></div>`;
+  }
+  const view = await loadLayoutFacts();
+  view.generatedAt = Date.now();
+  paintLayoutPage(view);
 }
 
 /** 用一份「事实 + 配置」算出整页视图。改规则时换掉配置、复用事实。 */

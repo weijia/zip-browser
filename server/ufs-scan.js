@@ -12,14 +12,16 @@ import { once } from 'node:events';
 import path from 'node:path';
 import { HttpError } from './util.js';
 import { normalizeLocalPath, isPathAllowed } from './fs-service.js';
+import { openScanIndex, cachedFileHash, rememberFileHashes } from './dir-index-store.js';
 
 export const UFS_MAX_DEPTH = 24;
 const FILE_CONCURRENCY = 4;
 const FILE_BATCH = 128;
+const HASH_BATCH = 256;
 const PROGRESS_INTERVAL_MS = 180;
 const SKIP_NAMES = new Set(['.dir-struct-id']);
 
-export async function hashLocalFile(input) {
+export async function hashLocalFile(input, { cacheDir = '' } = {}) {
   const abs = normalizeLocalPath(input);
   if (!isPathAllowed(abs)) throw new HttpError(403, '该文件未在本次会话中打开，拒绝计算 hash');
   let stat;
@@ -29,13 +31,22 @@ export async function hashLocalFile(input) {
     throw new HttpError(err?.code === 'ENOENT' ? 404 : 403, `cannot open file: ${err.message}`);
   }
   if (!stat.isFile()) throw new HttpError(400, '只接受文件');
+  const index = await openScanIndex(path.dirname(abs), { kind: 'ufs-hash', hash: true }, cacheDir).catch(() => null);
+  let hash = await cachedFileHash(index, abs, stat);
+  if (!hash) {
+    hash = await sha256File(abs);
+    await rememberFileHashes(index, [{
+      path: abs, type: 'file', size: Number(stat.size) || 0,
+      mtime: Number(stat.mtimeMs) || 0, hash,
+    }]);
+  }
   return {
     path: abs,
     name: P.basename(abs) || abs,
     size: Number(stat.size) || 0,
     mtime: Number(stat.mtimeMs) || null,
-    birthtime: Number(stat.birthtimeMs) || null,
-    hash: await sha256File(abs),
+birthtime: Number(stat.birthtimeMs) || null,
+    hash,
   };
 }
 
@@ -92,6 +103,8 @@ export async function collectUfsTree(root, {
   signal,
   maxDepth = UFS_MAX_DEPTH,
   concurrency = FILE_CONCURRENCY,
+  cacheDir = '',
+  useHashCache = true,
 } = {}) {
   const absRoot = normalizeLocalPath(root);
   let rootStat;
@@ -108,10 +121,15 @@ export async function collectUfsTree(root, {
     size: 0,
     partial: false,
     hashFailed: 0,
+    hashReused: 0,
   };
   const visited = new Set();
   let lastProgressAt = 0;
   let current = absRoot;
+  const hashIndex = useHashCache
+    ? await openScanIndex(absRoot, { kind: 'ufs', hash: true, maxDepth }, cacheDir).catch(() => null)
+    : null;
+  const hashBatch = [];
 
   const ensureLive = () => {
     if (signal?.aborted) throw abortError();
@@ -203,7 +221,22 @@ export async function collectUfsTree(root, {
               mtime: Number(stat.mtimeMs) || null,
             };
             try {
-              row.hash = await sha256File(full, signal);
+              row.hash = await cachedFileHash(hashIndex, full, stat);
+              if (row.hash) {
+                summary.hashReused += 1;
+              } else {
+                row.hash = await sha256File(full, signal);
+                if (hashIndex) {
+                  hashBatch.push({
+                    path: full, type: 'file', size: row.size,
+                    mtime: Number(stat.mtimeMs) || 0, hash: row.hash,
+                  });
+                  if (hashBatch.length >= HASH_BATCH) {
+                    await rememberFileHashes(hashIndex, hashBatch);
+                    hashBatch.length = 0;
+                  }
+                }
+              }
             } catch (err) {
               if (err?.name === 'AbortError') throw err;
               row.hashError = String(err?.message || err || 'hash failed').slice(0, 200);
@@ -246,6 +279,8 @@ export async function collectUfsTree(root, {
     },
   });
   await walk(absRoot, '', 0, true);
+  await rememberFileHashes(hashIndex, hashBatch);
+  hashBatch.length = 0;
   await progress(true);
   return summary;
 }

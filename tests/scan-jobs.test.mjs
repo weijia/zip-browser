@@ -117,3 +117,37 @@ test('scan-jobs：batch 回传子目录子树汇总，缓存重放也不丢子�
   const replayDirs = replayEvents.filter((event) => event.type === 'batch').flatMap((event) => event.dirs || []);
   assert.ok(replayDirs.some((row) => row.path.toLowerCase() === path.join(work, 'sub').toLowerCase()));
 });
+
+test('scan-jobs：逐层 mtime 校验后只重扫变化分支，未变子树从索引回放', async () => {
+  const work = path.join(tempRoot, 'incremental-work');
+  await fs.mkdir(path.join(work, 'sub', 'deep'), { recursive: true });
+  await fs.mkdir(path.join(work, 'other'), { recursive: true });
+  await fs.writeFile(path.join(work, 'a.txt'), '12345');
+  await fs.writeFile(path.join(work, 'sub', 'b.txt'), '1234567');
+  await fs.writeFile(path.join(work, 'sub', 'deep', 'c.txt'), '12345678901');
+  await fs.writeFile(path.join(work, 'other', 'keep.txt'), 'keep');
+  allowDirectory(work);
+
+  const first = await mod.startScanJob([work], { refresh: true, timeoutMs: 0 });
+  const firstStatus = await waitForJob(first.jobId);
+  assert.equal(firstStatus.state, 'done');
+  assert.equal(firstStatus.results[0].fileCount, 4);
+  assert.equal(firstStatus.results[0].totalSize, 27);
+
+  // 只改深层文件：deep 变脏，祖先必须重算，other 整棵子树可以直接回放。
+  await fs.writeFile(path.join(work, 'sub', 'deep', 'new.txt'), 'xy');
+  const second = await mod.startScanJob([work], {
+    refresh: false, useSummaryCache: false, timeoutMs: 0,
+  });
+  const secondStatus = await waitForJob(second.jobId);
+  assert.equal(secondStatus.state, 'done');
+  assert.equal(secondStatus.results[0].fileCount, 5);
+  assert.equal(secondStatus.results[0].totalSize, 29);
+  assert.ok(secondStatus.reusedDirs >= 1, '未变化的子树必须来自索引回放');
+
+  const events = await collectJobEvents(second.jobId);
+  const batchDirs = events.filter((event) => event.type === 'batch').flatMap((event) => event.dirs || []);
+  assert.ok(batchDirs.some((row) => row.path.toLowerCase() === path.join(work, 'other').toLowerCase()));
+  const stat = await fs.stat(path.join(cacheBase, 'zip-browser', 'scan-cache', 'dir-index'));
+  assert.ok(stat.isDirectory(), '目录索引必须落在本地 scan-cache，不在数据同步组');
+});

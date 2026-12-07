@@ -401,6 +401,23 @@
   </div>
 </div>
 
+<!-- 隐藏目录规则管理：缺省名单 + 用户自定义，按目录名匹配。 -->
+<div id="hiddenDirsModal" class="modal hidden">
+  <div class="modal-card hidden-dirs-card">
+    <div class="modal-head">
+      <h2>隐藏目录</h2>
+      <button id="hiddenDirsClose" type="button" class="modal-x" title="关闭">×</button>
+    </div>
+    <p class="modal-note">按目录名匹配，不区分大小写；`*` 表示任意字符。同名目录在所有盘、所有层级都会一起隐藏。用户新增/恢复显示的规则会同步到数据组的 <code>/hidden-dirs.json</code>。也可以给磁盘、目录或文件打 <code>hide</code> 标签来隐藏；工具栏「显示隐藏项」可临时全部显示。</p>
+    <label class="hidden-dirs-show"><input id="hiddenDirsShow" type="checkbox"> 本次浏览显示被隐藏的目录</label>
+    <div id="hiddenDirsList" class="hidden-dirs-list"></div>
+    <div class="modal-actions">
+      <button id="hiddenDirsReset" type="button">恢复缺省名单</button>
+      <button id="hiddenDirsDone" type="button" class="primary">完成</button>
+    </div>
+  </div>
+</div>
+
 <div id="trashModal" class="modal hidden">
   <div class="modal-card trash-card">
     <div class="modal-head">

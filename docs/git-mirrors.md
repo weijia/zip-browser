@@ -19,6 +19,9 @@
   当天两个提交（`0feef9b` 副本对账、`0ccab57` 目录不存在/权限分开判）都先落到 `weijia432`（`9db60d7..0ccab57`），
   GitHub 侧等链路恢复后补推（实测几分钟后再试就通了，`ca2ae6f..6ec2bc5` 一推即过，两端头一致）。
   备用仓不是「临时凑合」——它是当天唯一能对外发布的那一份，推完记得回头补 origin。
+- 同日稍晚（`6eb40cb`、`ba37775`、`37be0c5` 三个提交）：GitHub 仍不通，`fetch` / `ls-remote` 都是 `Recv failure: Connection was reset`，
+  三次提交全部落 `weijia432`（`0ccab57..6eb40cb..ba37775..37be0c5`），本地头 = 备用仓头，GitHub 停在 `6eb40cb`。
+  这一轮断得更久（>1 小时，多次复测不变），说明「先落备用仓」是常态路径而不是应急。
 - Gitee 侧两条链路都可用：`weijia`（镜像方向）与 `weijia432`（备用）。
 
 ## 推荐的同步顺序

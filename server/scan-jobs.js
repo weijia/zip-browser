@@ -8,11 +8,11 @@ import { P } from './platform.js';
 import fs from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
 import readline from 'node:readline';
-import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { HttpError } from './util.js';
 import { normalizeLocalPath, isPathAllowed } from './fs-service.js';
+import { cacheRoot, openScanIndex } from './dir-index-store.js';
 
 export const MAX_SCAN_DEPTH = 24;
 const FILE_CONCURRENCY = 16;
@@ -37,13 +37,6 @@ function clampDepth(value) {
   const n = Number(value);
   if (!Number.isFinite(n) || n <= 0) return MAX_SCAN_DEPTH;
   return Math.max(1, Math.min(MAX_SCAN_DEPTH, Math.floor(n)));
-}
-
-function cacheRoot() {
-  const base = process.env.LOCALAPPDATA
-    || process.env.XDG_CACHE_HOME
-    || path.join(os.homedir(), '.cache');
-  return path.join(base, 'zip-browser', 'scan-cache');
 }
 
 async function ensureCacheRoot() {
@@ -114,6 +107,64 @@ async function rootMtime(abs) {
   } catch {
     return 0;
   }
+}
+
+function relUnder(root, abs) {
+  const rel = path.relative(root, abs);
+  if (!rel) return '';
+  if (path.isAbsolute(rel) || rel === '..' || rel.startsWith(`..${path.sep}`)) return null;
+  return rel.split(path.sep).join('/');
+}
+
+/**
+ * 逐层 mtime 校验后的复用计划：未变化的子树直接回放缓存汇总，
+ * 脏目录及其祖先重扫。refresh 时只拿 index 用来覆写缓存。
+ */
+async function prepareIndexPlan(root, maxDepth, force) {
+  const index = await openScanIndex(root, { kind: 'scan-jobs', maxDepth, rules: 'v1' }).catch(() => null);
+  if (!index) return null;
+  const plan = { index, reuse: new Map(), pending: [] };
+  if (force) return plan;
+  const check = await index.check().catch(() => null);
+  if (!check) return null;
+  const dirty = new Set();
+  for (const row of check.stale) dirty.add(row.rel);
+  for (const row of check.removed) {
+    dirty.add(row.rel);
+    await index.invalidate(row.path).catch(() => {});
+  }
+  for (const row of check.reusable) {
+    const summary = row.summary;
+    if (!summary || summary.partial || !(Number(summary.dirs) > 0)) continue;
+    plan.reuse.set(row.rel, summary);
+  }
+  // 子树里有任一层变了，祖先的汇总就不能直接用，必须重算。
+  for (const rel of [...plan.reuse.keys()]) {
+    const prefix = rel ? `${rel}/` : '';
+    for (const dirtyRel of dirty) {
+      if (dirtyRel !== rel && dirtyRel.startsWith(prefix)) {
+        plan.reuse.delete(rel);
+        break;
+      }
+    }
+  }
+  return plan;
+}
+
+/** 把未变化的子树按「子在前、父在后」回放，前端仍能进入子目录看体积。 */
+async function replaySubtree(job, state, plan, rel, summary) {
+  const prefix = rel ? `${rel}/` : '';
+  const descendants = [...plan.reuse.entries()]
+    .filter(([key]) => key.startsWith(prefix) && key !== rel)
+    .sort((a, b) => b[0].split('/').length - a[0].split('/').length);
+  for (const [, row] of descendants) await commitDirRecord(job, state, row);
+  await commitDirRecord(job, state, summary);
+  job.reusedDirs += descendants.length + 1;
+  job.progress.dirs += descendants.length + 1;
+  job.progress.files += Number(summary.fileCount) || 0;
+  job.progress.bytes += Number(summary.totalSize) || 0;
+  emitProgress(job);
+  return { ...summary, cached: true };
 }
 
 function pushEvent(job, payload) {
@@ -232,7 +283,7 @@ async function flushDirState(job, state) {
  * 通过 NDJSON 的 batch 事件给前端，进入子目录时可以直接显示大小。
  * 文件路径清单不保留，只保留聚合值，避免大目录把服务端内存吃满。
  */
-async function walkDir(job, abs, parent, depth, deadline, state) {
+async function walkDir(job, abs, parent, depth, deadline, state, plan = null) {
   const agg = {
     path: abs,
     fileCount: 0,
@@ -248,6 +299,11 @@ async function walkDir(job, abs, parent, depth, deadline, state) {
     return agg;
   }
   job.progress.current = abs;
+  const rel = plan ? relUnder(plan.index.root, abs) : '';
+  if (plan && rel !== null) {
+    const cached = plan.reuse.get(rel);
+    if (cached) return await replaySubtree(job, state, plan, rel, cached);
+  }
   let dirents;
   try {
     dirents = await fs.readdir(abs, { withFileTypes: true });
@@ -315,7 +371,7 @@ async function walkDir(job, abs, parent, depth, deadline, state) {
       agg.timedOut = true;
       break;
     }
-    const child = await walkDir(job, childAbs, abs, depth + 1, deadline, state);
+    const child = await walkDir(job, childAbs, abs, depth + 1, deadline, state, plan);
     if (child.cancelled) return { ...agg, cancelled: true };
     agg.fileCount += child.fileCount;
     agg.totalSize += child.totalSize;
@@ -327,7 +383,7 @@ async function walkDir(job, abs, parent, depth, deadline, state) {
 
   agg.dirs += 1;
   job.progress.dirs += 1;
-  await commitDirRecord(job, state, {
+  const record = {
     path: abs,
     parent,
     depth,
@@ -336,14 +392,33 @@ async function walkDir(job, abs, parent, depth, deadline, state) {
     totalSizeOnDisk: agg.totalSizeOnDisk,
     dirs: agg.dirs,
     partial: agg.partial,
-  });
+  };
+  await commitDirRecord(job, state, record);
+  if (plan && rel !== null) {
+    try {
+      const stat = await fs.stat(abs);
+      plan.pending.push({
+        path: abs,
+        type: 'dir',
+        mtime: stat.mtimeMs,
+        childCount: files.length + subdirs.length,
+        summary: record,
+      });
+      if (plan.pending.length >= 2000) {
+        await plan.index.write(plan.pending).catch(() => {});
+        plan.pending.length = 0;
+      }
+    } catch {
+      // 索引写入失败不影响本次扫描结果。
+    }
+  }
   emitProgress(job);
   return agg;
 }
 
-async function walkRoot(job, rootAbs, state) {
+async function walkRoot(job, rootAbs, state, plan = null) {
   const deadline = job.timeoutMs > 0 ? Date.now() + job.timeoutMs : Infinity;
-  return walkDir(job, rootAbs, '', 0, deadline, state);
+  return walkDir(job, rootAbs, '', 0, deadline, state, plan);
 }
 
 async function runJob(job) {
@@ -357,8 +432,13 @@ async function runJob(job) {
     for (const abs of job.paths) {
       if (job.cancelled) break;
       job.progress.current = abs;
-      const result = await walkRoot(job, abs, state);
+      const plan = job.indexPlans.get(abs) || null;
+      const result = await walkRoot(job, abs, state, plan);
       await flushDirState(job, state);
+      if (plan?.pending.length) {
+        await plan.index.write(plan.pending).catch(() => {});
+        plan.pending.length = 0;
+      }
       if (result.cancelled) break;
       delete result.cancelled;
       job.results.push(result);
@@ -465,7 +545,7 @@ async function replaySnapshot(job) {
   }
 }
 
-function newJob({ paths, cacheKeys, timeoutMs, maxDepth, cachedResults = null, replayFile = '' }) {
+function newJob({ paths, cacheKeys, timeoutMs, maxDepth, cachedResults = null, replayFile = '', indexPlans = null }) {
   const id = crypto.randomUUID();
   const now = Date.now();
   const root = cacheRoot();
@@ -490,6 +570,8 @@ function newJob({ paths, cacheKeys, timeoutMs, maxDepth, cachedResults = null, r
     lastProgressAt: 0,
     subscribers: new Set(),
     cancelled: false,
+    reusedDirs: 0,
+    indexPlans: indexPlans || new Map(),
   };
   jobs.set(id, job);
   return job;
@@ -515,7 +597,7 @@ export async function startScanJob(rawPaths, opts = {}) {
   const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 0;
   const maxDepth = clampDepth(opts.maxDepth);
 
-  if (opts.refresh !== true) {
+  if (opts.refresh !== true && opts.useSummaryCache !== false) {
     let cached = null;
     let replayFile = '';
     for (const abs of paths) {
@@ -550,7 +632,11 @@ export async function startScanJob(rawPaths, opts = {}) {
     }
   }
 
-  const job = newJob({ paths, cacheKeys, timeoutMs, maxDepth });
+  const plans = await Promise.all(
+    paths.map(async (abs) => [abs, await prepareIndexPlan(abs, maxDepth, opts.refresh === true)]),
+  );
+  const indexPlans = new Map(plans.filter(([, plan]) => plan));
+  const job = newJob({ paths, cacheKeys, timeoutMs, maxDepth, indexPlans });
   setImmediate(() => { runJob(job).catch(() => {}); });
   return { jobId: job.id, cached: false };
 }
@@ -572,6 +658,7 @@ export function scanJobStatus(id) {
     results: job.results,
     error: job.error || null,
     cacheFile: job.cacheFile,
+    reusedDirs: job.reusedDirs,
   };
 }
 
