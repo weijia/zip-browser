@@ -10,6 +10,13 @@ set "URL=http://127.0.0.1:%PORT%/"
 set "PROBE=http://127.0.0.1:%PORT%/health"
 set "NPM_REGISTRY=https://registry.npmmirror.com"
 
+rem ===== libuv thread pool: default 4 threads is not enough =====
+rem A directory scan (scan-jobs) issues stat/readdir through the same pool the
+rem page uses for /api/list. With 4 threads a big scan starves every interactive
+rem request and the UI looks frozen. 16 leaves 12 threads for the page while
+rem scan-jobs keeps its own in-flight stats at 4.
+set "UV_THREADPOOL_SIZE=16"
+
 rem ===== Optional LAN access: uncomment the next two lines and set a STRONG code =====
 rem 1) bind to all NICs (or set a single LAN IP, which is safer); 2) require an access code.
 rem set "ZIP_BROWSER_HOST=0.0.0.0"

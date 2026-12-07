@@ -18,7 +18,9 @@ import { cacheRoot, openScanIndex } from './dir-index-store.js';
 import { openJobsStore } from './scan-store.js';
 
 export const MAX_SCAN_DEPTH = 24;
-const FILE_CONCURRENCY = 16;
+// 扫描和页面请求共用同一个 libuv 线程池：这里开太多，/api/list 就抢不到线程。
+// 4 与 ufs-scan 一致；start.bat 把线程池设到 16，留 12 个给交互请求。
+const FILE_CONCURRENCY = 4;
 const FILE_BATCH = 256;
 const DIR_BATCH = 200;
 const EVENT_LIMIT = 2000;
