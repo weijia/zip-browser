@@ -692,3 +692,33 @@ test('T30 渲染：同盘那份在「按目录搬」行上有「挪到 X:」按�
   assert.match(html, /挪 <b>Archive<\/b>/, '这行是「挪」，不是「再写一份副本」');
 });
 
+test('T31 父目录行要能一次挪整棵子树：WIN系统专用 自己不占一份，也要有「挪这棵子树 3 组」', () => {
+  const base = 'Archive/2026/vol_C/Users/vivia/Documents/WIN系统专用';
+  const mk = (suffix, extra = {}) => ({
+    fileKey: `f${suffix}`, sourceVolumeId: 'C',
+    bundleId: 'vol:A401-6B8F/Users/vivia/Documents/WIN系统专用',
+    dir: suffix, dirLabel: `WIN系统专用${suffix ? `/${suffix}` : ''}`, tier: 'Archive',
+    move: [{ fileKey: `k${suffix}`, diskId: 'vol:I', letter: 'I', remotePath: `${base}${suffix ? `/${suffix}` : ''}/a.doc`, size: 10, contentHash: 'h' }],
+    targets: [{ diskId: 'vol:F', letter: 'F' }],
+    ...extra,
+  });
+  const groups = spreadActionGroups([mk(''), mk('2021版本'), mk('2019版本')], {});
+  const html = renderTierHtml({
+    generatedAt: Date.now(), missingConfig: false, degraded: [], bundles: [],
+    summary: { files: 0 }, queue: [], groups,
+    cards: {
+      stage: { tier: 'hot', disks: [], worstPercent: -1, warnPercent: 90 },
+      queue: { total: 0, executable: 0, groups: groups.length, overdue: 0, pendingLanded: false },
+      online: { total: 0, online: 0 }, verify: { anomalies: 0 }, fleet: null,
+    },
+    alerts: [], devices: [], files: [], fleet: null,
+  });
+  // 父目录这一行（没有自己的可挪份时也要有），一次点搬三层。
+  const parentRow = html.match(/<tr class="tier-dir-row" data-dir-key="g:vol:C\/Users\/vivia\/Documents\/WIN系统专用"[\s\S]*?<\/tr>/)[0];
+  assert.match(parentRow, /data-action="tier-spread-subtree"/, '父目录行要有整棵子树的入口');
+  assert.match(parentRow, /挪这棵子树 3 组/);
+  assert.doesNotMatch(parentRow, /data-action="tier-copy-subtree"/, '这一层没有待写组，不能给复制的子树按钮');
+  // 子目录各留一个单组按钮，想只挪一个也行。
+  assert.equal((html.match(/data-action="tier-spread-move"/g) || []).length, 3);
+});
+

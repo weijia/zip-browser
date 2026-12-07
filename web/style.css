@@ -1114,6 +1114,14 @@ button.sel-pill:hover { filter: brightness(.92); }
   box-shadow: -8px 0 8px -8px rgba(0, 0, 0, .18);
 }
 .tier-block[data-tier-block="groups"] .tier-table tr.tier-dir-row td.tier-action { background: var(--bg-soft); }
+/* 同一行可能要放两个动作（「搬这棵子树」+「挪这棵子树」），挤在一格里会互相盖住：
+   允许换行，右对齐。 */
+.tier-block[data-tier-block="groups"] .tier-table td.tier-action {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  justify-content: flex-end;
+}
 /* 逐文件明细里的目录行：目录一级比文件行更重，扫读时先看目录；缩进由行内 padding 给。 */
 .tier-table tr.tier-dir-row td { background: rgba(127, 127, 127, .07); border-bottom: 1px solid var(--line); }
 .tier-table tr.tier-dir-row.tier-dir-root td { background: rgba(127, 127, 127, .13); }

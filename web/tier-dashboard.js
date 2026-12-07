@@ -145,6 +145,14 @@ export function initTierDashboard(options = {}) {
       });
       return;
     }
+    const spreadSubtreeButton = event.target?.closest?.('[data-action="tier-spread-subtree"]');
+    if (spreadSubtreeButton) {
+      event.preventDefault();
+      runSpreadSubtree(spreadSubtreeButton).catch((error) => {
+        if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
+      });
+      return;
+    }
     const spreadMoveButton = event.target?.closest?.('[data-action="tier-spread-move"]');
     if (spreadMoveButton) {
       event.preventDefault();
@@ -477,6 +485,55 @@ async function runSpreadMove(button) {
     button.textContent = label;
   }
   const view = await refreshInPlace({ rereadFacts: true, records: result.records || [], message: result.message });
+  if (!view) {
+    cache = null;
+    await renderTierDashboard({ kind: 'tier', path: '/refresh' });
+  }
+  if (!result.ok && typeof hooks.status === 'function') hooks.status(result.message, true);
+}
+
+/**
+ * 「挪这棵子树 N 组」：父目录自己没有可挪的那一份时，也能从这一层一次挪完。
+ *
+ * 逐组串行走 runMigrateDir（复制校验 → 写新记录 → 删旧），一组失败就停，
+ * 并说清停在哪一组——和「搬这棵子树」是同一种失败语义，只是动作从「再写一份」变成「挪」。
+ */
+async function runSpreadSubtree(button) {
+  if (button.dataset.running === '1') return;
+  const path = button.dataset.subtreePath || '';
+  const groups = subtreeGroups(cache?.groups || [], path).filter((group) => group.kind === 'spread' && group.spreadMove);
+  if (!groups.length) {
+    if (typeof hooks.status === 'function') hooks.status('这棵子树里已经没有可挪的同盘副本了，刷新一下再看', true);
+    return;
+  }
+  const letters = [...new Set(groups.map((group) => String(group.spreadMove.toLetter || '').replace(/:$/, '')))].filter(Boolean);
+  const files = groups.reduce((sum, group) => sum + (group.fileCount || 0), 0);
+  const bytes = groups.reduce((sum, group) => sum + (Number(group.sizeBytes) || 0), 0);
+  const label0 = String(path).split('/').pop() || path;
+  if (!confirmDestructive(`把 ${label0} 这一层里的 ${groups.length} 组同盘副本（${files} 份，${formatBytes(bytes)}）挪到 ${letters.join(' / ') || '同层另一块盘'}？\n\n逐组先复制并校验、写好新记录，再删旧文件（进回收站，可还原）。`)) return;
+  button.dataset.running = '1';
+  button.disabled = true;
+  const label = button.textContent;
+  const records = [];
+  let result = { ok: true, message: '' };
+  try {
+    for (const [index, group] of groups.entries()) {
+      button.textContent = `第 ${index + 1}/${groups.length} 组…`;
+      if (typeof hooks.status === 'function') hooks.status(`挪 ${group.sourceDir || group.path} → ${group.targetLetter}:（第 ${index + 1}/${groups.length} 组）`);
+      const one = await runMigrateDir(group.spreadMove, { api: hooks.api, status: hooks.status });
+      records.push(...(one.records || []));
+      if (!one.ok) {
+        result = { ok: false, message: `停在第 ${index + 1}/${groups.length} 组（${group.sourceDir || group.path} → ${group.targetLetter}:）：${one.message}；前面 ${index} 组已挪完` };
+        break;
+      }
+      result = { ok: true, message: `这 ${groups.length} 组同盘副本已挪开` };
+    }
+  } finally {
+    button.dataset.running = '';
+    button.disabled = false;
+    button.textContent = label;
+  }
+  const view = await refreshInPlace({ rereadFacts: true, records, message: result.message });
   if (!view) {
     cache = null;
     await renderTierDashboard({ kind: 'tier', path: '/refresh' });

@@ -332,13 +332,27 @@ function groupsHtml(view) {
     }
     const diskCell = diskBits.length ? diskBits.join(' ') : '—';
     // 子树里可执行的组 ≥2 才给「搬这棵子树」：只有自己一组时，叶子行上的按钮已经够了。
+    // 同盘挪是另一种动作，单独一个按钮——它不改份数，只把几份分到不同物理盘上，
+    // 所以按「目录这一层」给一次点就够，不必让人逐个子目录点三遍。
     const subtreePath = key.slice(2);
-    const subtreeAction = node.execGroups >= 2
-      ? `<button type="button" class="tv-mini tier-run" data-action="tier-copy-subtree" data-subtree-path="${esc(subtreePath)}"
-          title="按组串行搬这棵子树：共 ${node.execGroups} 组 / ${node.execFiles} 个文件，遇到第一组失败就停">搬这棵子树 ${node.execGroups} 组</button>`
+    const subtreeBits = [];
+    if (node.execGroups >= 2) {
+      subtreeBits.push(`<button type="button" class="tv-mini tier-run" data-action="tier-copy-subtree" data-subtree-path="${esc(subtreePath)}"
+          title="按组串行搬这棵子树：共 ${node.execGroups} 组 / ${node.execFiles} 个文件，遇到第一组失败就停">搬这棵子树 ${node.execGroups} 组</button>`);
+    }
+    if (node.spreadGroups >= 2) {
+      const spreadTargets = uniqueSorted(node.allGroups
+        .filter((group) => group.kind === 'spread' && group.targetLetter)
+        .map((group) => `${group.targetLetter}:`));
+      const where = spreadTargets.length === 1 ? `到 ${spreadTargets[0]}` : '';
+      subtreeBits.push(`<button type="button" class="tv-mini tier-run" data-action="tier-spread-subtree" data-subtree-path="${esc(subtreePath)}"
+          title="把这棵子树里同盘的 ${node.spreadGroups} 组一起挪到同层另一块盘：逐组复制校验、写好新记录再删旧（进回收站），遇到第一组失败就停">挪这棵子树 ${node.spreadGroups} 组${esc(where)}</button>`);
+    }
+    const subtreeAction = subtreeBits.length
+      ? subtreeBits.join(' ')
       : (node.execGroups === 1 && !node.groups.length
         ? `<span class="tier-hint-inline" title="整棵子树只有 1 个可执行组，在下面的组行上点「搬这个目录」就行">1 组 · 见下方组行</span>`
-        : '');
+        : '');;
     body.push(`<tr class="tier-dir-row${node.isBundle ? ' tier-dir-root' : ''}" data-dir-key="${esc(key)}" data-parent-key="${esc(parentKey || '')}"${hidden ? ' hidden' : ''}>
       <td class="tier-file" title="${esc(node.name)}" style="padding-left:${8 + depth * 18}px">
         <button type="button" class="tier-dir-toggle${collapsed ? ' collapsed' : ''}" data-action="tier-dir-toggle" data-dir-key="${esc(key)}"
