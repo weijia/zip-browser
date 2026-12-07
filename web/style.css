@@ -196,8 +196,16 @@ input[type="password"] { width: 100%; padding: 8px 10px; }
 .modal-actions.inline { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
 .modal-actions.inline button { min-width: 64px; }
 
-/* 手机端行操作菜单：桌面隐藏「⋯」，选项由 app.js 把行内按钮搬进来。 */
-.row-menu-btn { display: none; }
+/* 每行末尾的「⋯」：低频操作统一进菜单，行内只留常用动作。 */
+.row-menu-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 24px; min-height: 20px; padding: 0 7px;
+  font-size: 12px; line-height: 1; color: var(--text-2);
+  background: var(--bg-soft); border: 1px solid var(--border); border-radius: 99px;
+  cursor: pointer; flex: 0 0 auto;
+}
+.row-menu-btn:hover { border-color: var(--accent); color: var(--accent); }
+.tag-hidden { color: var(--text-3); background: var(--bg-soft); border-color: var(--border); }
 #rowMenuModal { z-index: 50; }
 /* 发布等操作的页面内确认框：必须盖在调用方弹窗之上。 */
 #confirmModal { z-index: 70; }
@@ -214,6 +222,16 @@ input[type="password"] { width: 100%; padding: 8px 10px; }
 .row-menu-option:hover { background: var(--bg-hover); border-color: var(--accent); }
 .row-menu-list [data-action^="trash-"] { color: #a32d2d; border-color: #e7c4c4; }
 .row-menu-empty { font-size: 12px; color: var(--text-3); }
+
+/* 隐藏目录管理面板 */
+#hiddenDirsModal { z-index: 45; }
+#hiddenDirsModal .modal-card { width: min(460px, 94vw); max-height: 86vh; overflow-y: auto; }
+.hidden-dirs-show { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-2); margin: 0 0 12px; }
+.hidden-dirs-list { display: flex; flex-direction: column; gap: 6px; }
+.hidden-dir-row { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-soft); }
+.hidden-dir-name { flex: 1; min-width: 0; font-size: 12px; word-break: break-all; }
+.hidden-dir-kind { font-size: 10px; color: var(--text-3); border: 1px solid var(--border); border-radius: 99px; padding: 0 6px; flex: 0 0 auto; }
+.hidden-dir-row button { font-size: 11px; padding: 3px 8px; flex: 0 0 auto; cursor: pointer; }
 
 /* 收藏同步（v2 清单）设置面板 */
 #syncModal .modal-card { width: min(620px, 94vw); max-height: 88vh; overflow-y: auto; }

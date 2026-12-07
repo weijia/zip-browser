@@ -19,6 +19,12 @@ import { initManifestVolumeImport } from './manifest-volume-import.js';
 import { initHostDisksPanel, hostDisksCacheInfo, hostDisksCachedDoc, cacheHostDisksDoc, restoreHostDisksFromCache, writeHostDisksDoc, rememberManualSerial } from './host-disks-panel.js';
 import { loadHostDisksDoc, describeVirtual, describeTreePath, treePath, probeVolumeSources, readHideNoDisk, writeHideNoDisk, invalidateHostDisksDoc, volumeAliasesFor, setLocalVolumeAlias, applyManualDiskSerial, readPendingSerials, addPendingSerial, clearPendingSerial, applyDerivedSerials, attachVolumeAliases, partitionAliasesFor, setLocalPartitionAlias } from './host-disks-browser.js';
 import { createSelectionStore, isDirSelected, isFileSelected, addDirSelection, removeDirSelection, removeFileDirSelection, removePickedFile, selectionPathKey, copyRefsFor } from './manifest-selection.js';
+import {
+  hiddenDirPatterns, isHiddenDirName, hiddenDirKind, patternMatches,
+  hiddenDirDoc, applyHiddenDirDoc, setHiddenDirsOnChange,
+  HIDDEN_DIRS_DATA_PATH, isHideTag, hasHideTag,
+  addHiddenDirName, removeHiddenDirName, resetHiddenDirs,
+} from './hidden-dirs.js';
 import { copyViewState, initCopyView, refreshCopyView, setLegacyCopyRefs } from './copy-view.js';
 import { readAllCopyRecords, appendCopyRecords } from './copy-store.js';
 import { readCopiesAll } from './copies-lookup.js';
@@ -146,6 +152,10 @@ const IMAGE_EXT = new Set([
 ]);
 
 let viewMode = 'list';
+// 隐藏目录只在本次浏览里临时显示；规则本身存 localStorage + 数据组，见 hidden-dirs.js。
+let showHiddenItems = false;
+// 当前目录里被隐藏的真实条目，供管理面板直接「打开」，不用先恢复显示。
+let hiddenDirItemsHere = [];
 // 文件列表排序：none（保持服务端默认：目录在前、名称升序）/ desc / asc。
 // 目录始终排在文件前；大小与修改时间两种排序互斥，同一时刻只生效一种。
 let sizeSort = (() => {
@@ -194,33 +204,79 @@ function fitRowMenuCard(card) {
   card.style.maxHeight = `${Math.max(240, Math.round(viewportHeight() - ROW_MENU_BOTTOM - 72))}px`;
 }
 
+// 「⋯」菜单不复制行内按钮：低频操作只在菜单里出现一份，data-action 仍走原来的
+// 全局事件委派，业务逻辑不用改。行内保留打开、文件列表、删除这些常用动作。
+function rowMenuOptionHtml(option) {
+  const attrs = Object.entries(option.data || {})
+    .map(([key, value]) => ` data-${key}="${esc(value ?? '')}"`)
+    .join('');
+  return `<button type="button" class="row-menu-option" data-action="${option.action}"${attrs} title="${esc(option.title || option.label)}">${esc(option.label)}</button>`;
+}
+
+function rowMenuItems(host) {
+  const data = host?.dataset || {};
+  const path = data.path || '';
+  const name = data.name || winBasename(path);
+  const isDir = data.action === 'dir' || data.dir === '1' || data.dir === 'true';
+  const dirAttr = isDir ? '1' : '';
+  const options = [];
+  if (isDir) {
+    options.push({
+      action: 'hidden-toggle',
+      label: isHiddenDirName(name) ? '从隐藏列表恢复' : '增加到隐藏列表',
+      data: { path, name, dir: dirAttr },
+      title: '按目录名隐藏，不区分大小写；所有位置的同名目录都会一起隐藏',
+    });
+    options.push({ action: 'dl-add', label: '+ 目录清单', data: { path, name } });
+  } else {
+    options.push({ action: 'cr-add', label: '+ 副本', data: { path, name } });
+    options.push({
+      action: 'file-detail',
+      label: '查看详情',
+      data: { path, name, dir: data.dir || winDirname(path), size: data.size || '0', mtime: data.mtime || '0' },
+    });
+  }
+  options.push({
+    action: 'ufs-add',
+    label: '+ufs',
+    data: { path, name, dir: dirAttr, mtime: data.mtime || '', size: data.size ?? '' },
+  });
+  if (FEATURES.explorer) {
+    options.push({ action: 'ex-open', label: '打开位置', data: { path, name, dir: dirAttr } });
+  }
+  // 手机端 CSS 把行内的「+ 文件列表 / 删除」藏了，菜单里补回来；桌面端行内可见，不重复。
+  for (const fallback of [
+    { selector: '.fl-add', label: '加入文件列表' },
+    { selector: '.trash-one, .trash-card-x, .trash-chip-x', label: '删除到回收站' },
+  ]) {
+    const source = host.querySelector(fallback.selector);
+    if (!source || typeof getComputedStyle !== 'function') continue;
+    const hidden = getComputedStyle(source).display === 'none'
+      || (typeof source.getClientRects === 'function' && source.getClientRects().length === 0);
+    if (!hidden) continue;
+    const sourceData = Object.fromEntries(
+      Object.entries(source.dataset).filter(([key]) => key !== 'action'),
+    );
+    options.push({ action: source.dataset.action, label: fallback.label, data: sourceData });
+  }
+  return options;
+}
+
 function openRowMenu(button) {
   const modal = $('rowMenuModal');
   const list = $('rowMenuList');
   const title = $('rowMenuTitle');
   const sub = $('rowMenuSub');
   if (!modal || !list || !title || !sub) return;
-  const card = modal.querySelector('.modal-card');
-  fitRowMenuCard(card);
   const host = button.closest('tr, .thumb-card, .folder-chip');
   if (!host) return;
+  fitRowMenuCard(modal.querySelector('.modal-card'));
   rowMenuHost = host;
-  title.textContent = button.dataset.name || '更多操作';
-  sub.textContent = button.dataset.dir === '1' ? '文件夹' : '文件';
-  const labels = {
-    'trash-one': '删除到回收站',
-    'trash-card-x': '删除到回收站',
-    'trash-chip-x': '删除到回收站',
-  };
-  const html = [];
-  for (const source of host.querySelectorAll('button[data-action]')) {
-    // 「⋯」本身与手机端隐藏的「打开位置」不进菜单。
-    if (source.classList.contains('row-menu-btn') || source.classList.contains('ex-open')) continue;
-    const clone = source.cloneNode(true);
-    clone.classList.add('row-menu-option');
-    clone.textContent = labels[source.dataset.action] || source.textContent.trim();
-    html.push(clone.outerHTML);
-  }
+  const name = button.dataset.name || host.dataset.name || winBasename(host.dataset.path || '');
+  const isDir = button.dataset.dir === '1' || host.dataset.action === 'dir';
+  title.textContent = name || '更多操作';
+  sub.textContent = `${isDir ? '文件夹' : '文件'} · ${host.dataset.path || ''}`;
+  const html = rowMenuItems(host).map(rowMenuOptionHtml);
   const box = host.querySelector('.trash-check');
   if (box) {
     html.push(`<button type="button" class="row-menu-option" data-action="row-menu-select">${box.checked ? '✓ 已选中 · 点此取消' : '选中这个条目'}</button>`);
@@ -239,6 +295,116 @@ function initRowMenu() {
   });
 }
 initRowMenu();
+
+// 隐藏目录管理面板：缺省名单与自定义名单都在这里统一查看/恢复。
+function renderHiddenDirsList() {
+  const list = $('hiddenDirsList');
+  if (!list) return;
+  const toggle = $('hiddenDirsShow');
+  if (toggle) toggle.checked = showHiddenItems;
+  const patterns = hiddenDirPatterns();
+  list.innerHTML = patterns.length
+    ? patterns.map((pattern) => {
+        // 缺省规则也能单独打开：当前目录里有命中的实体目录就直接给入口。
+        const target = hiddenDirItemsHere.find((item) => item.dir && patternMatches(pattern, item.name));
+        return `<div class="hidden-dir-row">
+          <span class="hidden-dir-name">${esc(pattern)}</span>
+          <span class="hidden-dir-kind">${hiddenDirKind(pattern) === 'default' ? '缺省' : '自定义'}</span>
+          ${target ? `<button type="button" data-action="hidden-open" data-path="${esc(target.path)}" title="进入当前目录里的 ${esc(target.name)}">打开</button>` : ''}
+          <button type="button" data-action="hidden-remove" data-name="${esc(pattern)}" title="恢复显示 ${esc(pattern)}">恢复显示</button>
+        </div>`;
+      }).join('')
+    : '<p class="row-menu-empty">当前没有隐藏目录规则</p>';
+}
+
+function openHiddenDirsModal() {
+  const modal = $('hiddenDirsModal');
+  if (!modal) return;
+  renderHiddenDirsList();
+  modal.classList.remove('hidden');
+}
+
+function closeHiddenDirsModal() {
+  $('hiddenDirsModal')?.classList.add('hidden');
+}
+
+// 隐藏规则落到数据同步组的 /hidden-dirs.json；缺省名单不写进文档，
+// 只写用户新增的 custom 与单独关掉的 disabled。写失败只提示状态，不回滚本地规则。
+async function writeHiddenDirsToDataGroup() {
+  const fs = getDataGroupFs();
+  if (!fs || typeof fs.writeFile !== 'function') return false;
+  try {
+    await fs.writeFile(HIDDEN_DIRS_DATA_PATH, `${JSON.stringify(hiddenDirDoc(), null, 2)}\n`);
+    const group = await getActiveDataGroup();
+    if (group && typeof group.flush === 'function') await group.flush();
+    return true;
+  } catch (err) {
+    console.warn('hidden dirs sync write failed', err);
+    return false;
+  }
+}
+
+async function loadHiddenDirsFromDataGroup() {
+  const fs = getDataGroupFs();
+  if (!fs || typeof fs.readFile !== 'function') return;
+  let doc = null;
+  try {
+    doc = JSON.parse(await fs.readFile(HIDDEN_DIRS_DATA_PATH, 'utf8'));
+  } catch {
+    doc = null; // 首次连接还没有这个文件
+  }
+  const local = hiddenDirDoc();
+  const remoteAt = Number(doc?.updatedAt) || 0;
+  const localAt = Number(local.updatedAt) || 0;
+  if (doc && remoteAt > localAt) {
+    applyHiddenDirDoc(doc);
+    renderHiddenDirsList();
+    render(current()).catch(() => {});
+    status('已从数据同步组载入隐藏目录规则');
+  } else if (!doc || remoteAt < localAt) {
+    await writeHiddenDirsToDataGroup();
+  }
+}
+setHiddenDirsOnChange(() => { void writeHiddenDirsToDataGroup(); });
+
+function initHiddenDirsModal() {
+  const modal = $('hiddenDirsModal');
+  if (!modal) return;
+  modal.addEventListener('click', (event) => {
+    if (event.target === modal || event.target.closest?.('#hiddenDirsClose, #hiddenDirsDone')) {
+      closeHiddenDirsModal();
+      return;
+    }
+    const open = event.target.closest?.('[data-action="hidden-open"]');
+    if (open) {
+      closeHiddenDirsModal();
+      navigate({ kind: 'dir', path: open.dataset.path });
+      return;
+    }
+    const remove = event.target.closest?.('[data-action="hidden-remove"]');
+    if (!remove) return;
+    const name = remove.dataset.name || '';
+    removeHiddenDirName(name);
+    renderHiddenDirsList();
+    render(current()).catch(showError);
+    status(`已恢复显示：${name}`);
+  });
+  $('hiddenDirsReset')?.addEventListener('click', () => {
+    if (typeof window.confirm === 'function' && !window.confirm('恢复缺省隐藏名单？自定义规则和你单独关掉的缺省项都会清除。')) return;
+    resetHiddenDirs();
+    renderHiddenDirsList();
+    render(current()).catch(showError);
+    status('已恢复缺省隐藏名单');
+  });
+  $('hiddenDirsShow')?.addEventListener('change', (event) => {
+    showHiddenItems = Boolean(event.target.checked);
+    render(current()).catch(showError);
+    status(showHiddenItems ? '本次浏览显示所有隐藏项' : '隐藏项已重新收起');
+  });
+}
+initHiddenDirsModal();
+// 首屏可能数据组还没连上；连接就绪会派发 zb:host-disks-change，那里再读一次。
+void loadHiddenDirsFromDataGroup();
 
 // 手机端外壳：顶栏「更多」下拉 + 侧栏抽屉。窄屏才显示（CSS 控制），
 // 按钮 DOM 不复制，原有事件绑定全部保留；可选链兼容精简 DOM 环境。
@@ -784,6 +950,15 @@ function manualTagsForDir(path) {
   }
 }
 
+// `hide` 是特殊标签：打在目录、文件或卷上，都按隐藏处理。
+function hasHideTagOnPath(path) {
+  return hasHideTag(manualTagsForDir(path));
+}
+
+function hasHideTagOnVolume(volumeId) {
+  return Boolean(volumeId) && hasHideTag(volumeTagsCache.get(volumeId) || []);
+}
+
 function autoTagChip(tag) {
   return `<span class="tz-auto" title="自动标签：按目录的直接子项名识别（git / node / python 等），只读">${esc(tag)}</span>`;
 }
@@ -800,23 +975,36 @@ function dirTagsHtml(item) {
     ...auto.map((tag) => autoTagChip(tag)),
     ...manual.map((tag) => manualTagChip(tag, item.path)),
   ].join('');
-  return `<span class="row-tags" data-tag-path="${esc(item.path)}">${chips}<button type="button" class="tz-add" data-action="row-tag-add" data-path="${esc(item.path)}" title="给这个目录加自定义标签">+标签</button></span>`;
+  return `<span class="row-tags" data-tag-path="${esc(item.path)}" data-tag-kind="dir">${chips}<button type="button" class="tz-add" data-action="row-tag-add" data-path="${esc(item.path)}" title="给这个目录加自定义标签（hide 可隐藏）">+标签</button></span>`;
+}
+
+// 文件行也支持手工标签；键与目录共用 fs:<path>，删除/新增都走同一套 annotations store。
+function fileTagsHtml(item) {
+  if (!item || item.dir || !item.path) return '';
+  const chips = manualTagsForDir(item.path).map((tag) => manualTagChip(tag, item.path)).join('');
+  return `<span class="row-tags" data-tag-path="${esc(item.path)}" data-tag-kind="file">${chips}<button type="button" class="tz-add" data-action="row-tag-add" data-path="${esc(item.path)}" title="给这个文件加自定义标签（hide 可隐藏）">+标签</button></span>`;
+}
+
+function itemTagsHtml(item) {
+  return item?.dir ? dirTagsHtml(item) : fileTagsHtml(item);
 }
 
 function refreshRowTags(path) {
   const auto = lastDirAutoTags.get(path) || [];
   document.querySelectorAll('.row-tags[data-tag-path]').forEach((node) => {
     if (node.dataset.tagPath !== path) return;
-    node.outerHTML = dirTagsHtml({ dir: true, path, tags: auto });
+    node.outerHTML = node.dataset.tagKind === 'file'
+      ? fileTagsHtml({ path })
+      : dirTagsHtml({ dir: true, path, tags: auto });
   });
 }
 
-function commitRowTag(path, value) {
+function commitRowTag(path, value, kind = 'dir') {
   const store = getAnnotationStore();
   const tags = String(value || '').split(/[,，、]+/).map((tag) => tag.trim()).filter(Boolean).slice(0, 8);
   if (!store || !path || !tags.length) return;
   const key = dirTagKey(path);
-  const descriptor = { kind: 'dir', path, label: winBasename(path) || path };
+  const descriptor = { kind, path, label: winBasename(path) || path };
   store.mutate((data) => {
     let next = rememberPath(data, key, descriptor);
     for (const tag of tags) next = addTag(next, key, tag);
@@ -825,6 +1013,7 @@ function commitRowTag(path, value) {
   status(`已给「${descriptor.label}」加标签：${tags.join('、')}`);
   dirTagAnnoData = null;
   refreshRowTags(path);
+  if (tags.some(isHideTag)) void render(current()).catch(showError);
 }
 
 function removeRowTag(path, tag) {
@@ -834,6 +1023,7 @@ function removeRowTag(path, tag) {
   status(`已移除标签：${tag}`);
   dirTagAnnoData = null;
   refreshRowTags(path);
+  if (isHideTag(tag)) void render(current()).catch(showError);
 }
 
 function openRowTagInput(button) {
@@ -852,7 +1042,7 @@ function openRowTagInput(button) {
     const value = input.value;
     input.remove();
     button.classList.remove('hidden');
-    if (commit) commitRowTag(host.dataset.tagPath, value);
+    if (commit) commitRowTag(host.dataset.tagPath, value, host.dataset.tagKind || 'dir');
   };
   input.addEventListener('keydown', (event) => {
     if (event.key === 'Enter') {
@@ -887,10 +1077,12 @@ function refreshManifestBadges() {
 }
 
 // 文件行的网络副本入口：「副本 N」进详情页看已有链接；「+ 副本」登记新引用。
-function copyControls(item) {
+function copyControls(item, withButton = true) {
   if (item.dir) return '';
   const refs = copyRefsFor(copyViewState(), item.path);
-  return `${copyBadgeSlotHtml(item, refs)}<button type="button" class="cr-add-btn" data-action="cr-add"
+  const badge = copyBadgeSlotHtml(item, refs);
+  if (!withButton) return badge;
+  return `${badge}<button type="button" class="cr-add-btn" data-action="cr-add"
     data-path="${esc(item.path)}" data-name="${esc(item.name)}"
     title="给这个文件预留一个网络副本链接或远端路径">+ 副本</button>`;
 }
@@ -945,32 +1137,8 @@ function refreshCopyBadges() {
   if (current()?.kind === 'file-detail') render(current()).catch(() => {});
 }
 
-// 「+ 目录清单」：把目录加入 struct v2 目录清单，可选只加一层或整棵子树（含目录体积）。
-function dirListControls(item) {
-  if (!item.dir) return '';
-  return `<button type="button" class="dl-add" data-action="dl-add"
-    data-path="${esc(item.path)}" data-name="${esc(item.name)}"
-    title="把该目录加入目录结构清单（可选一层 / 含所有子目录，并带目录体积）">+ 目录清单</button>`;
-}
-
-// 「打开位置」：调起 Windows 资源管理器；目录直接打开，文件在所在文件夹中选中。
-function explorerControls(item) {
-  if (!FEATURES.explorer) return '';
-  return `<button type="button" class="ex-open" data-action="ex-open"
-    data-path="${esc(item.path)}" data-name="${esc(item.name)}"
-    title="在 Windows 资源管理器中打开${item.dir ? '该目录' : '该文件所在位置并选中它'}">打开位置</button>`;
-}
-
-// 手机端每个目录/文件项只显示这一个按钮；点开后把该行原有操作搬到底部面板。
-// 桌面端由 CSS 隐藏，行内按钮与事件绑定完全不变。
-function ufsControl(item) {
-  const name = item?.name || winBasename(item?.path || '');
-  if (!name) return '';
-  return `<button type="button" class="ufs-add" data-action="ufs-add" data-path="${esc(item.path || '')}"
-    data-name="${esc(name)}" data-dir="${item.dir ? '1' : ''}" data-mtime="${esc(item.mtime || '')}"
-    data-size="${esc(item.size ?? '')}" title="${item.dir ? '把这个目录及其所有子目录、文件加入 /ufs/' : '把这个文件加入 /ufs/'}">+ufs</button>`;
-}
-
+// 每个目录/文件项都带一个「⋯」：低频操作（隐藏、目录清单、副本、+ufs、打开位置、
+// 查看详情）只放在菜单里，行内只留打开、文件列表与删除。菜单选项见 rowMenuItems。
 function rowMenuButton(item) {
   return `<button type="button" class="row-menu-btn" data-action="row-menu"
     data-name="${esc(item.name)}" data-dir="${item.dir ? '1' : ''}"
@@ -2753,6 +2921,7 @@ async function removeUfsById(id) {  const fs = getDataGroupFs();
 }
 
 async function renderDrives(seq) {
+  hiddenDirItemsHere = []; // 磁盘视图没有当前目录可打开
   const [{ drives, networkDrives }, hdState] = await Promise.all([
     api('/api/drives'),
     loadHostDisksDoc(),
@@ -2772,7 +2941,17 @@ async function renderDrives(seq) {
     ? `主机 ${hdDoc.hosts?.length || 0} · 卷 ${hdDoc.volumes?.length || 0}${hdDoc.generatedAt ? ` · 更新 ${esc(hdDoc.generatedAt)}` : ''}`
     : '未写回数据组（点顶部「主机磁盘」读取并写回）';
   const mounts = HOST.drivesMode === 'mounts';
-  const cards = drives.map((drive) => {
+  // 卷标签在数据组里，先等它们读到再决定是否隐藏；否则首屏会闪一下再消失。
+  const volumeIdOf = (drive) => drive?.volumeId
+    || hostInfo?.volumes?.[String(drive?.letter || '').toUpperCase()]
+    || null;
+  const localVolumeIds = [...new Set(drives.map(volumeIdOf).filter(Boolean))];
+  if (localVolumeIds.length) await loadVolumeTags(localVolumeIds).catch(() => {});
+  const hiddenDrives = drives.filter((drive) => hasHideTagOnVolume(volumeIdOf(drive)));
+  const shownDrives = showHiddenItems
+    ? drives
+    : drives.filter((drive) => !hasHideTagOnVolume(volumeIdOf(drive)));
+  const cards = shownDrives.map((drive) => {
     // 容量未知时不给百分比：显示 0% 会误导读成空盘。
     const used = drive.total ? Math.round(((drive.total - drive.free) / drive.total) * 100) : null;
     const usedText = used == null ? null : `占用 ${used}%`;
@@ -2854,11 +3033,13 @@ async function renderDrives(seq) {
   const localHint = hostInfo?.host
     ? `本机 ${esc(hostInfo.host)} · 卷 ID 取卷根的 <code>.dir-struct-id</code>，没有标记文件时为 Windows 卷序列号`
     : '';
-  stage.innerHTML = `<h2 class="stage-title">${esc(title)}（${drives.length + registered.length + 3}）</h2>
-    <div class="drive-grid">${hdCard}${ufsCard}${layoutCard}${cards}${networkCards || (drives.length ? '' : `<div class="empty">${esc(empty)}</div>`)}</div>
+  const hiddenSwitch = `<div class="stage-tools"><div class="view-switch"><button type="button" data-action="hidden-show-all" class="sort-toggle${showHiddenItems ? ' active' : ''}" title="切换显示/隐藏所有被隐藏的磁盘、目录和文件（本次浏览有效）">${showHiddenItems ? '隐藏已隐藏项' : `显示隐藏项 (${hiddenDrives.length})`}</button></div></div>`;
+  stage.innerHTML = `<h2 class="stage-title">${esc(title)}（${shownDrives.length + registered.length + 3}）</h2>
+    ${hiddenSwitch}
+    <div class="drive-grid">${hdCard}${ufsCard}${layoutCard}${cards}${networkCards || (shownDrives.length ? '' : `<div class="empty">${esc(empty)}</div>`)}</div>
     ${hint ? `<p class="stage-hint">${esc(hint)}</p>` : ''}<p class="stage-hint" id="driveLocalHint"${localHint ? '' : ' hidden'}>${localHint}</p>`;
   const sidebarRoot = LABELS.sidebarRoot || LABELS.root || '此电脑';
-  const localSidebar = drives.map((drive) => {
+  const localSidebar = shownDrives.map((drive) => {
     const label = mounts ? (drive.label || drive.path || '存储') : `${drive.letter}: ${drive.label || drive.kind}`;
     const letter = String(drive.letter || '').toUpperCase();
     const vid = hostInfo?.volumes?.[letter] || null;
@@ -2876,7 +3057,7 @@ async function renderDrives(seq) {
     : '';
   const hdSidebar = `<div class="side-title side-sub">数据组视图</div><div class="side-item" data-action="hd" data-path=""><span class="icon icon-dir"></span>主机磁盘（数据组）</div>
     <div class="side-item" data-action="ufs" data-path="/ufs"><span class="icon icon-dir"></span>UFS 虚拟网盘</div>
-    <div class="side-item" data-action="layout" data-path=""><span class="icon icon-dir"></span>分层落点（盘上结构）</div>`;`;
+    <div class="side-item" data-action="layout" data-path=""><span class="icon icon-dir"></span>分层落点（盘上结构）</div>`;
   const taggedCount = tagEntries(getAnnotationStore()?.snapshot() || { tags: {}, paths: {} }).length;
   const tagSidebar = `<div class="side-title side-sub">标签</div><div class="side-item" data-action="tags-view"><span class="icon icon-dir"></span>标签视图${taggedCount ? ` <span class="anno-count">${taggedCount}</span>` : ''}</div>`;
   sidebar.innerHTML = `<div class="side-title">${esc(sidebarRoot)}</div>${localSidebar}${networkSidebar}${hdSidebar}${tagSidebar}`;
@@ -2973,11 +3154,13 @@ function commitVolumeTag(volumeId, value) {
   const capped = next.slice(0, 8);
   volumeTagsCache.set(volumeId, capped);
   refreshDriveTagRow(volumeId);
+  if (tags.some(isHideTag)) void render(current()).catch(showError);
   setVolumeTags(connected, volumeId, capped, { host: String(window.ZB_HOST?.host || 'pc') })
     .then(() => status(`已给卷加标签：${tags.join('、')}`))
     .catch((err) => {
       volumeTagsCache.delete(volumeId);
       refreshDriveTagRow(volumeId);
+      if (tags.some(isHideTag)) void render(current()).catch(showError);
       showError(err);
     });
 }
@@ -2992,11 +3175,13 @@ function removeVolumeTag(volumeId, tag) {
   const next = (volumeTagsCache.get(volumeId) || []).filter((item) => item !== tag);
   volumeTagsCache.set(volumeId, next);
   refreshDriveTagRow(volumeId);
+  if (isHideTag(tag)) void render(current()).catch(showError);
   setVolumeTags(connected, volumeId, next, { host: String(window.ZB_HOST?.host || 'pc') })
     .then(() => status(`已移除标签：${tag}`))
     .catch((err) => {
       volumeTagsCache.delete(volumeId);
       refreshDriveTagRow(volumeId);
+      if (isHideTag(tag)) void render(current()).catch(showError);
       showError(err);
     });
 }
@@ -3632,8 +3817,16 @@ async function renderDir(abs, seq) {
   if (staleRender(seq)) return;
   // 每次重列目录都清空勾选，避免上一目录的选中项被误删
   resetTrashSelection();
-  const items = sortedDirItems(data.items);
+  // 隐藏只作用于当前目录的直接子项：命中名字规则或带 hide 标签都算。
+  // 隐藏项仍计入计数，便于工具栏提示与管理面板里直接打开。
   dirTagAnnoData = getAnnotationStore() ? getAnnotationStore().snapshot() : null;
+  const hiddenPatterns = hiddenDirPatterns();
+  const isItemHidden = (item) => (item.dir && isHiddenDirName(item.name, hiddenPatterns))
+    || hasHideTagOnPath(item.path);
+  const hiddenHere = data.items.filter(isItemHidden);
+  hiddenDirItemsHere = hiddenHere;
+  const visibleItems = showHiddenItems ? data.items : data.items.filter((item) => !isItemHidden(item));
+  const items = sortedDirItems(visibleItems);
   // 自动标签随 /api/list 一起回来：子目录行显示自己的标签，当前目录的标签显示在工具栏。
   lastDirAutoTags = new Map(items.filter((item) => item.dir).map((item) => [item.path, item.tags || []]));
   const currentAutoTags = Array.isArray(data.tags) ? data.tags : [];
@@ -3647,35 +3840,35 @@ async function renderDir(abs, seq) {
     <button type="button" data-action="view" data-view="thumbs" class="${viewMode === 'thumbs' ? 'active' : ''}">缩略图${thumbsCount ? ` (${thumbsCount})` : ''}</button>
     <button type="button" data-action="sort-size" class="sort-toggle${sizeSort === 'none' ? '' : ' active'}" title="按文件大小排序：第一次从大到小，再点从小到大，再点恢复默认">${sizeSortLabel()}</button>
     <button type="button" data-action="sort-mtime" class="sort-toggle${mtimeSort === 'none' ? '' : ' active'}" title="按修改时间排序：第一次从新到旧，再点从旧到新，再点恢复默认">${mtimeSortLabel()}</button>
+    <button type="button" data-action="hidden-show-all" class="sort-toggle${showHiddenItems ? ' active' : ''}" title="切换显示/隐藏所有被隐藏的磁盘、目录和文件（本次浏览有效）">${showHiddenItems ? '隐藏已隐藏项' : `显示隐藏项 (${hiddenHere.length})`}</button>
+    <button type="button" data-action="hidden-dirs" class="sort-toggle" title="管理隐藏目录规则；当前目录隐藏了 ${hiddenHere.length} 项">隐藏目录 (${hiddenHere.length})</button>
   </div>`;
   let body;
   if (viewMode === 'thumbs') {
     const folders = items.filter((item) => item.dir);
-    const imageCards = images.map((item) => `<div class="thumb-card" data-action="file" data-path="${esc(item.path)}" data-name="${esc(item.name)}">
+    const imageCards = images.map((item) => `<div class="thumb-card" data-action="file" data-path="${esc(item.path)}" data-name="${esc(item.name)}" data-size="${Number(item.size) || 0}" data-mtime="${Number(item.mtime) || 0}">
       ${trashCardControls(item)}
       ${rowMenuButton(item)}
-      ${ufsControl(item)}
       ${flControls(item)}
-      ${copyControls(item)}
-      ${explorerControls(item)}
+      ${copyControls(item, false)}
+      ${itemTagsHtml(item)}
       <div class="thumb-box"><img src="${esc(localThumbUrlFront(item.path))}" loading="lazy" alt="${esc(item.name)}"></div>
       <div class="thumb-name" title="${esc(item.name)}">${esc(item.name)}</div>
       <div class="thumb-meta">${formatSize(item.size)}</div>
     </div>`).join('');
-    const zipCards = zips.map((item) => `<div class="thumb-card" data-action="zip" data-path="${esc(item.path)}" data-name="${esc(item.name)}">
+    const zipCards = zips.map((item) => `<div class="thumb-card" data-action="zip" data-path="${esc(item.path)}" data-name="${esc(item.name)}" data-size="${Number(item.size) || 0}" data-mtime="${Number(item.mtime) || 0}">
       ${trashCardControls(item)}
       ${rowMenuButton(item)}
-      ${ufsControl(item)}
       ${flControls(item)}
-      ${copyControls(item)}
-      ${explorerControls(item)}
+      ${copyControls(item, false)}
+      ${itemTagsHtml(item)}
       <div class="thumb-box"><img src="${esc(fsCoverUrlFront(item.path, vsid, defpw))}" loading="lazy" alt="${esc(item.name)}">${encBadge(item, true)}</div>
       <div class="thumb-name" title="${esc(item.name)}">${esc(item.name)}</div>
       <div class="thumb-meta">${formatSize(item.size)}</div>
     </div>`).join('');
     const allCards = imageCards + zipCards;
     body = `<div class="thumb-head">图片/压缩包 · ${thumbsCount} 项<span>仅当前目录 · 点击缩略图查看原图或打开压缩包</span></div>
-      ${folders.length ? `<div class="folder-chips">${folders.map((item) => `<span class="folder-chip" data-action="dir" data-path="${esc(item.path)}">${esc(item.name)}${dirTagsHtml({ ...item, dir: true })}${trashChipControls({ ...item, dir: true })}${flControls({ ...item, dir: true })}${dirListControls({ ...item, dir: true })}${explorerControls({ ...item, dir: true })}${ufsControl({ ...item, dir: true })}${rowMenuButton({ ...item, dir: true })}</span>`).join('')}</div>` : ''}
+      ${folders.length ? `<div class="folder-chips">${folders.map((item) => `<span class="folder-chip" data-action="dir" data-path="${esc(item.path)}" data-name="${esc(item.name)}" data-size="0" data-mtime="${Number(item.mtime) || 0}">${esc(item.name)}${dirTagsHtml({ ...item, dir: true })}${trashChipControls({ ...item, dir: true })}${flControls({ ...item, dir: true })}${rowMenuButton({ ...item, dir: true })}</span>`).join('')}</div>` : ''}
       <div class="thumb-grid">${allCards || '<div class="thumb-empty">当前目录没有图片或压缩包，可切换到列表视图</div>'}</div>`;
   } else {
     const rows = items.map((item) => {
@@ -3687,9 +3880,12 @@ async function renderDir(abs, seq) {
       const thumb = isZip
         ? `<img class="file-thumb" src="${esc(fsCoverUrlFront(item.path, vsid, defpw))}" loading="lazy" alt="">`
         : `<span class="icon ${icon}"></span>`;
-      return `<tr class="${manifestRowClass(item)}" data-action="${action}" data-path="${esc(item.path)}" data-name="${esc(item.name)}">
+      const hiddenTag = item.dir && isHiddenDirName(item.name, hiddenPatterns)
+        ? '<span class="tag tag-hidden" title="这个目录在隐藏列表里，可从「⋯」菜单恢复">已隐藏</span>'
+        : '';
+      return `<tr class="${manifestRowClass(item)}" data-action="${action}" data-path="${esc(item.path)}" data-name="${esc(item.name)}" data-size="${Number(item.size) || 0}" data-mtime="${Number(item.mtime) || 0}">
         ${trashRowStart(item)}
-        <td><span class="file-name"><span class="sel-state">${manifestSelectionBadge(item)}</span>${thumb}${esc(item.name)}${hint}${encBadge(item)}${dirTagsHtml(item)}${flControls(item)}${dirListControls(item)}${copyControls(item)}${explorerControls(item)}${ufsControl(item)}${rowMenuButton(item)}</span></td>
+        <td><span class="file-name"><span class="sel-state">${manifestSelectionBadge(item)}</span>${thumb}${esc(item.name)}${hint}${hiddenTag}${encBadge(item)}${itemTagsHtml(item)}${flControls(item)}${copyControls(item, false)}${rowMenuButton(item)}</span></td>
         <td class="file-size${item.dir ? ' dir-size-cell' : ''}"${item.dir ? ` data-size-path="${esc(item.path)}"` : ''}>${item.dir ? '文件夹' : formatSize(item.size)}</td>
         <td class="file-time">${formatTime(item.mtime)}</td>
         ${trashRowEnd(item)}
@@ -4466,6 +4662,28 @@ document.addEventListener('click', async (event) => {
     openRowMenu(element);
     return;
   }
+  if (action === 'hidden-dirs') {
+    openHiddenDirsModal();
+    return;
+  }
+  if (action === 'hidden-show-all') {
+    showHiddenItems = !showHiddenItems;
+    await render(current());
+    status(showHiddenItems ? '本次浏览显示所有隐藏项' : '隐藏项已重新收起');
+    return;
+  }
+  if (action === 'hidden-toggle') {
+    const name = element.dataset.name || '';
+    if (isHiddenDirName(name)) {
+      removeHiddenDirName(name);
+      status(`已恢复显示：${name}`);
+    } else {
+      addHiddenDirName(name);
+      status(`已隐藏目录：${name}`);
+    }
+    await render(current());
+    return;
+  }
   if (action === 'row-menu-select') {
     const box = rowMenuHost?.querySelector('.trash-check');
     if (box) {
@@ -4844,6 +5062,7 @@ window.addEventListener('zb:host-disks-change', () => {
     return migrateLegacyCopyRefs();
   }).catch(() => {});
   void refreshCopyView();
+  void loadHiddenDirsFromDataGroup();
   const kind = current().kind;
   if (kind === 'drives' || kind === 'hd') render(current());
   // hostInfo 是异步预热的：UFS 树首帧可能拿不到完整盘符映射，副本槽因此空缺。

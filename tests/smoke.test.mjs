@@ -2172,8 +2172,9 @@ test('directory-list button, explorer button and new modal are wired', async () 
     assert.match(html, new RegExp(`id="${id}"`));
   }
   const app = await (await fetch(`${BASE}/app.js`)).text();
+  // 目录清单/打开位置已收进「⋯」菜单，选项仍用原来的 data-action 走同一套处理。
   for (const text of ['+ 目录下文件', '+ 该文件', '+ 目录清单', '打开位置',
-    'data-action="dl-add"', 'data-action="ex-open"', '/api/explorer/open']) {
+    "action: 'dl-add'", "action: 'ex-open'", '/api/explorer/open']) {
     assert.ok(app.includes(text), `app.js must contain ${text}`);
   }
   assert.doesNotMatch(app, />\+ 列表</, 'old ambiguous button text is gone');
@@ -2570,13 +2571,33 @@ test('mobile layout: responsive CSS, menu/drawer markup and touch zoom', async (
   assert.ok(page.includes('name="viewport"'));
 });
 
+test('hidden dirs: default rules, toolbar, menu and manager modal are wired', async () => {
+  const app = await fs.readFile(path.join(ROOT, 'web', 'app.js'), 'utf8');
+  const html = await fs.readFile(path.join(ROOT, 'web', 'index.html'), 'utf8');
+  const css = await fs.readFile(path.join(ROOT, 'web', 'style.css'), 'utf8');
+  for (const text of [
+    "from './hidden-dirs.js'", 'hiddenDirPatterns()', 'isHiddenDirName(item.name, hiddenPatterns)',
+    "action === 'hidden-dirs'", "action === 'hidden-toggle'", '增加到隐藏列表',
+    "action === 'hidden-show-all'", 'hidden-show-all', 'hasHideTagOnPath', 'hasHideTagOnVolume',
+    'HIDDEN_DIRS_DATA_PATH', 'loadHiddenDirsFromDataGroup', 'data-action="hidden-dirs"',
+  ]) {
+    assert.ok(app.includes(text), `app.js must contain ${text}`);
+  }
+  for (const id of ['hiddenDirsModal', 'hiddenDirsList', 'hiddenDirsShow', 'hiddenDirsReset', 'hiddenDirsDone']) {
+    assert.ok(html.includes(`id="${id}"`), `index.html must contain #${id}`);
+  }
+  assert.ok(css.includes('.hidden-dir-row {'), 'style.css must style the hidden-dir manager');
+  assert.ok(css.includes('.tag-hidden {'), 'style.css must style the hidden badge');
+});
+
 test('mobile row actions collapse into a single button with an option sheet', async () => {
   const css = await fs.readFile(path.join(ROOT, 'web', 'style.css'), 'utf8');
   const html = await fs.readFile(path.join(ROOT, 'web', 'index.html'), 'utf8');
   const app = await fs.readFile(path.join(ROOT, 'web', 'app.js'), 'utf8');
 
-  // 桌面端「⋯」必须隐藏，行内按钮全部保留。
-  assert.ok(css.includes('.row-menu-btn { display: none; }'), 'the ⋯ button is desktop-hidden');
+  // 「⋯」现在桌面和手机都显示；低频操作只放在菜单里，行内只留常用动作。
+  assert.ok(css.includes('.row-menu-btn {'), 'the ⋯ button is styled');
+  assert.ok(!css.includes('.row-menu-btn { display: none; }'), 'the ⋯ button is no longer desktop-hidden');
   assert.ok(!/\.file-name > button:not\(\.row-menu-btn\)[\s\S]*?\{[^}]*display: none/.test(
     css.split('@media (max-width: 720px)')[0]), 'no mobile hiding rule leaks into desktop CSS');
   const mobileCss = css.split('@media (max-width: 720px)')[1] || '';
@@ -2599,10 +2620,11 @@ test('mobile row actions collapse into a single button with an option sheet', as
 
   for (const text of [
     'function rowMenuButton(', 'function openRowMenu(', 'function closeRowMenu(',
-    'function initRowMenu(', 'data-action="row-menu"', "action === 'row-menu'",
-    "action === 'row-menu-select'", 'cloneNode(true)',
-    "source.classList.contains('ex-open')", 'closeRowMenu()',
-    '删除到回收站', '选中以批量删除',
+    'function initRowMenu(', 'function rowMenuItems(', 'function rowMenuOptionHtml(',
+    'data-action="row-menu"', "action === 'row-menu'",
+    "action === 'row-menu-select'", "action: 'hidden-toggle'",
+    "action: 'dl-add'", "action: 'ex-open'", 'getComputedStyle(source)',
+    'closeRowMenu()', '删除到回收站', '选中以批量删除',
   ]) {
     assert.ok(app.includes(text), `app.js must contain ${text}`);
   }
