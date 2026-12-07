@@ -87,32 +87,48 @@ test('同键两订阅者，一个 abort 另一个仍拿到结果', async () => {
 
 test('优先级：publish 先于 background 出队', async () => {
   const order = [];
-  const real = createNodeSource();
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const settle = async () => { for (let i = 0; i < 5; i += 1) await tick(); };
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
-  let statCalls = 0;
+  // stat / store / 读盘全部可控，排队顺序只由优先级决定，不受磁盘速度影响。
+  const stats = [];
   const source = {
-    capabilities: real.capabilities,
-    stat: async (abs) => { const st = await real.stat(abs); statCalls += 1; return st; },
-    readdir: real.readdir,
-    realpath: real.realpath,
-    openStream(abs, opts) {
-      return (async function* blocked() {
-        await gate;
-        yield* real.openStream(abs, opts);
-      })();
-    },
+    capabilities: { dirMtime: true, fileMtime: true, ino: true, caseFold: false },
+    stat: (abs) => new Promise((resolve) => {
+      stats.push(() => resolve({ kind: 'file', size: 1, mtimeMs: 1, ino: '1', abs }));
+    }),
+    readdir: async () => [],
+    realpath: async (abs) => abs,
+    openStream: (abs, opts) => (async function* stream() {
+      await gate;
+      if (opts?.signal?.aborted) throw new IndexError('aborted', abs);
+      yield Buffer.from(abs);
+    })(),
   };
-  const { service } = await makeService({ source, concurrency: 1 });
-  const a = path.join(tmp, 'a.txt');
-  const b = path.join(tmp, 'sub', 'b.txt');
-  const c = path.join(tmp, 'c.txt');
-  const blocker = service.hash(a, { priority: 'scan' });
-  const background = service.hash(b, { priority: 'background' }).then(() => order.push('background'));
-  const publish = service.hash(c, { priority: 'publish' }).then(() => order.push('publish'));
-  while (statCalls < 3) await new Promise((resolve) => setTimeout(resolve, 5));
-  await new Promise((resolve) => setImmediate(resolve));
+  const store = {
+    get: async () => null,
+    put: async () => {},
+    putMany: async () => {},
+    byHash: async () => [],
+    evict: async () => 0,
+    stats: () => ({ entries: 0 }),
+    close: async () => {},
+  };
+  const service = createIndexService({ source, store, concurrency: 1 });
+
+  const blocker = service.hash('/x/a', { priority: 'scan' });
+  const background = service.hash('/x/b', { priority: 'background' }).then(() => order.push('background'));
+  const publish = service.hash('/x/c', { priority: 'publish' }).then(() => order.push('publish'));
+
+  await settle();
+  assert.equal(stats.length, 3, '三个调用都应先完成 stat');
+  stats[0]();                     // 先放 blocker 进队列，占住唯一的并发位
+  await settle();
+  stats[1](); stats[2]();         // background 先入队，publish 后入队
+  await settle();
   release();
+
   await Promise.all([blocker, background, publish]);
   assert.deepEqual(order, ['publish', 'background']);
   await service.close();
