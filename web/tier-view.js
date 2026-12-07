@@ -941,11 +941,15 @@ export function redundancyHtml(view) {
       <tbody>${body}</tbody>
     </table></div>` : ''}
     ${heldText ? `<p class="tier-note">${heldText}</p>` : ''}
+    ${Array.isArray(plan.retire) && plan.retire.length ? `<p class="tier-note">另有 <b>${plan.retire.filter((row) => row.hashOk).length} 个文件</b>的原版落在规则不要的层（要求层已达标），去下面<b>「原版该退役」</b>把源盘那份退役掉。</p>` : ''}
     ${mappedText ? `<p class="tier-note tier-warn">${mappedText}</p>` : ''}
     ${unmappedText ? `<p class="tier-note">${unmappedText}</p>` : ''}
     ${offTierText ? `<p class="tier-note tier-warn">${offTierText}</p>` : ''}
   </div>`
     : '';
+
+  // 原版该退役是独立一块（`retireHtml`）：这里只留一句指路，别让「没有超额」读成
+  // 「源盘上那些错层的原版也一起没问题」。
 
   const spreadBlock = spreadBody
     ? `<div class="tier-block" data-tier-block="spread">
@@ -960,6 +964,52 @@ export function redundancyHtml(view) {
     : '';
 
   return redundancyBlock + spreadBlock;
+}
+
+/**
+ * 原版该退役：标签要的是别的层，原版所在层规则一份都不要，而要求层已经全部达标。
+ *
+ * 它不是副本，所以份数判定里既不算超额也不给撤——但它确实占着源盘的空间，
+ * 而且已经有一份（hash 对得上的）副本替它躺在归档层里。这一块就是把这件事摆出来。
+ */
+export function retireHtml(view) {
+  const plan = view?.redundancy || {};
+  const rows = Array.isArray(plan.retire) ? plan.retire : [];
+  if (!rows.length) return '';
+  const ready = rows.filter((row) => row.retirable === true || (row.retirable == null && row.hashOk));
+  const blockedNote = (row) => {
+    if (row.hashOk === false) {
+      return `<span class="tier-blocked" title="bundle 或副本记录里没有可比的 hash，无法确认归档里那份和源是同一内容——不给按钮，先去重新扫描">缺 hash，先扫一遍</span>`;
+    }
+    if (String(row.sourceState || '') === 'ghost') {
+      return `<span class="tier-blocked" title="按源相对路径去 ${esc(String(row.letter || ''))}: 上找，父目录在、文件不在——源可能已经被你删了或挪走了，不用再退役">源盘上已没有这份</span>`;
+    }
+    return `<span class="tier-blocked" title="还没核过源盘上这份在不在（页面刚打开或核对失败）；核对过一次才给按钮">还没核源盘</span>`;
+  };
+  const body = rows.slice(0, 50).map((row) => {
+    const letter = String(row.letter || '');
+    const abs = String(row.path || '');
+    const button = (row.retirable === true || (row.retirable == null && row.hashOk))
+      ? `<button type="button" class="tier-act" data-action="tier-retire-source" data-file-key="${esc(row.fileKey)}" data-path="${esc(abs)}" data-letter="${esc(letter)}" data-size="${Number(row.size) || 0}" data-hash="${esc(row.hash || '')}" data-name="${esc(row.name)}" title="把 ${esc(abs)} 送进回收站（可还原）；归档层那份不动，份数不会变">退役 ${esc(letter)}: 这份</button>`
+      : blockedNote(row);
+    return `<tr>
+      <td class="tier-file" title="${esc(abs)}">${esc(row.dirLabel || row.dir || '(bundle 根)')}<span class="tier-dir-sub">${esc(row.tier)} · ${esc(row.name)}</span></td>
+      <td class="num">${esc(formatBytes(Number(row.size) || 0))}</td>
+      <td class="mono">${letter ? `${esc(letter)}:` : '—'}<span class="tier-path-mini" title="${esc(abs)}">${esc(abs)}</span></td>
+      <td class="mono">${button}</td>
+    </tr>`;
+  }).join('');
+  return `<div class="tier-block" data-tier-block="retire">
+    <div class="tier-block-title">原版该退役 <span class="tier-count">${ready.length} 个可退役${rows.length > ready.length ? ` · ${rows.length - ready.length} 个还点不了` : ''} · ${esc(formatBytes(Number(plan.retireBytes) || 0))}</span></div>
+    <p class="tier-note">这些文件<b>标签要的是别的层</b>（例如 <code>Archive×2</code>），要求层已经<b>全部达标、且异地满足</b>——所以源盘上的原版是一份<b>错层</b>的实体：<b>删掉它，归档层的份数一份都不会少</b>。
+    退役 = 把源文件送进<b>回收站</b>（可还原），不复制、不搬、不改副本记录；只有 bundle 里记了 hash、且与副本记录的 hash 对得上的才给按钮。
+    删完之后这个文件不再出现在扫描结果里，归档层那几份仍是数据本体。</p>
+    <div class="tier-table-wrap"><table class="tier-table">
+      <thead><tr><th>目录 / 文件</th><th class="num">体积</th><th>原版在哪</th><th>操作</th></tr></thead>
+      <tbody>${body}</tbody>
+    </table></div>
+    ${rows.length > 50 ? `<p class="tier-note">另有 ${rows.length - 50} 个没列出来，按体积从大到小排。</p>` : ''}
+  </div>`;
 }
 
 
@@ -1315,7 +1365,7 @@ export function renderTierHtml(view) {
     <div class="stage-scroll tier-scroll">
       ${view.missingConfig ? '' : cardsHtml(view)}
       ${fleetHtml(view)}
-      ${view.missingConfig ? missingConfigHtml(view) : `${alertsHtml(view)}${groupsHtml(view)}${rebalanceHtml(view)}${redundancyHtml(view)}${reconcileHtml(view)}${layoutSummaryHtml(view)}${queueHtml(view)}${devicesHtml(view)}`}
+      ${view.missingConfig ? missingConfigHtml(view) : `${alertsHtml(view)}${groupsHtml(view)}${rebalanceHtml(view)}${redundancyHtml(view)}${retireHtml(view)}${reconcileHtml(view)}${layoutSummaryHtml(view)}${queueHtml(view)}${devicesHtml(view)}`}
       ${tierEditorHtml(view)}
       ${view.missingConfig ? '' : `${rulesHtml(view)}${labelsHtml(view)}${aliasHtml(view)}`}
     </div>`;
@@ -1335,6 +1385,7 @@ export function tierBlocks(view) {
     groups: view.missingConfig ? '' : groupsHtml(view),
     rebalance: view.missingConfig ? '' : rebalanceHtml(view),
     redundancy: view.missingConfig ? '' : redundancyHtml(view),
+    retire: view.missingConfig ? '' : retireHtml(view),
     reconcile: view.missingConfig ? '' : reconcileHtml(view),
     layout: view.missingConfig ? '' : layoutSummaryHtml(view),
     queue: view.missingConfig ? '' : queueHtml(view),

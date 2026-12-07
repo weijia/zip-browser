@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 
 import { planRedundancy } from '../web/tier-placement.js';
 import { diffSpec, spreadActionGroups } from '../web/tier-model.js';
-import { redundancyHtml, renderTierHtml } from '../web/tier-view.js';
+import { redundancyHtml, renderTierHtml, retireHtml } from '../web/tier-view.js';
 
 function record(id, diskId, remotePath, extra = {}) {
   return { id, status: 'active', targetId: diskId, remotePath, size: 100, verifiedAt: 0, contentHash: 'sha256:x', ...extra };
@@ -746,4 +746,96 @@ test('T32 渲染：「撤这份」按钮带齐 fileKey / 盘 / 路径，缺字�
   // 老数据没有 fileKey：宁可不给按钮，也不让人点下去才报「缺字段」。
   const bare = { ...base, rows: [{ ...base.rows[0], drop: [{ letter: 'I', diskId: 'vol:I', remotePath: 'Archive/2026/vol_C/dir/a.bin' }] }] };
   assert.doesNotMatch(redundancyHtml({ redundancy: bare }), /tier-drop-copy/, '缺 fileKey 时不出按钮');
+});
+
+test('T33 原版退役：原版落在规则不要的层、要求层已达标 → 才给退役行', () => {
+  const letterOf = (diskId) => ({ 'vol:C': 'C', 'vol:D': 'D', 'vol:F': 'F', 'vol:I': 'I' })[diskId] || '';
+  const mk = (copies, placed, extra = {}) => {
+    const diff = diffOf({ copies, placed });
+    diff.spec.hash = extra.hash || 'sha256:aaa';
+    diff.spec.sourcePath = extra.sourcePath || 'C:\\Users\\vivia\\a.txt';
+    return diff;
+  };
+  const twoArchive = [
+    { tier: 'Archive', diskId: 'vol:D', record: record('cp_d', 'vol:D', 'Archive/2026/vol_C/a.txt', { contentHash: 'sha256:aaa' }) },
+    { tier: 'Archive', diskId: 'vol:F', record: record('cp_f', 'vol:F', 'Archive/2026/vol_C/a.txt', { contentHash: 'sha256:aaa' }) },
+  ];
+  const base = mk([{ tier: 'Archive', count: 2, offsite: true }], [placedOfSource('vol:C'), ...twoArchive]);
+  const ok = planRedundancy({
+    diffs: [base],
+    existence: allPresent(base),
+    sourceExistence: new Map([['vol:C/a.txt', 'present']]),
+    physicalKeyOf: phys,
+    letterOf,
+  });
+  assert.equal(ok.rows.length, 0, 'Archive 2/2 达标，不是超额');
+  assert.equal(ok.retire.length, 1, '原版在 Hot，而规则要的是 Archive');
+  assert.equal(ok.retire[0].letter, 'C');
+  assert.equal(ok.retire[0].path, 'C:\\Users\\vivia\\a.txt');
+  assert.equal(ok.retire[0].hashOk, true, 'bundle hash 与副本记录对得上');
+  assert.equal(ok.retireFiles, 1);
+  assert.equal(ok.retireBytes, 100);
+
+  // 真实数据的写法：副本记录的 contentHash 入库时已去掉 `sha256:` 前缀，bundle 的 hash 带前缀。
+  const bareRec = mk([{ tier: 'Archive', count: 2, offsite: true }], [
+    placedOfSource('vol:C'),
+    { tier: 'Archive', diskId: 'vol:D', record: record('cp_d2', 'vol:D', 'Archive/2026/vol_C/a.txt', { contentHash: 'aaa' }) },
+    { tier: 'Archive', diskId: 'vol:F', record: record('cp_f2', 'vol:F', 'Archive/2026/vol_C/a.txt', { contentHash: 'AAA' }) },
+  ]);
+  const barePlan = planRedundancy({ diffs: [bareRec], existence: allPresent(bareRec), sourceExistence: new Map([['vol:C/a.txt', 'present']]), physicalKeyOf: phys, letterOf });
+  assert.equal(barePlan.retire[0].hashOk, true, '前缀与大小写不同也算同一个 hash');
+  assert.equal(barePlan.retireFiles, 1);
+
+  // 要求层没达标：原版不能动，撤了就更补不上。
+  const short = mk([{ tier: 'Archive', count: 2, offsite: true }], [placedOfSource('vol:C'), twoArchive[0]]);
+  const shortPlan = planRedundancy({ diffs: [short], existence: allPresent(short), sourceExistence: new Map([['vol:C/a.txt', 'present']]), physicalKeyOf: phys, letterOf });
+  assert.equal(shortPlan.retire.length, 0, 'Archive 只有 1 份，不许退役原版');
+
+  // 原版所在层本身就被要求：它占着名额，不是错层。
+  const hotWanted = mk([{ tier: 'Hot', count: 1 }, { tier: 'Archive', count: 1 }], [placedOfSource('vol:C'), twoArchive[0]]);
+  const hotPlan = planRedundancy({ diffs: [hotWanted], existence: allPresent(hotWanted), sourceExistence: new Map([['vol:C/a.txt', 'present']]), physicalKeyOf: phys, letterOf });
+  assert.equal(hotPlan.retire.length, 0, '规则要 Hot×1 时原版是合规的一份');
+
+  // 盘上核不到原版：候选照列（界面要说明原因），但不给按钮。
+  const ghostPlan = planRedundancy({ diffs: [base], existence: allPresent(base), sourceExistence: new Map([['vol:C/a.txt', 'ghost']]), physicalKeyOf: phys, letterOf });
+  assert.equal(ghostPlan.retire.length, 1, '源盘上找不到时仍列出来，但不可点');
+  assert.equal(ghostPlan.retire[0].retirable, false);
+  assert.equal(ghostPlan.retire[0].sourceState, 'ghost');
+  assert.equal(ghostPlan.retireFiles, 0, '源都不在了，不算可退役');
+
+  // hash 对不上：源可能已经被改过，归档里那份不是它——列出来但不给按钮。
+  const mismatched = mk([{ tier: 'Archive', count: 2, offsite: true }], [placedOfSource('vol:C'), ...twoArchive], { hash: 'sha256:bbb' });
+  const bad = planRedundancy({ diffs: [mismatched], existence: allPresent(mismatched), sourceExistence: new Map([['vol:C/a.txt', 'present']]), physicalKeyOf: phys, letterOf });
+  assert.equal(bad.retire.length, 1);
+  assert.equal(bad.retire[0].hashOk, false, 'hash 不同就是内容可能已改');
+  assert.equal(bad.retire[0].retirable, false);
+  assert.equal(bad.retireFiles, 0, '缺证据不算可退役');
+});
+
+test('T34 原版退役的渲染：按钮字段齐全，hash 对不上不给按钮', () => {
+  const html = retireHtml({
+    redundancy: {
+      retire: [{
+        fileKey: 'vol:C/Users/vivia/a.txt', name: 'a.txt', rel: 'Users/vivia/a.txt',
+        dir: 'Users/vivia', dirLabel: 'C:/Users/vivia', tier: 'Hot', letter: 'C',
+        path: 'C:\\Users\\vivia\\a.txt', size: 100, hash: 'sha256:aaa', hashOk: true,
+      }],
+      retireBytes: 100,
+    },
+  });
+  assert.match(html, /data-action="tier-retire-source"/, '可退役的要给按钮');
+  assert.match(html, /data-path="C:\\Users\\vivia\\a\.txt"/);
+  assert.match(html, /data-letter="C"/);
+  assert.match(html, /退役\s*C:\s*这份/);
+  assert.match(html, /原版该退役/);
+
+  const noHash = retireHtml({
+    redundancy: {
+      retire: [{ fileKey: 'k', name: 'b.txt', tier: 'Hot', letter: 'C', path: 'C:\\b.txt', size: 10, hash: '', hashOk: false }],
+      retireBytes: 0,
+    },
+  });
+  assert.doesNotMatch(noHash, /tier-retire-source/, '缺 hash 不出按钮');
+  assert.match(noHash, /缺 hash/);
+  assert.equal(retireHtml({ redundancy: { retire: [] } }), '', '没有可退役的就不渲染整块');
 });

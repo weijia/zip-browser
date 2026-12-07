@@ -365,3 +365,52 @@ Hitachi」。现在本机卷以 `physicalDisks` 实测为准（序列号 → 注
 
 实测：I: 上 8 个空目录一次清完，只剩 `I:\ufs\Archive` 层根；对 D: 同一串路径调用
 返回 0 删除 / 5 个「非空」，3 个文件 2375.3 MB 一个没动。
+
+### 11.7 原版该退役：源盘那份错层的实体（2026-12-07 深夜）
+
+**问题。** `WIN系统专用` 三个文件的标签是 `Archive×2（异地）`，D: 和 F: 各有一份副本；
+按这份规则，C: 上的原版是**错层**的第三份。可它既不在「冗余副本」（那三处只认副本，
+原版不进份数），也不在「磁盘均衡」（均衡搬的是副本），页面只在「注」里写一句
+「85 条只有原版落在 Hot（原版撤不得）」——想删只能自己开资源管理器。
+用户的判断是对的：**它在 Hot 不等于它该在 Hot**；既然打了 Archive 的标签，就该按 Archive 的算法算。
+
+**判定（`tier-placement.js` `planRedundancy`）。** 一个文件能退役，要同时成立：
+
+1. 原版所在层在规则里 `want === 0`（Hot 不被要）；
+2. 所有 `want > 0` 的层 `have >= want`（Archive 2/2 已达标，且异地已满足）；
+3. 源路径拼得出来（`spec.sourcePath`，由 `tier-model.js` `composeTierView` 用
+   `volumeAbsolutePath(盘符, 源相对目录, 文件相对路径)` 补）；
+4. 盘上核到源确实在（`sourceExistence` = `present`），且 bundle 的 hash 与副本记录的
+   `contentHash` 对得上。
+
+候选与可点**分开**：3、4 不成立也把候选列出来（界面写清为什么点不了），
+只有 4 全过才给按钮。`retireFiles` / `retireBytes` 只统计可点的。
+
+**hash 归一化（本轮修的真 bug）。** 副本记录入库时 `contentHash` 已去掉 `sha256:` 前缀
+（`copy-store.js:13` `normalizeHash`），而 bundle 的 `hash` 带前缀。原先直接字符串比较，
+于是真实数据里 3 条候选全部 `hashOk=false`、一个按钮都不给。现在比较前统一成裸小写十六进制。
+
+**只核候选，不核全部。** 首版 `probeSourceExistence(files)` 对 838 个文件的父目录逐个
+`/api/list`，还带 `maxDirs=300` 的截断——排在 300 个目录之后的一律 `unknown`，
+于是页面上「另有 0 个」。现在两阶段：先用账面算一遍拿候选（纯计算），
+只对候选的源路径做 `/api/fs/allow` + `/api/list`（本例 3 个目录）。
+
+**入口。** 独立块 `data-tier-block="retire"`（不拼进冗余块：`patchTierStage` 只取
+`holder.firstElementChild`，一块里拼两段会在增量 patch 时丢掉后一段），
+按钮 `data-action="tier-retire-source"`「退役 X: 这份」→ `runRetireSource`：
+`/api/fs/allow` → `/api/trash`（进回收站，可还原），**不记账**（源没有副本记录，
+删后靠存在性核对自然变 ghost）。`renderTierHtml` 也要带上这一块，
+否则整页首绘永远没有它，只有增量 patch 时才冒出来。
+
+**实测（2026-12-07 深夜，真实数据 838 文件 / 配置 Archive×2 异地）。**
+块标题「原版该退役 3 个可退役 · 2.32 GiB」，三行正是
+`WIN安装教程.doc`（1.6 MiB）、`2019版本/通用安装教程.mp4`（66.3 MiB）、
+`2021版本/PS 2021【必须win10】最新版.zip`（2.25 GiB），都在 `C:`、都写 Hot。
+逐个退役后核对：
+
+- C: 上三个文件都不在（进回收站，可还原）；
+- `D:\ufs\Archive\2026\vol_A401-6B8F\...` 与 `F:\...` 各三份，字节数仍是
+  1635328 / 69553843 / 2419474761，一个没少。
+
+**没做（明确）。** 退役后源目录的空壳不自动清（`rmdirEmptyDirs` 只认 `ufs` 下，
+源路径不适用）；不做批量退役（一次一个按钮，想清一批就一个一个点）。

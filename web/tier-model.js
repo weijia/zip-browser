@@ -800,14 +800,23 @@ export function composeTierView(input = {}) {
   }
   const volumeUsage = input.hostInfo?.volumeUsage || {};
   for (const file of files) {
-    diffs.push(diffSpec(resolveSpec(file, config), index, config, {
+    const spec = resolveSpec(file, config);
+    // 源文件绝对路径：判定「原版该不该退役」时要拿它去核存在性、也要交给执行器删。
+    // 和待写执行器共用同一个拼法（`volumeAbsolutePath`），别各写一套。
+    const sourceKind = str(spec?.source?.kind);
+    const sourcePath = sourceKind === 'volume'
+      ? volumeAbsolutePath(letterByVolume.get(str(spec?.source?.volumeId)), spec?.source?.rel, spec?.rel)
+      : sourceKind === 'local' && spec?.source?.path
+        ? volumeAbsolutePath('', spec.source.path, spec.rel) || `${str(spec.source.path).replace(/[\\/]+$/, '')}\\${str(spec.rel).split('/').join('\\')}`
+        : '';
+    diffs.push(diffSpec({ ...spec, sourcePath }, index, config, {
       onlineDiskIds,
       physicalOf: physicalOfDisk,
       letterByVolume,
       volumeUsage,
     }));
   }
-  const view = dashboardView({ config, diffs, hostInfo: input.hostInfo, copyIndex: index, generatedAt: input.generatedAt, fleet, layoutByLetter: input.layoutByLetter, redundancyExistence: input.redundancyExistence });
+  const view = dashboardView({ config, diffs, hostInfo: input.hostInfo, copyIndex: index, generatedAt: input.generatedAt, fleet, layoutByLetter: input.layoutByLetter, redundancyExistence: input.redundancyExistence, sourceExistence: input.sourceExistence });
   view.degraded = [...new Set([...degraded, ...view.degraded])];
   view.bundles = bundles;
   view.configErrors = config.errors;
@@ -1753,12 +1762,13 @@ export function dashboardView(input = {}) {
   // 冗余副本：同一内容在某一层上的份数超过规则要求。和再平衡分开算——
   // 再平衡是「盘满 → 搬到同层别的盘」，这块是「份数多 → 撤掉多余的」，两件事不能混成一个块。
   // 存在性由调用方核对后传进来（`redundancyExistence`）；不传就只算账面、一份都不许撤。
-  let redundancy = { rows: [], held: [], files: [], groups: [], skipped: [], actionableFiles: 0, droppableCopies: 0, droppableBytes: 0, staleCopies: 0 };
+  let redundancy = { rows: [], held: [], files: [], groups: [], skipped: [], retire: [], actionableFiles: 0, droppableCopies: 0, droppableBytes: 0, staleCopies: 0 };
   if (copyIndex?.byId instanceof Map) {
     try {
       redundancy = planRedundancy({
         diffs,
         existence: input.redundancyExistence instanceof Map ? input.redundancyExistence : null,
+        sourceExistence: input.sourceExistence instanceof Map ? input.sourceExistence : null,
         physicalKeyOf: (diskId) => physicalOf(diskId)?.key || '',
         letterOf: (diskId) => letterByVolume.get(bareDiskId(diskId)) || '',
         onlineOf: (diskId) => (hostInfo ? Boolean(letterByVolume.get(bareDiskId(diskId))) : null),

@@ -508,6 +508,7 @@ function asArray(value) {
 export function planRedundancy({
   diffs = [],
   existence = null,
+  sourceExistence = null,
   physicalKeyOf = () => '',
   letterOf: letterOfDisk = () => '',
   onlineOf = () => null,
@@ -526,6 +527,8 @@ export function planRedundancy({
   const rows = [];
   const spreadRows = [];
   const skipped = [];
+  // 原版该退役：标签要的是别的层，原版所在层一份都不要，而要求层都已达标。
+  const retireRows = [];
   for (const diff of asArray(diffs)) {
     const spec = diff?.spec || {};
     if (diff?.status === 'insufficient' || spec.incomplete) {
@@ -656,6 +659,53 @@ export function planRedundancy({
         targets,
         reason: 'same-physical-disk',
       });
+    }
+
+    // 原版该退役：标签要的是别的层，原版所在层一份都不要，而要求层都已达标。
+    // 这时原版是「错层且多余」的一份——删掉它，不会有任何一层掉到要求以下。
+    // 存在性从外面核（`sourceExistence`），不传就一律 unknown：宁可不出按钮，也不许瞎删。
+    // 候选与「可点」分开：源盘上还没核过、或 hash 对不上，也把候选列出来（界面说明原因），
+    // 但只有核到 present 且 hash 一致的才给按钮——这两件事分别决定，不混成一个真/假。
+    const srcItem = asArray(diff?.placed).find((item) => item?.source === true);
+    if (srcItem) {
+      const srcTier = str(srcItem.tier);
+      const srcWant = num(wantByTier.get(srcTier)?.count, 0);
+      const wantedLayers = perTier.filter((entry) => num(entry.wanted.count, 0) > 0);
+      const everyWantMet = wantedLayers.every((entry) => entry.have >= num(entry.wanted.count, 0));
+      const srcState = sourceExistence instanceof Map
+        ? (sourceExistence.get(str(diff?.fileKey)) || 'unknown')
+        : 'unknown';
+      const letter = letterOfDisk(srcItem.diskId);
+      const sourcePath = str(spec.sourcePath);
+      if (srcWant === 0 && wantedLayers.length > 0 && everyWantMet && letter && sourcePath) {
+        // 记录里的 contentHash 入库时已去前缀，bundle 的 hash 可能带 `sha256:`——比较前统一裸小写十六进制。
+        const bareHash = (value) => str(value).trim().replace(/^sha256:/i, '').toLowerCase();
+        const wantHash = str(spec.hash);
+        const copies = perTier.reduce((list, entry) => list.concat(entry.present.filter((item) => item.source !== true)), []);
+        // 副本记录里的 hash 是复制时和源逐字节比对过的；对得上才敢说「归档的那份就是这个源」。
+        const hashOk = Boolean(wantHash) && copies.some((item) => bareHash(item.record?.contentHash) === bareHash(wantHash));
+        const retirable = srcState === 'present' && hashOk;
+        retireRows.push({
+          fileKey: str(diff?.fileKey),
+          name: str(spec.name),
+          rel: str(spec.rel),
+          dir: str(spec.rel).replace(/\\/g, '/').split('/').slice(0, -1).join('/'),
+          dirLabel: dirLabelOf(bundleRelOf(str(spec.bundleId)), str(spec.rel).replace(/\\/g, '/').split('/').slice(0, -1).join('/')),
+          bundleId: str(spec.bundleId),
+          bundleRel: bundleRelOf(str(spec.bundleId)),
+          sourceVolumeId: str(spec.sourceVolumeId),
+          tier: srcTier,
+          diskId: str(srcItem.diskId),
+          letter,
+          path: sourcePath,
+          size: num(spec.size, 0),
+          hash: wantHash,
+          hashOk,
+          sourceState: srcState,
+          retirable,
+          reason: !hashOk ? 'off-tier-source-no-hash' : srcState === 'present' ? 'off-tier-source' : 'off-tier-source-not-checked',
+        });
+      }
     }
 
     const tierPlans = [];
@@ -881,6 +931,10 @@ export function planRedundancy({
     // 同盘副本：份数够了但没散开。不是冗余（不能撤），只给「挪」的判断。
     spread: spreadRows,
     spreadCopies: spreadRows.reduce((sum, row) => sum + (row.move?.length || 0), 0),
+    // 原版该退役：错层、且要求层已达标。hash 对得上的才给按钮。
+    retire: retireRows,
+    retireFiles: retireRows.filter((row) => row.retirable).length,
+    retireBytes: retireRows.filter((row) => row.retirable).reduce((sum, row) => sum + row.size, 0),
     actionableFiles: actionable.length,
     droppableCopies: actionable.reduce((sum, file) => sum + file.droppable, 0),
     droppableBytes: actionable.reduce((sum, file) => sum + file.dropBytes, 0),
