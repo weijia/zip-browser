@@ -133,16 +133,18 @@ test('runDropDir：撤一个嵌套目录，也按父目录分组删并标 delete
  * 假 /api/list：按目录返回预先摆好的条目，目录不存在就抛（服务端实测是 404）。
  * 键统一小写，因为 Windows 路径不分大小写。
  */
-function fakeListApi(tree = {}) {
+function fakeListApi(tree = {}, { denied = [] } = {}) {
   const calls = [];
   const lower = (value) => String(value).replace(/\//g, '\\').toLowerCase();
   const byDir = new Map(Object.entries(tree).map(([dir, items]) => [lower(dir), items]));
+  const deniedDirs = new Set(denied.map(lower));
   const api = async (url, init = {}) => {
     calls.push({ url, body: init.body ? JSON.parse(init.body) : {} });
     if (url === '/api/fs/allow') return { ok: true };
     const match = /^\/api\/list\?path=(.+)$/.exec(url);
     if (!match) throw new Error(`未知接口 ${url}`);
     const abs = lower(decodeURIComponent(match[1]));
+    if (deniedDirs.has(abs)) throw new Error('拒绝访问');
     const entries = byDir.get(abs);
     if (!entries) {
       const error = new Error('未找到');
@@ -190,21 +192,58 @@ test('runReconcileDisk：父目录在、文件确实不在 → 只给这一条�
   assert.equal(listCalls.length, 2, `根 + 一个父目录，实际 ${listCalls.length}`);
 });
 
-test('runReconcileDisk：父目录读不到就不动账（宁可漏判，不能把移走的目录当删掉）', async () => {
+test('runReconcileDisk：整个父目录被删掉，从根逐级证出「路径不存在」→ 照样标 deleted', async () => {
   const { connected } = await tempGroup();
-  // 根在，但父目录整个没了（用户整目录删除/改名都长这样）。
-  const { api } = fakeListApi({ 'g:\\ufs': [{ name: 'Archive', dir: true }] });
+  // 真实场景：用户在资源管理器里把 …\Documents\WIN系统专用 整个删掉。
+  // 目录列不出来，但 G:\ufs → Archive → 2026 → vol_A401-6B8F → Users → vivia → Documents
+  // 一路都在，Documents 里已经没有 WIN系统专用 这个名字 → 路径确实不存在。
+  const { api } = fakeListApi({
+    'g:\\ufs': [{ name: 'Archive', dir: true }],
+    'g:\\ufs\\Archive': [{ name: '2026', dir: true }],
+    'g:\\ufs\\Archive\\2026': [{ name: 'vol_A401-6B8F', dir: true }],
+    'g:\\ufs\\Archive\\2026\\vol_A401-6B8F': [{ name: 'Users', dir: true }],
+    'g:\\ufs\\Archive\\2026\\vol_A401-6B8F\\Users': [{ name: 'vivia', dir: true }],
+    'g:\\ufs\\Archive\\2026\\vol_A401-6B8F\\Users\\vivia': [{ name: 'Documents', dir: true }],
+    'g:\\ufs\\Archive\\2026\\vol_A401-6B8F\\Users\\vivia\\Documents': [{ name: 'Desktop', dir: true }],
+  });
   const result = await runReconcileDisk({
     diskId: 'vol:58D0-CCB4',
     letter: 'G',
     records: [reconcileRecord('a.doc'), reconcileRecord('b.mp4')],
   }, { api, connected });
 
-  assert.equal(result.ok, false, '有读不到的目录就不能报「全部核对完」');
+  assert.equal(result.ok, true, result.message);
+  assert.equal(result.missing, 2);
+  assert.match(result.missingItems[0].reason, /路径不存在：.*Documents 里没有 WIN系统专用/);
+  const written = await readCopyRecords(connected, 'vol:58D0-CCB4');
+  assert.equal(written.length, 2);
+  assert.ok(written.every((record) => record.status === 'deleted'));
+});
+
+test('runReconcileDisk：目录还在但读不到（权限）→ 一条都不动', async () => {
+  const { connected } = await tempGroup();
+  const dirAbs = 'g:\\ufs\\Archive\\2026\\vol_A401-6B8F\\Users\\vivia\\Documents\\WIN系统专用';
+  const { api } = fakeListApi({
+    'g:\\ufs': [{ name: 'Archive', dir: true }],
+    'g:\\ufs\\Archive': [{ name: '2026', dir: true }],
+    'g:\\ufs\\Archive\\2026': [{ name: 'vol_A401-6B8F', dir: true }],
+    'g:\\ufs\\Archive\\2026\\vol_A401-6B8F': [{ name: 'Users', dir: true }],
+    'g:\\ufs\\Archive\\2026\\vol_A401-6B8F\\Users': [{ name: 'vivia', dir: true }],
+    'g:\\ufs\\Archive\\2026\\vol_A401-6B8F\\Users\\vivia': [{ name: 'Documents', dir: true }],
+    'g:\\ufs\\Archive\\2026\\vol_A401-6B8F\\Users\\vivia\\Documents': [{ name: 'WIN系统专用', dir: true }],
+    [dirAbs]: [],
+  }, { denied: [dirAbs] });
+  const result = await runReconcileDisk({
+    diskId: 'vol:58D0-CCB4',
+    letter: 'G',
+    records: [reconcileRecord('a.doc'), reconcileRecord('b.mp4')],
+  }, { api, connected });
+
+  assert.equal(result.ok, false, '读不到就不能报「全部核对完」');
   assert.equal(result.missing, 0);
   assert.match(result.message, /2 条目录读不到/);
   const written = await readCopyRecords(connected, 'vol:58D0-CCB4');
-  assert.equal(written.length, 0, '目录读不到时一条 deleted 都不能写');
+  assert.equal(written.length, 0, '权限不明时一条 deleted 都不能写');
 });
 
 test('runReconcileDisk：盘没挂载、或 <盘符>:\\ufs 读不到，整盘跳过', async () => {

@@ -687,7 +687,8 @@ function reconcileHtml(view) {
     <div class="tier-block-title">副本对账 <span class="tier-count">账上 ${total} 条 active · ${esc(formatBytes(totalBytes))} · ${rows.length} 块盘</span></div>
     <p class="tier-note">账本只认<b>盘上的事实</b>：文件被你在资源管理器里删掉、目录被整体移走之后，记录还会一直是 active，副本数就会虚高。
     对账只做一件事——<b>卷还是那块卷、父目录还在、文件确实不在</b>，才把这条记录标 deleted（只改账，不删文件、不复制）。
-    盘没挂载、<span class="mono">\\${esc(TIER_ROOT_DIRNAME)}</span> 根不在、父目录读不到，一律算「无法核对」，一条都不改：宁可漏判，也不能把「盘没插」当成「文件没了」。</p>
+    盘没挂载、<span class="mono">\\${esc(TIER_ROOT_DIRNAME)}</span> 根不在，整盘跳过；父目录列不出来时还要从根往下逐级确认——
+    <b>路径确实不存在</b>（某一级父目录里没这个名字）才算文件不在，只是读不进去（权限）的一条都不动：宁可漏判，也不能把「盘没插」当成「文件没了」。</p>
     <div class="tier-table-wrap"><table class="tier-table">
       <thead><tr><th>盘</th><th class="num">账上记录</th><th class="num">文件数</th><th class="num">体积</th><th>怎么核</th><th class="tier-action-head">操作</th></tr></thead>
       <tbody>${body}</tbody>

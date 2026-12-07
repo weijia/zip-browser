@@ -1012,6 +1012,38 @@ export async function runDropDir(move = {}, deps = {}) {
 }
 
 /**
+ * 目录列不出来时，从 `<盘符>:\ufs` 往下逐级确认「这条路径到底存不存在」。
+ *
+ * 光看 list 报错分不清两件事：路径真没了（ENOENT），还是路径在、只是读不进去（权限/IO）。
+ * 这两种的结论完全相反——前者文件必然不在（可以标 deleted），后者什么都不能说。
+ * 做法是拿一个确定可读的祖先（根已经列成功过）往下走：走到某一级、父目录里没有这个名字，
+ * 就证明路径确实不存在；一路都在、只有目标目录列不出来，那就是权限问题，判「说不清」。
+ */
+async function walkToDir(api, rootAbs, dirAbs) {
+  const root = String(rootAbs).replace(/[\\/]+$/, '');
+  const target = String(dirAbs).replace(/[\\/]+$/, '');
+  if (!target.toLowerCase().startsWith(`${root.toLowerCase()}\\`)) {
+    return { kind: 'unknown', reason: '落点不在 <盘符>:\\ufs 之下，不核' };
+  }
+  const segments = target.slice(root.length + 1).split(/\\+/).filter(Boolean);
+  let current = root;
+  for (const segment of segments) {
+    let items;
+    try {
+      const listing = await api(`/api/list?path=${encodeURIComponent(current)}`);
+      items = Array.isArray(listing?.items) ? listing.items : [];
+    } catch (error) {
+      return { kind: 'unknown', reason: `核对 ${current} 时就读不到（${error?.message || error}）` };
+    }
+    const hit = items.find((entry) => entry?.dir && String(entry?.name || '').toLowerCase() === segment.toLowerCase());
+    if (!hit) return { kind: 'missing', at: current, segment };
+    current = `${current}\\${hit.name || segment}`;
+  }
+  // 每一级都在，只有这一级本身列不出来：可能是权限，也可能刚好被占用——都说不清。
+  return { kind: 'present' };
+}
+
+/**
  * 副本对账：拿账上这块盘的 active 记录，去盘上逐个核对「文件还在不在」。
  *
  * 只做一件事：**卷还是那块卷、父目录还在、文件确实不在** → 写一条 deleted。
@@ -1068,8 +1100,8 @@ export async function runReconcileDisk(disk = {}, deps = {}) {
     return { ok: false, checked: 0, missing: 0, records: [], message };
   }
 
-  const missing = [];      // 父目录在、名字确实不在 → 可以标 deleted
-  const unreadable = [];   // 目录读不到 → 说不清，不动账
+  const missing = [];      // 父目录在、名字确实不在（或整段路径已不在）→ 可以标 deleted
+  const unreadable = [];   // 目录读不到又证不出不存在 → 说不清，不动账
   const changed = [];      // 名字在但大小/类型对不上 → 内容已经换人，也不动账
   for (const group of groups.values()) {
     let items;
@@ -1077,8 +1109,22 @@ export async function runReconcileDisk(disk = {}, deps = {}) {
       const listing = await api(`/api/list?path=${encodeURIComponent(group.dir)}`);
       items = Array.isArray(listing?.items) ? listing.items : [];
     } catch (error) {
-      for (const item of group.items) {
-        unreadable.push({ ...item, dir: group.dir, reason: `目录读不到（${error?.message || error}）` });
+      // 目录读不到要分两种：路径确实没了 → 文件必然不在；路径还在但读不进去 → 不动。
+      const verdict = await walkToDir(api, rootAbs, group.dir);
+      if (verdict.kind === 'missing') {
+        for (const item of group.items) {
+          missing.push({ ...item, dir: group.dir, reason: `路径不存在：${verdict.at} 里没有 ${verdict.segment}` });
+        }
+      } else {
+        for (const item of group.items) {
+          unreadable.push({
+            ...item,
+            dir: group.dir,
+            reason: verdict.kind === 'present'
+              ? `目录还在但读不到（${error?.message || error}），文件在不在说不清`
+              : `目录读不到（${verdict.reason || error?.message || error}）`,
+          });
+        }
       }
       continue;
     }
