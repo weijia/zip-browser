@@ -866,7 +866,7 @@ export function redundancyHtml(view) {
       <td class="num">${bucket.have}</td>
       <td class="mono">${places}</td>
       <td class="mono">${targets}</td>
-      <td class="tier-reason"><span class="tier-blocked" title="份数够了，但这几份在同一块物理盘上：不同盘符不等于不同硬盘，盘坏一次两份一起丢">这 ${bucket.have} 份都在<b>同一块物理盘</b>上，盘坏一次一起丢；挪 ${bucket.move} 份到 ${targetList || '同层另一块盘'} 才算真的分开</span></td>
+      <td class="tier-reason tier-reason-wrap"><span class="tier-blocked" title="份数够了，但这几份在同一块物理盘上：不同盘符不等于不同硬盘，盘坏一次两份一起丢">这 ${bucket.have} 份都在<b>同一块物理盘</b>上，盘坏一次一起丢；挪 ${bucket.move} 份到 ${targetList || '同层另一块盘'} 才算真的分开</span></td>
     </tr>`;
   }).join('');
 
@@ -876,7 +876,7 @@ export function redundancyHtml(view) {
   // 那行「3 个目录同盘」会被读成「冗余里有 3 个目录」，而板上一行冗余都没有。
   const titleCount = buckets.size
     ? `${buckets.size} 个目录 · 超额 ${surplusCopies} 份 · 可撤 ${plan.droppableCopies || 0} 份${cappedCopies ? ` · 其中 ${cappedCopies} 份该挪不该撤` : ''}`
-    : '0 个目录 · 超额 0 份 · 可撤 0 份';
+    : '没有超额';
   const hasRedundancyBody = buckets.size > 0;
   const hasNotes = Boolean(heldText || mappedText || unmappedText || offTierText);
 

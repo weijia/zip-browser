@@ -313,6 +313,10 @@ M 份该挪」，说明里点明「不同盘符不等于不同硬盘」，表列
 Hitachi」。现在本机卷以 `physicalDisks` 实测为准（序列号 → 注册表 → 实测的「盘#N」兜底），
 远端拿不到实测才退回注册表，卷表与「磁盘」表用同一个标识（`tier-model.js` `buildFleet`）。
 
+两条补充（2026-12-07 晚）：`targets` 会剔掉已到/超水位的盘（freeRatio < 0.1，与落点盘 90% 硬拒
+同一条线），列了也搬不过去；表里「注」列允许折成两行（`td.tier-reason-wrap`），一整句话不能
+截成「…才算真」。Archive 登记 6 块盘（D E I F H G），其中 G: 剩 3.94 GiB / 10.1%，仍在线内。
+
 用快照配置（`Archive×2`、Archive 六盘）重跑：`WIN系统专用` 及其 `2019版本`、`2021版本`
 三个目录各出一行 `spread`，`disks=[I,D]`、`physicalCount=1`、`move=1`、`targets=[F,G,H]`。
 真实页面 Archive 只挂了 `D/E/I/F/H` 五块，所以会是 `F/H`。

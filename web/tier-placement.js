@@ -609,6 +609,12 @@ export function planRedundancy({
       if (tierPhys.size < 2) continue;
       const targets = tierDisks
         .filter((item) => str(item.physicalKey) && !byPhys.has(str(item.physicalKey)))
+        // 到/超水位的盘收不了新副本（落点盘 90% 硬拒），别把它列进「可挪到」——
+        // 列了也搬不过去，等于给一句做不到的建议。
+        .filter((item) => {
+          const freeRatio = freeRatioOf(item.diskId);
+          return freeRatio == null || freeRatio >= 0.1;
+        })
         .map((item) => ({ diskId: str(item.diskId), letter: letterOfDisk(item.diskId) || str(item.letter) }))
         .sort((a, b) => a.letter.localeCompare(b.letter));
       if (!targets.length) continue;

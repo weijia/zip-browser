@@ -537,6 +537,35 @@ test('T24 挪无可挪：层里只登记了一块物理盘 → 不报无用提�
   assert.equal(plan.spread.length, 0, '这一层根本没有第二块物理盘，报出来也挪不动');
 });
 
+test('T28 可挪到：到/超水位的盘不收新副本，不进「可挪到」清单', () => {
+  const diff = diffOf({
+    copies: [{ tier: 'Archive', count: 2, offsite: true }],
+    placed: [
+      placedOfSource(),
+      { tier: 'Archive', diskId: 'vol:D', record: record('cp_d', 'vol:D', 'Archive/2026/vol_C/a.txt') },
+      { tier: 'Archive', diskId: 'vol:I', record: record('cp_i', 'vol:I', 'Archive/2026/vol_C/a.txt') },
+    ],
+  });
+  const plan = planRedundancy({
+    diffs: [diff],
+    existence: allPresent(diff),
+    physicalKeyOf: phys,
+    letterOf: (id) => id.slice(4),
+    tierDisksOf: () => [
+      { diskId: 'vol:D', letter: 'D', physicalKey: 'disk#1' },
+      { diskId: 'vol:E', letter: 'E', physicalKey: 'disk#1' },
+      { diskId: 'vol:I', letter: 'I', physicalKey: 'disk#1' },
+      { diskId: 'vol:F', letter: 'F', physicalKey: 'disk#2' },
+      { diskId: 'vol:G', letter: 'G', physicalKey: 'disk#2' },
+      { diskId: 'vol:H', letter: 'H', physicalKey: 'disk#2' },
+    ],
+    // 真机上的 G: 已用 89.9%、只剩 3.94 GiB：落点盘到 90% 就硬拒，列出来等于给一句做不到的建议
+    freeRatioOf: (id) => (id === 'vol:G' ? 0.099 : 0.4),
+  });
+  assert.equal(plan.spread.length, 1);
+  assert.deepEqual(plan.spread[0].targets.map((item) => item.letter), ['F', 'H'], 'G: 快满了，不该出现在「可挪到」里');
+});
+
 test('T25 渲染：同盘副本要单独一节，写清「同一块物理盘」和该挪到哪', () => {
   const html = redundancyHtml({
     redundancy: {

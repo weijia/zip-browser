@@ -1099,6 +1099,8 @@ button.sel-pill:hover { filter: brightness(.92); }
 .tier-table td.mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; }
 .tier-table td.tier-file { max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
 .tier-table td.tier-reason { max-width: 240px; overflow: hidden; text-overflow: ellipsis; color: var(--text-3); }
+/* 同盘副本的「注」是一整句话，截成「…才算真」等于没说完：这一列允许折成两行。 */
+.tier-table td.tier-reason-wrap { max-width: 320px; white-space: normal; overflow: visible; text-overflow: clip; line-height: 1.5; }
 /* 目录行上的落点是一整条路径，长了会把「目标盘 / 操作」挤出屏幕：截断显示，全文在 title 里。 */
 .tier-table td.tier-dest { max-width: 360px; overflow: hidden; text-overflow: ellipsis; }
 .tier-table td.tier-action { text-align: right; }
