@@ -415,6 +415,8 @@ export async function listDirectory(abs) {
         dir,
         size: dir ? 0 : stat.size,
         mtime: stat.mtimeMs,
+        // 创建时间：Archive 按它决定年份目录。NTFS 上是真值，个别文件系统返回 0 或等于 mtime。
+        birthtime: Number(stat.birthtimeMs) || null,
         archive,
         // zip 字段保留为 archive 的别名，避免旧前端/测试失效。
         zip: archive,

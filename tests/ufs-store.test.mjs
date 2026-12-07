@@ -243,3 +243,35 @@ test('listBundles/listBundleYears：年份目录只放 bundle，不再按 mtime 
   const years = await mod.listBundleYears(fs);
   assert.deepEqual(years, [{ year: '2026', bundles: 1, legacy: 0 }]);
 });
+
+test('archiveYearOf：文件按创建年，目录按加入年，创建时间缺失逐级退回', () => {
+  const added = new Date(2026, 11, 7).getTime();
+  const file = { type: 'file', addedAt: added, mtime: new Date(2020, 4, 1).getTime() };
+  assert.equal(mod.archiveYearOf(file, new Date(2019, 0, 1).getTime()), 2019);
+  assert.equal(mod.archiveYearOf(file, null), 2020);
+  assert.equal(mod.archiveYearOf({ type: 'file', addedAt: added, mtime: null }, 0), 2026);
+
+  // 目录整棵子树留在一个 bundle 里，年份不看创建时间也不看子文件 mtime。
+  const dir = { type: 'dir', addedAt: added, mtime: new Date(2001, 0, 1).getTime() };
+  assert.equal(mod.archiveYearOf(dir, new Date(2019, 0, 1).getTime()), 2026);
+});
+
+test('writeBundle：显式 year 覆盖时写进指定年份目录，meta 仍是加入时间', async () => {
+  const fs = memoryFs();
+  const now = new Date(2026, 11, 7, 9, 30, 0).getTime();
+  const entry = mod.makeEntry({
+    name: 'old.pdf',
+    type: 'file',
+    source: { kind: 'volume', volumeId: 'vol-1', rel: 'docs/old.pdf' },
+    addedAt: now,
+    mtime: new Date(2020, 4, 1).getTime(),
+  }, now);
+  const result = await mod.writeBundle(fs, entry, [
+    { type: 'file', rel: '', name: 'old.pdf', size: 5, mtime: new Date(2020, 4, 1).getTime(), hash: 'sha256:a' },
+  ], { now, random: 0.4, year: 2018 });
+  assert.equal(result.year, 2018);
+  assert.equal(result.path, '/ufs/2018/ufs-20261207-093000-666666.jsonl');
+  const meta = await mod.readBundleMeta(fs, result.path);
+  assert.equal(meta.addedAt, now);
+  assert.ok(!fs.files.has('/ufs/2026/ufs-20261207-093000-666666.jsonl'));
+});

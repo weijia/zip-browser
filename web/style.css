@@ -381,6 +381,11 @@ button.danger:hover:not(:disabled) { background: #a32d2d; }
 .fl-add:hover { background: #d6e9fb; }
 .thumb-card .fl-add, .folder-chip .fl-add { position: relative; z-index: 2; }
 
+/* Archive：直接把单个文件/目录收进 UFS，视觉上与「+ufs」区分（更偏存档的暖色）。 */
+.arc-add { margin-left: 8px; font-size: 11px; line-height: 1.4; padding: 1px 7px; color: #7a4a00; background: #fdf3e0; border: 1px solid #f0d9ac; border-radius: 99px; cursor: pointer; vertical-align: middle; }
+.arc-add:hover { background: #fae7c8; }
+.thumb-card .arc-add, .folder-chip .arc-add { position: relative; z-index: 2; }
+
 /* 清单生成面板 */
 #builderModal .modal-card { width: min(880px, 96vw); max-height: 90vh; display: flex; flex-direction: column; }
 .builder-tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); padding-bottom: 8px; margin-bottom: 4px; flex: 0 0 auto; }
@@ -588,7 +593,7 @@ button.sel-pill:hover { filter: brightness(.92); }
   /* 触摸目标：所有行内小按钮放大到 ≥34px，「打开位置」在手机端隐藏
      （它调起的是主机上的资源管理器，手机上看不到效果）。 */
   button { min-height: 36px; padding: 7px 12px; font-size: 13px; }
-  .fl-add, .cr-add-btn, .dl-add, .trash-one, .trash-card-x, .trash-chip-x, .bt-add {
+  .fl-add, .cr-add-btn, .dl-add, .arc-add, .trash-one, .trash-card-x, .trash-chip-x, .bt-add {
     margin: 0 4px 4px 0; min-height: 34px; padding: 4px 10px; font-size: 12px;
     vertical-align: middle;
   }
@@ -601,7 +606,7 @@ button.sel-pill:hover { filter: brightness(.92); }
   .thumb-grid { grid-template-columns: repeat(auto-fill, minmax(108px, 1fr)); gap: 8px; }
   .thumb-box { height: 96px; }
   .thumb-head { flex-wrap: wrap; }
-  .thumb-card .fl-add {
+  .thumb-card .fl-add, .thumb-card .arc-add {
     display: block; width: calc(100% - 16px); margin: 6px 8px 2px; text-align: center;
   }
   .thumb-card .cr-add-btn, .trash-card-controls { min-height: 30px; }
@@ -993,6 +998,9 @@ button.sel-pill:hover { filter: brightness(.92); }
 .ufs-filter-input { flex: 1; min-width: 180px; max-width: 420px; font: inherit; font-size: 12px; padding: 5px 10px; border: 1px solid var(--border); border-radius: 6px; background: #fff; color: var(--text-1, #1f2937); }
 .ufs-filter-input:focus { outline: none; border-color: var(--accent); }
 .ufs-filter-count { font-size: 11px; color: var(--text-3); }
+/* 文件列表过滤：只隐藏不匹配的行/卡片，勾选、缩略图和行内按钮都保留，可直接继续操作。 */
+.dir-filter-bar { margin: 0 0 8px; }
+.filtered-out { display: none !important; }
 .ufs-filter-row { display: flex; align-items: center; gap: 7px; padding: 6px 4px; border-bottom: 1px solid var(--border); cursor: pointer; font-size: 12px; }
 .ufs-filter-row:hover { background: var(--bg-hover); }
 .ufs-filter-row.is-picked { background: rgba(37, 99, 235, .08); box-shadow: inset 2px 0 0 var(--accent); }

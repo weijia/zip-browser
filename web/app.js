@@ -38,6 +38,7 @@ import {
   readBundle as readUfsBundle,
   readBundleMeta as readUfsBundleMeta,
   writeBundle as writeUfsBundle,
+  archiveYearOf as ufsArchiveYear,
   removeBundle as removeUfsBundle,
   nodeId as ufsNodeId,
 } from './ufs-store.js';
@@ -969,6 +970,17 @@ function ufsControl(item) {
   return `<button type="button" class="ufs-add" data-action="ufs-add" data-path="${esc(item.path || '')}"
     data-name="${esc(name)}" data-dir="${item.dir ? '1' : ''}" data-mtime="${esc(item.mtime || '')}"
     data-size="${esc(item.size ?? '')}" title="${item.dir ? '把这个目录及其所有子目录、文件加入 /ufs/' : '把这个文件加入 /ufs/'}">+ufs</button>`;
+}
+
+// 「archive」：单独收一个文件/目录进 /ufs/，并给 bundle 根节点打 archive 标签。
+// 文件按自身创建时间落年份目录；目录整棵子树留在同一个 bundle，按加入年。
+function archiveControl(item) {
+  const name = item?.name || winBasename(item?.path || '');
+  if (!name) return '';
+  return `<button type="button" class="arc-add" data-action="archive-add" data-path="${esc(item.path || '')}"
+    data-name="${esc(name)}" data-dir="${item.dir ? '1' : ''}" data-mtime="${esc(item.mtime || '')}"
+    data-btime="${esc(item.birthtime || '')}" data-size="${esc(item.size ?? '')}"
+    title="${item.dir ? '把这个目录（含所有子目录、文件）archive 到 /ufs/，并打 archive 标签' : '把这个文件按创建时间 archive 到 /ufs/，并打 archive 标签'}">archive</button>`;
 }
 
 function rowMenuButton(item) {
@@ -1984,13 +1996,55 @@ async function hashUfsFile(path) {
   });
 }
 
-async function addUfsFromElement(element) {
-  // 数据组连接晚于首屏：点得早时等它一下，别直接丢一次加入。
+/** 取写 /ufs/ 用的数据组连接；首屏还没连上时等一会儿，别直接丢一次写入。 */
+async function ufsWriteFs() {
   let fs = getDataGroupFs();
   if (!fs) {
     status('等待数据同步组就绪…');
     fs = await waitForDataGroupFs(30000);
   }
+  return fs;
+}
+
+/** 采集一个本地文件/目录的 UFS 节点：目录走流式扫描，文件只算 hash。 */
+async function collectUfsPayload({ path, name, dir, mtime, size }) {
+  if (dir) {
+    status(`正在采集 ${name} 的目录树并计算文件 hash…`);
+    const collected = await collectUfsTreeFromServer(path, (event) => {
+      const pieces = [
+        `${Number(event.dirs) || 0} 个目录`,
+        `${Number(event.files) || 0} 个文件`,
+        formatSize(Number(event.bytes) || 0),
+      ];
+      status(`正在采集 ${name}：${pieces.join(' · ')}`);
+    });
+    return { nodes: collected.nodes, summary: collected.summary, birthtime: null };
+  }
+  status(`正在计算 ${name} 的 SHA-256…`);
+  const hashed = await hashUfsFile(path);
+  return {
+    nodes: [{
+      type: 'file',
+      rel: '',
+      name,
+      size: Number(hashed.size) || (Number.isFinite(size) ? size : 0),
+      mtime: Number(hashed.mtime) || mtime,
+      hash: hashed.hash,
+    }],
+    summary: {
+      dirs: 0,
+      files: 1,
+      size: Number(hashed.size) || (Number.isFinite(size) ? size : 0),
+      partial: false,
+      hashFailed: 0,
+    },
+    // 服务端 stat 的创建时间；缺失时返回 null，由 archiveYearOf 逐级退回。
+    birthtime: Number(hashed.birthtime) || null,
+  };
+}
+
+async function addUfsFromElement(element) {
+  const fs = await ufsWriteFs();
   if (!fs) {
     status('数据同步组还没就绪，暂时不能加入 /ufs/', true);
     return;
@@ -2015,39 +2069,7 @@ async function addUfsFromElement(element) {
     size: dir ? null : (Number.isFinite(size) ? size : null),
   }, now);
 
-  let nodes = [];
-  let summary = null;
-  if (dir) {
-    status(`正在采集 ${name} 的目录树并计算文件 hash…`);
-    const collected = await collectUfsTreeFromServer(path, (event) => {
-      const pieces = [
-        `${Number(event.dirs) || 0} 个目录`,
-        `${Number(event.files) || 0} 个文件`,
-        formatSize(Number(event.bytes) || 0),
-      ];
-      status(`正在采集 ${name}：${pieces.join(' · ')}`);
-    });
-    nodes = collected.nodes;
-    summary = collected.summary;
-  } else {
-    status(`正在计算 ${name} 的 SHA-256…`);
-    const hashed = await hashUfsFile(path);
-    nodes = [{
-      type: 'file',
-      rel: '',
-      name,
-      size: Number(hashed.size) || (Number.isFinite(size) ? size : 0),
-      mtime: Number(hashed.mtime) || mtime,
-      hash: hashed.hash,
-    }];
-    summary = {
-      dirs: 0,
-      files: 1,
-      size: Number(hashed.size) || (Number.isFinite(size) ? size : 0),
-      partial: false,
-      hashFailed: 0,
-    };
-  }
+  const { nodes, summary } = await collectUfsPayload({ path, name, dir, mtime, size });
 
   status(dir
     ? `正在写入 /ufs/：${summary.dirs} 个目录 / ${summary.files} 个文件 / ${formatSize(summary.size)}…`
@@ -2059,6 +2081,72 @@ async function addUfsFromElement(element) {
     : `已加入 /ufs/${result.year}/${name}：${String(nodes[0]?.hash || '')}`;
   status(text, Boolean(summary.partial));
   if (current().kind === 'ufs' || current().kind === 'ufs-tree') render(current()).catch(showError);
+}
+
+/**
+ * 「archive」：把单个文件/目录收进 /ufs/，并给 bundle 根节点打 archive 标签。
+ *
+ * 与「+ufs」的唯一区别是年份口径：文件按自己的创建时间落年份目录；
+ * 目录整棵子树仍留在一个 bundle 里，年份用加入年（不按子文件拆年）。
+ */
+async function archiveFromElement(element) {
+  const fs = await ufsWriteFs();
+  if (!fs) {
+    status('数据同步组还没就绪，暂时不能 archive', true);
+    return;
+  }
+  const path = element.dataset.path || '';
+  const name = element.dataset.name || winBasename(path);
+  const dir = element.dataset.dir === '1';
+  const mtime = Number(element.dataset.mtime) || null;
+  const listedBtime = Number(element.dataset.btime) || null;
+  const size = element.dataset.size === '' ? null : Number(element.dataset.size);
+  const global = await localVolumeForPath(path);
+  if (!global) {
+    status(`无法生成全局路径：${path} 所在磁盘没有卷 ID`, true);
+    return;
+  }
+  const now = Date.now();
+  const entry = makeUfsEntry({
+    name,
+    type: dir ? 'dir' : 'file',
+    source: volumeSource(global.volumeId, global.rel),
+    addedAt: now,
+    mtime: dir ? null : mtime,
+    size: dir ? null : (Number.isFinite(size) ? size : null),
+  }, now);
+
+  const { nodes, summary, birthtime } = await collectUfsPayload({ path, name, dir, mtime, size });
+  const year = ufsArchiveYear(entry, birthtime || listedBtime);
+
+  status(dir
+    ? `正在 archive 到 /ufs/${year}/：${summary.dirs} 个目录 / ${summary.files} 个文件 / ${formatSize(summary.size)}…`
+    : `正在 archive 到 /ufs/${year}/：${String(nodes[0]?.hash || name)}…`);
+  const result = await writeUfsBundle(fs, entry, nodes, { now, summary, year });
+  await flushUfs();
+  const tagged = await tagArchivedBundle(entry.id);
+  const text = dir
+    ? `已 archive 到 /ufs/${result.year}/${name}：${summary.dirs} 个目录 / ${summary.files} 个文件 / ${formatSize(summary.size)}${summary.partial ? '（部分不可读）' : ''}`
+    : `已 archive 到 /ufs/${result.year}/${name}：${String(nodes[0]?.hash || '')}`;
+  status(`${text}${tagged ? '，已打 archive 标签' : '，archive 标签未写入（数据组未连接）'}`, Boolean(summary.partial));
+  if (current().kind === 'ufs' || current().kind === 'ufs-tree') render(current()).catch(showError);
+}
+
+/** 给 bundle 根节点补一个 archive 标签，已有标签原样保留。 */
+async function tagArchivedBundle(bundleId) {
+  const connected = getConnectedFs();
+  if (!connected?.fp || !bundleId) return false;
+  try {
+    const existing = await readUfsTags(connected, bundleId);
+    const tags = existing.get('') || [];
+    if (tags.some((tag) => String(tag).toLowerCase() === 'archive')) return true;
+    await setUfsNodesTags(connected, bundleId, [{ rel: '', tags: [...tags, 'archive'] }], {
+      host: String(HOST.host || 'zip-browser'),
+    });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function openUfsEntry(entry) {
@@ -2834,7 +2922,7 @@ async function renderDrives(seq) {
   // /ufs/ 虚拟网盘：只登记目录/文件指针，索引分片也在数据组里。
   const ufsCard = `<div class="drive-card network-storage" data-action="ufs" data-path="/ufs" title="虚拟网盘：按年份归档已加入的目录与文件">
     <div class="drive-head"><span class="drive-letter net">U</span><span class="drive-name">UFS · 虚拟网盘</span></div>
-    <div class="drive-meta net-meta">/ufs/ · 目录按加入年 / 文件按修改年</div>
+    <div class="drive-meta net-meta">/ufs/ · 目录按加入年 / 文件按 archive 的创建年</div>
   </div>`;
 
   const title = LABELS.drivesTitle || '此电脑 · 磁盘';
@@ -3618,11 +3706,37 @@ async function cycleMtimeSort() {
   await render(current());
 }
 
+// 文件列表过滤：只按名称子串隐藏已渲染的行/卡片，不重建 DOM，
+// 勾选、缩略图、行内 archive 按钮都原样保留，过滤结果可直接操作。
+let dirFilterQuery = '';
+let dirFilterPath = '';
+
+function applyDirFilter() {
+  const scroll = $('dirScroll');
+  if (!scroll) return;
+  const query = String(dirFilterQuery || '').trim().toLowerCase();
+  const nodes = scroll.querySelectorAll('tr[data-path], .thumb-card[data-path], .folder-chip[data-path]');
+  let shown = 0;
+  for (const node of nodes) {
+    const name = String(node.dataset.name || '');
+    const hit = !query || name.toLowerCase().includes(query);
+    node.classList.toggle('filtered-out', !hit);
+    if (hit) shown += 1;
+  }
+  const count = $('dirFilterCount');
+  if (count) count.textContent = query ? `匹配 ${shown} / ${nodes.length} 项` : '';
+}
+
 async function renderDir(abs, seq) {
   const data = await api(`/api/list?path=${encodeURIComponent(abs)}`);
   if (staleRender(seq)) return;
   // 每次重列目录都清空勾选，避免上一目录的选中项被误删
   resetTrashSelection();
+  // 过滤只对当前目录有效：换目录就清空，留在同一目录时保留（切视图、刷新都不丢）。
+  if (dirFilterPath !== abs) {
+    dirFilterQuery = '';
+    dirFilterPath = abs;
+  }
   const items = sortedDirItems(data.items);
   dirTagAnnoData = getAnnotationStore() ? getAnnotationStore().snapshot() : null;
   // 自动标签随 /api/list 一起回来：子目录行显示自己的标签，当前目录的标签显示在工具栏。
@@ -3646,6 +3760,7 @@ async function renderDir(abs, seq) {
       ${trashCardControls(item)}
       ${rowMenuButton(item)}
       ${ufsControl(item)}
+      ${archiveControl(item)}
       ${flControls(item)}
       ${copyControls(item)}
       ${explorerControls(item)}
@@ -3657,6 +3772,7 @@ async function renderDir(abs, seq) {
       ${trashCardControls(item)}
       ${rowMenuButton(item)}
       ${ufsControl(item)}
+      ${archiveControl(item)}
       ${flControls(item)}
       ${copyControls(item)}
       ${explorerControls(item)}
@@ -3666,7 +3782,7 @@ async function renderDir(abs, seq) {
     </div>`).join('');
     const allCards = imageCards + zipCards;
     body = `<div class="thumb-head">图片/压缩包 · ${thumbsCount} 项<span>仅当前目录 · 点击缩略图查看原图或打开压缩包</span></div>
-      ${folders.length ? `<div class="folder-chips">${folders.map((item) => `<span class="folder-chip" data-action="dir" data-path="${esc(item.path)}">${esc(item.name)}${dirTagsHtml({ ...item, dir: true })}${trashChipControls({ ...item, dir: true })}${flControls({ ...item, dir: true })}${dirListControls({ ...item, dir: true })}${explorerControls({ ...item, dir: true })}${ufsControl({ ...item, dir: true })}${rowMenuButton({ ...item, dir: true })}</span>`).join('')}</div>` : ''}
+      ${folders.length ? `<div class="folder-chips">${folders.map((item) => `<span class="folder-chip" data-action="dir" data-path="${esc(item.path)}" data-name="${esc(item.name)}">${esc(item.name)}${dirTagsHtml({ ...item, dir: true })}${trashChipControls({ ...item, dir: true })}${flControls({ ...item, dir: true })}${dirListControls({ ...item, dir: true })}${explorerControls({ ...item, dir: true })}${ufsControl({ ...item, dir: true })}${archiveControl({ ...item, dir: true })}${rowMenuButton({ ...item, dir: true })}</span>`).join('')}</div>` : ''}
       <div class="thumb-grid">${allCards || '<div class="thumb-empty">当前目录没有图片或压缩包，可切换到列表视图</div>'}</div>`;
   } else {
     const rows = items.map((item) => {
@@ -3680,7 +3796,7 @@ async function renderDir(abs, seq) {
         : `<span class="icon ${icon}"></span>`;
       return `<tr class="${manifestRowClass(item)}" data-action="${action}" data-path="${esc(item.path)}" data-name="${esc(item.name)}">
         ${trashRowStart(item)}
-        <td><span class="file-name"><span class="sel-state">${manifestSelectionBadge(item)}</span>${thumb}${esc(item.name)}${hint}${encBadge(item)}${dirTagsHtml(item)}${flControls(item)}${dirListControls(item)}${copyControls(item)}${explorerControls(item)}${ufsControl(item)}${rowMenuButton(item)}</span></td>
+        <td><span class="file-name"><span class="sel-state">${manifestSelectionBadge(item)}</span>${thumb}${esc(item.name)}${hint}${encBadge(item)}${dirTagsHtml(item)}${flControls(item)}${dirListControls(item)}${copyControls(item)}${explorerControls(item)}${ufsControl(item)}${archiveControl(item)}${rowMenuButton(item)}</span></td>
         <td class="file-size${item.dir ? ' dir-size-cell' : ''}"${item.dir ? ` data-size-path="${esc(item.path)}"` : ''}>${item.dir ? '文件夹' : formatSize(item.size)}</td>
         <td class="file-time">${formatTime(item.mtime)}</td>
         ${trashRowEnd(item)}
@@ -3694,10 +3810,30 @@ async function renderDir(abs, seq) {
   const autoStrip = currentAutoTags.length
     ? `<div class="auto-tag-strip" title="自动标签按本目录的直接子项名识别，只读；子目录的标签显示在各自行上"><span class="auto-tag-label">自动标签</span>${currentAutoTags.map((tag) => autoTagChip(tag)).join('')}</div>`
     : '';
-  stage.innerHTML = `<div class="stage-tools">${switcher}${trashToolbarHtml()}${autoStrip}</div><div class="stage-scroll">${body}</div>`;
+  const filterBar = `<div class="ufs-filter-bar dir-filter-bar">
+    <input id="dirFilter" class="ufs-filter-input" type="search" placeholder="过滤当前目录的文件名，例如 .apk" autocomplete="off" spellcheck="false" value="${esc(dirFilterQuery)}">
+    <span id="dirFilterCount" class="ufs-filter-count"></span>
+    <button type="button" data-action="dir-filter-clear">清除</button>
+  </div>`;
+  stage.innerHTML = `<div class="stage-tools">${switcher}${trashToolbarHtml()}${autoStrip}</div>${filterBar}<div class="stage-scroll" id="dirScroll">${body}</div>`;
   // 新工具栏插入后再同步一次数量/按钮状态（勾选状态已由行模板带出）。
   resetTrashSelection();
   applyDirSizeCache();
+  applyDirFilter();
+  const dirFilterInput = $('dirFilter');
+  if (dirFilterInput) {
+    dirFilterInput.addEventListener('input', () => {
+      dirFilterQuery = dirFilterInput.value;
+      applyDirFilter();
+    });
+    dirFilterInput.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      dirFilterInput.value = '';
+      dirFilterQuery = '';
+      applyDirFilter();
+    });
+  }
   const upper = parentOf(abs);
   const dirs = items.filter((item) => item.dir);
   const sidebarRoot = LABELS.sidebarRoot || LABELS.root || '此电脑';
@@ -4184,6 +4320,17 @@ document.addEventListener('click', async (event) => {
     }
     return;
   }
+  if (action === 'archive-add') {
+    event.preventDefault();
+    event.stopPropagation();
+    try {
+      await archiveFromElement(element);
+    } catch (err) {
+      showError(err);
+      status(`archive 失败：${err?.message || err}`, true);
+    }
+    return;
+  }
   if (action === 'ufs-add') {
     event.preventDefault();
     event.stopPropagation();
@@ -4259,6 +4406,14 @@ document.addEventListener('click', async (event) => {
     if (ufsTreeView) ufsTreeView.filter = '';
     ufsFilterQuery = '';
     renderUfsTreeBody();
+    return;
+  }
+  if (action === 'dir-filter-clear') {
+    event.preventDefault();
+    dirFilterQuery = '';
+    const input = $('dirFilter');
+    if (input) input.value = '';
+    applyDirFilter();
     return;
   }
   if (action === 'ufs-pick-row') {

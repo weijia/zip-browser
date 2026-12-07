@@ -60,6 +60,7 @@
 - 列目录要快：WMI 只用来补卷标、DriveType、总容量，结果缓存 5 分钟，过期后台刷新不阻塞（`server/fs-service.js:162-169`）。
 - 路径安全：任何写入类接口只接受「本次会话已浏览过的路径」；`/api/fs/allow` 显式登记，之后才可读写（`server/index.js:196`、`server/manifest-scan.js:9`）。
 - 跨平台：Windows 用盘符，POSIX 用绝对路径 + 挂载点；判断全部收敛在 `server/platform.js`，前端靠 `window.ZB_HOST.pathStyle` 分流。
+- 当前目录可按文件名子串过滤（纯前端显隐，不重建行），过滤结果保留勾选与行内操作，可直接继续 archive / +ufs。
 
 **验收**：冷启动进入「此电脑」不需要等 PowerShell 探测；插 U 盘后该盘当场出现；目录顺序稳定；超长路径与符号链接不卡死。
 
@@ -133,6 +134,7 @@ zip 走 `@zip.js/zip.js`，其余（7z / rar / tar.gz 等）走本机 7z 二进�
 - 年份只做物理分桶，不再按文件 mtime 把同一目录拆到多个年份。
 - 文件内容 hash 流式 SHA-256，并发固定，NDJSON 一条响应推完（`server/ufs-scan.js:2-7`）。
 - UFS 视图支持树浏览、按标签筛、看副本徽标。
+- 「archive」等于单个对象单独入 UFS：文件按创建时间落年份目录，目录整棵子树留在一个 bundle、按加入年；入完给根节点打 `archive` 标签（`docs/archive-to-ufs.md`）。
 
 **验收**：新加入一个目录后另一台设备能看到文件列表与 hash；原始文件删掉不影响元数据可读。
 

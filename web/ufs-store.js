@@ -165,6 +165,17 @@ export function bundleYear(entry) {
   return yearOf(entry?.addedAt) || new Date().getFullYear();
 }
 
+/**
+ * Archive 的年份口径：文件看创建时间，目录看加入时间。
+ *
+ * 目录不按子文件拆年（整棵子树必须留在一个 bundle 里），所以只取目录自身的加入年；
+ * 文件自己的创建时间缺失时依次退回 mtime、加入年，保证总能落到一个年份目录。
+ */
+export function archiveYearOf(entry, birthtime) {
+  if (entry?.type !== 'file') return bundleYear(entry);
+  return yearOf(birthtime) || yearOf(entry?.mtime) || bundleYear(entry);
+}
+
 export function bundleFileName(now = Date.now(), random = Math.random()) {
   const date = new Date(now);
   const stamp = `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-`
@@ -273,16 +284,17 @@ export function bundleText(bundle) {
   return `${lines.join('\n')}\n`;
 }
 
-export async function writeBundle(fs, entry, nodes, { now = Date.now(), random = Math.random(), summary = null } = {}) {
+export async function writeBundle(fs, entry, nodes, { now = Date.now(), random = Math.random(), summary = null, year = null } = {}) {
   const bundle = makeBundle(entry, nodes, { now, summary });
   const fp = io(fs);
-  const year = bundleYear(entry);
-  const dir = `${UFS_ROOT}/${year}`;
+  // Archive 会显式给年份（文件按创建时间）；其它入口沿用加入年。
+  const bucket = Number.isFinite(Number(year)) && Number(year) > 0 ? Number(year) : bundleYear(entry);
+  const dir = `${UFS_ROOT}/${bucket}`;
   await ensureDir(fp, UFS_ROOT);
   await ensureDir(fp, dir);
-  const path = bundlePath(year, bundleFileName(now, random));
+  const path = bundlePath(bucket, bundleFileName(now, random));
   await fp.writeFile(path, bundleText(bundle));
-  return { path, year, meta: bundle, summary: bundle.summary };
+  return { path, year: bucket, meta: bundle, summary: bundle.summary };
 }
 
 function decodeBytes(value) {

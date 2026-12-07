@@ -34,6 +34,7 @@ export async function hashLocalFile(input) {
     name: P.basename(abs) || abs,
     size: Number(stat.size) || 0,
     mtime: Number(stat.mtimeMs) || null,
+    birthtime: Number(stat.birthtimeMs) || null,
     hash: await sha256File(abs),
   };
 }
