@@ -145,6 +145,14 @@ export function initTierDashboard(options = {}) {
       });
       return;
     }
+    const spreadMoveButton = event.target?.closest?.('[data-action="tier-spread-move"]');
+    if (spreadMoveButton) {
+      event.preventDefault();
+      runSpreadMove(spreadMoveButton).catch((error) => {
+        if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
+      });
+      return;
+    }
     const rebalanceButton = event.target?.closest?.('[data-action="tier-rebalance"]');
     if (rebalanceButton) {
       event.preventDefault();
@@ -413,7 +421,7 @@ function findGroup(key) {
 async function runSubtreeCopy(button) {
   if (button.dataset.running === '1') return;
   const path = button.dataset.subtreePath || '';
-  const groups = subtreeGroups(cache?.groups || [], path).filter((group) => group.executable);
+  const groups = subtreeGroups(cache?.groups || [], path).filter((group) => group.executable && group.kind !== 'spread');
   if (!groups.length) {
     if (typeof hooks.status === 'function') hooks.status('这棵子树里已经没有可执行的组了，刷新一下再看', true);
     return;
@@ -436,6 +444,38 @@ async function runSubtreeCopy(button) {
     button.textContent = label;
   }
 
+  const view = await refreshInPlace({ rereadFacts: true, records: result.records || [], message: result.message });
+  if (!view) {
+    cache = null;
+    await renderTierDashboard({ kind: 'tier', path: '/refresh' });
+  }
+  if (!result.ok && typeof hooks.status === 'function') hooks.status(result.message, true);
+}
+
+/** 「挪到 X:」：同盘副本那一行——整目录复制到目标盘，写好新记录后再删源。 */
+async function runSpreadMove(button) {
+  if (button.dataset.running === '1') return;
+  const group = findGroup(button.dataset.groupKey || '');
+  const move = group?.spreadMove;
+  if (!move || !Array.isArray(move.files) || !move.files.length) {
+    if (typeof hooks.status === 'function') hooks.status('这条搬家计划已经过期，刷新一下再看', true);
+    return;
+  }
+  const fromLetter = String(move.fromLetter || '?').replace(/:$/, '');
+  const toLetter = String(move.toLetter || '?').replace(/:$/, '');
+  const bytes = move.files.reduce((sum, file) => sum + (Number(file.size) || 0), 0);
+  if (!confirmDestructive(`把 ${fromLetter}:\\${move.dirRel} 这个目录（${move.files.length} 份，${formatBytes(bytes)}）挪到 ${toLetter}:？\n\n先复制并逐份校验，写好新记录后再删 ${fromLetter}: 上的旧文件（进回收站，可还原）。`)) return;
+  button.dataset.running = '1';
+  button.disabled = true;
+  const label = button.textContent;
+  let result;
+  try {
+    result = await runMigrateDir(move, { api: hooks.api, status: hooks.status });
+  } finally {
+    button.dataset.running = '';
+    button.disabled = false;
+    button.textContent = label;
+  }
   const view = await refreshInPlace({ rereadFacts: true, records: result.records || [], message: result.message });
   if (!view) {
     cache = null;

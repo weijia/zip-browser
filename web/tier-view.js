@@ -239,6 +239,21 @@ function groupsHtml(view) {
   const roots = groupTree(groups);
   const body = [];
   const emitGroup = (group, depth, hidden, parentKey) => {
+    if (group.kind === 'spread') {
+      const move = group.spreadMove || {};
+      const fromLetter = String(move.fromLetter || '?').replace(/:$/, '');
+      const toLetter = String(move.toLetter || '?').replace(/:$/, '');
+      const title = `把 ${fromLetter}:\\${move.dirRel || ''} 复制到 ${toLetter}:，校验后删掉 ${fromLetter}: 上的旧文件（进回收站，可还原）`;
+      body.push(`<tr data-parent-key="${esc(parentKey)}"${hidden ? ' hidden' : ''}>
+        <td class="tier-file" title="${esc(group.sourceDir || group.path)}" style="padding-left:${8 + depth * 18}px">挪 <b>${esc(group.tier)}</b> · 同盘</td>
+        <td class="num">${group.fileCount}</td>
+        <td class="num">${esc(formatBytes(group.sizeBytes))}</td>
+        <td class="mono">${esc(`${toLetter}:\\${String(move.dirRel || '').replace(/\//g, '\\')}`)}</td>
+        <td class="mono">${esc(toLetter)}: <span class="tier-hint-inline" title="这一份现在在这块盘上，挪完就只剩一份">← ${esc(fromLetter)}:</span></td>
+        <td class="tier-action"><button type="button" class="tv-mini tier-run" data-action="tier-spread-move" data-group-key="${esc(group.key)}" title="${esc(title)}">挪到 ${esc(toLetter)}:</button></td>
+      </tr>`);
+      return;
+    }
     const title = group.executable
       ? `${group.sourceDir} → ${group.targetLetter || '?'}:\\${destPreview(group.tier, group.year, group.bundleId)}`
       : '没有可执行的文件';
@@ -271,12 +286,12 @@ function groupsHtml(view) {
     // 要点开才铺开细节；想一次看全就点块标题上的「全展开」。
     const hasChildren = node.children.size > 0 || node.groups.length > 0;
     const collapsed = !hidden && hasChildren;
-    const full = node.isBundle ? (String(node.name).replace(/^vol:[^/]+\//, '') || '（bundle 根目录）') : node.name;
+    const full = node.name;
     const parts = String(full).split('/').filter(Boolean);
     const label = parts.length > 3 ? `…/${parts.slice(-2).join('/')}` : full;
     // 目录行是整棵子树的合计，不是「这一层自己的待写」——不然上面写着 0 个文件、
     // 下面却挂着一串组，看着就像页面算错了。
-    const meta = `${node.groupCount} 组 · 可执行 ${node.execGroups} 组${node.execGroups ? `（${node.execFiles} 个文件）` : ''}`;
+    const meta = `${node.groupCount} 组 · 可执行 ${node.execGroups} 组${node.execGroups ? `（${node.execFiles} 个文件）` : ''}${node.spreadGroups ? ` · 同盘 ${node.spreadGroups}` : ''}`;
     // 这一行自己的落点只有「层 / 年」两种可能：子树里的组全都收敛到本目录这一个路径上，
     // 不是每组各算一个落点（那会把 16 个子目录数成 16 个不同落点，纯属误导）。
     const dests = uniqueSorted(node.allGroups.map((group) => `\\${destPreview(group.tier, group.year, bundleId, relDir)}`));
@@ -365,14 +380,21 @@ function groupsHtml(view) {
   </div>`;
 }
 
-/** 把「目录 + 目标层」的组按目录路径挂成一棵树：组是叶子，目录是中间节点。 */
+/**
+ * 把「目录 + 目标层」的组按<b>源目录</b>挂成一棵树：组是叶子，目录是中间节点。
+ *
+ * 早先的根是 bundleId，结果是「bundle 就是单个文件」的那些（apps/xxx.apk）每个
+ * 各占一个根，页面上铺出十几行 apps/….apk，看不出它们本来就在同一个 apps 下面。
+ * 现在根是源卷，往下按 group.sourceDir 分段，同一个 apps 自然收进一个目录节点。
+ */
 function groupTree(groups) {
   const roots = new Map();
   for (const group of groups) {
-    const bundle = String(group.bundleId || '（未知 bundle）');
-    if (!roots.has(bundle)) roots.set(bundle, { ...newGroupNode(bundle), isBundle: true });
-    let node = roots.get(bundle);
-    for (const segment of String(group.dir || '').split('/').filter(Boolean)) {
+    const volumeId = String(group.volumeId || '（未知卷）');
+    const volume = volumeId.startsWith('vol:') ? volumeId : `vol:${volumeId}`;
+    if (!roots.has(volume)) roots.set(volume, { ...newGroupNode(volume), isBundle: true });
+    let node = roots.get(volume);
+    for (const segment of String(group.relDir || '').split('/').filter(Boolean)) {
       if (!node.children.has(segment)) node.children.set(segment, newGroupNode(segment));
       node = node.children.get(segment);
     }
@@ -383,7 +405,7 @@ function groupTree(groups) {
 }
 
 function newGroupNode(name) {
-  return { name, isBundle: false, children: new Map(), groups: [], allGroups: [], files: 0, sizeBytes: 0, groupCount: 0, execGroups: 0, execFiles: 0 };
+  return { name, isBundle: false, children: new Map(), groups: [], allGroups: [], files: 0, sizeBytes: 0, groupCount: 0, execGroups: 0, execFiles: 0, spreadGroups: 0 };
 }
 
 /** 子树合计：组里的 fileCount 已经按文件算过，这里直接相加，不重复去重。 */
@@ -393,10 +415,13 @@ function rollupGroupNode(node) {
     node.files += group.fileCount || 0;
     node.sizeBytes += Number(group.sizeBytes) || 0;
     node.groupCount += 1;
-    if (group.executable) {
+    // 同盘副本的组是「挪」，不是「再写一份」：它的按钮只在自己那一行，
+    // 不能算进目录行上的「搬这棵子树 N 组」——子树执行走的是复制，两回事。
+    if (group.executable && group.kind !== 'spread') {
       node.execGroups += 1;
       node.execFiles += group.executableCount || 0;
     }
+    if (group.kind === 'spread') node.spreadGroups += 1;
   }
   for (const child of node.children.values()) {
     rollupGroupNode(child);
@@ -405,6 +430,7 @@ function rollupGroupNode(node) {
     node.groupCount += child.groupCount;
     node.execGroups += child.execGroups;
     node.execFiles += child.execFiles;
+    node.spreadGroups += child.spreadGroups;
     node.allGroups.push(...child.allGroups);
   }
 }
@@ -866,7 +892,7 @@ export function redundancyHtml(view) {
       <td class="num">${bucket.have}</td>
       <td class="mono">${places}</td>
       <td class="mono">${targets}</td>
-      <td class="tier-reason tier-reason-wrap"><span class="tier-blocked" title="份数够了，但这几份在同一块物理盘上：不同盘符不等于不同硬盘，盘坏一次两份一起丢">这 ${bucket.have} 份都在<b>同一块物理盘</b>上，盘坏一次一起丢；挪 ${bucket.move} 份到 ${targetList || '同层另一块盘'} 才算真的分开</span></td>
+      <td class="tier-reason tier-reason-wrap"><span class="tier-blocked" title="份数够了，但这几份在同一块物理盘上：不同盘符不等于不同硬盘，盘坏一次两份一起丢">这 ${bucket.have} 份都在<b>同一块物理盘</b>上，盘坏一次一起丢；可挪到 ${targetList || '同层另一块盘'}——动作在上面<b>「按目录搬」</b>里那个目录行，点「挪到 X:」先挪一份</span></td>
     </tr>`;
   }).join('');
 

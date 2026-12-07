@@ -689,13 +689,15 @@ test('renderTierHtml：按目录搬按目录层级铺成树，组挂在所属目
   assert.match(html, /data-action="tier-copy-group"/);
   assert.match(html, /1 个不可执行，留在明细里/, '组内被扣下的文件要说出来');
   assert.match(html, /共 3 个文件/);
-  // bundle → docs 两层节点，组是挂在 docs 下面的叶子，不是平铺一行。
-  assert.match(html, /class="tier-dir-row tier-dir-root" data-dir-key="g:vol:A401\/stuff" data-parent-key=""/);
+  // 卷 → stuff → docs 三层节点，组是挂在 docs 下面的叶子，不是平铺一行。
+  assert.match(html, /class="tier-dir-row tier-dir-root" data-dir-key="g:vol:A401" data-parent-key=""/);
+  assert.match(html, /class="tier-dir-row" data-dir-key="g:vol:A401\/stuff" data-parent-key="g:vol:A401"/);
   assert.match(html, /class="tier-dir-row" data-dir-key="g:vol:A401\/stuff\/docs" data-parent-key="g:vol:A401\/stuff"/);
   assert.match(html, /<tr data-parent-key="g:vol:A401\/stuff\/docs"[^>]*>[\s\S]*?data-action="tier-copy-group"/);
   assert.match(html, /<span class="tier-dir-meta">1 组 · 可执行 1 组（2 个文件）<\/span>/, '小字说清几组、其中几个可执行');
-  // 这一块也缺省折叠：bundle 根与 docs 两个目录行都是折的，组叶子先藏起来。
-  assert.equal((html.match(/class="tier-dir-toggle collapsed"/g) || []).length, 2);
+  // 这一块也缺省折叠：卷这一行折起来，下面的 stuff / docs 跟着藏住（不再各标一次折叠）。
+  const groupsBlock = html.slice(html.indexOf('data-tier-block="groups"'), html.indexOf('data-tier-block="groups"') + 4000);
+  assert.equal((groupsBlock.match(/class="tier-dir-toggle collapsed"/g) || []).length, 1);
   assert.match(html, /data-action="tier-dir-all" data-mode="expand"[^>]*>全展开</, '块标题上要有「全展开」');
 });
 
@@ -705,11 +707,11 @@ test('按目录搬：目录行自己就把文件 / 体积 / 落点 / 目标盘�
     qrow({ rel: 'docs/b.txt', fileKey: 'k2', size: 20 }),
   ];
   const html = renderTierHtml(viewFor(rows, { groups: groupActions(rows) }));
-  // 顶层 bundle 行（也就是「搬这棵子树 N 组」那一行）四列都要有值。
+  // 顶层卷行（也就是「搬这棵子树 N 组」那一行）四列都要有值。
   const rootRow = html.match(/<tr class="tier-dir-row tier-dir-root"[\s\S]*?<\/tr>/)[0];
   assert.match(rootRow, /<td class="num">2<\/td>/, '文件列是整棵子树的合计');
   assert.match(rootRow, /<td class="num">30 (B|字节)/, '体积列同样是合计');
-  assert.match(rootRow, /class="mono tier-dest"[^>]*>\\ufs\\cold\\2026\\vol_A401\\stuff</, '顶层行写 bundle 根的落点，不是空着');
+  assert.match(rootRow, /class="mono tier-dest"[^>]*>\\ufs\\cold\\2026\\vol_A401</, '顶层行写卷根的落点，不是空着');
   assert.match(rootRow, /<td class="mono">J:/, '目标盘写盘符');
   // 子树里组多、落点/盘不一致时不能只写一个，免得看着像只有一个目标。
   const mixed = renderTierHtml(viewFor([

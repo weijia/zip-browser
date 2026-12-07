@@ -320,3 +320,25 @@ Hitachi」。现在本机卷以 `physicalDisks` 实测为准（序列号 → 注
 用快照配置（`Archive×2`、Archive 六盘）重跑：`WIN系统专用` 及其 `2019版本`、`2021版本`
 三个目录各出一行 `spread`，`disks=[I,D]`、`physicalCount=1`、`move=1`、`targets=[F,G,H]`。
 真实页面 Archive 只挂了 `D/E/I/F/H` 五块，所以会是 `F/H`。
+
+### 11.5 同盘副本能「挪」（2026-12-07 晚）
+
+只有判断、没有入口，等于让人自己开资源管理器去挪。现在 `spread` 的每一份该挪的副本都会变成
+「按目录搬」里的一个可执行组（`tier-model.js` `spreadActionGroups`）：
+
+- 按「源盘 + 目录」合并：同一目录下多份该挪的只出一行，一次搬整目录；
+- 组形状与待写组一致，所以进同一棵树（`relDir` 去掉 `<层>/<年>/vol_<源卷>` 三段，
+  与待写组的相对路径同口径），也天然出现在「按目录搬」里；
+- 行上按钮是 `data-action="tier-spread-move"`「挪到 X:」，走的是 `runMigrateDir`
+  ——复制到目标盘同层同年同路径 → 逐份校验 → 写新 `active` → 删旧进回收站 → 写旧 `deleted`，
+  不是「再写一份副本」；
+- 因此这类组**不计入** `execGroups`（「搬这棵子树 N 组」走的是复制，混进来就把两种语义搅在一起），
+  目录行小字另写「同盘 N」，`runCopySubtree` 里也会把它们滤掉；
+- `targets` 取第一块合格的盘（按盘符排序）作为按钮目标，其余候选仍写在「同盘副本」块的注里。
+
+树的根也从 `bundleId` 换成**源卷**（`tier-view.js` `groupTree`）。原来以 bundle 为根时，
+`bundle` 就是一个文件的那些（`apps/xxx.apk`，每个 apk 自成一个 bundle）会各占一个根，
+页面上铺出十几行 `apps/….apk`，看不出它们本来就在同一个 `apps` 下；现在根是 `vol:<卷>`，
+往下按 `relDir` 分段，`apps` 自然收成一个节点。`subtreeGroups` 的路径匹配同步改成
+`vol:<卷>/<relDir>`，否则「搬这棵子树」会失配。
+

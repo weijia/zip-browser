@@ -6,8 +6,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { planRedundancy } from '../web/tier-placement.js';
-import { diffSpec } from '../web/tier-model.js';
-import { redundancyHtml } from '../web/tier-view.js';
+import { diffSpec, spreadActionGroups } from '../web/tier-model.js';
+import { redundancyHtml, renderTierHtml } from '../web/tier-view.js';
 
 function record(id, diskId, remotePath, extra = {}) {
   return { id, status: 'active', targetId: diskId, remotePath, size: 100, verifiedAt: 0, contentHash: 'sha256:x', ...extra };
@@ -584,8 +584,9 @@ test('T25 渲染：同盘副本要单独一节，写清「同一块物理盘」�
   assert.ok(html.includes('WIN系统专用'), '目录名要出现');
   assert.ok(html.includes('同盘副本'), '要有单独一小节');
   assert.ok(html.includes('同一块物理盘'), '要说清不是「两块盘」');
-  assert.ok(html.includes('挪 1 份'), '要说清动作是挪，不是撤');
+  assert.ok(html.includes('可挪到'), '要说清动作是挪，不是撤');
   assert.ok(html.includes('F:'), '要指出挪去哪');
+  assert.ok(html.includes('按目录搬'), '要指到真正能点的地方，别只留在判断里');
   assert.ok(html.includes('个目录同盘'), '标题里要能看见这件事');
 });
 
@@ -630,5 +631,64 @@ test('T27 渲染：既有冗余又有同盘时，两块的标题各管各的', (
   assert.match(html, /冗余副本 <span class="tier-count">1 个目录 · 超额 1 份/);
   assert.match(html, /同盘副本 <span class="tier-count">1 个目录同盘 · 1 份该挪/);
   assert.ok(html.indexOf('冗余副本') < html.indexOf('同盘副本'), '冗余在前、同盘在后');
+});
+
+test('T29 同盘副本要进「按目录搬」：同盘那一份合成可执行组，带 fileKey 与整目录 dirRel', () => {
+  // 用户原话：「按目录搬里面还是没有显示这个，让我从一块硬盘挪到另一块硬盘」——
+  // 光在「同盘副本」块里写一句判断不算，得在按目录搬里能点。
+  const dir = 'Archive/2026/vol_C/Users/vivia/Documents/WIN系统专用/2019版本';
+  const groups = spreadActionGroups([{
+    fileKey: 'vol:A401-6B8F/Users/vivia/Documents/WIN系统专用/2019版本/a.doc',
+    sourceVolumeId: 'C',
+    bundleId: 'vol:A401-6B8F/Users/vivia/Documents/WIN系统专用',
+    dir: '2019版本',
+    dirLabel: 'WIN系统专用/2019版本',
+    tier: 'Archive',
+    move: [
+      { fileKey: 'k1', diskId: 'vol:I', letter: 'I', remotePath: `${dir}/a.doc`, size: 10, contentHash: 'h1' },
+      { fileKey: 'k2', diskId: 'vol:I', letter: 'I', remotePath: `${dir}/b.doc`, size: 20, contentHash: 'h2' },
+    ],
+    targets: [{ diskId: 'vol:F', letter: 'F' }],
+  }], { physicalOf: () => null, deviceByDisk: new Map() });
+  assert.equal(groups.length, 1, '同一源盘同一目录的两份合一组，不是每份一行');
+  assert.equal(groups[0].kind, 'spread');
+  assert.equal(groups[0].executable, true);
+  assert.equal(groups[0].fileCount, 2);
+  assert.equal(groups[0].sizeBytes, 30);
+  assert.equal(groups[0].targetLetter, 'F');
+  // 树上挂在源目录下（去掉层/年两段），跟普通待写组同一棵树。
+  assert.equal(groups[0].relDir, 'Users/vivia/Documents/WIN系统专用/2019版本');
+  const move = groups[0].spreadMove;
+  assert.equal(move.fromDiskId, 'vol:I');
+  assert.equal(move.fromLetter, 'I');
+  assert.equal(move.toDiskId, 'vol:F');
+  assert.equal(move.toLetter, 'F');
+  // runMigrateDir 要的 dirRel 是相对源盘根，复制与删源都按它定位。
+  assert.equal(move.dirRel, dir);
+  assert.deepEqual(move.files.map((file) => file.fileKey), ['k1', 'k2']);
+  assert.deepEqual(move.files.map((file) => file.remotePath), [`${dir}/a.doc`, `${dir}/b.doc`]);
+});
+
+test('T30 渲染：同盘那份在「按目录搬」行上有「挪到 X:」按钮，不再只给判断', () => {
+  const groups = spreadActionGroups([{
+    fileKey: 'k', sourceVolumeId: 'C', bundleId: 'vol:A401-6B8F/Users/vivia/Documents/WIN系统专用',
+    dir: '2019版本', dirLabel: 'WIN系统专用/2019版本', tier: 'Archive',
+    move: [{ fileKey: 'k1', diskId: 'vol:I', letter: 'I', remotePath: 'Archive/2026/vol_C/Users/vivia/Documents/WIN系统专用/2019版本/a.doc', size: 10, contentHash: 'h1' }],
+    targets: [{ diskId: 'vol:F', letter: 'F' }],
+  }], {});
+  const html = renderTierHtml({
+    generatedAt: Date.now(), missingConfig: false, degraded: [], bundles: [],
+    summary: { files: 0 }, queue: [], groups,
+    cards: {
+      stage: { tier: 'hot', disks: [], worstPercent: -1, warnPercent: 90 },
+      queue: { total: 0, executable: 0, groups: groups.length, overdue: 0, pendingLanded: false },
+      online: { total: 0, online: 0 }, verify: { anomalies: 0 }, fleet: null,
+    },
+    alerts: [], devices: [], files: [], fleet: null,
+  });
+  assert.match(html, /按目录搬/, '要出现在按目录搬里');
+  assert.match(html, /data-action="tier-spread-move"/, '得有能点的按钮');
+  assert.match(html, /挪到 F:/, '按钮要写明挪去哪块盘');
+  assert.match(html, /挪 <b>Archive<\/b>/, '这行是「挪」，不是「再写一份副本」');
 });
 

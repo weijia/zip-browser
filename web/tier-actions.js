@@ -279,7 +279,8 @@ export async function runCopyGroup(group, { api, status, connected: connectedOve
  * 单组的语义一个字没改。
  */
 export async function runCopySubtree(groups, { api, status, onProgress, connected = null } = {}) {
-  const list = (Array.isArray(groups) ? groups : []).filter((group) => group?.executable);
+  // 同盘副本的组是「挪」（复制 + 删源），不能混进这条「再写一份副本」的串行里。
+  const list = (Array.isArray(groups) ? groups : []).filter((group) => group?.executable && group?.kind !== 'spread');
   if (!list.length) return { ok: false, doneGroups: 0, doneFiles: 0, stopped: null, message: '这棵子树里没有可执行的组' };
   let doneGroups = 0;
   let doneFiles = 0;

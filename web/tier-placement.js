@@ -628,6 +628,8 @@ export function planRedundancy({
       }
       const placeOf = (item) => ({
         recordId: str(item.record?.id),
+        // 要能真的搬这一份：执行器按 fileKey + remotePath 定位副本。
+        fileKey: str(diff?.fileKey),
         diskId: str(item.diskId),
         letter: letterOfDisk(item.diskId) || '',
         remotePath: str(item.record?.remotePath),
