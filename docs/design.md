@@ -461,7 +461,7 @@ bundle 这一段**按原本的层级铺开**，不是压成一个 key：`vol:BED
 | 业务事实 | `/ufs/*.jsonl` 节点、`/selection.json`、`/drive-registry.json`、`/device-registry/*.json` | 用户操作触发 | 不能 |
 | 投影 | `/struct/*`、`/file-list/*` | 由事实派生（含扫描） | 可重建 |
 | 审计 | `/copies/*.json`、`ufs-public-state/*` | 只追加 | 不能（丢了就无法回答「副本在哪」） |
-| 缓存 | `codes/cached/`、`LOCALAPPDATA` 扫描缓存、WMI 缓存 | 本机进程 | 可丢 |
+| 缓存 | `codes/cached/`、程序目录 `scan-cache/`、WMI 缓存 | 本机进程 | 可丢 |
 
 铁律：**投影不可反写事实**。struct 里出现的目录不等于选择集里有它。
 

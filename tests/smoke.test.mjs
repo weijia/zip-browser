@@ -14,6 +14,8 @@ const TEST_PORT = 4179;
 const TEST_TOKEN = 'smoke-test-token';
 const BASE = `http://127.0.0.1:${TEST_PORT}`;
 const VERSION_STATE = path.join(ROOT, 'tests', '.version-state.test.json');
+// 扫描缓存默认落在程序目录；冒烟起的服务是真进程，必须指到临时地，别把缓存写进仓库。
+const SCAN_CACHE = path.join(os.tmpdir(), `zb-smoke-scan-cache-${process.pid}`);
 
 let server;
 
@@ -49,6 +51,7 @@ before(async () => {
       PORT: String(TEST_PORT),
       ZIP_BROWSER_TOKEN: TEST_TOKEN,
       ZIP_BROWSER_VERSION_STATE: VERSION_STATE,
+      ZIPB_SCAN_CACHE: SCAN_CACHE,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -2465,6 +2468,7 @@ test('LAN mode gates every route behind the access code', async () => {
       ZIP_BROWSER_TOKEN: TEST_TOKEN,
       ZIP_BROWSER_ACCESS_CODE: 'lan-secret',
       ZIP_BROWSER_VERSION_STATE: LAN_STATE,
+      ZIPB_SCAN_CACHE: `${SCAN_CACHE}-lan`,
     },
     stdio: 'ignore',
   });

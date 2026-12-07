@@ -15,7 +15,7 @@ function serviceDirFor(abs, cacheDir) {
 
 /**
  * 取某卷的索引服务。同一缓存目录、同一卷只建一次；并发调用共享同一个 Promise。
- * cacheDir 只给测试用，生产走 cacheRoot()。
+ * cacheDir 只给测试与显式指定用，生产走 cacheRoot()。
  */
 export async function getIndexService(abs, { cacheDir = '', concurrency = 4 } = {}) {
   const dir = serviceDirFor(abs, cacheDir);

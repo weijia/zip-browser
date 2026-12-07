@@ -87,7 +87,7 @@ zip 走 `@zip.js/zip.js`，其余（7z / rar / tar.gz 等）走本机 7z 二进�
 
 ### FR-04 目录体积 / 树扫描（P2）
 
-大目录不靠一个 HTTP 请求扫完：任务在后台跑，前端用 NDJSON 流拿进度，目录记录按批追加到本机缓存。缓存固定在本机 `LOCALAPPDATA`（或 XDG cache），**不写同步组**（`server/scan-jobs.js:2-7`）。
+大目录不靠一个 HTTP 请求扫完：任务在后台跑，前端用 NDJSON 流拿进度，目录记录按批追加到本机缓存。缓存默认落在程序目录的 `scan-cache/`（`ZIPB_SCAN_CACHE` 可改到别处，程序目录不可写时退回用户缓存目录），**不写同步组**（`server/scan-jobs.js:2-8`）。
 
 **验收**：扫一个十万文件的目录，页面不假死、可中断；中断后已完成部分仍可看。
 

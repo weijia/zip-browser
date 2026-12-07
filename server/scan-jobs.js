@@ -4,7 +4,8 @@ import { P } from './platform.js';
 // 目的：不再让一个 HTTP 请求把整棵大目录扫完才回包。任务在后台推进，
 // 前端通过一条 NDJSON 流拿进度；目录记录按批次追加到本机缓存，不写同步组。
 //
-// 缓存位置固定在用户本机的 LOCALAPPDATA（或 XDG cache），与 ZenFS 数据组无关。
+// 缓存位置默认跟着程序目录（<程序根>/scan-cache，见 dir-index-store.js），
+// 与 ZenFS 数据组无关；ZIPB_SCAN_CACHE 可显式改到别处。
 import fs from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
 import readline from 'node:readline';

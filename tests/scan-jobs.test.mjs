@@ -7,7 +7,8 @@ import { allowDirectory } from '../server/fs-service.js';
 
 const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'zb-scan-job-'));
 const cacheBase = path.join(tempRoot, 'localappdata');
-process.env.LOCALAPPDATA = cacheBase;
+// 缓存默认落在程序目录，测试必须显式改到临时地，别写进仓库。
+process.env.ZIPB_SCAN_CACHE = path.join(cacheBase, 'zip-browser', 'scan-cache');
 const mod = await import('../server/scan-jobs.js');
 
 after(async () => {
