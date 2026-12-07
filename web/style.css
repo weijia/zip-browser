@@ -1022,6 +1022,8 @@ button.sel-pill:hover { filter: brightness(.92); }
 .ufs-filter-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, Consolas, monospace; font-size: 11px; }
 .ufs-filter-meta { font-size: 10px; color: var(--text-3); white-space: nowrap; }
 .ufs-pick { width: 14px; height: 14px; margin: 0; flex: none; cursor: pointer; accent-color: var(--accent); }
+/* 采集默认不算内容 hash，这里明确标「待补算」而不是留一个像缺失的破折号 */
+.ufs-hash-pending { font-size: 10px; color: var(--text-3); border: 1px dashed var(--border); border-radius: 4px; padding: 0 4px; }
 .ufs-batch-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 0 0 10px; padding: 7px 9px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-soft); }
 .ufs-batch-tag-input { flex: 1; min-width: 140px; max-width: 260px; font: inherit; font-size: 11px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; background: #fff; color: var(--text-1, #1f2937); }
 .ufs-batch-tag-input:focus { outline: none; border-color: var(--accent); }

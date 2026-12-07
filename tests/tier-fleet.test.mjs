@@ -138,6 +138,40 @@ test('buildFleet：注册表里没有的物理盘，也要按 hostinfo 立刻显
   assert.ok(html.includes('J: K:'));
 });
 
+test('buildFleet：注册表把卷指错盘时，卷表的「所在盘」以本机实测为准', () => {
+  // 真机上见过的一次：J: 在 USB 盘（FF73…）上，注册表 links 还停在 WD-…（盘#1）。
+  // 卷表那列跟「磁盘」表用同一个标识，两处对不上就会读出「D:/I: 和 F:/H: 在同一块盘」。
+  const identity = {
+    devices: [
+      device('host', 'f7c5b9f3', { aliases: [{ kind: 'hostname', value: LOCAL }] }),
+      device('volume', '4E21-0000', { aliases: [{ kind: 'driveLetter', value: 'J' }], links: { diskIds: ['WD-WCAZAK926835'], hostnames: [LOCAL] } }),
+      device('volume', '1EFA-B734', { aliases: [{ kind: 'driveLetter', value: 'I' }], links: { diskIds: ['080305BB2200WBCVZR5C'], hostnames: [LOCAL] } }),
+    ],
+  };
+  const hostInfo = {
+    host: LOCAL,
+    machineId: 'f7c5b9f3',
+    volumes: { J: '4E21-0000', I: '1EFA-B734' },
+    volumeUsage: {
+      J: { sizeBytes: 60 * GiB, freeBytes: 30 * GiB, usedBytes: 30 * GiB, usedPercent: 0.5 },
+      I: { sizeBytes: 480 * GiB, freeBytes: 180 * GiB, usedBytes: 300 * GiB, usedPercent: 0.62 },
+    },
+    physicalDisks: {
+      1: { diskNumber: 1, model: 'WDC WD20 EARX', serial: 'WD-WCAZAK926835', volumeIds: ['1EFA-B734'] },
+      3: { diskNumber: 3, model: 'Generic External USB', serial: 'FF73073613EC00024169', volumeIds: ['4E21-0000'] },
+    },
+  };
+  const fleet = buildFleet({ identity, hostInfo });
+  const local = fleet.hosts[0];
+  const j = local.volumes.find((volume) => volume.volumeId === '4E21-0000');
+  const i = local.volumes.find((volume) => volume.volumeId === '1EFA-B734');
+  assert.equal(j.diskId, 'FF73073613EC00024169', '实测说 J: 在 USB 盘上，别信注册表里那条旧 links');
+  assert.equal(j.diskIdFromHostInfo, true);
+  assert.equal(i.diskId, 'WD-WCAZAK926835', '实测说 I: 在 WD 那块盘上');
+  // 两块卷要能看出不在同一块盘上：这决定「同盘副本」结论能不能自证
+  assert.notEqual(j.diskId, i.diskId);
+});
+
 test('renderTierHtml：没有 tier 配置也显示存储总览', () => {
   const view = composeTierView({ rawConfig: null, identity: identityFixture(), hostInfo: hostInfoFixture() });
   const html = renderTierHtml(view);

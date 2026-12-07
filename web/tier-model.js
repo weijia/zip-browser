@@ -298,7 +298,7 @@ export function physicalDiskOf(hostInfo) {
     if (!disk || typeof disk !== 'object') continue;
     const id = String(disk.diskNumber ?? index);
     const key = `pd:${str(disk.serial) || id}`;
-    const entry = { label: `盘#${id}`, model: str(disk.model).trim(), key };
+    const entry = { label: `盘#${id}`, serial: str(disk.serial), model: str(disk.model).trim(), key };
     for (const volumeId of asArray(disk.volumeIds)) {
       map.set(str(volumeId).toLowerCase(), entry);
     }
@@ -889,6 +889,9 @@ export function buildFleet({ identity, hostInfo } = {}) {
     const row = isLocalVolume ? usage[letter || letterByVolume.get(volumeId.toLowerCase())] : null;
 
     const diskIds = asArray(volume?.links?.diskIds).map(str).filter(Boolean);
+    // 卷在哪块盘上，以本机实测（hostinfo.physicalDisks）为准：注册表里的 links.diskIds
+    // 是历史写入的，插拔、换口之后会指错盘。远端主机拿不到实测，才退回注册表。
+    const measuredDisk = physicalMap.get(volumeId.toLowerCase());
     const sizeBytes = row ? bytesOf(row.sizeBytes) : null;
     volumeRows.push({
       volumeId,
@@ -900,7 +903,10 @@ export function buildFleet({ identity, hostInfo } = {}) {
       suspectSize: suspectVolumeSize(sizeBytes),
       freeBytes: row ? bytesOf(row.freeBytes) : null,
       usedPercent: row?.usedPercent == null ? null : num(row.usedPercent, 0) * 100,
-      diskId: diskIds[0] || (isLocalVolume ? (physicalMap.get(volumeId.toLowerCase())?.label || '') : ''),
+      // 实测优先：序列号 → 注册表 links → 实测的「盘#N」兜底。
+      // 卷表这列跟「磁盘」表用同一个标识（序列号），两处对得上才谈得上「同一块盘」。
+      diskId: measuredDisk?.serial || diskIds[0] || (isLocalVolume ? (measuredDisk?.label || '') : ''),
+      diskIdFromHostInfo: Boolean(measuredDisk?.serial),
     });
     for (const id of diskIds) if (!group.disks.includes(id)) group.disks.push(id);
   }

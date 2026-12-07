@@ -872,21 +872,21 @@ export function redundancyHtml(view) {
 
   // 标题只说这一块真有的东西：没有冗余行就别写「0 个目录 · 超额 0 份」，
   // 那会和后面「3 个目录同盘」读起来像两件事互相打脸。
-  const titleParts = [];
-  if (buckets.size) {
-    titleParts.push(`${buckets.size} 个目录 · 超额 ${surplusCopies} 份 · 可撤 ${plan.droppableCopies || 0} 份${cappedCopies ? ` · 其中 ${cappedCopies} 份该挪不该撤` : ''}`);
-  }
-  if (spreadBuckets.size) {
-    titleParts.push(`${spreadBuckets.size} 个目录同盘（${Number(plan.spreadCopies) || 0} 份该挪）`);
-  }
-  const titleCount = titleParts.join(' · ') || '0 个目录 · 超额 0 份 · 可撤 0 份';
+  // 同盘副本是另一件事（份数够、只是没散开），单独成块——挂在「冗余副本」名下时，
+  // 那行「3 个目录同盘」会被读成「冗余里有 3 个目录」，而板上一行冗余都没有。
+  const titleCount = buckets.size
+    ? `${buckets.size} 个目录 · 超额 ${surplusCopies} 份 · 可撤 ${plan.droppableCopies || 0} 份${cappedCopies ? ` · 其中 ${cappedCopies} 份该挪不该撤` : ''}`
+    : '0 个目录 · 超额 0 份 · 可撤 0 份';
+  const hasRedundancyBody = buckets.size > 0;
+  const hasNotes = Boolean(heldText || mappedText || unmappedText || offTierText);
 
-  return `<div class="tier-block" data-tier-block="redundancy">
+  const redundancyBlock = hasRedundancyBody || hasNotes
+    ? `<div class="tier-block" data-tier-block="redundancy">
     <div class="tier-block-title">冗余副本 <span class="tier-count">${titleCount}</span></div>
-    <p class="tier-note">份数<b>按层算</b>：某一层比规则要求多出来的才算冗余，别的层缺的那份不会被这里多的抵掉；
+    ${hasRedundancyBody ? `<p class="tier-note">份数<b>按层算</b>：某一层比规则要求多出来的才算冗余，别的层缺的那份不会被这里多的抵掉；
     但撤多少还要<b>看总账</b>——撤完的副本份数不能低于规则要求的总份数，别的层还欠着时，超出来的那几份得留着挪过去，先不删。
     只列<b>核对过确实在盘上</b>的那几份；源盘上的原版算份额，但永远不进可撤集合。
-    这一块目前只做判断，撤除按钮接在执行阶段；先看清楚「多的是哪一份、在哪块盘」。</p>
+    这一块目前只做判断，撤除按钮接在执行阶段；先看清楚「多的是哪一份、在哪块盘」。</p>` : ''}
     ${body ? `<div class="tier-table-wrap"><table class="tier-table">
       <thead><tr><th>目录</th><th class="num">超额</th><th class="num">可撤</th><th class="num">可释放</th><th>撤哪块盘</th><th>注</th></tr></thead>
       <tbody>${body}</tbody>
@@ -895,12 +895,22 @@ export function redundancyHtml(view) {
     ${mappedText ? `<p class="tier-note tier-warn">${mappedText}</p>` : ''}
     ${unmappedText ? `<p class="tier-note">${unmappedText}</p>` : ''}
     ${offTierText ? `<p class="tier-note tier-warn">${offTierText}</p>` : ''}
-    ${spreadBody ? `<div class="tier-sub-title">同盘副本 · 份数够了，但都挤在同一块物理盘（盘坏一次丢两份）</div>
+  </div>`
+    : '';
+
+  const spreadBlock = spreadBody
+    ? `<div class="tier-block" data-tier-block="spread">
+    <div class="tier-block-title">同盘副本 <span class="tier-count">${spreadBuckets.size} 个目录同盘 · ${Number(plan.spreadCopies) || 0} 份该挪</span></div>
+    <p class="tier-note">份数够了不等于隔离够了：<b>不同盘符不等于不同硬盘</b>。这一块列的目录份数已经达标，但几份落在<b>同一块物理盘</b>上——那块盘坏一次就一起丢。
+    这里的动作是<b>挪</b>：把其中一份挪到同层另一块盘，不是撤；撤了份数就不够规则要求。只做判断，搬不搬由你定。</p>
     <div class="tier-table-wrap"><table class="tier-table">
       <thead><tr><th>目录</th><th class="num">份数</th><th>都在</th><th>可挪到</th><th>注</th></tr></thead>
       <tbody>${spreadBody}</tbody>
-    </table></div>` : ''}
-  </div>`;
+    </table></div>
+  </div>`
+    : '';
+
+  return redundancyBlock + spreadBlock;
 }
 
 

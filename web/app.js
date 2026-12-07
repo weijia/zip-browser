@@ -2122,13 +2122,14 @@ function volumeSource(volumeId, rel) {
 /**
  * 一次请求递归采集目录：服务端流式返回目录/文件节点和文件 SHA-256。
  * 不再对每个子目录调用 /api/list，避免大目录产生请求爆炸。
+ * hash 默认关闭：采集只要目录树与体积，内容 hash 留到发布阶段按需补算。
  */
-async function collectUfsTreeFromServer(root, onProgress) {
+async function collectUfsTreeFromServer(root, onProgress, { hash = false } = {}) {
   const nodes = [];
   const seen = new Set();
   let summary = null;
   let failure = null;
-  await apiPostNdjson('/api/ufs/scan', { path: root }, {
+  await apiPostNdjson('/api/ufs/scan', { path: root, hash }, {
     onEvent(event) {
       if (!event || typeof event !== 'object') return;
       if (event.type === 'dirs' || event.type === 'files') {
@@ -2179,7 +2180,7 @@ async function ufsWriteFs() {
 /** 采集一个本地文件/目录的 UFS 节点：目录走流式扫描，文件只算 hash。 */
 async function collectUfsPayload({ path, name, dir, mtime, size }) {
   if (dir) {
-    status(`正在采集 ${name} 的目录树并计算文件 hash…`);
+    status(`正在采集 ${name} 的目录树与体积（不读文件内容）…`);
     const collected = await collectUfsTreeFromServer(path, (event) => {
       const pieces = [
         `${Number(event.dirs) || 0} 个目录`,
@@ -2187,7 +2188,7 @@ async function collectUfsPayload({ path, name, dir, mtime, size }) {
         formatSize(Number(event.bytes) || 0),
       ];
       status(`正在采集 ${name}：${pieces.join(' · ')}`);
-    });
+    }, { hash: false });
     return { nodes: collected.nodes, summary: collected.summary, birthtime: null };
   }
   status(`正在计算 ${name} 的 SHA-256…`);
@@ -2445,6 +2446,11 @@ function ufsTreeHeaderHtml(view) {
   const hashFailed = hashFailedCount > 0
     ? `<button type="button" data-action="ufs-hash-failed" title="查看是哪几个文件失败、失败原因" style="margin-left:8px;padding:0;border:0;background:none;color:#c0392b;text-decoration:underline;cursor:pointer;font:inherit">${hashFailedCount} 个文件 hash 失败</button>`
     : '';
+  // 采集默认不读内容，所以「待补算」是常态，不是异常。
+  const hashPendingCount = Number(summary.hashPending) || 0;
+  const hashPending = hashPendingCount > 0
+    ? `<span style="margin-left:8px;color:var(--text-3)">${hashPendingCount} 个文件待补算 hash</span>`
+    : '';
   const hint = isFile
     ? '这是 UFS 快照；本机来源文件可用时可打开实时文件。'
     : '这是 UFS 快照；本机源目录可用时可额外打开实时目录。';
@@ -2454,7 +2460,7 @@ function ufsTreeHeaderHtml(view) {
     : `<p class="stage-hint" style="color:#c0392b">副本账没读到${(view.copyIssues || []).length ? `：${esc(view.copyIssues.join('；'))}` : '（数据同步组未就绪）'}——行上的「副本 ?」不代表没有副本</p>`;
   return `<h2 class="stage-title">UFS · ${esc(meta.name)}</h2>
     <p class="stage-hint">${esc(ufsSourceWhere(meta.source))} · 加入 ${meta.addedAt ? new Date(meta.addedAt).toLocaleString('zh-CN', { hour12: false }) : '—'}</p>
-    <p class="stage-hint">${Number(summary.dirs) || 0} 个目录 · ${Number(summary.files) || 0} 个文件 · ${formatSize(Number(summary.size) || 0)}${partial}${hashFailed}</p>
+    <p class="stage-hint">${Number(summary.dirs) || 0} 个目录 · ${Number(summary.files) || 0} 个文件 · ${formatSize(Number(summary.size) || 0)}${partial}${hashFailed}${hashPending}</p>
     <p class="stage-hint">整份快照标签：<span class="row-tags ufs-row-tags" id="ufsRootTags" data-ufs-rel="">${ufsRootTagsInner(view)}</span></p>
     ${copyLine}
     <p class="stage-hint" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">${badge}${localButton}
@@ -2663,7 +2669,9 @@ function ufsTreeNodeRowHtml(view, node, depth) {
   // 已 esc 的 HTML：hash 正常显示前缀；失败标红，鼠标悬停可看报错原文
   const hashHtml = hash
     ? esc(`${hash.slice(0, 19)}…`)
-    : (node.hashError ? '<span style="color:#c0392b">hash 失败</span>' : '—');
+    : (node.hashError
+      ? '<span style="color:#c0392b">hash 失败</span>'
+      : (node.hashPending ? '<span class="ufs-hash-pending">待补算</span>' : '—'));
   const copySlot = ufsCopyBadgeHtml(view, node);
   const factSlot = ufsCopyFactSlotHtml(view, node);
   return `<div class="ufs-tree-row" data-action="ufs-node-open" data-id="${esc(node.id)}" style="display:flex;align-items:center;gap:7px;padding:5px 4px 5px ${indent + 4}px;border-bottom:1px solid var(--border);cursor:pointer">
@@ -2713,7 +2721,9 @@ function ufsFilterRowHtml(view, node) {
   // 已 esc 的 HTML：hash 正常显示前缀；失败标红，鼠标悬停可看报错原文
   const hashHtml = hash
     ? esc(`${hash.slice(0, 19)}…`)
-    : (node.hashError ? '<span style="color:#c0392b">hash 失败</span>' : '—');
+    : (node.hashError
+      ? '<span style="color:#c0392b">hash 失败</span>'
+      : (node.hashPending ? '<span class="ufs-hash-pending">待补算</span>' : '—'));
   const picked = view.selected?.has(node.id) ? ' checked' : '';
   // 过滤结果是多选列表：点整行切换勾选，打开/定位走独立的「打开」按钮。
   return `<div class="ufs-filter-row${picked ? ' is-picked' : ''}${isDir ? ' is-dir' : ''}" data-action="ufs-pick-row" data-id="${esc(node.id)}" title="${esc(node.rel || node.name)}">

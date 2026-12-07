@@ -559,3 +559,47 @@ test('T25 渲染：同盘副本要单独一节，写清「同一块物理盘」�
   assert.ok(html.includes('F:'), '要指出挪去哪');
   assert.ok(html.includes('个目录同盘'), '标题里要能看见这件事');
 });
+
+test('T26 渲染：只有同盘副本、没有冗余时，两块分开，「冗余副本」不许出现', () => {
+  const html = redundancyHtml({
+    redundancy: {
+      rows: [], held: [], offTier: null,
+      spread: [{
+        sourceVolumeId: 'C', bundleId: 'vol:A401-6B8F/Users/vivia/Documents/WIN系统专用',
+        bundleRel: 'Users/vivia/Documents/WIN系统专用', dir: '', dirLabel: 'WIN系统专用',
+        tier: 'Archive', want: 2, have: 2, physicalCount: 1, disks: ['D', 'I'],
+        keep: [], move: [{ diskId: 'vol:I', letter: 'I' }],
+        targets: [{ diskId: 'vol:F', letter: 'F' }],
+      }],
+      actionableFiles: 0, droppableCopies: 0, droppableBytes: 0,
+      surplusCopies: 0, cappedCopies: 0, spreadCopies: 1,
+    },
+  });
+  assert.ok(html.includes('data-tier-block="spread"'), '同盘副本要自己一块');
+  assert.ok(!html.includes('冗余副本'), '没有冗余行时不能顶着「冗余副本」的标题——那会读成冗余里有 3 个目录');
+  assert.ok(!html.includes('超额 0 份'), '零计数的空块不要印');
+});
+
+test('T27 渲染：既有冗余又有同盘时，两块的标题各管各的', () => {
+  const html = redundancyHtml({
+    redundancy: {
+      rows: [{
+        sourceVolumeId: 'C', bundleId: 'vol:A401-6B8F/a', year: 2026, dir: 'a', dirLabel: 'a',
+        tier: 'Archive', want: 1, have: 2, surplus: 1, droppable: 1, drop: [{ diskId: 'vol:D', letter: 'D', remotePath: 'ufs/Archive/2026/a.apk', size: 1024 }],
+      }],
+      held: [], offTier: null,
+      spread: [{
+        sourceVolumeId: 'C', bundleId: 'vol:A401-6B8F/b', bundleRel: 'b', dir: '', dirLabel: 'b',
+        tier: 'Archive', want: 2, have: 2, physicalCount: 1, disks: ['D', 'I'],
+        keep: [], move: [{ diskId: 'vol:I', letter: 'I' }],
+        targets: [{ diskId: 'vol:F', letter: 'F' }],
+      }],
+      actionableFiles: 1, droppableCopies: 1, droppableBytes: 1024,
+      surplusCopies: 1, cappedCopies: 0, spreadCopies: 1,
+    },
+  });
+  assert.match(html, /冗余副本 <span class="tier-count">1 个目录 · 超额 1 份/);
+  assert.match(html, /同盘副本 <span class="tier-count">1 个目录同盘 · 1 份该挪/);
+  assert.ok(html.indexOf('冗余副本') < html.indexOf('同盘副本'), '冗余在前、同盘在后');
+});
+
