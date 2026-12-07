@@ -2105,7 +2105,7 @@ function ufsListTagChips(tags) {
     const cls = tag === 'public' ? 'tz-manual tz-public' : 'tz-manual';
     return `<span class="${cls}">${esc(tag)}</span>`;
   }).join('');
-  return `<span class="ufs-row-tags ufs-list-tags" title="整份快照标签：${esc(list.join('、'))}">${chips}</span>`;
+  return `<span class="row-tags ufs-list-tags" title="整份快照标签：${esc(list.join('、'))}">${chips}</span>`;
 }
 
 /**
@@ -2193,9 +2193,11 @@ async function renderUfs(target) {
   const tagHint = bundleTags === null
     ? ' · 标签读不到（数据同步组未连接）'
     : '';
-  const untagged = bundleTags ? bundles.filter((bundle) => !(bundleTags.get(bundle.id) || []).length).length : 0;
+  const untagged = bundleTags
+    ? bundles.filter((bundle) => !(bundleTags.get(bundle.id) || []).some((tag) => String(tag).toLowerCase() === 'archive')).length
+    : 0;
   const backfill = untagged
-    ? `<p class="stage-hint"><button type="button" data-action="ufs-backfill-archive" data-year="${esc(year)}" title="早期 archive 因为同步卡住没写上标签，这里只补 /ufs 里的标签，不动本地文件">给本页 ${untagged} 个没有标签的 bundle 补写 archive 标签</button></p>`
+    ? `<p class="stage-hint"><button type="button" data-action="ufs-backfill-archive" data-year="${esc(year)}" title="早期 archive 因为同步卡住没写上 archive 标签；这里只补 /ufs 里的标签，已有标签保留，不动本地文件">给本页 ${untagged} 个没有 archive 标签的 bundle 补上</button></p>`
     : '';
   stage.innerHTML = `<h2 class="stage-title">UFS · ${esc(year)}</h2>
     <p class="stage-hint">${bundles.length} 个 bundle${legacy.entries.length ? ` · ${legacy.entries.length} 条旧分片条目` : ''}${bundleInfo.broken ? ` · ${bundleInfo.broken} 份 bundle 读取失败` : ''}${tagHint}。bundle 点开是只读快照树；本机来源可用时可从树页打开实时位置。</p>
@@ -2697,8 +2699,9 @@ async function tagArchivedBundle(bundleId, extra = []) {
 }
 
 /**
- * 早期 archive 因为 flush 卡住没写上标签：把本页还没有根标签的 bundle 补一个 archive。
- * 只动 /ufs 里的标签，不碰本地文件，也不改 bundle 内容。有标签的一律跳过。
+ * 早期 archive 因为 flush 卡住没写上 archive 标签：把本页缺这个标签的 bundle 补上。
+ * 已有其它标签（比如从本地带过来的 public）一律保留，只做并集；
+ * 只动 /ufs 里的标签，不碰本地文件，也不改 bundle 内容。
  */
 async function backfillArchiveTags(year) {
   const bundles = Array.isArray(ufsView?.bundles) ? ufsView.bundles : [];
@@ -2716,7 +2719,8 @@ async function backfillArchiveTags(year) {
     try {
       // eslint-disable-next-line no-await-in-loop -- 逐项读写标签片，进度可见
       const existing = await readUfsTags(connected, bundle.id);
-      if ((existing.get('') || []).length) {
+      const current = existing.get('') || [];
+      if (current.some((tag) => String(tag).toLowerCase() === 'archive')) {
         kept += 1;
         continue;
       }
@@ -2729,7 +2733,7 @@ async function backfillArchiveTags(year) {
     }
   }
   await flushUfs();
-  status(`已补 archive 标签 ${done} 个${kept ? `，原有 ${kept} 个有标签跳过` : ''}${failed ? `，${failed} 个失败${ufsTagError ? `（${ufsTagError}）` : ''}` : ''}`, failed > 0);
+  status(`已补 archive 标签 ${done} 个${kept ? `，本来就有 ${kept} 个` : ''}${failed ? `，${failed} 个失败${ufsTagError ? `（${ufsTagError}）` : ''}` : ''}`, failed > 0);
   if (current().kind === 'ufs') render(current()).catch(showError);
 }
 
