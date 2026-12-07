@@ -42,17 +42,47 @@ const hash = await index.hashFor('/data/photos/a.jpg', { size: 1024, mtimeMs: 12
 
 其他方法：`index.rememberHash(path, stat, hash)` 在写入阶段回填单条哈希；`index.invalidate(path)` 让一个目录及其子孙失效；`index.clear()` 删除整份索引。批量回填请用 `index.write([...])` 一次提交多条文件记录——逐条调用 `rememberHash()` 会反复重写索引，大目录上很慢。
 
+## 0.2：Source / Store / Service
+
+0.2 起三层分开，行为由 Source 声明的能力决定，而不是由平台分支决定：
+
+```js
+import { createNodeSource, createJsonStore, createIndexService } from 'dir-index';
+import { createSqliteStore } from 'dir-index/sqlite';   // 需要 Node >= 22.5
+
+const service = createIndexService({
+  source: createNodeSource(),                            // 读字节、给 descriptor
+  store: await createSqliteStore({ file: '/cache/dir-index.db' }),
+  concurrency: 4,
+});
+
+await service.hash('/data/a.jpg', { priority: 'publish' });   // → { hash, source: 'cache' | 'computed' | 'coalesced' }
+const summary = await service.scan('/data', { exactSize: false });
+// summary → { dirs, files, size, failed, asOf, exact, partial }
+await service.close();
+```
+
+几条必须知道的口径：
+
+- **`unknown` 一律重算**。descriptor 里 `mtimeMs` 为 `null`（平台拿不到）时不会拿旧 hash 顶替，宁可多读一次盘。
+- **`asOf` 不是装饰**。目录 mtime 只能证明子项集合没变，证明不了文件大小没变，所以复用出来的 `summary` 一律 `exact: false` 并带 `asOf`；要精确体积就传 `exactSize: true`。
+- **错误码只有六个**：`missing | permission | io | aborted | unsupported | closed`。失败不会被伪装成"未命中"。
+- **同键并发只读一次盘**；`signal` 中止只影响本订阅者。
+- 浏览器等平台没有目录 mtime，`capabilities.dirMtime: false` 时目录缓存自动降级为每次 `readdir`，其余行为不变。
+
+旧接口 `openDirIndex()` 仍然导出，但在 0.2 周期内会被移除。
+
 ## 缓存放在哪
 
-完全由调用方的 `cacheDir` 决定。包内不会写数据同步组、项目目录或任何业务路径。不传 `cacheDir` 时退化到 `defaultCacheDir()`：Windows 用 `LOCALAPPDATA`，其他平台用 `XDG_CACHE_HOME` 或 `~/.cache`。
+完全由调用方指定：JSON 后端要 `dir`，SQLite 后端要 `file`。包内不会写数据同步组、项目目录或任何业务路径。
 
-磁盘布局：
+JSON 后端的磁盘布局：
 
 ```
-<cacheDir>/dir-index/<volumeId>/<root+options 的哈希>/
-  meta.json                 版本 / 根路径 / 选项 / 更新时间 / 分片清单
-  shards/<sha1>.json        { dirs: {...}, files: {...} }
+<dir>/shards/<sha1(key) 前两位>.jsonl    一行一条记录，写入走 .tmp + rename
 ```
+
+SQLite 后端就是一个数据库文件（另外有 WAL 产生的 `-wal` / `-shm`）。读的时候以目录里实际存在的分片为准，没有中心清单，所以并发实例之间不会互相抹掉对方写的分片。
 
 分片按相对路径第一段，避免单个 JSON 过大。写操作先落 `.tmp` 再 rename；缓存损坏或过期一律当作未命中，调用方回退全量扫描，不会抛异常。
 
@@ -71,7 +101,9 @@ const hash = await index.hashFor('/data/photos/a.jpg', { size: 1024, mtimeMs: 12
 
 ## 发布
 
-zip-browser 已按 registry 版本接入（`"dir-index": "^0.1.1"`），不再依赖 `file:` 链接。改包源码后需要发版才会进入主项目；调试阶段可临时改回 `file:packages/dir-index`。
+zip-browser 已按 registry 版本接入（`"dir-index": "^0.2.0"`），不再依赖 `file:` 链接。改包源码后需要发版才会进入主项目；调试阶段可临时改回 `file:packages/dir-index`。
+
+注意发布顺序：`0.2.0` 必须先发到 registry，主项目的 `^0.2.0` 才能装上；发之前在本机调试请用 `node_modules/dir-index` 指向 `packages/dir-index` 的 Junction，发完再还原成 registry 版本。
 
 **首次发布是新包的特殊路径**：npm 的 trusted publisher 只能配置在已经存在的包上，所以 `0.1.0` 不能直接走 OIDC。
 
@@ -79,7 +111,7 @@ zip-browser 已按 registry 版本接入（`"dir-index": "^0.1.1"`），不再�
 2. 发布成功后到 npmjs.com → Packages → `dir-index` → Settings → Trusted publishing，添加 GitHub Actions publisher：owner `weijia`、repo `zip-browser`、workflow 文件名 `dir-index.yml`，并允许 `npm publish`。
 3. 之后的版本更新 `CHANGELOG.md`、bump `package.json` 的 `version`，推送 tag `dir-index-v<version>`；workflow 会用 OIDC 发布。新配置的 trusted publisher 需要在 2 天内完成首次成功发布。
 
-`0.1.1` 已由 CI 通过 OIDC 发布成功（带 provenance 证明），后续版本照第 3 步走即可。注意 npm registry 会提示「being processed」，通常 1–3 分钟后版本才可查询。
+`0.1.1` 已由 CI 通过 OIDC 发布成功（带 provenance 证明）。`0.2.0` 的代码已就绪，推 tag `dir-index-v0.2.0` 即由同一条 workflow 发布；发布前主项目的 `^0.2.0` 只有靠本地链接才能装上。注意 npm registry 会提示「being processed」，通常 1–3 分钟后版本才可查询。
 
 若信任配置写错（owner/repo/workflow 三者任一不符），publish 步骤会直接失败；`provider` 与 `repository` 字段创建后不可编辑，只能删除重建该 publisher。
 

@@ -73,6 +73,29 @@
 | 模块 | 职责 |
 |---|---|
 | `server/scan-jobs.js` | 目录体积/树扫描任务，NDJSON 进度流，结果写本机缓存（不进同步组） |
+| `server/index-service.js` | 按「缓存目录 + 卷」持有 `IndexService` 单例；所有 hash 入口与统计都从这里取 |
+| `server/dir-index-store.js` | 本机缓存位置、卷隔离与键签名；目录级缓存仍在沿用 `dir-index` 0.1 的 `openScanIndex` |
+| `packages/dir-index` | 独立发布的 npm 包 `dir-index`：只做「缓存还能不能用」的判定与读写，不遍历磁盘 |
+
+`dir-index` 0.2 把包拆成三层，行为由 Source 声明的能力决定，不由平台分支决定：
+
+* **Source**（`createNodeSource`）：读字节、给 descriptor（`{ kind, size, mtimeMs, ino }`）与 `capabilities`。能力缺失时 descriptor 字段必须是 `null`，不能拿真实值冒充——`dirMtime: false` 的平台（浏览器）连目录 mtime 都不该有。
+* **Store**（`createJsonStore` / `createSqliteStore`）：只存取记录，不做判定。JSON 后端一个分片一个文件（`sha1(key)` 前两位），写走 `.tmp` + rename，Windows 上对 `EPERM/EBUSY/EACCES` 退让重试。
+* **Service**（`createIndexService`）：唯一知道「什么算可以用」的一层。同键并发只读一次盘，`publish/scan/background` 三档优先级排队，`signal` 中止只影响本订阅者。
+
+几条不可违背的口径：
+
+* **`unknown` 一律重算**。descriptor 里 `mtimeMs` 为 `null` 表示「这个平台拿不到」，此时不能返回缓存值，只能重扫。`stale` 同理。
+* **`asOf` 不是装饰**。目录 mtime 只证明子项集合没变，证明不了文件大小没变（NTFS 上追写、truncate 都不更新目录 mtime）。所以凡是从索引或汇总缓存里复用出来的体积，一律 `exact: false` 并带 `asOf`；`asOf` 取被复用子树里最早的那个时刻，一路冒泡到根。要「现在多大」就传 `exactSize: true`，逐层重算、不复用。
+* **错误码只有六个**：`missing | permission | io | aborted | unsupported | closed`。失败不会被伪装成「未命中」。
+* **哈希与体积分开**。哈希是内容事实，键里只有卷，manifest 扫描、UFS 采集、复制校验、发布补算算的是同一件事，必须落在同一份索引里；目录体积汇总的键里要带扫描根、`maxDepth`、规则版本。
+
+缓存分两种，不要混用：
+
+* **内容哈希索引**（`server/index-service.js` → `hashOf` / `hashHexOf`）：按卷共用。哈希是惰性的，没命中且调用方确实要 hash 时才读文件，算完回填；UFS 采集默认 `hash: false` 只取目录树与体积，缺 hash 的节点在界面上标「待补算」，留给发布阶段补。
+* **目录级缓存**（`openScanIndex`）：给 `scan-jobs` 用，逐层比 mtime，未变子树直接回放汇总，脏目录连祖先一起重算。回放出来的记录 `exact: false`，`asOf` 保留原值，因此页面上显示的是「截至某时」而不是「现在」。
+
+旧表面 `openDirIndex` / `openScanIndex` 仍在（`scan-jobs` 的逐目录 batch、超时与 `totalSizeOnDisk` 还没迁到 Service），0.2 周期内保留，迁完即删。
 
 ### 2.6 网盘登记与配额
 
@@ -547,6 +570,7 @@ HTTP 分三组（共 39 条路由）：
 8. **数据组由浏览器连、server 只管本机**：server 出问题不会污染云端，云端凭据也不必落到 server 磁盘。
 9. **副本记录读取逐组兜底、按已知目标直读**：写回与读回可能不在同一个 app-data 组（换过组、组重建、两个实例并存）。只读选中组时，「账写在别处」会表现成「搬完了但副本数没增加」，接着把已经搬过的文件又列成待办。读侧因此把所有已加载的数据组都读一遍再合并（`readCopyRecordsFromGroups`），按 `id` 去重、同 id 以 `publishedAt` 新的为准，并在有多个组给出记录时明确写进降级提示。另外 `copies/` 这层的目录列表可能落后：新建的目标目录第一次出现时不一定列得到，只按列表遍历会整个目标都漏掉，所以配置里已经点名的目标（层的挂盘、磁盘字典的键）按路径直接读（`extraTargets`）。同理，`copies/` 读失败不再静默当空——只有 `ENOENT/ENOTDIR/404` 才算「还没有副本」，其它错误必须冒出来。
 10. **UFS 文件行显示分层副本，且「账没读到」不许写成 0**：分层页与 UFS 树看的是同一份 `copies/` 事实，读法收在 `web/copies-lookup.js`（`readCopiesAll`），行上按 `fileKey` 查（`file-copy-ui.js` 的 `ufsCopyFactBadgeHtml`），显示「副本 N · C: D:」。未连数据组时 `copyIndex` 为 `null`，行上显示「副本 ?」——显示 0 等于断言「一份副本都没有」。同理，分层页在没连组时只说「同步组还没连上」，不再说「数据链路是通的，只缺配置」（`composeTierView` 的 `noGroup`）。
+11. **`dir-index` 分三层，判定权收进 Service**：判定散在调用方就会各自漂移——同一个 `unknown` 有人当缓存命中、有人当未命中。所以 descriptor → 判定的唯一算法留在包里；Server 只声明能力，Store 只管存取。代价是包必须承认「能力可能缺失」，`mtimeMs: null` 是合法状态而不是错误。
 
 ## 8. 已知设计债
 
@@ -554,5 +578,6 @@ HTTP 分三组（共 39 条路由）：
 - `sameVolume()` 只比 `path.parse().root`（盘符），判的是硬链接合法性，不是副本独立性。
 - `sanitizeRegistry` 会丢弃没有对应 kind 的标识（如 `\\.\PHYSICALDRIVEn`），物理盘无法成为一等身份。
 - 主机 canonical 优先级在两处实现不一致。
+- `scan-jobs` 的目录级缓存仍走 `dir-index` 0.1 的 `openScanIndex`：它比 Service 多需要「逐目录 batch（带 parent/depth）、`totalSizeOnDisk`、每任务超时」，所以 0.2 的表面还没能替掉它。`src/indexer.js` 与 `openScanIndex` 因此暂不删除，等这批信息迁进 Service 后一起清。
 - `host-disks.v2.json` 的 `telemetry.diskId` 被填成卷 ID，而归并逻辑把它当归并键。
 - 清单同步的幂等修复未合入主干。

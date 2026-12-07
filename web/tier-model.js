@@ -298,7 +298,7 @@ export function physicalDiskOf(hostInfo) {
     if (!disk || typeof disk !== 'object') continue;
     const id = String(disk.diskNumber ?? index);
     const key = `pd:${str(disk.serial) || id}`;
-    const entry = { label: `盘#${id}`, model: str(disk.model).trim(), key };
+    const entry = { label: `盘#${id}`, serial: str(disk.serial), model: str(disk.model).trim(), key };
     for (const volumeId of asArray(disk.volumeIds)) {
       map.set(str(volumeId).toLowerCase(), entry);
     }
@@ -889,6 +889,9 @@ export function buildFleet({ identity, hostInfo } = {}) {
     const row = isLocalVolume ? usage[letter || letterByVolume.get(volumeId.toLowerCase())] : null;
 
     const diskIds = asArray(volume?.links?.diskIds).map(str).filter(Boolean);
+    // 卷在哪块盘上，以本机实测（hostinfo.physicalDisks）为准：注册表里的 links.diskIds
+    // 是历史写入的，插拔、换口之后会指错盘。远端主机拿不到实测，才退回注册表。
+    const measuredDisk = physicalMap.get(volumeId.toLowerCase());
     const sizeBytes = row ? bytesOf(row.sizeBytes) : null;
     volumeRows.push({
       volumeId,
@@ -900,7 +903,10 @@ export function buildFleet({ identity, hostInfo } = {}) {
       suspectSize: suspectVolumeSize(sizeBytes),
       freeBytes: row ? bytesOf(row.freeBytes) : null,
       usedPercent: row?.usedPercent == null ? null : num(row.usedPercent, 0) * 100,
-      diskId: diskIds[0] || (isLocalVolume ? (physicalMap.get(volumeId.toLowerCase())?.label || '') : ''),
+      // 实测优先：序列号 → 注册表 links → 实测的「盘#N」兜底。
+      // 卷表这列跟「磁盘」表用同一个标识（序列号），两处对得上才谈得上「同一块盘」。
+      diskId: measuredDisk?.serial || diskIds[0] || (isLocalVolume ? (measuredDisk?.label || '') : ''),
+      diskIdFromHostInfo: Boolean(measuredDisk?.serial),
     });
     for (const id of diskIds) if (!group.disks.includes(id)) group.disks.push(id);
   }
@@ -1132,6 +1138,8 @@ export function groupActions(queue) {
     const rel = str(row.rel);
     const cut = rel.lastIndexOf('/');
     const dir = cut >= 0 ? rel.slice(0, cut) : '';
+    const bundleRel = str(row.bundleId).replace(/^vol:[^/]+[/\\]/, '').replace(/\\/g, '/');
+    const relDir = [bundleRel, dir].filter(Boolean).join('/');
     const key = [str(row.sourceVolumeId), str(row.bundleId), str(row.year), dir, str(row.to), str(row.diskId)].join('|');
     let group = groups.get(key);
     if (!group) {
@@ -1150,6 +1158,8 @@ export function groupActions(queue) {
         targetUsedPercent: row.targetUsedPercent ?? null,
         targetMaxPercent: row.targetMaxPercent ?? null,
         sourceDir: '',
+        // 相对源卷根的目录：树按它分段铺，apps 下十几个单文件 bundle 才会收进同一个 apps。
+        relDir,
         rows: [],
         fileCount: 0,
         sizeBytes: 0,
@@ -1178,7 +1188,90 @@ export function groupActions(queue) {
 }
 
 /**
- * 某一棵目录子树里的所有组（含这一层自己的组）。
+ * 同盘副本 → 可执行组：每一份该挪的副本按「源盘 + 目录」合成一组。
+ *
+ * 组形状与 groupActions 一致（同一棵树、同一套按钮），只是执行口径不同：
+ * 这里的按钮是「挪」——复制到目标盘的同层同年同路径，写好新 active、再删旧的进回收站；
+ * 不是「再写一份副本」。`spreadMove` 里带齐 runMigrateDir 要的五项。
+ */
+export function spreadActionGroups(rows, { physicalOf, deviceByDisk } = {}) {
+  const groups = [];
+  for (const row of asArray(rows)) {
+    const perDir = new Map();
+    for (const place of asArray(row.move)) {
+      // 盘上路径形如 Archive/2026/vol_A401/Users/…：前两段是层和年，不是源目录。
+      const onDisk = String(place.remotePath || '').replace(/\\/g, '/');
+      const segments = onDisk.split('/').filter(Boolean);
+      if (segments.length < 2) continue;
+      const dirRel = segments.slice(0, -1).join('/');
+      // 树上的相对路径要和普通待写组同一口径：`<层>/<年>/vol_<源卷>/…` 里前面这截是落点骨架，
+      // 真实源目录从 vol_ 之后算起，否则同一个目录会分成两枝。
+      const relFrom = /^vol_/.test(segments[2] || '') ? 3 : 2;
+      const relDir = segments.slice(relFrom, -1).join('/');
+      const key = `${place.diskId}|${dirRel}`;
+      if (!perDir.has(key)) {
+        perDir.set(key, {
+          fromDiskId: str(place.diskId),
+          fromLetter: str(place.letter),
+          dirRel,
+          relDir,
+          year: segments[1] || '',
+          files: [],
+        });
+      }
+      perDir.get(key).files.push({
+        fileKey: str(place.fileKey) || str(row.fileKey),
+        remotePath: onDisk,
+        contentHash: str(place.contentHash),
+        size: num(place.size, 0),
+      });
+    }
+    for (const move of perDir.values()) {
+      const target = asArray(row.targets).find((item) => item?.diskId && item?.letter);
+      if (!target || !move.files.length) continue;
+      if (str(target.diskId) === move.fromDiskId) continue;
+      const device = deviceByDisk?.get?.(str(target.diskId)) || null;
+      const label = str(row.dirLabel) || move.dirRel;
+      groups.push({
+        key: `spread|${str(row.fileKey)}|${move.fromDiskId}|${move.dirRel}|${str(target.diskId)}`,
+        kind: 'spread',
+        volumeId: str(row.sourceVolumeId),
+        bundleId: str(row.bundleId),
+        year: move.year,
+        dir: move.dirRel,
+        relDir: move.relDir || move.dirRel,
+        sourceDir: label,
+        path: label,
+        tier: str(row.tier),
+        diskId: str(target.diskId),
+        targetLetter: str(target.letter),
+        targetFreeBytes: device?.freeBytes ?? null,
+        targetSizeBytes: device?.sizeBytes ?? null,
+        targetUsedPercent: device?.usedPercent ?? null,
+        targetMaxPercent: device?.maxPercent ?? null,
+        rows: [],
+        fileCount: move.files.length,
+        sizeBytes: move.files.reduce((sum, file) => sum + file.size, 0),
+        executableCount: move.files.length,
+        blockedCount: 0,
+        executable: true,
+        physicalDisk: physicalOf ? physicalOf(str(target.diskId)) : null,
+        samePhysicalDisk: false,
+        spreadMove: {
+          fromDiskId: move.fromDiskId,
+          fromLetter: move.fromLetter,
+          toDiskId: str(target.diskId),
+          toLetter: str(target.letter),
+          dirRel: move.dirRel,
+          files: move.files,
+        },
+      });
+    }
+  }
+  return groups;
+}
+
+/**
  *
  * 组是按「目录 + 目标层」收拢的，父目录自己没有待写文件就不会有组，所以「从顶层搬」
  * 只能靠子树：按路径前缀把子孙目录的组全捞出来。path 是 `bundleId` 或
@@ -1187,9 +1280,15 @@ export function groupActions(queue) {
 export function subtreeGroups(groups, path) {
   const base = str(path).replace(/\/+$/, '');
   if (!base) return [];
+  const pathOf = (group) => {
+    const dir = String(group.relDir || '').replace(/^\/+|\/+$/g, '');
+    const volume = str(group.volumeId);
+    const volumeKey = volume.startsWith('vol:') ? volume : `vol:${volume}`;
+    return dir ? `${volumeKey}/${dir}` : volumeKey;
+  };
   return asArray(groups)
     .filter((group) => {
-      const groupPath = `${str(group.bundleId)}${group.dir ? `/${group.dir}` : ''}`;
+      const groupPath = pathOf(group);
       return groupPath === base || groupPath.startsWith(`${base}/`);
     })
     .sort((a, b) => String(a.bundleId).localeCompare(String(b.bundleId))
@@ -1670,14 +1769,23 @@ export function dashboardView(input = {}) {
           const freeBytes = row ? bytesOrNull(row.freeBytes) : null;
           return sizeBytes && freeBytes != null ? freeBytes / sizeBytes : null;
         },
+        // 「同盘副本」要判断能不能真的散开：给判定层它这一层登记了哪些卷、各在哪块物理盘。
+        tierDisksOf: (tierId) => asArray(cfg.tierById.get(tierId)?.disks).map((diskId) => ({
+          diskId: str(diskId),
+          letter: letterByVolume.get(bareDiskId(diskId)) || '',
+          physicalKey: physicalOf(diskId)?.key || '',
+        })),
       });
     } catch (error) {
       degraded.push(`冗余副本算不出来：${error?.message || error}`);
     }
   }
 
-  // 副本对账：账上写着 active、盘上未必还有。
-  // 只按「本机的卷」聚合：网盘（net:…）不是本机路径，没法用 /api/list 核对；
+  // 同盘副本也要进「按目录搬」：判定出来了却没有入口，等于让人自己开资源管理器去挪。
+  // 按「源盘 + 目录」合成可执行组，按钮走「复制校验 + 写新盘 + 删旧盘」的整目录搬迁。
+  for (const group of spreadActionGroups(redundancy?.spread, { physicalOf, deviceByDisk })) groups.push(group);
+
+  // 副本对账：账上写着 active、盘上未必还有。  // 只按「本机的卷」聚合：网盘（net:…）不是本机路径，没法用 /api/list 核对；
   // 没有盘符的卷一律按「未挂载」处理——对账时跳过，宁可漏判，也不能把「盘没插」
   // 当成「文件没了」，一张 deleted 记错会把真的那份副本从账上抹掉。
   const reconcile = { disks: [], records: 0, bytes: 0 };

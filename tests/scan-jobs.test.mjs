@@ -118,6 +118,58 @@ test('scan-jobs：batch 回传子目录子树汇总，缓存重放也不丢子�
   assert.ok(replayDirs.some((row) => row.path.toLowerCase() === path.join(work, 'sub').toLowerCase()));
 });
 
+test('scan-jobs：复用汇总带 asOf 且 exact=false，exactSize 精算与全量一致', async () => {
+  const work = path.join(tempRoot, 'asof-work');
+  await fs.mkdir(path.join(work, 'sub'), { recursive: true });
+  await fs.writeFile(path.join(work, 'a.txt'), '12345');
+  await fs.writeFile(path.join(work, 'sub', 'b.txt'), '1234567');
+  allowDirectory(work);
+
+  const first = await mod.startScanJob([work], { refresh: true, timeoutMs: 0 });
+  const firstStatus = await waitForJob(first.jobId);
+  const firstResult = firstStatus.results[0];
+  assert.equal(firstResult.exact, true, '全量重扫就是精确值');
+  assert.ok(Number(firstResult.asOf) > 0, '汇总必须带 asOf');
+  assert.equal(firstResult.totalSize, 12);
+
+  // 目录没变：数字来自缓存，所以只能是「截至上次扫描」的快照。
+  const second = await mod.startScanJob([work], { useSummaryCache: false, timeoutMs: 0 });
+  const secondStatus = await waitForJob(second.jobId);
+  const secondResult = secondStatus.results[0];
+  assert.ok(secondStatus.reusedDirs >= 1, '未变化时必须走索引回放');
+  assert.equal(secondResult.exact, false);
+  assert.equal(secondResult.asOf, firstResult.asOf, 'asOf 必须是那份缓存的时刻');
+  assert.equal(secondResult.totalSize, 12);
+
+  // 明确要精确值：不复用汇总，逐层重算。
+  const exact = await mod.startScanJob([work], {
+    useSummaryCache: false, exactSize: true, timeoutMs: 0,
+  });
+  const exactStatus = await waitForJob(exact.jobId);
+  const exactResult = exactStatus.results[0];
+  assert.equal(exactStatus.reusedDirs, 0, 'exactSize 不允许复用汇总');
+  assert.equal(exactResult.exact, true);
+  assert.equal(exactResult.totalSize, 12);
+  assert.equal(exactResult.fileCount, 2);
+});
+
+test('scan-jobs：汇总缓存重放的结果也是快照（exact=false）', async () => {
+  const work = path.join(tempRoot, 'snapshot-work');
+  await fs.mkdir(work, { recursive: true });
+  await fs.writeFile(path.join(work, 'x.txt'), 'xyz');
+  allowDirectory(work);
+
+  const first = await mod.startScanJob([work], { refresh: true, timeoutMs: 0 });
+  const firstStatus = await waitForJob(first.jobId);
+  assert.equal(firstStatus.results[0].exact, true);
+
+  const second = await mod.startScanJob([work], { timeoutMs: 0 });
+  assert.equal(second.cached, true, '两分钟内的完整统计直接复用');
+  const secondStatus = await waitForJob(second.jobId);
+  assert.equal(secondStatus.results[0].exact, false);
+  assert.equal(secondStatus.results[0].asOf, firstStatus.results[0].asOf);
+});
+
 test('scan-jobs：逐层 mtime 校验后只重扫变化分支，未变子树从索引回放', async () => {
   const work = path.join(tempRoot, 'incremental-work');
   await fs.mkdir(path.join(work, 'sub', 'deep'), { recursive: true });

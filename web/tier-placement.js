@@ -512,6 +512,7 @@ export function planRedundancy({
   letterOf: letterOfDisk = () => '',
   onlineOf = () => null,
   freeRatioOf = () => null,
+  tierDisksOf = () => [],
 } = {}) {
   const phys = (diskId) => str(physicalKeyOf(diskId));
   const stateOf = (item) => {
@@ -523,6 +524,7 @@ export function planRedundancy({
   };
 
   const rows = [];
+  const spreadRows = [];
   const skipped = [];
   for (const diff of asArray(diffs)) {
     const spec = diff?.spec || {};
@@ -583,6 +585,78 @@ export function planRedundancy({
     const needCopies = Math.max(0, wantTotal - (sourceTier && wantByTier.has(sourceTier) ? 1 : 0));
     const haveCopies = perTier.reduce((sum, entry) => sum + entry.copies, 0);
     const budget = Math.max(0, haveCopies - needCopies);
+
+    // 同盘副本：`offsite` 的层要的不只是「份数够」，还要物理上分开。份数够了、几份却全挤在
+    // 同一块物理盘上，数量上达标、隔离上不达标——那块盘坏一次就同时丢两份。
+    // 这类既不能撤（份数不能少），也不是待写差量（份数不用补），所以单列一类。
+    for (const entry of perTier) {
+      const { tier, wanted, present } = entry;
+      if (wanted.offsite !== true) continue;
+      const wantCount = num(wanted.count, 0);
+      if (wantCount < 2) continue;
+      // 份数正好才谈得上「散得开不开」：多了是冗余（先撤），少了是待写差量（先补）。
+      if (present.length !== wantCount) continue;
+      const byPhys = new Map();
+      for (const item of present) {
+        const key = phys(item.diskId) || str(item.diskId);
+        if (!byPhys.has(key)) byPhys.set(key, []);
+        byPhys.get(key).push(item);
+      }
+      if (byPhys.size >= wantCount) continue;
+      const tierDisks = asArray(tierDisksOf(tier));
+      const tierPhys = new Set(tierDisks.map((item) => str(item.physicalKey)).filter(Boolean));
+      // 层里只登记了一块物理盘：挪无可挪，报出来只是噪音。
+      if (tierPhys.size < 2) continue;
+      const targets = tierDisks
+        .filter((item) => str(item.physicalKey) && !byPhys.has(str(item.physicalKey)))
+        // 到/超水位的盘收不了新副本（落点盘 90% 硬拒），别把它列进「可挪到」——
+        // 列了也搬不过去，等于给一句做不到的建议。
+        .filter((item) => {
+          const freeRatio = freeRatioOf(item.diskId);
+          return freeRatio == null || freeRatio >= 0.1;
+        })
+        .map((item) => ({ diskId: str(item.diskId), letter: letterOfDisk(item.diskId) || str(item.letter) }))
+        .sort((a, b) => a.letter.localeCompare(b.letter));
+      if (!targets.length) continue;
+      // 每块物理盘各留一份（核验时间新的优先），多出来的才是该挪走的。
+      const kept = [];
+      const move = [];
+      for (const items of byPhys.values()) {
+        const sorted = [...items].sort((a, b) => verifiedOf(b) - verifiedOf(a));
+        kept.push(sorted[0]);
+        move.push(...sorted.slice(1));
+      }
+      const placeOf = (item) => ({
+        recordId: str(item.record?.id),
+        // 要能真的搬这一份：执行器按 fileKey + remotePath 定位副本。
+        fileKey: str(diff?.fileKey),
+        diskId: str(item.diskId),
+        letter: letterOfDisk(item.diskId) || '',
+        remotePath: str(item.record?.remotePath),
+        size: num(item.record?.size, 0),
+        contentHash: str(item.record?.contentHash),
+      });
+      spreadRows.push({
+        fileKey: str(diff?.fileKey),
+        name: str(spec.name),
+        rel: str(spec.rel),
+        dir: str(spec.rel).replace(/\\/g, '/').split('/').slice(0, -1).join('/'),
+        dirLabel: dirLabelOf(bundleRelOf(spec.bundleId), str(spec.rel).replace(/\\/g, '/').split('/').slice(0, -1).join('/')),
+        bundleId: str(spec.bundleId),
+        bundleRel: bundleRelOf(spec.bundleId),
+        sourceVolumeId: str(spec.sourceVolumeId),
+        size: num(spec.size, 0),
+        tier,
+        want: wantCount,
+        have: present.length,
+        physicalCount: byPhys.size,
+        disks: present.map((item) => letterOfDisk(item.diskId)).filter(Boolean),
+        keep: kept.map(placeOf),
+        move: move.map(placeOf),
+        targets,
+        reason: 'same-physical-disk',
+      });
+    }
 
     const tierPlans = [];
     for (const entry of perTier) {
@@ -649,6 +723,14 @@ export function planRedundancy({
       allow -= 1;
     }
 
+    // 这个文件还欠哪几层、各欠几份：capped 行要写清「多出来的这份该挪去哪」，否则只写
+    // 「得留着」等于让人猜。原版已经顶掉的那份不算欠。
+    const shortfalls = [];
+    for (const entry of perTier) {
+      const desired = num(entry.wanted.count, 0);
+      if (desired > entry.have) shortfalls.push({ tier: entry.tier, missing: desired - entry.have, have: entry.have });
+    }
+
     for (const plan of tierPlans) {
       const { tier, wanted, present, stale, have, surplus, thin, kept } = plan;
       const drop = plan.drop;
@@ -660,6 +742,8 @@ export function planRedundancy({
         dir: str(spec.rel).replace(/\\/g, '/').split('/').slice(0, -1).join('/'),
         year: str(spec.year),
         bundleId: str(spec.bundleId),
+        bundleRel: bundleRelOf(spec.bundleId),
+        dirLabel: dirLabelOf(bundleRelOf(spec.bundleId), str(spec.rel).replace(/\\/g, '/').split('/').slice(0, -1).join('/')),
         sourceVolumeId: str(spec.sourceVolumeId),
         size: num(spec.size, 0),
         tier,
@@ -671,6 +755,8 @@ export function planRedundancy({
         thin,
         stale,
         capped,
+        // 超额但被总账夹住时，这几份的正当去处；空数组表示没有别的层在等。
+        cappedTo: capped > 0 ? shortfalls : [],
         // 撤不了的那条为什么撤不了：页面按原因归堆，别把「只有原版」和「账上有盘上没有」混成一句。
         heldReason: drop.length ? '' : capped > 0 ? 'capped' : stale > 0 ? 'stale' : present.length === 1 && present[0].source === true ? 'source-only' : 'other',
         drop: drop.map((item) => ({
@@ -694,7 +780,7 @@ export function planRedundancy({
   // 按文件收拢：一个文件在几层上都有多余，页面只占一行。
   const byFile = new Map();
   for (const row of rows) {
-    if (!byFile.has(row.fileKey)) byFile.set(row.fileKey, { fileKey: row.fileKey, name: row.name, rel: row.rel, dir: row.dir, year: row.year, bundleId: row.bundleId, sourceVolumeId: row.sourceVolumeId, size: row.size, tiers: [] });
+    if (!byFile.has(row.fileKey)) byFile.set(row.fileKey, { fileKey: row.fileKey, name: row.name, rel: row.rel, dir: row.dir, dirLabel: row.dirLabel, year: row.year, bundleId: row.bundleId, bundleRel: row.bundleRel, sourceVolumeId: row.sourceVolumeId, size: row.size, tiers: [] });
     byFile.get(row.fileKey).tiers.push(row);
   }
   const files = [...byFile.values()];
@@ -702,26 +788,34 @@ export function planRedundancy({
     file.droppable = file.tiers.reduce((sum, row) => sum + row.droppable, 0);
     file.surplus = file.tiers.reduce((sum, row) => sum + row.surplus, 0);
     file.stale = file.tiers.reduce((sum, row) => sum + row.stale, 0);
+    file.capped = file.tiers.reduce((sum, row) => sum + (Number(row.capped) || 0), 0);
     file.thin = file.tiers.some((row) => row.thin);
     file.dropBytes = file.tiers.reduce((sum, row) => sum + row.drop.reduce((bytes, item) => bytes + item.size, 0), 0);
-    file.status = file.droppable > 0 ? 'redundant' : file.surplus > 0 ? (file.stale > 0 ? 'stale' : 'locked') : 'ok';
+    // capped 要排在 stale 前面：stale 说的是「账上有盘上没有」，capped 说的是「这份该留着别删」，
+    // 后者才是这批行当前的状态；混成 stale 会读成「先去对账然后把多的删掉」。
+    file.status = file.droppable > 0
+      ? 'redundant'
+      : file.capped > 0 ? 'capped' : file.surplus > 0 ? (file.stale > 0 ? 'stale' : 'locked') : 'ok';
   }
   const actionable = files.filter((file) => file.droppable > 0);
-  // 页面只展开「真能撤」和「份数够但不够散」两类；「账上多、盘上没有」和「只有原版」都属于
-  // 说得出但不能动手的，单独放 held，供空态与提示条用，别混进可操作列表。
-  const surface = rows.filter((row) => row.droppable > 0 || row.thin);
-  const held = rows.filter((row) => row.droppable === 0 && !row.thin && row.surplus > 0);
+  // 页面展开三类：真能撤的、份数够但不够散的、超额但被总账夹住的。
+  // 第三类必须露出来——它是「这个目录账面多一份，但该挪不该删」的唯一入口；
+  // 只归进 held 那一句空话，用户就永远找不到自己那个目录。
+  const surface = rows.filter((row) => row.droppable > 0 || row.thin || row.capped > 0);
+  const held = rows.filter((row) => row.droppable === 0 && !row.thin && !(row.capped > 0) && row.surplus > 0);
 
   // 按目录聚合：人对「哪一批该清」的直觉是目录，判定仍是文件。
   const groups = new Map();
   for (const row of rows) {
     if (!row.droppable) continue;
-    const key = `${row.sourceVolumeId}\u0000${row.year}\u0000${row.dir}`;
+    const key = `${row.sourceVolumeId}\u0000${row.bundleId}\u0000${row.year}\u0000${row.dir}`;
     if (!groups.has(key)) {
       groups.set(key, {
         key,
-        name: row.dir.split('/').pop() || row.dir || '(根目录)',
+        name: row.dirLabel || dirLabelOf(row.bundleRel, row.dir),
         dir: row.dir,
+        dirLabel: row.dirLabel,
+        bundleRel: row.bundleRel,
         year: row.year,
         bundleId: row.bundleId,
         sourceVolumeId: row.sourceVolumeId,
@@ -744,17 +838,33 @@ export function planRedundancy({
     .sort((a, b) => (b.bytes - a.bytes) || a.dir.localeCompare(b.dir));
 
   // 层外副本：账上有这几份，但它们的盘没登记层，折算不出 tier，参与不了份数判定。
-  // 单独汇总一句「有几份、多大、在哪几块盘」，否则页面上什么都看不见，用户会以为账是空的。
-  // `unmapped` 是连盘符都换不出来的（网盘、或本机不认识的卷），跟「盘符有、层没登记」不是一回事。
-  const offTier = { copies: 0, bytes: 0, disks: [], unmapped: 0 };
+  // 必须拆成两件事说：`有盘符、层没登记`（勾一下盘就能修，属于配置缺口）和
+  // `连盘符都没有`（网盘目标，本来就不该进份数判定，说一句让人别去找）。
+  // 混成一个数字，用户看到的「554 份」里既有该修的、也有永远修不了的，等于什么都没说。
+  const offTier = {
+    copies: 0,
+    bytes: 0,
+    disks: [],
+    mappedCopies: 0,
+    mappedBytes: 0,
+    unmappedCopies: 0,
+    unmappedBytes: 0,
+  };
   const offTierDisks = new Set();
   for (const diff of asArray(diffs)) {
     for (const item of asArray(diff?.offTier)) {
+      const size = num(item.size, 0);
       offTier.copies += 1;
-      offTier.bytes += num(item.size, 0);
+      offTier.bytes += size;
       const letter = letterOf(letterOfDisk(item.diskId) || item.letter);
-      if (letter) offTierDisks.add(letter);
-      else offTier.unmapped += 1;
+      if (letter) {
+        offTierDisks.add(letter);
+        offTier.mappedCopies += 1;
+        offTier.mappedBytes += size;
+      } else {
+        offTier.unmappedCopies += 1;
+        offTier.unmappedBytes += size;
+      }
     }
   }
   offTier.disks = [...offTierDisks].sort();
@@ -766,11 +876,41 @@ export function planRedundancy({
     groups: groupList,
     skipped,
     offTier,
+    // 同盘副本：份数够了但没散开。不是冗余（不能撤），只给「挪」的判断。
+    spread: spreadRows,
+    spreadCopies: spreadRows.reduce((sum, row) => sum + (row.move?.length || 0), 0),
     actionableFiles: actionable.length,
     droppableCopies: actionable.reduce((sum, file) => sum + file.droppable, 0),
     droppableBytes: actionable.reduce((sum, file) => sum + file.dropBytes, 0),
-    staleCopies: rows.reduce((sum, row) => sum + row.stale, 0),
+    // 账面超额但一份都没撤：标题不能说「0 个文件」，那会被读成「没有冗余」。
+    // 只数 rows（表里真露出来的那些）：全都是内部行时，标题写着「超额 88 份」、
+    // 表里却只有 3 行，人对不上账，反而更糊涂。被 held 挡住的另有一句说。
+    cappedCopies: surface.reduce((sum, row) => sum + (Number(row.capped) || 0), 0),
+    surplusCopies: surface.reduce((sum, row) => sum + row.surplus, 0),
+    staleCopies: surface.reduce((sum, row) => sum + row.stale, 0),
   };
+}
+
+/**
+ * bundle id 形如 `vol:A401-6B8F/Users/vivia/Documents/WIN系统专用`，后半截就是卷内路径。
+ * 目录列只显示 bundle 内相对路径时，bundle 根那一行会变成「(bundle 根)」——
+ * 人对着这个名字认不出是自己哪个目录，所以要把 bundle 名接在前面。
+ */
+function bundleRelOf(bundleId) {
+  const match = /^vol:[^/]+\/(.+)$/.exec(str(bundleId));
+  return match ? match[1] : '';
+}
+
+/**
+ * 目录列该写什么：bundle 名 + 目录在 bundle 内的相对位置。
+ * 只写相对位置的话，bundle 根那一行会是「(bundle 根)」，子目录只剩「2021版本」，
+ * 用户对着两个孤零零的子目录名没法把它和自己那个目录对上。
+ */
+function dirLabelOf(bundleRel, dir) {
+  const base = str(bundleRel).split('/').filter(Boolean).pop() || '';
+  const sub = str(dir).replace(/^\/+|\/+$/g, '');
+  if (!sub) return base || '(bundle 根)';
+  return base ? `${base}/${sub}` : sub;
 }
 
 function absOfDir(letter, dirRel, root) {

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { allowDirectory } from '../server/fs-service.js';
 import { scanPaths } from '../server/manifest-scan.js';
-import { openScanIndex, rememberFileHashes } from '../server/dir-index-store.js';
+import { hashInfoOf, closeIndexServices, getIndexService } from '../server/index-service.js';
 
 async function readShards(dir) {
   const out = [];
@@ -15,12 +15,14 @@ async function readShards(dir) {
     for (const entry of entries) {
       const full = path.join(abs, entry.name);
       if (entry.isDirectory()) await walk(full);
-      else if (entry.name.endsWith('.json')) out.push(await fs.readFile(full, 'utf8'));
+      else if (entry.name.endsWith('.jsonl')) out.push(await fs.readFile(full, 'utf8'));
     }
   }
   await walk(dir);
   return out.join('\n');
 }
+
+test.after(async () => { await closeIndexServices(); });
 
 test('manifest-scan：哈希结果落本机索引，重复扫描可直接复用', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'zb-manifest-hash-'));
@@ -40,33 +42,41 @@ test('manifest-scan：哈希结果落本机索引，重复扫描可直接复用'
     assert.ok(stored.includes(rows[0].hash), '哈希必须写进本机分片，而不是只留在进程内存');
     assert.ok(stored.includes(rows[1].hash));
 
+    const again = await hashInfoOf(rows[0].path, { cacheDir });
+    assert.equal(again.source, 'cache');
+
     const second = await scanPaths([root], { hash: true, recursive: true, cacheDir, timeoutMs: 0 });
     assert.deepEqual(
       second.files[root].map((row) => [row.path, row.hash]),
       rows.map((row) => [row.path, row.hash]),
     );
   } finally {
+    await closeIndexServices();
     await fs.rm(root, { recursive: true, force: true });
     await fs.rm(cacheDir, { recursive: true, force: true });
   }
 });
 
-test('rememberFileHashes：缺 type 的记录按文件补齐，不会被 write() 静默丢弃', async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'zb-remember-hash-'));
-  const cacheDir = path.join(os.tmpdir(), `zb-remember-hash-cache-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+test('索引重启后仍命中：hash 落在分片里，而不是只活在实例内存', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'zb-hash-persist-'));
+  const cacheDir = path.join(os.tmpdir(), `zb-hash-persist-cache-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   try {
     const file = path.join(root, 'a.txt');
     await fs.writeFile(file, 'alpha');
-    const stat = await fs.stat(file);
+    allowDirectory(root);
 
-    const first = await openScanIndex(root, { case: 'remember' }, cacheDir);
-    await rememberFileHashes(first, [{
-      path: file, size: stat.size, mtimeMs: stat.mtimeMs, hash: 'sha256:abcd',
-    }]);
+    const service = await getIndexService(file, { cacheDir });
+    const first = await service.hash(file);
+    assert.equal(first.source, 'computed');
 
-    const second = await openScanIndex(root, { case: 'remember' }, cacheDir);
-    assert.equal(await second.hashFor(file, stat), 'sha256:abcd');
+    // 模拟进程重启：关掉实例，重新从分片加载。
+    await closeIndexServices();
+    const reopened = await getIndexService(file, { cacheDir });
+    const second = await reopened.hash(file);
+    assert.equal(second.source, 'cache');
+    assert.equal(second.hash, first.hash);
   } finally {
+    await closeIndexServices();
     await fs.rm(root, { recursive: true, force: true });
     await fs.rm(cacheDir, { recursive: true, force: true });
   }

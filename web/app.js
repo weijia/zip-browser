@@ -575,15 +575,26 @@ function pickDirSummary(data, path) {
   return null;
 }
 
+function dirSizeAsOfText(info) {
+  const asOf = Number(info?.asOf);
+  if (!(asOf > 0)) return '';
+  const when = new Date(asOf);
+  const pad = (value) => String(value).padStart(2, '0');
+  return `${pad(when.getMonth() + 1)}-${pad(when.getDate())} ${pad(when.getHours())}:${pad(when.getMinutes())}`;
+}
+
 function dirSizeDetail(info) {
   const files = Number(info.fileCount) || 0;
   const partial = Boolean(info.partial || info.incomplete || info.sizePartial);
-  return `${files.toLocaleString('zh-CN')} 个文件 · 逻辑大小 ${sizeText(info.totalSize)} · 占用 ${sizeText(info.totalSizeOnDisk)}${partial ? ' · 部分不可读' : ''}`;
+  // exact=false 表示数字来自索引回放或汇总缓存，只是「截至那一刻」的快照。
+  const asOf = info.exact === false ? dirSizeAsOfText(info) : '';
+  const snapshot = info.exact === false ? ` · 快照${asOf ? `，截至 ${asOf}` : ''}（双击可精确重算）` : '';
+  return `${files.toLocaleString('zh-CN')} 个文件 · 逻辑大小 ${sizeText(info.totalSize)} · 占用 ${sizeText(info.totalSizeOnDisk)}${partial ? ' · 部分不可读' : ''}${snapshot}`;
 }
 
 function dirSizeCompact(info) {
   const files = Number(info.fileCount) || 0;
-  return `${files.toLocaleString('zh-CN')} 个文件 · ${sizeText(info.totalSize)}`;
+  return `${files.toLocaleString('zh-CN')} 个文件 · ${sizeText(info.totalSize)}${info.exact === false ? ' · 快照' : ''}`;
 }
 
 function paintDirSizeElement(element, value) {
@@ -592,15 +603,18 @@ function paintDirSizeElement(element, value) {
     element.textContent = '计算中…';
     element.title = '正在递归统计目录体积';
     element.classList.add('size-pending');
+    element.classList.remove('size-snapshot');
   } else if (value === 'error') {
     element.textContent = '大小读取失败';
     element.title = '目录体积读取失败，可稍后重试';
     element.classList.remove('size-pending');
+    element.classList.remove('size-snapshot');
   } else if (value && typeof value === 'object') {
     element.textContent = dirSizeCompact(value);
     element.title = dirSizeDetail(value);
     element.classList.remove('size-pending');
     element.classList.add('size-known');
+    element.classList.toggle('size-snapshot', value.exact === false);
   }
 }
 
@@ -635,6 +649,8 @@ function applyDirSizeCache() {
 }
 
 let activeDirSizeJob = null;
+// 明确要求「现在的体积」的目录：轮到它时带 exactSize，绕开所有缓存复用。
+const dirSizeExactQueue = new Set();
 
 async function flushDirSizeQueue() {
   if (dirSizeRunning || !dirSizeQueue.size) return;
@@ -643,6 +659,7 @@ async function flushDirSizeQueue() {
   const [next] = dirSizeQueue;
   dirSizeQueue.delete(next);
   const paths = [next];
+  const exactSize = dirSizeExactQueue.delete(next);
   dirSizeRunning = true;
   let jobId = '';
   let sawDone = false;
@@ -659,6 +676,7 @@ async function flushDirSizeQueue() {
       body: JSON.stringify({
         paths: paths.map((path) => ({ path })),
         timeoutMs: 0,
+        ...(exactSize ? { exactSize: true } : {}),
       }),
     });
     jobId = started?.jobId || '';
@@ -676,6 +694,8 @@ async function flushDirSizeQueue() {
               totalSize: Number(item.totalSize) || 0,
               totalSizeOnDisk: Number(item.totalSizeOnDisk) || 0,
               partial: Boolean(item.partial),
+              exact: item.exact !== false,
+              asOf: Number(item.asOf) || 0,
             });
             changed = true;
           }
@@ -710,6 +730,8 @@ async function flushDirSizeQueue() {
                 totalSize: Number(result.totalSize) || 0,
                 totalSizeOnDisk: Number(result.totalSizeOnDisk) || 0,
                 partial: Boolean(result.partial || result.incomplete || result.sizePartial),
+                exact: result.exact !== false,
+                asOf: Number(result.asOf) || 0,
               });
             } else if (!(cachedDirSize(path) && typeof cachedDirSize(path) === 'object')) {
               dirSizeCache.set(path, 'error');
@@ -762,6 +784,7 @@ function cancelActiveDirSizeScan(clearQueue = false) {
     // 离开这棵目录树就把还没轮到的目录丢掉，别在别的页面上继续压磁盘。
     for (const path of dirSizeQueue) {
       if (dirSizeCache.get(path) === 'pending') dirSizeCache.delete(path);
+      dirSizeExactQueue.delete(path);
     }
     dirSizeQueue.clear();
   }
@@ -794,6 +817,29 @@ function requestDirSize(path, name, notify = false) {
   updateDirSizeDisplays(path);
   scheduleDirSizeFlush();
 }
+
+// 快照上的双击：明确要「现在的体积」，绕开索引回放和汇总缓存。
+function requestDirSizeExact(path, name, notify = true) {
+  if (!path) return;
+  dirSizeCache.delete(path);
+  dirSizeCache.set(path, 'pending');
+  dirSizeExactQueue.add(path);
+  dirSizeQueue.add(path);
+  if (notify) dirSizeNotify.set(path, name || path);
+  updateDirSizeDisplays(path);
+  scheduleDirSizeFlush();
+}
+
+document.addEventListener('dblclick', (event) => {
+  const cell = event.target?.closest?.('.dir-size-cell[data-size-path]');
+  if (!cell) return;
+  const path = cell.dataset.sizePath;
+  const value = cachedDirSize(path);
+  // 只有快照需要重算；已经精确的值再双击没有意义。
+  if (!value || typeof value !== 'object' || value.exact === false) {
+    requestDirSizeExact(path, '', true);
+  }
+});
 
 // 「全选」：把当前页所有目录行排进队列。队列本身一次只跑一个目录，
 // 所以这里是「全部都要算，但一个一个来」，不会同时压目标磁盘。
@@ -2273,13 +2319,14 @@ function volumeSource(volumeId, rel) {
 /**
  * 一次请求递归采集目录：服务端流式返回目录/文件节点和文件 SHA-256。
  * 不再对每个子目录调用 /api/list，避免大目录产生请求爆炸。
+ * hash 默认关闭：采集只要目录树与体积，内容 hash 留到发布阶段按需补算。
  */
-async function collectUfsTreeFromServer(root, onProgress) {
+async function collectUfsTreeFromServer(root, onProgress, { hash = false } = {}) {
   const nodes = [];
   const seen = new Set();
   let summary = null;
   let failure = null;
-  await apiPostNdjson('/api/ufs/scan', { path: root }, {
+  await apiPostNdjson('/api/ufs/scan', { path: root, hash }, {
     onEvent(event) {
       if (!event || typeof event !== 'object') return;
       if (event.type === 'dirs' || event.type === 'files') {
@@ -2464,7 +2511,7 @@ async function removeTagsFromUfs(path, tags) {
 /** 采集一个本地文件/目录的 UFS 节点：目录走流式扫描，文件只算 hash。 */
 async function collectUfsPayload({ path, name, dir, mtime, size }) {
   if (dir) {
-    status(`正在采集 ${name} 的目录树并计算文件 hash…`);
+    status(`正在采集 ${name} 的目录树与体积（不读文件内容）…`);
     const collected = await collectUfsTreeFromServer(path, (event) => {
       const pieces = [
         `${Number(event.dirs) || 0} 个目录`,
@@ -2472,7 +2519,7 @@ async function collectUfsPayload({ path, name, dir, mtime, size }) {
         formatSize(Number(event.bytes) || 0),
       ];
       status(`正在采集 ${name}：${pieces.join(' · ')}`);
-    });
+    }, { hash: false });
     return { nodes: collected.nodes, summary: collected.summary, birthtime: null };
   }
   status(`正在计算 ${name} 的 SHA-256…`);
@@ -2812,6 +2859,11 @@ function ufsTreeHeaderHtml(view) {
   const hashFailed = hashFailedCount > 0
     ? `<button type="button" data-action="ufs-hash-failed" title="查看是哪几个文件失败、失败原因" style="margin-left:8px;padding:0;border:0;background:none;color:#c0392b;text-decoration:underline;cursor:pointer;font:inherit">${hashFailedCount} 个文件 hash 失败</button>`
     : '';
+  // 采集默认不读内容，所以「待补算」是常态，不是异常。
+  const hashPendingCount = Number(summary.hashPending) || 0;
+  const hashPending = hashPendingCount > 0
+    ? `<span style="margin-left:8px;color:var(--text-3)">${hashPendingCount} 个文件待补算 hash</span>`
+    : '';
   const hint = isFile
     ? '这是 UFS 快照；本机来源文件可用时可打开实时文件。'
     : '这是 UFS 快照；本机源目录可用时可额外打开实时目录。';
@@ -2821,7 +2873,7 @@ function ufsTreeHeaderHtml(view) {
     : `<p class="stage-hint" style="color:#c0392b">副本账没读到${(view.copyIssues || []).length ? `：${esc(view.copyIssues.join('；'))}` : '（数据同步组未就绪）'}——行上的「副本 ?」不代表没有副本</p>`;
   return `<h2 class="stage-title">UFS · ${esc(meta.name)}</h2>
     <p class="stage-hint">${esc(ufsSourceWhere(meta.source))} · 加入 ${meta.addedAt ? new Date(meta.addedAt).toLocaleString('zh-CN', { hour12: false }) : '—'}</p>
-    <p class="stage-hint">${Number(summary.dirs) || 0} 个目录 · ${Number(summary.files) || 0} 个文件 · ${formatSize(Number(summary.size) || 0)}${partial}${hashFailed}</p>
+    <p class="stage-hint">${Number(summary.dirs) || 0} 个目录 · ${Number(summary.files) || 0} 个文件 · ${formatSize(Number(summary.size) || 0)}${partial}${hashFailed}${hashPending}</p>
     <p class="stage-hint">整份快照标签：<span class="row-tags ufs-row-tags" id="ufsRootTags" data-ufs-rel="">${ufsRootTagsInner(view)}</span></p>
     ${copyLine}
     <p class="stage-hint" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">${badge}${localButton}
@@ -3030,7 +3082,9 @@ function ufsTreeNodeRowHtml(view, node, depth) {
   // 已 esc 的 HTML：hash 正常显示前缀；失败标红，鼠标悬停可看报错原文
   const hashHtml = hash
     ? esc(`${hash.slice(0, 19)}…`)
-    : (node.hashError ? '<span style="color:#c0392b">hash 失败</span>' : '—');
+    : (node.hashError
+      ? '<span style="color:#c0392b">hash 失败</span>'
+      : (node.hashPending ? '<span class="ufs-hash-pending">待补算</span>' : '—'));
   const copySlot = ufsCopyBadgeHtml(view, node);
   const factSlot = ufsCopyFactSlotHtml(view, node);
   return `<div class="ufs-tree-row" data-action="ufs-node-open" data-id="${esc(node.id)}" style="display:flex;align-items:center;gap:7px;padding:5px 4px 5px ${indent + 4}px;border-bottom:1px solid var(--border);cursor:pointer">
@@ -3080,7 +3134,9 @@ function ufsFilterRowHtml(view, node) {
   // 已 esc 的 HTML：hash 正常显示前缀；失败标红，鼠标悬停可看报错原文
   const hashHtml = hash
     ? esc(`${hash.slice(0, 19)}…`)
-    : (node.hashError ? '<span style="color:#c0392b">hash 失败</span>' : '—');
+    : (node.hashError
+      ? '<span style="color:#c0392b">hash 失败</span>'
+      : (node.hashPending ? '<span class="ufs-hash-pending">待补算</span>' : '—'));
   const picked = view.selected?.has(node.id) ? ' checked' : '';
   // 过滤结果是多选列表：点整行切换勾选，打开/定位走独立的「打开」按钮。
   return `<div class="ufs-filter-row${picked ? ' is-picked' : ''}${isDir ? ' is-dir' : ''}" data-action="ufs-pick-row" data-id="${esc(node.id)}" title="${esc(node.rel || node.name)}">

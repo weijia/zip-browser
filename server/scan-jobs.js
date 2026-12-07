@@ -118,7 +118,9 @@ function relUnder(root, abs) {
 
 /**
  * 逐层 mtime 校验后的复用计划：未变化的子树直接回放缓存汇总，
- * 脏目录及其祖先重扫。refresh 时只拿 index 用来覆写缓存。
+ * 脏目录及其祖先重扫。
+ * refresh / exactSize 都要求「不要旧数字」，因此不给复用集合，
+ * 但索引仍然打开——扫描完还要把新结果写回去。
  */
 async function prepareIndexPlan(root, maxDepth, force) {
   const index = await openScanIndex(root, { kind: 'scan-jobs', maxDepth, rules: 'v1' }).catch(() => null);
@@ -157,14 +159,18 @@ async function replaySubtree(job, state, plan, rel, summary) {
   const descendants = [...plan.reuse.entries()]
     .filter(([key]) => key.startsWith(prefix) && key !== rel)
     .sort((a, b) => b[0].split('/').length - a[0].split('/').length);
-  for (const [, row] of descendants) await commitDirRecord(job, state, row);
-  await commitDirRecord(job, state, summary);
+  // 回放出来的数字是「上次量到的」，只能是快照：exact=false + 原样的 asOf。
+  const asOf = Number(summary.asOf) || null;
+  for (const [, row] of descendants) {
+    await commitDirRecord(job, state, { ...row, exact: false, cached: true });
+  }
+  await commitDirRecord(job, state, { ...summary, exact: false, cached: true });
   job.reusedDirs += descendants.length + 1;
   job.progress.dirs += descendants.length + 1;
   job.progress.files += Number(summary.fileCount) || 0;
   job.progress.bytes += Number(summary.totalSize) || 0;
   emitProgress(job);
-  return { ...summary, cached: true };
+  return { ...summary, cached: true, exact: false, asOf, reused: true };
 }
 
 function pushEvent(job, payload) {
@@ -291,6 +297,8 @@ async function walkDir(job, abs, parent, depth, deadline, state, plan = null) {
     totalSizeOnDisk: 0,
     partial: false,
     dirs: 0,
+    exactReused: false,
+    minAsOf: 0,
   };
   if (job.cancelled) return { ...agg, cancelled: true };
   if (Date.now() > deadline) {
@@ -320,8 +328,14 @@ async function walkDir(job, abs, parent, depth, deadline, state, plan = null) {
       totalSizeOnDisk: 0,
       dirs: 1,
       partial: true,
+      exact: false,
+      asOf: Date.now(),
     });
     emitProgress(job);
+    agg.exact = false;
+    agg.asOf = Date.now();
+    delete agg.exactReused;
+    delete agg.minAsOf;
     return agg;
   }
   const files = [];
@@ -379,10 +393,17 @@ async function walkDir(job, abs, parent, depth, deadline, state, plan = null) {
     agg.dirs += child.dirs;
     if (child.partial) agg.partial = true;
     if (child.timedOut) agg.timedOut = true;
+    // 回放过缓存的味道要一路冒泡到根：只要有一处是旧数字，整棵树就是快照。
+    if (child.exact === false) {
+      agg.exactReused = true;
+      const childAsOf = Number(child.asOf) || 0;
+      if (childAsOf > 0) agg.minAsOf = agg.minAsOf > 0 ? Math.min(agg.minAsOf, childAsOf) : childAsOf;
+    }
   }
 
   agg.dirs += 1;
   job.progress.dirs += 1;
+  const exact = !agg.partial && !agg.exactReused;
   const record = {
     path: abs,
     parent,
@@ -392,6 +413,9 @@ async function walkDir(job, abs, parent, depth, deadline, state, plan = null) {
     totalSizeOnDisk: agg.totalSizeOnDisk,
     dirs: agg.dirs,
     partial: agg.partial,
+    exact,
+    // 用上了旧数字就报那份旧数字的时刻，否则就是本次实测的时刻。
+    asOf: exact ? Date.now() : (agg.minAsOf || Date.now()),
   };
   await commitDirRecord(job, state, record);
   if (plan && rel !== null) {
@@ -413,6 +437,10 @@ async function walkDir(job, abs, parent, depth, deadline, state, plan = null) {
     }
   }
   emitProgress(job);
+  agg.exact = exact;
+  agg.asOf = record.asOf;
+  delete agg.exactReused;
+  delete agg.minAsOf;
   return agg;
 }
 
@@ -511,6 +539,8 @@ async function replaySnapshot(job) {
         totalSizeOnDisk: Number(record.totalSizeOnDisk) || 0,
         dirs: Number(record.dirs) || 1,
         partial: Boolean(record.partial),
+        exact: record.exact === true,
+        asOf: Number(record.asOf) || 0,
       });
       dirs += 1;
       if (batch.length >= DIR_BATCH) {
@@ -596,15 +626,18 @@ export async function startScanJob(rawPaths, opts = {}) {
   if (!paths.length) throw new HttpError(400, '没有可扫描的目录');
   const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 0;
   const maxDepth = clampDepth(opts.maxDepth);
+  // 要精确体积就不接受任何形式的复用：summary 缓存也不要，逐层重算。
+  const exactSize = opts.exactSize === true;
 
-  if (opts.refresh !== true && opts.useSummaryCache !== false) {
+  if (!exactSize && opts.refresh !== true && opts.useSummaryCache !== false) {
     let cached = null;
     let replayFile = '';
     for (const abs of paths) {
       const hit = summaryCache.get(cacheKeys[abs]);
       if (!hit || Date.now() - hit.at > SUMMARY_TTL_MS) { cached = null; break; }
       cached = cached || [];
-      cached.push({ ...hit.result });
+      // 复用来的数字是「上次量到的」，只能是快照；asOf 原样带回去。
+      cached.push({ ...hit.result, exact: false, cached: true });
       if (hit.cacheFile) replayFile = hit.cacheFile;
     }
     if (cached && cached.length === paths.length) {
@@ -633,7 +666,7 @@ export async function startScanJob(rawPaths, opts = {}) {
   }
 
   const plans = await Promise.all(
-    paths.map(async (abs) => [abs, await prepareIndexPlan(abs, maxDepth, opts.refresh === true)]),
+    paths.map(async (abs) => [abs, await prepareIndexPlan(abs, maxDepth, opts.refresh === true || exactSize)]),
   );
   const indexPlans = new Map(plans.filter(([, plan]) => plan));
   const job = newJob({ paths, cacheKeys, timeoutMs, maxDepth, indexPlans });

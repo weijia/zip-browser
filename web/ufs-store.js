@@ -245,6 +245,8 @@ export function normalizeBundleNode(raw) {
     node.size = Number.isFinite(size) ? size : null;
     if (typeof raw?.hash === 'string' && raw.hash) node.hash = raw.hash;
     if (raw?.hashError) node.hashError = String(raw.hashError).slice(0, 200);
+    // 采集默认不读内容：没有 hash 也没有失败，就是「还没算」，不是「算不出来」。
+    if (!node.hash && !node.hashError) node.hashPending = true;
   }
   if (raw?.partial) node.partial = true;
   return node;
@@ -269,6 +271,7 @@ export function makeBundle(entry, nodes, { now = Date.now(), summary = null } = 
     size: entry.type === 'file' ? (Number(entry.size) || 0) : 0,
     partial: false,
     hashFailed: 0,
+    hashPending: 0,
   };
   for (const node of list) {
     if (node.id === rootNodeId) continue;
@@ -277,6 +280,7 @@ export function makeBundle(entry, nodes, { now = Date.now(), summary = null } = 
       counted.files += 1;
       counted.size += Number(node.size) || 0;
       if (node.hashError) counted.hashFailed += 1;
+      else if (node.hashPending) counted.hashPending += 1;
     }
     if (node.partial || node.hashError) counted.partial = true;
   }
@@ -286,6 +290,7 @@ export function makeBundle(entry, nodes, { now = Date.now(), summary = null } = 
     size: Number.isFinite(Number(summary.size)) ? Number(summary.size) : counted.size,
     partial: Boolean(summary.partial) || counted.partial,
     hashFailed: Number.isFinite(Number(summary.hashFailed)) ? Number(summary.hashFailed) : counted.hashFailed,
+    hashPending: counted.hashPending,
   } : counted;
   return {
     v: 2,

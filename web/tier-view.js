@@ -239,6 +239,21 @@ function groupsHtml(view) {
   const roots = groupTree(groups);
   const body = [];
   const emitGroup = (group, depth, hidden, parentKey) => {
+    if (group.kind === 'spread') {
+      const move = group.spreadMove || {};
+      const fromLetter = String(move.fromLetter || '?').replace(/:$/, '');
+      const toLetter = String(move.toLetter || '?').replace(/:$/, '');
+      const title = `把 ${fromLetter}:\\${move.dirRel || ''} 复制到 ${toLetter}:，校验后删掉 ${fromLetter}: 上的旧文件（进回收站，可还原）`;
+      body.push(`<tr data-parent-key="${esc(parentKey)}"${hidden ? ' hidden' : ''}>
+        <td class="tier-file" title="${esc(group.sourceDir || group.path)}" style="padding-left:${8 + depth * 18}px">挪 <b>${esc(group.tier)}</b> · 同盘</td>
+        <td class="num">${group.fileCount}</td>
+        <td class="num">${esc(formatBytes(group.sizeBytes))}</td>
+        <td class="mono">${esc(`${toLetter}:\\${String(move.dirRel || '').replace(/\//g, '\\')}`)}</td>
+        <td class="mono">${esc(toLetter)}: <span class="tier-hint-inline" title="这一份现在在这块盘上，挪完就只剩一份">← ${esc(fromLetter)}:</span></td>
+        <td class="tier-action"><button type="button" class="tv-mini tier-run" data-action="tier-spread-move" data-group-key="${esc(group.key)}" title="${esc(title)}">挪到 ${esc(toLetter)}:</button></td>
+      </tr>`);
+      return;
+    }
     const title = group.executable
       ? `${group.sourceDir} → ${group.targetLetter || '?'}:\\${destPreview(group.tier, group.year, group.bundleId)}`
       : '没有可执行的文件';
@@ -271,12 +286,12 @@ function groupsHtml(view) {
     // 要点开才铺开细节；想一次看全就点块标题上的「全展开」。
     const hasChildren = node.children.size > 0 || node.groups.length > 0;
     const collapsed = !hidden && hasChildren;
-    const full = node.isBundle ? (String(node.name).replace(/^vol:[^/]+\//, '') || '（bundle 根目录）') : node.name;
+    const full = node.name;
     const parts = String(full).split('/').filter(Boolean);
     const label = parts.length > 3 ? `…/${parts.slice(-2).join('/')}` : full;
     // 目录行是整棵子树的合计，不是「这一层自己的待写」——不然上面写着 0 个文件、
     // 下面却挂着一串组，看着就像页面算错了。
-    const meta = `${node.groupCount} 组 · 可执行 ${node.execGroups} 组${node.execGroups ? `（${node.execFiles} 个文件）` : ''}`;
+    const meta = `${node.groupCount} 组 · 可执行 ${node.execGroups} 组${node.execGroups ? `（${node.execFiles} 个文件）` : ''}${node.spreadGroups ? ` · 同盘 ${node.spreadGroups}` : ''}`;
     // 这一行自己的落点只有「层 / 年」两种可能：子树里的组全都收敛到本目录这一个路径上，
     // 不是每组各算一个落点（那会把 16 个子目录数成 16 个不同落点，纯属误导）。
     const dests = uniqueSorted(node.allGroups.map((group) => `\\${destPreview(group.tier, group.year, bundleId, relDir)}`));
@@ -317,13 +332,27 @@ function groupsHtml(view) {
     }
     const diskCell = diskBits.length ? diskBits.join(' ') : '—';
     // 子树里可执行的组 ≥2 才给「搬这棵子树」：只有自己一组时，叶子行上的按钮已经够了。
+    // 同盘挪是另一种动作，单独一个按钮——它不改份数，只把几份分到不同物理盘上，
+    // 所以按「目录这一层」给一次点就够，不必让人逐个子目录点三遍。
     const subtreePath = key.slice(2);
-    const subtreeAction = node.execGroups >= 2
-      ? `<button type="button" class="tv-mini tier-run" data-action="tier-copy-subtree" data-subtree-path="${esc(subtreePath)}"
-          title="按组串行搬这棵子树：共 ${node.execGroups} 组 / ${node.execFiles} 个文件，遇到第一组失败就停">搬这棵子树 ${node.execGroups} 组</button>`
+    const subtreeBits = [];
+    if (node.execGroups >= 2) {
+      subtreeBits.push(`<button type="button" class="tv-mini tier-run" data-action="tier-copy-subtree" data-subtree-path="${esc(subtreePath)}"
+          title="按组串行搬这棵子树：共 ${node.execGroups} 组 / ${node.execFiles} 个文件，遇到第一组失败就停">搬这棵子树 ${node.execGroups} 组</button>`);
+    }
+    if (node.spreadGroups >= 2) {
+      const spreadTargets = uniqueSorted(node.allGroups
+        .filter((group) => group.kind === 'spread' && group.targetLetter)
+        .map((group) => `${group.targetLetter}:`));
+      const where = spreadTargets.length === 1 ? `到 ${spreadTargets[0]}` : '';
+      subtreeBits.push(`<button type="button" class="tv-mini tier-run" data-action="tier-spread-subtree" data-subtree-path="${esc(subtreePath)}"
+          title="把这棵子树里同盘的 ${node.spreadGroups} 组一起挪到同层另一块盘：逐组复制校验、写好新记录再删旧（进回收站），遇到第一组失败就停">挪这棵子树 ${node.spreadGroups} 组${esc(where)}</button>`);
+    }
+    const subtreeAction = subtreeBits.length
+      ? subtreeBits.join(' ')
       : (node.execGroups === 1 && !node.groups.length
         ? `<span class="tier-hint-inline" title="整棵子树只有 1 个可执行组，在下面的组行上点「搬这个目录」就行">1 组 · 见下方组行</span>`
-        : '');
+        : '');;
     body.push(`<tr class="tier-dir-row${node.isBundle ? ' tier-dir-root' : ''}" data-dir-key="${esc(key)}" data-parent-key="${esc(parentKey || '')}"${hidden ? ' hidden' : ''}>
       <td class="tier-file" title="${esc(node.name)}" style="padding-left:${8 + depth * 18}px">
         <button type="button" class="tier-dir-toggle${collapsed ? ' collapsed' : ''}" data-action="tier-dir-toggle" data-dir-key="${esc(key)}"
@@ -365,14 +394,21 @@ function groupsHtml(view) {
   </div>`;
 }
 
-/** 把「目录 + 目标层」的组按目录路径挂成一棵树：组是叶子，目录是中间节点。 */
+/**
+ * 把「目录 + 目标层」的组按<b>源目录</b>挂成一棵树：组是叶子，目录是中间节点。
+ *
+ * 早先的根是 bundleId，结果是「bundle 就是单个文件」的那些（apps/xxx.apk）每个
+ * 各占一个根，页面上铺出十几行 apps/….apk，看不出它们本来就在同一个 apps 下面。
+ * 现在根是源卷，往下按 group.sourceDir 分段，同一个 apps 自然收进一个目录节点。
+ */
 function groupTree(groups) {
   const roots = new Map();
   for (const group of groups) {
-    const bundle = String(group.bundleId || '（未知 bundle）');
-    if (!roots.has(bundle)) roots.set(bundle, { ...newGroupNode(bundle), isBundle: true });
-    let node = roots.get(bundle);
-    for (const segment of String(group.dir || '').split('/').filter(Boolean)) {
+    const volumeId = String(group.volumeId || '（未知卷）');
+    const volume = volumeId.startsWith('vol:') ? volumeId : `vol:${volumeId}`;
+    if (!roots.has(volume)) roots.set(volume, { ...newGroupNode(volume), isBundle: true });
+    let node = roots.get(volume);
+    for (const segment of String(group.relDir || '').split('/').filter(Boolean)) {
       if (!node.children.has(segment)) node.children.set(segment, newGroupNode(segment));
       node = node.children.get(segment);
     }
@@ -383,7 +419,7 @@ function groupTree(groups) {
 }
 
 function newGroupNode(name) {
-  return { name, isBundle: false, children: new Map(), groups: [], allGroups: [], files: 0, sizeBytes: 0, groupCount: 0, execGroups: 0, execFiles: 0 };
+  return { name, isBundle: false, children: new Map(), groups: [], allGroups: [], files: 0, sizeBytes: 0, groupCount: 0, execGroups: 0, execFiles: 0, spreadGroups: 0 };
 }
 
 /** 子树合计：组里的 fileCount 已经按文件算过，这里直接相加，不重复去重。 */
@@ -393,10 +429,13 @@ function rollupGroupNode(node) {
     node.files += group.fileCount || 0;
     node.sizeBytes += Number(group.sizeBytes) || 0;
     node.groupCount += 1;
-    if (group.executable) {
+    // 同盘副本的组是「挪」，不是「再写一份」：它的按钮只在自己那一行，
+    // 不能算进目录行上的「搬这棵子树 N 组」——子树执行走的是复制，两回事。
+    if (group.executable && group.kind !== 'spread') {
       node.execGroups += 1;
       node.execFiles += group.executableCount || 0;
     }
+    if (group.kind === 'spread') node.spreadGroups += 1;
   }
   for (const child of node.children.values()) {
     rollupGroupNode(child);
@@ -405,6 +444,7 @@ function rollupGroupNode(node) {
     node.groupCount += child.groupCount;
     node.execGroups += child.execGroups;
     node.execFiles += child.execFiles;
+    node.spreadGroups += child.spreadGroups;
     node.allGroups.push(...child.allGroups);
   }
 }
@@ -705,28 +745,44 @@ function reconcileHtml(view) {
  * 这里不给按钮——对着一条假记录点「撤」，撤的是空气。
  * 原版（源盘上那一份）永远不在这一块里：它算份额，但不进可撤集合。
  */
+/**
+ * 「还有哪一层欠着」的短句。capped 行最需要的就是这一句：告诉人这份该挪去哪，
+ * 而不是只说「不能撤」。拿不到具体层名时退成一句笼统的话，不能空着。
+ */
+function cappedToText(map) {
+  const parts = [...(map instanceof Map ? map.entries() : [])]
+    .filter(([, missing]) => Number(missing) > 0)
+    .sort((a, b) => String(a[0]).localeCompare(String(b[0])))
+    .map(([tier, missing]) => `${esc(tier)} 还欠 ${Number(missing)} 份`);
+  return parts.length ? parts.join('、') : '别的层还欠着';
+}
+
 export function redundancyHtml(view) {
   const plan = view.redundancy;
   if (!plan) return '';
   const rows = Array.isArray(plan.rows) ? plan.rows : [];
   const held = Array.isArray(plan.held) ? plan.held : [];
+  const spread = Array.isArray(plan.spread) ? plan.spread : [];
   const offTierCopies = Number(plan.offTier?.copies) || 0;
-  if (!rows.length && !held.length && !offTierCopies) return '';
+  if (!rows.length && !held.length && !offTierCopies && !spread.length) return '';
 
   // 按「目录 + 层」收行：判定单位是文件，动手的单位是目录里那几份。
   const buckets = new Map();
   for (const row of rows) {
-    const key = `${row.sourceVolumeId}\u0000${row.year}\u0000${row.dir}\u0000${row.tier}`;
+    const key = `${row.sourceVolumeId}\u0000${row.bundleId}\u0000${row.year}\u0000${row.dir}\u0000${row.tier}`;
     if (!buckets.has(key)) {
       buckets.set(key, {
         key,
         dir: row.dir,
+        label: row.dirLabel || row.dir || '(bundle 根)',
+        fullPath: [row.bundleRel, row.dir].filter(Boolean).join('/'),
         tier: row.tier,
         want: row.want,
         have: row.have,
         surplus: 0,
         droppable: 0,
         capped: 0,
+        cappedTo: new Map(),
         bytes: 0,
         stale: 0,
         thin: false,
@@ -739,6 +795,11 @@ export function redundancyHtml(view) {
     bucket.capped += Number(row.capped) || 0;
     bucket.stale += row.stale;
     bucket.thin = bucket.thin || row.thin === true;
+    for (const want of row.cappedTo || []) {
+      const tier = String(want?.tier || '');
+      if (!tier) continue;
+      bucket.cappedTo.set(tier, (bucket.cappedTo.get(tier) || 0) + Number(want.missing || 0));
+    }
     for (const item of row.drop || []) {
       bucket.bytes += Number(item.size || 0);
       bucket.drops.push(item);
@@ -746,25 +807,30 @@ export function redundancyHtml(view) {
   }
 
   const body = [...buckets.values()].map((bucket) => {
-    const label = bucket.dir || '(bundle 根)';
+    const label = bucket.label || '(bundle 根)';
+    const hover = bucket.fullPath ? `${bucket.fullPath}（bundle 内相对路径）` : label;
     const places = uniqueSorted(bucket.drops.map((item) => item.letter).filter(Boolean));
     const pathHint = bucket.drops.slice(0, 2).map((item) => `${item.letter ? `${item.letter}:` : item.diskId}\\${String(item.remotePath).replace(/\//g, '\\')}`).join('\n');
     const note = bucket.thin
       ? `<span class="tier-blocked" title="份数够了，但几份挤在同一块物理盘上，坏了会一起丢——这时撤只会更薄">同盘，先别撤</span>`
       : bucket.capped
-        ? `<span class="tier-blocked" title="这一层的超额里有一部分得留着挪去还欠着的那层：撤完的总份数不能低于规则要求的份数">${bucket.droppable ? `另有 ${bucket.capped} 份得留着挪过去` : '别的层还欠着，撤了就低于规则要的总份数'}</span>`
+        ? `<span class="tier-blocked" title="这一层的超额里有一部分得留着挪去还欠着的那层：撤完的总份数不能低于规则要求的份数">${bucket.droppable
+          ? `另有 ${bucket.capped} 份得留着挪过去`
+          : `${cappedToText(bucket.cappedTo)}，多出来的 ${bucket.capped} 份该挪过去——撤了就低于规则要的总份数`}</span>`
         : bucket.droppable
           ? (bucket.stale ? `<span class="tier-hint-inline" title="账上还有 ${bucket.stale} 份，盘上没有——撤之前先对账，别把账面的份数当成手里的备份">另有 ${bucket.stale} 份只在账上</span>` : '')
           : bucket.stale
             ? `<span class="tier-hint-inline" title="账上还有 ${bucket.stale} 份，盘上没有——先对账，别按账面撤">账上多 ${bucket.stale} 份（盘上没有）</span>`
             : '';
     return `<tr>
-      <td class="tier-file" title="${esc(label)}">${esc(label)}<span class="tier-dir-sub">${bucket.tier} · 要求 ${bucket.want} 份，实际 ${bucket.have} 份</span></td>
+      <td class="tier-file" title="${esc(hover)}">${esc(label)}<span class="tier-dir-sub">${bucket.tier} · 要求 ${bucket.want} 份，实际 ${bucket.have} 份</span></td>
       <td class="num">${bucket.surplus}</td>
       <td class="num">${bucket.droppable || '—'}</td>
       <td class="num">${bucket.bytes ? esc(formatBytes(bucket.bytes)) : '—'}</td>
-      <td class="mono">${places.length ? places.map((letter) => `${esc(letter)}:`).join(' / ') : '—'}
-        <span class="tier-path-mini" title="${esc(pathHint)}">${esc(pathHint.split('\n')[0] || '')}</span></td>
+      <td class="mono">${places.length ? places.map((letter) => `${esc(letter)}:`).join(' / ') : '—'}${pathHint
+        ? `
+        <span class="tier-path-mini" title="${esc(pathHint)}">${esc(pathHint.split('\n')[0] || '')}</span>`
+        : ''}</td>
       <td class="tier-reason">${note || '—'}</td>
     </tr>`;
   }).join('');
@@ -790,27 +856,101 @@ export function redundancyHtml(view) {
   }
   const heldText = heldParts.length ? `另有 ${heldParts.join('；')}。` : '';
   // 层外副本：账上有、但它们的盘没登记层——份数判定根本看不见它们。
-  // 不说出来，用户会以为「账上明明有几份，这里怎么是空的」。
+  // 分两句说：「有盘符没登记层」是配置缺口（勾一下盘就回来），「没有盘符」是网盘目标
+  // （本来就没有盘符，永远不进份数判定）。合成一个数字，等于把该修的和修不了的说成一件事。
   const offTierDisks = Array.isArray(plan.offTier?.disks) ? plan.offTier.disks : [];
-  const offTierWhere = offTierDisks.length
-    ? `${offTierDisks.map((letter) => `${esc(letter)}:`).join('、')} 这些没登记层的盘上`
-    : '网盘或没有登记层的盘上';
-  const offTierText = offTierCopies
-    ? `另有 <b>${offTierCopies} 份副本</b>（${esc(formatBytes(Number(plan.offTier?.bytes) || 0))}）落在 ${offTierWhere}，不参与份数判定——把它们的盘登记进对应层之后才会算进来。`
+  const mappedCopies = Number(plan.offTier?.mappedCopies) || 0;
+  const unmappedCopies = Number(plan.offTier?.unmappedCopies) || 0;
+  // 旧数据没有拆分字段时退回总量，别把整句吞掉。
+  const legacyCopies = mappedCopies || unmappedCopies ? 0 : offTierCopies;
+  const mappedText = mappedCopies && offTierDisks.length
+    ? `另有 <b>${mappedCopies} 份副本</b>（${esc(formatBytes(Number(plan.offTier?.mappedBytes) || 0))}）落在 ${offTierDisks.map((letter) => `${esc(letter)}:`).join('、')}——这几块盘<b>有盘符、但没登记进任何层</b>，所以算不进份数；把它们勾进对应层，这些副本立刻参与判定。`
     : '';
-  return `<div class="tier-block" data-tier-block="redundancy">
-    <div class="tier-block-title">冗余副本 <span class="tier-count">${plan.actionableFiles || 0} 个文件 · 可撤 ${plan.droppableCopies || 0} 份 · ${esc(formatBytes(plan.droppableBytes || 0))}</span></div>
-    <p class="tier-note">份数<b>按层算</b>：某一层比规则要求多出来的才算冗余，别的层缺的那份不会被这里多的抵掉；
+  const unmappedText = unmappedCopies
+    ? `另有 <b>${unmappedCopies} 份副本</b>（${esc(formatBytes(Number(plan.offTier?.unmappedBytes) || 0))}）写的是网盘目标，没有盘符，本来就不进份数判定——这里不用管它。`
+    : '';
+  const offTierText = legacyCopies
+    ? `另有 <b>${legacyCopies} 份副本</b>（${esc(formatBytes(Number(plan.offTier?.bytes) || 0))}）落在没有登记层的盘上，不参与份数判定。`
+    : '';
+  const surplusCopies = Number(plan.surplusCopies) || 0;
+  const cappedCopies = Number(plan.cappedCopies) || 0;
+
+  // 同盘副本：份数够了，但几份落在同一块物理盘上。它不是冗余（撤了份数就不够），
+  // 也不是待写差量（份数不用补）——单独一小节，只说「挪到同层的另一块盘」。
+  const spreadBuckets = new Map();
+  for (const row of spread) {
+    const key = `${row.sourceVolumeId}\u0000${row.bundleId}\u0000${row.dir}\u0000${row.tier}`;
+    if (!spreadBuckets.has(key)) {
+      spreadBuckets.set(key, {
+        label: row.dirLabel || row.dir || '(bundle 根)',
+        fullPath: [row.bundleRel, row.dir].filter(Boolean).join('/'),
+        tier: row.tier,
+        want: row.want,
+        have: row.have,
+        disks: new Set(),
+        targets: new Set(),
+        move: 0,
+      });
+    }
+    const bucket = spreadBuckets.get(key);
+    for (const letter of row.disks || []) if (letter) bucket.disks.add(letter);
+    for (const target of row.targets || []) if (target?.letter) bucket.targets.add(target.letter);
+    bucket.move += (row.move || []).length;
+  }
+  const spreadBody = [...spreadBuckets.values()].map((bucket) => {
+    const places = uniqueSorted([...bucket.disks]).map((letter) => `${esc(letter)}:`).join(' / ') || '—';
+    const targets = uniqueSorted([...bucket.targets]).map((letter) => `${esc(letter)}:`).join(' / ') || '—';
+    const targetList = uniqueSorted([...bucket.targets]).map((letter) => `${esc(letter)}:`).join('、');
+    return `<tr>
+      <td class="tier-file" title="${esc(bucket.fullPath || bucket.label)}">${esc(bucket.label)}<span class="tier-dir-sub">${esc(bucket.tier)} · 要求 ${bucket.want} 份，实际 ${bucket.have} 份</span></td>
+      <td class="num">${bucket.have}</td>
+      <td class="mono">${places}</td>
+      <td class="mono">${targets}</td>
+      <td class="tier-reason tier-reason-wrap"><span class="tier-blocked" title="份数够了，但这几份在同一块物理盘上：不同盘符不等于不同硬盘，盘坏一次两份一起丢">这 ${bucket.have} 份都在<b>同一块物理盘</b>上，盘坏一次一起丢；可挪到 ${targetList || '同层另一块盘'}——动作在上面<b>「按目录搬」</b>里那个目录行，点「挪到 X:」先挪一份</span></td>
+    </tr>`;
+  }).join('');
+
+  // 标题只说这一块真有的东西：没有冗余行就别写「0 个目录 · 超额 0 份」，
+  // 那会和后面「3 个目录同盘」读起来像两件事互相打脸。
+  // 同盘副本是另一件事（份数够、只是没散开），单独成块——挂在「冗余副本」名下时，
+  // 那行「3 个目录同盘」会被读成「冗余里有 3 个目录」，而板上一行冗余都没有。
+  const titleCount = buckets.size
+    ? `${buckets.size} 个目录 · 超额 ${surplusCopies} 份 · 可撤 ${plan.droppableCopies || 0} 份${cappedCopies ? ` · 其中 ${cappedCopies} 份该挪不该撤` : ''}`
+    : '没有超额';
+  const hasRedundancyBody = buckets.size > 0;
+  const hasNotes = Boolean(heldText || mappedText || unmappedText || offTierText);
+
+  const redundancyBlock = hasRedundancyBody || hasNotes
+    ? `<div class="tier-block" data-tier-block="redundancy">
+    <div class="tier-block-title">冗余副本 <span class="tier-count">${titleCount}</span></div>
+    ${hasRedundancyBody ? `<p class="tier-note">份数<b>按层算</b>：某一层比规则要求多出来的才算冗余，别的层缺的那份不会被这里多的抵掉；
     但撤多少还要<b>看总账</b>——撤完的副本份数不能低于规则要求的总份数，别的层还欠着时，超出来的那几份得留着挪过去，先不删。
     只列<b>核对过确实在盘上</b>的那几份；源盘上的原版算份额，但永远不进可撤集合。
-    这一块目前只做判断，撤除按钮接在执行阶段；先看清楚「多的是哪一份、在哪块盘」。</p>
+    这一块目前只做判断，撤除按钮接在执行阶段；先看清楚「多的是哪一份、在哪块盘」。</p>` : ''}
     ${body ? `<div class="tier-table-wrap"><table class="tier-table">
       <thead><tr><th>目录</th><th class="num">超额</th><th class="num">可撤</th><th class="num">可释放</th><th>撤哪块盘</th><th>注</th></tr></thead>
       <tbody>${body}</tbody>
     </table></div>` : ''}
     ${heldText ? `<p class="tier-note">${heldText}</p>` : ''}
+    ${mappedText ? `<p class="tier-note tier-warn">${mappedText}</p>` : ''}
+    ${unmappedText ? `<p class="tier-note">${unmappedText}</p>` : ''}
     ${offTierText ? `<p class="tier-note tier-warn">${offTierText}</p>` : ''}
-  </div>`;
+  </div>`
+    : '';
+
+  const spreadBlock = spreadBody
+    ? `<div class="tier-block" data-tier-block="spread">
+    <div class="tier-block-title">同盘副本 <span class="tier-count">${spreadBuckets.size} 个目录同盘 · ${Number(plan.spreadCopies) || 0} 份该挪</span></div>
+    <p class="tier-note">份数够了不等于隔离够了：<b>不同盘符不等于不同硬盘</b>。这一块列的目录份数已经达标，但几份落在<b>同一块物理盘</b>上——那块盘坏一次就一起丢。
+    这里的动作是<b>挪</b>：把其中一份挪到同层另一块盘，不是撤；撤了份数就不够规则要求。只做判断，搬不搬由你定。</p>
+    <div class="tier-table-wrap"><table class="tier-table">
+      <thead><tr><th>目录</th><th class="num">份数</th><th>都在</th><th>可挪到</th><th>注</th></tr></thead>
+      <tbody>${spreadBody}</tbody>
+    </table></div>
+  </div>`
+    : '';
+
+  return redundancyBlock + spreadBlock;
 }
 
 
