@@ -267,7 +267,10 @@ function groupsHtml(view) {
   };
   const emitNode = (node, depth, hidden, parentKey, bundleId, relDir) => {
     const key = parentKey ? `${parentKey}/${node.name}` : `g:${node.name}`;
-    const collapsed = !hidden && depth > 0 && node.files >= AUTO_COLLAPSE_FILES;
+    // 缺省一律收起来：这一页是「看一眼哪里不对」的，进来先看到骨架（bundle / 顶层目录），
+    // 要点开才铺开细节；想一次看全就点块标题上的「全展开」。
+    const hasChildren = node.children.size > 0 || node.groups.length > 0;
+    const collapsed = !hidden && hasChildren;
     const full = node.isBundle ? (String(node.name).replace(/^vol:[^/]+\//, '') || '（bundle 根目录）') : node.name;
     const parts = String(full).split('/').filter(Boolean);
     const label = parts.length > 3 ? `…/${parts.slice(-2).join('/')}` : full;
@@ -347,8 +350,9 @@ function groupsHtml(view) {
   for (const root of [...roots.values()].sort(bySizeThenName)) emitNode(root, 0, false, '', String(root.name), '');
   const runnable = groups.filter((group) => group.executable).length;
   return `<div class="tier-block" data-tier-block="groups">
-    <div class="tier-block-title">按目录搬 <span class="tier-count">${groups.length} 组 · 可点执行 ${runnable} · 共 ${view.queue.length} 个文件</span></div>
-    <p class="tier-note">按目录层级铺开：bundle → 子目录 → 这一层要搬的组，点三角可折叠。
+    <div class="tier-block-title">按目录搬 <span class="tier-count">${groups.length} 组 · 可点执行 ${runnable} · 共 ${view.queue.length} 个文件</span>
+      <button type="button" class="tv-mini tier-dir-all" style="float:right" data-action="tier-dir-all" data-mode="expand" title="把这一块的目录树一次全部展开（只动 DOM，不发请求）">全展开</button></div>
+    <p class="tier-note">按目录层级铺开：bundle → 子目录 → 这一层要搬的组，<b>缺省全部折叠</b>，点三角才展开。
     目录行上的「文件 / 体积」是整棵子树的合计（含不可执行文件），小字写「几组、其中几组可执行」；
     「目标路径 / 目标盘」只有子树里全部一致时才写具体值，混了层或盘就写「N 个不同落点」，具体清单在鼠标悬停。
     父目录自己就算没有待写文件，只要子目录里有，也能点这一行上的「搬这棵子树」——一次串行跑完它下面的所有组，
@@ -440,9 +444,9 @@ function queueBodyHtml(rows) {
     // 「这一层目录是谁」用路径当身份，不用 d1/d2 这种序号：规则一改，行序和序号都会变，
     // 而路径不会。折叠状态靠它才留得住。
     const key = parentKey ? `${parentKey}/${node.name}` : String(node.name);
-    // 大目录默认收起来：1500 行一次铺满屏幕，人反而找不到自己那几行。
-    // 最外层的 bundle 不收，否则一进来只剩几行标题，像数据没了。
-    const collapsed = !hidden && depth > 0 && node.files >= AUTO_COLLAPSE_FILES;
+    // 与「按目录搬」一个口径：缺省全收起，先看骨架。1500 行一次铺满屏幕，人反而找不到自己那几行。
+    const hasChildren = node.children.size > 0 || node.rows.length > 0;
+    const collapsed = !hidden && hasChildren;
     out.push(dirRowHtml(node, depth, hidden, collapsed, key, parentKey));
     const childHidden = hidden || collapsed;
     emitFiles(node, depth + 1, childHidden, key);
@@ -457,9 +461,6 @@ function queueBodyHtml(rows) {
   }
   return out.join('');
 }
-
-/** 子树文件数到这个量级就默认折叠，单看着数字决定要不要展开。 */
-const AUTO_COLLAPSE_FILES = 100;
 
 /** 别名编辑的维度顺序：固定成 ret→use→size→sec，页面上每次都一样。 */
 const ALIAS_PREVIEW_ORDER = ['ret', 'use', 'size', 'sec'];
@@ -537,9 +538,10 @@ function queueHtml(view) {
   const body = queueBodyHtml(rows);
   const runnable = (view.queue || []).filter((row) => row.executable).length;
   return `<div class="tier-block" data-tier-block="queue">
-    <div class="tier-block-title">待写动作 <span class="tier-count">${view.queue.length} 条${view.queue.length > rows.length ? `，显示前 ${rows.length}` : ''} · 可点执行 ${runnable}</span></div>
+    <div class="tier-block-title">待写动作 <span class="tier-count">${view.queue.length} 条${view.queue.length > rows.length ? `，显示前 ${rows.length}` : ''} · 可点执行 ${runnable}</span>
+      <button type="button" class="tv-mini tier-dir-all" style="float:right" data-action="tier-dir-all" data-mode="expand" title="把这一块的目录树一次全部展开（只动 DOM，不发请求）">全展开</button></div>
     <p class="tier-note">逐文件明细按真实目录层级展开：bundle → 子目录 → 文件，目录行上是整棵子树的文件数与体积，
-    点目录前的三角可以折叠。判定仍然逐文件（同一目录可能混层），但摆法和实际搬运一致。</p>
+    <b>缺省全部折叠</b>，点三角展开（或点标题右上角的「全展开」）。判定仍然逐文件（同一目录可能混层），但摆法和实际搬运一致。</p>
     <div class="tier-table-wrap"><table class="tier-table">
       <thead><tr><th>文件</th><th class="num">体积</th><th>迁往</th><th>目标盘</th><th>加密</th><th class="num">已有副本</th><th>依据</th><th class="tier-action-head">操作</th></tr></thead>
       <tbody>${body}</tbody>

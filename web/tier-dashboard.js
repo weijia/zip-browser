@@ -99,6 +99,12 @@ export function initTierDashboard(options = {}) {
       toggleDirRow(dirToggle);
       return;
     }
+    const dirAll = event.target?.closest?.('[data-action="tier-dir-all"]');
+    if (dirAll) {
+      event.preventDefault();
+      toggleAllDirRows(dirAll);
+      return;
+    }
     const genButton = event.target?.closest?.('[data-action="tier-gen-config"]');
     if (genButton) {
       event.preventDefault();
@@ -312,6 +318,23 @@ function toggleDirRow(button) {
 /** 折叠状态按路径记（详见 tier-dom.js）：规则一改行序全变，序号对不上，路径能对上。 */
 function syncDirRows(table) {
   applyDirRows(table, dirState);
+}
+
+/**
+ * 块标题上的「全展开 / 全折叠」：把这一块里所有能折的目录键写进 dirState 再同步一次。
+ * 表格每行都带 data-dir-key 的才是目录行；写进去的键在下次重绘时优先于渲染期的缺省值，
+ * 所以整页刷新了也不会弹回折叠。
+ */
+function toggleAllDirRows(button) {
+  const table = button.closest('[data-tier-block]')?.querySelector('table.tier-table');
+  if (!table) return;
+  const expand = button.dataset.mode !== 'collapse';
+  for (const row of table.querySelectorAll('tr[data-dir-key]')) {
+    dirState.set(row.dataset.dirKey, !expand);
+  }
+  syncDirRows(table);
+  button.dataset.mode = expand ? 'collapse' : 'expand';
+  button.textContent = expand ? '全折叠' : '全展开';
 }
 
 /** 页面上的一条动作被点中：执行 → 重读快照，让这条从「待写」里消失。 */
@@ -1316,7 +1339,7 @@ function paintLayoutPage(view) {
     <div class="stage-scroll tier-scroll">${degradedHtml}${layoutHtml(view)}</div>`;
   // 与分层页同一套：这一页也是「工具条 + 一个 .stage-scroll」，不进 list-mode 滚轮会被吞掉。
   stage.classList.add('list-mode');
-  for (const table of stage.querySelectorAll('.tier-table')) applyDirRows(table);
+  for (const table of stage.querySelectorAll('.tier-table')) applyDirRows(table, dirState);
 }
 
 export async function renderLayoutPage() {

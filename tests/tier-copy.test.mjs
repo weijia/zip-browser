@@ -27,6 +27,9 @@ async function tmpdir(tag) {
   return fs.mkdtemp(path.join(os.tmpdir(), `zb-tier-${tag}-`));
 }
 
+/** 仓库根：有几个用例要读源码确认「接线接上了」，光测渲染函数不够。 */
+const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
+
 test('sanitizeRel：拒绝绝对路径、盘符、上级目录与空段', () => {
   assert.deepEqual(sanitizeRel('a/b/c.txt'), ['a', 'b', 'c.txt']);
   assert.deepEqual(sanitizeRel('a\\b.txt'), ['a', 'b.txt']);
@@ -389,6 +392,73 @@ test('renderTierHtml：大目录默认折叠，文件行带 hidden，展开后�
   assert.equal((html.match(/<tr data-parent-key="vol:BEDE-7CA6\/big\/big" hidden>/g) || []).length, 120);
 });
 
+test('renderTierHtml：缺省全折叠与文件数无关（2 个文件也收起），两块树都带「全展开」', () => {
+  // 老规则是「子树满 100 个文件才折」，于是真实数据里绝大多数目录都是摊开的，
+  // 一进页面就是一屏几百行。现在改成「有子节点就折」，这一例用小目录钉住它。
+  const rows = ['a.txt', 'b.txt'].map((name) => ({
+    fileKey: `vol:BEDE-7CA6/small/${name}`,
+    name,
+    rel: `small/${name}`,
+    dir: 'small',
+    bundleId: 'vol:BEDE-7CA6/small',
+    year: '2026',
+    size: 512,
+    from: '—',
+    to: 'Cold',
+    diskId: 'vol:4E21-0000',
+    encrypted: false,
+    copies: 0,
+    copySeq: 1,
+    copySlots: 1,
+    reason: 'base:normal.migration',
+    executable: true,
+    blockers: [],
+    sourcePath: `V:\\small\\${name}`,
+    targetLetter: 'J',
+  }));
+  const view = {
+    generatedAt: Date.now(),
+    missingConfig: false,
+    degraded: [],
+    bundles: [{ id: 'vol:BEDE-7CA6/small', files: 2 }],
+    summary: { files: 2 },
+    queue: rows,
+    cards: {
+      stage: { tier: 'hot', disks: [], worstPercent: -1, warnPercent: 90 },
+      queue: { total: 2, executable: 2, overdue: 0, pendingLanded: false },
+      online: { total: 0, online: 0 },
+      verify: { anomalies: 0 },
+      fleet: null,
+    },
+    alerts: [],
+    devices: [],
+    files: [],
+    fleet: null,
+  };
+  const html = renderTierHtml(view);
+  // 两个文件的目录一样收起：明细行先拿 hidden 藏住，等用户点三角。
+  assert.equal((html.match(/<tr data-parent-key="vol:BEDE-7CA6\/small\/small" hidden>/g) || []).length, 2);
+  // bundle 根是折的（子树里 2 个文件），它下面那层目录跟着一起藏起来。
+  assert.match(html, /<tr class="tier-dir-row tier-dir-root" data-dir-key="vol:BEDE-7CA6\/small"[^>]*>\s*<td[^>]*>\s*<button type="button" class="tier-dir-toggle collapsed"[^>]*data-collapsed="1" aria-expanded="false"/);
+  assert.equal((html.match(/class="tier-dir-toggle collapsed"/g) || []).length, 1);
+  // 默认不让用户一行行手点：树块标题上有「全展开」（这一份数据只有逐文件那块树）。
+  assert.equal((html.match(/data-action="tier-dir-all"/g) || []).length, 1);
+  assert.match(html, /data-action="tier-dir-all" data-mode="expand"[^>]*>全展开</);
+});
+
+test('全展开按钮接着写回 dirState：否则点完重画又弹回折叠', async () => {
+  const src = await fs.readFile(path.join(ROOT, 'web', 'tier-dashboard.js'), 'utf8');
+  const start = src.indexOf('function toggleAllDirRows(');
+  assert.ok(start > 0, '找不到 toggleAllDirRows');
+  const body = src.slice(start, start + 700);
+  // 键要落进 dirState（重画后优先于渲染期的缺省值），并且当场同步一次 DOM。
+  assert.match(body, /dirState\.set\(row\.dataset\.dirKey/);
+  assert.match(body, /syncDirRows\(table\)/);
+  // 派发里必须有这一支，不然按钮是个死按钮。
+  assert.match(src, /data-action="tier-dir-all"/);
+  assert.match(src, /toggleAllDirRows\(dirAll\)/);
+});
+
 test('副本记录：targetId 用 vol:<卷ID>，remotePath 用落点相对路径', () => {
   const record = makeCopyRecord({
     fileKey: 'vol:A401/stuff/docs/a.txt',
@@ -622,8 +692,11 @@ test('renderTierHtml：按目录搬按目录层级铺成树，组挂在所属目
   // bundle → docs 两层节点，组是挂在 docs 下面的叶子，不是平铺一行。
   assert.match(html, /class="tier-dir-row tier-dir-root" data-dir-key="g:vol:A401\/stuff" data-parent-key=""/);
   assert.match(html, /class="tier-dir-row" data-dir-key="g:vol:A401\/stuff\/docs" data-parent-key="g:vol:A401\/stuff"/);
-  assert.match(html, /<tr data-parent-key="g:vol:A401\/stuff\/docs">[\s\S]*?data-action="tier-copy-group"/);
+  assert.match(html, /<tr data-parent-key="g:vol:A401\/stuff\/docs"[^>]*>[\s\S]*?data-action="tier-copy-group"/);
   assert.match(html, /<span class="tier-dir-meta">1 组 · 可执行 1 组（2 个文件）<\/span>/, '小字说清几组、其中几个可执行');
+  // 这一块也缺省折叠：bundle 根与 docs 两个目录行都是折的，组叶子先藏起来。
+  assert.equal((html.match(/class="tier-dir-toggle collapsed"/g) || []).length, 2);
+  assert.match(html, /data-action="tier-dir-all" data-mode="expand"[^>]*>全展开</, '块标题上要有「全展开」');
 });
 
 test('按目录搬：目录行自己就把文件 / 体积 / 落点 / 目标盘填上，不用去数下面的组', () => {
@@ -682,7 +755,7 @@ test('按目录搬：父子目录各有一组时缩进成两层，父行合计�
   // 父目录 docs 的合计 = 自己 1 个 + 子目录 1 个。
   assert.match(html, /data-dir-key="g:vol:A401\/stuff\/docs"[\s\S]*?<span class="tier-dir-meta">2 组 · 可执行 2 组（2 个文件）<\/span>/);
   assert.match(html, /class="tier-dir-row" data-dir-key="g:vol:A401\/stuff\/docs\/sub" data-parent-key="g:vol:A401\/stuff\/docs"/);
-  assert.match(html, /<tr data-parent-key="g:vol:A401\/stuff\/docs\/sub">[\s\S]*?tier-copy-group/);
+  assert.match(html, /<tr data-parent-key="g:vol:A401\/stuff\/docs\/sub"[^>]*>[\s\S]*?tier-copy-group/);
   assert.match(html, /padding-left:26px/, '子目录比父目录再进一层');
 });
 
@@ -1010,3 +1083,4 @@ test('runCopySubtree：第二组失败就停，并说清停在哪一组；空子
 
   for (const dir of [src, dst, dataDir]) await fs.rm(dir, { recursive: true, force: true });
 });
+
