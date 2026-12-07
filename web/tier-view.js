@@ -702,37 +702,45 @@ function reconcileHtml(view) {
  * 这是唯一一块直接对着盘列目录的视图——其他块都在讲「计划」和「账」。
  * 每块盘一行根，下面按真实层级展开；目录行上的份数/体积是整棵子树的合计，
  * 小字写「账上几条 / 几份没记账」，对不上就直接标出来（那是账与盘脱节的地方）。
+ *
+ * 独立成页（数据组没连上也能看），所以 tier 可能为空——那时标「未登记」，
+ * 不能留一个「 · D:」这样缺半边的标题。
  */
-function layoutHtml(view) {
+export function layoutHtml(view) {
   const rows = Array.isArray(view.layout?.disks) ? view.layout.disks : [];
   if (!rows.length) return '';
   const totals = view.layout.totals || {};
   const body = [];
+  const numCell = (value) => (value == null ? '—' : String(value));
+  const ledgerOff = rows.length > 0 && rows.every((disk) => disk.ledger === false);
   for (const disk of rows) {
     const rootKey = `l:${disk.letter || disk.diskId}`;
     const rootAbs = disk.letter ? `${disk.letter}:\\${TIER_ROOT_DIRNAME}` : '';
     if (!disk.exists) {
       body.push(`<tr class="tier-dir-row tier-dir-root" data-dir-key="${esc(rootKey)}">
-        <td class="tier-file" style="padding-left:8px"><b>${esc(disk.tier)} · ${esc(disk.letter || disk.diskId)}</b>
-          <span class="tier-dir-meta">还没有 ${esc(rootAbs || '落点根目录')}——这块盘还没被这一层写过</span></td>
-        <td class="num">0</td><td class="num">—</td><td class="num">${disk.records}</td>
-        <td class="tier-reason">账上 ${disk.records} 条 active</td>
+        <td class="tier-file" style="padding-left:8px"><b>${esc(disk.tier || '未登记')} · ${esc(disk.letter || disk.diskId || '?')}</b>
+          <span class="tier-dir-meta">还没有 ${esc(rootAbs || '落点根目录')}——这块盘还没被写过</span></td>
+        <td class="num">0</td><td class="num">—</td><td class="num">${numCell(disk.records)}</td>
+        <td class="tier-reason">${disk.records ? `账上 ${disk.records} 条 active` : '—'}</td>
       </tr>`);
       continue;
     }
-    const ghostText = disk.ghost == null ? '清单不全，不算' : `${disk.ghost} 条账上有盘上无`;
+    // 三种「没有结论」要分开说：账没读到 / 清单不全 / 真的差了几条。
+    const ghostText = disk.ghost == null
+      ? (disk.ledger === false ? '没有账本，不算' : '清单不全，不算')
+      : `${disk.ghost} 条账上有盘上无`;
     body.push(`<tr class="tier-dir-row tier-dir-root" data-dir-key="${esc(rootKey)}" data-parent-key="">
       <td class="tier-file" style="padding-left:8px">
         <button type="button" class="tier-dir-toggle" data-action="tier-dir-toggle" data-dir-key="${esc(rootKey)}"
           data-collapsed="0" aria-expanded="true" title="展开 / 折叠">▾</button>
-        <b>${esc(disk.tier)} · ${esc(disk.letter)}:</b>
+        <b>${esc(disk.tier || '未登记')} · ${esc(disk.letter)}:</b>
         <span class="tier-dir-meta mono">${esc(rootAbs)}</span>
         <button type="button" class="tv-mini" data-action="tier-open-dir" data-path="${esc(rootAbs)}"
           title="在资源管理器打开 ${esc(rootAbs)}">打开</button>
       </td>
       <td class="num">${disk.files}</td>
       <td class="num">${esc(formatBytes(disk.bytes))}</td>
-      <td class="num">${disk.records}</td>
+      <td class="num">${numCell(disk.records)}</td>
       <td class="tier-reason">${disk.unrecorded ? `<b>${disk.unrecorded} 份没记账</b>（${esc(formatBytes(disk.unrecordedBytes))}）· ` : ''}${esc(ghostText)}${disk.truncated ? ' · 清单被截断' : ''}</td>
     </tr>`);
     for (const dir of disk.dirs) {
@@ -740,7 +748,8 @@ function layoutHtml(view) {
       const parentRel = dir.rel.includes('/') ? dir.rel.slice(0, dir.rel.lastIndexOf('/')) : '';
       const parentKey = parentRel ? `${rootKey}/${parentRel}` : rootKey;
       const bits = [];
-      if (dir.records || dir.files) bits.push(`账上 ${dir.records} 条`);
+      if (dir.records == null) bits.push('账上 —');
+      else if (dir.records || dir.files) bits.push(`账上 ${dir.records} 条`);
       if (dir.unrecorded) bits.push(`${dir.unrecorded} 份没记账`);
       if (dir.ghost) bits.push(`${dir.ghost} 条账上有盘上无`);
       if (dir.partial) bits.push('没读全');
@@ -752,7 +761,7 @@ function layoutHtml(view) {
         </td>
         <td class="num">${dir.files}</td>
         <td class="num">${esc(formatBytes(dir.bytes))}</td>
-        <td class="num">${dir.records}</td>
+        <td class="num">${numCell(dir.records)}</td>
         <td class="tier-reason">${esc(bits.join(' · ') || '—')}</td>
       </tr>`);
     }
@@ -760,7 +769,7 @@ function layoutHtml(view) {
   const note = `规则只有一个：落点是 <span class="mono">&lt;盘符&gt;:\\${esc(TIER_ROOT_DIRNAME)}\\&lt;层&gt;\\&lt;年&gt;\\vol_&lt;源卷&gt;\\&lt;原相对路径&gt;</span>，
     盘上的目录形状就是这条约定的结果，数据组里并不存在一份「落点清单」。
     目录行上的份数/体积是整棵子树的合计；小字里的「没记账」= 盘上有、账上没有（任何规则都看不见它），
-    「账上有盘上无」= 该对账了。这块只读：不复制、不删除、不改账。`;
+    「账上有盘上无」= 该对账了。这块只读：不复制、不删除、不改账。${ledgerOff ? ' 这次没读到副本账，账上那两列一律显示 —，不是 0。' : ''}`;
   return `<div class="tier-block" data-tier-block="layout">
     <div class="tier-block-title">落点结构 <span class="tier-count">${rows.length} 块盘 · ${totals.withRoot || 0} 块有 ufs 根 · ${totals.files || 0} 份 · ${esc(formatBytes(totals.bytes || 0))}${totals.unrecorded ? ` · ${totals.unrecorded} 份没记账` : ''}</span></div>
     <p class="tier-note">${note}</p>
@@ -768,6 +777,30 @@ function layoutHtml(view) {
       <thead><tr><th>目录</th><th class="num">文件</th><th class="num">体积</th><th class="num">账上</th><th>与账的差</th></tr></thead>
       <tbody>${body.join('')}</tbody>
     </table></div>
+  </div>`;
+}
+
+/**
+ * 分层页里只留一行摘要 + 入口。
+ *
+ * 完整那棵树已经搬到「此电脑 → 分层落点」独立页（那里只读盘、不依赖数据组）。
+ * 同一份结构在两处各画一遍，迟早有一处漏改；这里只给结论，要看细节点进去。
+ */
+function layoutSummaryHtml(view) {
+  const layout = view.layout || {};
+  const rows = Array.isArray(layout.disks) ? layout.disks : [];
+  const totals = layout.totals || {};
+  const bits = [`${totals.withRoot || 0}/${rows.length} 块盘有 ufs 根`, `${totals.files || 0} 份`, formatBytes(totals.bytes || 0)];
+  if (totals.unrecorded) bits.push(`${totals.unrecorded} 份没记账`);
+  if (totals.ghost) bits.push(`${totals.ghost} 条账上有盘上无`);
+  return `<div class="tier-block" data-tier-block="layout">
+    <div class="tier-block-title">落点结构 <span class="tier-count">${esc(bits.join(' · '))}</span></div>
+    <p class="tier-note">盘上的目录形状就是 <span class="mono">&lt;盘符&gt;:\\${esc(TIER_ROOT_DIRNAME)}\\&lt;层&gt;\\&lt;年&gt;\\vol_&lt;源卷&gt;\\&lt;原相对路径&gt;</span> 的结果，数据组里并没有一份「落点清单」。
+    完整结构已独立成页（此电脑 → 分层落点）：那一页只读盘，<b>数据组没连上也能看</b>，所以挪出去了，不再挤在这一页里。</p>
+    <div class="tier-label-row">
+      <button type="button" class="tv-mini" data-action="tier-open-layout">打开落点结构</button>
+      <span class="tier-hint-inline">只读：不复制、不删除、不改账</span>
+    </div>
   </div>`;
 }
 
@@ -1015,7 +1048,7 @@ export function renderTierHtml(view) {
     <div class="stage-scroll tier-scroll">
       ${view.missingConfig ? '' : cardsHtml(view)}
       ${fleetHtml(view)}
-      ${view.missingConfig ? missingConfigHtml(view) : `${alertsHtml(view)}${groupsHtml(view)}${rebalanceHtml(view)}${reconcileHtml(view)}${layoutHtml(view)}${queueHtml(view)}${devicesHtml(view)}`}
+      ${view.missingConfig ? missingConfigHtml(view) : `${alertsHtml(view)}${groupsHtml(view)}${rebalanceHtml(view)}${reconcileHtml(view)}${layoutSummaryHtml(view)}${queueHtml(view)}${devicesHtml(view)}`}
       ${tierEditorHtml(view)}
       ${view.missingConfig ? '' : `${rulesHtml(view)}${labelsHtml(view)}${aliasHtml(view)}`}
     </div>`;
@@ -1035,7 +1068,7 @@ export function tierBlocks(view) {
     groups: view.missingConfig ? '' : groupsHtml(view),
     rebalance: view.missingConfig ? '' : rebalanceHtml(view),
     reconcile: view.missingConfig ? '' : reconcileHtml(view),
-    layout: view.missingConfig ? '' : layoutHtml(view),
+    layout: view.missingConfig ? '' : layoutSummaryHtml(view),
     queue: view.missingConfig ? '' : queueHtml(view),
     devices: view.missingConfig ? '' : devicesHtml(view),
     editor: tierEditorHtml(view),

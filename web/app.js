@@ -14,7 +14,7 @@ import { initManifestSync, scheduleSync, fetchLocalHostInfo, getDataGroupFs, get
 import { readUfsTags, setUfsNodeTags, setUfsNodesTags, readNetDriveTags, setNetDriveTag, setNetDriveTags, readVolumeTags, setVolumeTags } from './tags-sharded.js';
 import { installPublisherCommand, runPublicPublish, readPublishHistory, setPublicTarget, resolveSource as ufsResolveSource, volumeLetters as ufsVolumeLetters } from './ufs-public-publisher.js';
 import { initDriveCache } from './drive-cache.js';
-import { initTierDashboard, renderTierDashboard } from './tier-dashboard.js';
+import { initTierDashboard, renderTierDashboard, renderLayoutPage } from './tier-dashboard.js';
 import { initManifestVolumeImport } from './manifest-volume-import.js';
 import { initHostDisksPanel, hostDisksCacheInfo, hostDisksCachedDoc, cacheHostDisksDoc, restoreHostDisksFromCache, writeHostDisksDoc, rememberManualSerial } from './host-disks-panel.js';
 import { loadHostDisksDoc, describeVirtual, describeTreePath, treePath, probeVolumeSources, readHideNoDisk, writeHideNoDisk, invalidateHostDisksDoc, volumeAliasesFor, setLocalVolumeAlias, applyManualDiskSerial, readPendingSerials, addPendingSerial, clearPendingSerial, applyDerivedSerials, attachVolumeAliases, partitionAliasesFor, setLocalPartitionAlias } from './host-disks-browser.js';
@@ -1252,6 +1252,8 @@ function renderCrumbs(target) {
     parts.push({ label: '标签视图' });
   } else if (target.kind === 'tier') {
     parts.push({ label: '分层存储' });
+  } else if (target.kind === 'layout') {
+    parts.push({ label: '分层落点' });
   } else if (target.kind === 'ufs') {
     parts.push({ label: 'UFS 虚拟网盘', target: { kind: 'ufs', path: UFS_ROOT } });
     const year = /^\/ufs\/(\d{4})/.exec(target.path || '')?.[1];
@@ -2837,6 +2839,12 @@ async function renderDrives(seq) {
     <div class="drive-meta net-meta">/ufs/ · 目录按加入年 / 文件按修改年</div>
   </div>`;
 
+  // 分层落点：`<盘符>:\ufs` 的目录结构。和上面两张卡一样是「不是真磁盘」的入口。
+  const layoutCard = `<div class="drive-card network-storage" data-action="layout" data-path="" title="每块磁盘上 \\ufs 的目录结构，只读；数据组没连上也能看">
+    <div class="drive-head"><span class="drive-letter net">落</span><span class="drive-name">分层落点（盘上结构）</span></div>
+    <div class="drive-meta net-meta">\\ufs\\&lt;层&gt;\\&lt;年&gt;\\vol_&lt;源卷&gt;\\…<br>块数 / 份数 / 体积 · 与副本账对差</div>
+  </div>`;
+
   const title = LABELS.drivesTitle || '此电脑 · 磁盘';
   const unit = LABELS.drivesUnit || '磁盘';
   const empty = LABELS.drivesEmpty || '没有检测到可用磁盘';
@@ -2846,8 +2854,8 @@ async function renderDrives(seq) {
   const localHint = hostInfo?.host
     ? `本机 ${esc(hostInfo.host)} · 卷 ID 取卷根的 <code>.dir-struct-id</code>，没有标记文件时为 Windows 卷序列号`
     : '';
-  stage.innerHTML = `<h2 class="stage-title">${esc(title)}（${drives.length + registered.length + 2}）</h2>
-    <div class="drive-grid">${hdCard}${ufsCard}${cards}${networkCards || (drives.length ? '' : `<div class="empty">${esc(empty)}</div>`)}</div>
+  stage.innerHTML = `<h2 class="stage-title">${esc(title)}（${drives.length + registered.length + 3}）</h2>
+    <div class="drive-grid">${hdCard}${ufsCard}${layoutCard}${cards}${networkCards || (drives.length ? '' : `<div class="empty">${esc(empty)}</div>`)}</div>
     ${hint ? `<p class="stage-hint">${esc(hint)}</p>` : ''}<p class="stage-hint" id="driveLocalHint"${localHint ? '' : ' hidden'}>${localHint}</p>`;
   const sidebarRoot = LABELS.sidebarRoot || LABELS.root || '此电脑';
   const localSidebar = drives.map((drive) => {
@@ -2867,7 +2875,8 @@ async function renderDrives(seq) {
     }).join('')}`
     : '';
   const hdSidebar = `<div class="side-title side-sub">数据组视图</div><div class="side-item" data-action="hd" data-path=""><span class="icon icon-dir"></span>主机磁盘（数据组）</div>
-    <div class="side-item" data-action="ufs" data-path="/ufs"><span class="icon icon-dir"></span>UFS 虚拟网盘</div>`;
+    <div class="side-item" data-action="ufs" data-path="/ufs"><span class="icon icon-dir"></span>UFS 虚拟网盘</div>
+    <div class="side-item" data-action="layout" data-path=""><span class="icon icon-dir"></span>分层落点（盘上结构）</div>`;`;
   const taggedCount = tagEntries(getAnnotationStore()?.snapshot() || { tags: {}, paths: {} }).length;
   const tagSidebar = `<div class="side-title side-sub">标签</div><div class="side-item" data-action="tags-view"><span class="icon icon-dir"></span>标签视图${taggedCount ? ` <span class="anno-count">${taggedCount}</span>` : ''}</div>`;
   sidebar.innerHTML = `<div class="side-title">${esc(sidebarRoot)}</div>${localSidebar}${networkSidebar}${hdSidebar}${tagSidebar}`;
@@ -3873,6 +3882,7 @@ async function render(target) {
     else if (target.kind === 'ufs-tree') await renderUfsTree(target);
     else if (target.kind === 'tags') renderTagView(target);
     else if (target.kind === 'tier') await renderTierDashboard(target);
+    else if (target.kind === 'layout') await renderLayoutPage(target);
     else if (target.kind === 'hd') await renderHostDisks(target);
     else if (target.kind === 'dir') await renderDir(target.path, seq);
     else if (target.kind === 'zip') renderZip(target);
@@ -4193,6 +4203,10 @@ document.addEventListener('click', async (event) => {
       showError(err);
       status(`加入 /ufs/ 失败：${err?.message || err}`, true);
     }
+    return;
+  }
+  if (action === 'layout') {
+    navigate({ kind: 'layout' });
     return;
   }
   if (action === 'ufs') {

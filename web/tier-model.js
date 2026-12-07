@@ -1202,10 +1202,15 @@ function dirOfPath(filePath) {
  * `ghost` = 账上有、盘上没有（对账要处理的那一类）。
  * 册子被截断（深度/条目上限）或这块盘读不全时，`ghost` 一律置 null：
  * 「没列到」不等于「不存在」，这里不能编一个 0。
+ *
+ * 没有账本（数据组没连上）时同理：`records`/`unrecorded` 都给 null，不是 0。
+ * 盘上一份文件在账上一个字也没有，这句话只有在「账真的读过」时才有意义。
  */
 export function layoutModel({ disks = [], layoutByLetter = {}, copyIndex = null } = {}) {
+  // 账本是否可用：null / 空对象都算「没读过账」，与「读过、一条都没有」区分开。
+  const hasLedger = copyIndex?.byId instanceof Map;
   const recordsByDisk = new Map();
-  if (copyIndex?.byId instanceof Map) {
+  if (hasLedger) {
     for (const record of copyIndex.byId.values()) {
       if (!record || record.status !== 'active') continue;
       const diskId = str(record.targetId);
@@ -1231,14 +1236,15 @@ export function layoutModel({ disks = [], layoutByLetter = {}, copyIndex = null 
       truncated: Boolean(layout?.truncated),
       files: num(layout?.totals?.files, 0),
       bytes: num(layout?.totals?.bytes, 0),
-      records: records.length,
+      records: hasLedger ? records.length : null,
+      ledger: hasLedger,
       dirs: [],
-      unrecorded: 0,
-      unrecordedBytes: 0,
+      unrecorded: hasLedger ? 0 : null,
+      unrecordedBytes: hasLedger ? 0 : null,
       ghost: null,
     };
     totals.disks += 1;
-    totals.records += records.length;
+    if (hasLedger) totals.records += records.length;
     if (layout?.exists) {
       totals.withRoot += 1;
       totals.files += row.files;
@@ -1249,15 +1255,9 @@ export function layoutModel({ disks = [], layoutByLetter = {}, copyIndex = null 
       const recordSet = new Set(records.map((record) => normPath(record.remotePath)));
       // 盘上有、账上没有：这些文件不会被任何规则看见（既不算副本、也不会被搬/撤）。
       const unrecordedFiles = fileList.filter((file) => !recordSet.has(normPath(file.rel)));
-      row.unrecorded = unrecordedFiles.length;
-      row.unrecordedBytes = unrecordedFiles.reduce((sum, file) => sum + file.size, 0);
-      // 账上有、盘上没有：清单不全时不给结论（null），免得把「没列到」说成「不存在」。
-      row.ghost = row.truncated ? null : records.filter((record) => !fileSet.has(normPath(record.remotePath))).length;
-      totals.unrecorded += row.unrecorded;
-      totals.unrecordedBytes += row.unrecordedBytes;
-      if (row.ghost != null) totals.ghost += row.ghost;
 
       // 目录摊平：父目录一定排在子目录前面，渲染层直接按 depth 缩进就行。
+      // 这一步与账无关——没有账本时，盘上的形状照样要看得见。
       const flat = [];
       const byRel = new Map();
       const walk = (node) => {
@@ -1268,7 +1268,7 @@ export function layoutModel({ disks = [], layoutByLetter = {}, copyIndex = null 
           files: num(node?.files, 0),
           bytes: num(node?.bytes, 0),
           partial: node?.partial === true,
-          records: 0,
+          records: hasLedger ? 0 : null,
           unrecorded: 0,
           ghost: null,
         };
@@ -1277,36 +1277,47 @@ export function layoutModel({ disks = [], layoutByLetter = {}, copyIndex = null 
         for (const child of asArray(node?.dirs)) walk(child);
       };
       for (const child of asArray(layout?.tree?.dirs)) walk(child);
-      // 目录上的账：按 remotePath 前缀算，跑不到子串误判（`/a` 不能吃到 `/ab/x`）。
-      for (const item of flat) {
-        const prefix = `${normPath(item.rel)}/`;
-        item.records = records.filter((record) => {
-          const path = normPath(record.remotePath);
-          return path === normPath(item.rel) || path.startsWith(prefix);
-        }).length;
-      }
-      // 目录上「没记账」：每个漏账文件往它的父目录链上各加一次。
-      for (const file of unrecordedFiles) {
-        let parent = normPath(file.rel);
-        const cut = parent.lastIndexOf('/');
-        parent = cut > 0 ? parent.slice(0, cut) : '';
-        let guard = 0;
-        while (parent && guard < 32) {
-          guard += 1;
-          const node = byRel.get(parent);
-          if (node) node.unrecorded += 1;
-          const up = parent.lastIndexOf('/');
-          parent = up > 0 ? parent.slice(0, up) : '';
-        }
-      }
-      if (!row.truncated) {
+
+      if (hasLedger) {
+        row.unrecorded = unrecordedFiles.length;
+        row.unrecordedBytes = unrecordedFiles.reduce((sum, file) => sum + file.size, 0);
+        // 账上有、盘上没有：清单不全时不给结论（null），免得把「没列到」说成「不存在」。
+        row.ghost = row.truncated ? null : records.filter((record) => !fileSet.has(normPath(record.remotePath))).length;
+        totals.unrecorded += row.unrecorded;
+        totals.unrecordedBytes += row.unrecordedBytes;
+        if (row.ghost != null) totals.ghost += row.ghost;
+
+        // 目录上的账：按 remotePath 前缀算，跑不到子串误判（`/a` 不能吃到 `/ab/x`）。
         for (const item of flat) {
           const prefix = `${normPath(item.rel)}/`;
-          item.ghost = records.filter((record) => {
+          item.records = records.filter((record) => {
             const path = normPath(record.remotePath);
-            if (!(path === normPath(item.rel) || path.startsWith(prefix))) return false;
-            return !fileSet.has(path);
+            return path === normPath(item.rel) || path.startsWith(prefix);
           }).length;
+        }
+        // 目录上「没记账」：每个漏账文件往它的父目录链上各加一次。
+        for (const file of unrecordedFiles) {
+          let parent = normPath(file.rel);
+          const cut = parent.lastIndexOf('/');
+          parent = cut > 0 ? parent.slice(0, cut) : '';
+          let guard = 0;
+          while (parent && guard < 32) {
+            guard += 1;
+            const node = byRel.get(parent);
+            if (node) node.unrecorded += 1;
+            const up = parent.lastIndexOf('/');
+            parent = up > 0 ? parent.slice(0, up) : '';
+          }
+        }
+        if (!row.truncated) {
+          for (const item of flat) {
+            const prefix = `${normPath(item.rel)}/`;
+            item.ghost = records.filter((record) => {
+              const path = normPath(record.remotePath);
+              if (!(path === normPath(item.rel) || path.startsWith(prefix))) return false;
+              return !fileSet.has(path);
+            }).length;
+          }
         }
       }
       row.dirs = flat;

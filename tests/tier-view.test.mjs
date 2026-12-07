@@ -5,8 +5,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { composeTierView } from '../web/tier-model.js';
-import { renderTierHtml, tierSidebarHtml, esc, formatBytes, destPreview } from '../web/tier-view.js';
+import { composeTierView, layoutModel } from '../web/tier-model.js';
+import { renderTierHtml, tierSidebarHtml, layoutHtml, esc, formatBytes, destPreview } from '../web/tier-view.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(here, '..');
@@ -221,4 +221,60 @@ test('磁盘均衡明细行：能单独「搬这个目录」，盘行要给出�
   assert.ok(html.includes('data-action="tier-drop-dir"'), '撤还在，两种动作并列');
   assert.ok(html.includes('Archive/2026/vol_a/Photos'), '盘行要给目录名摘要，不能只说「搬 1 个目录」');
   assert.ok(html.includes('G: → I:'));
+});
+
+test('分层页：落点结构只剩一行摘要 + 入口，整棵树搬到独立页', async () => {
+  const v = composeTierView({
+    rawConfig: await config(),
+    files: [],
+    bundles: [],
+    hostInfo: { volumes: { D: 'vol-stage' }, volumeUsage: { D: { usedPercent: 0.3 } } },
+    copyIndex: { byFileKey: new Map(), byId: new Map() },
+    layoutByLetter: {
+      D: {
+        exists: true,
+        truncated: false,
+        totals: { files: 2, bytes: 2048 },
+        files: [
+          { rel: 'Archive/2026/vol_x/a.doc', size: 1000 },
+          { rel: 'Archive/2026/vol_x/b.mp4', size: 1048 },
+        ],
+        tree: { dirs: [{ rel: 'Archive', name: 'Archive', depth: 1, files: 2, bytes: 2048, dirs: [] }] },
+      },
+    },
+    generatedAt: 1700000000000,
+  });
+  const html = renderTierHtml(v);
+  assert.ok(html.includes('打开落点结构'), '摘要里要能跳过去');
+  assert.ok(html.includes('1/4 块盘有 ufs 根'), '摘要只给结论，不给整棵树');
+  assert.ok(!html.includes('与账的差'), '分层页不再画落点表头');
+});
+
+test('独立页 layoutHtml：有根 / 没根 / 没账本 三种状态各自说清', () => {
+  const view = {
+    layout: layoutModel({
+      disks: [
+        { tier: 'Archive', diskId: 'vol:1EFA-B734', letter: 'I' },
+        { tier: '', diskId: '', letter: 'K' },
+      ],
+      layoutByLetter: {
+        I: {
+          exists: true,
+          truncated: false,
+          totals: { files: 1, bytes: 100 },
+          files: [{ rel: 'Archive/2026/vol_x/a.doc', size: 100 }],
+          tree: { dirs: [{ rel: 'Archive', name: 'Archive', depth: 1, files: 1, bytes: 100, dirs: [] }] },
+        },
+      },
+      copyIndex: null,
+    }),
+  };
+  const html = layoutHtml(view);
+  assert.ok(html.includes('Archive · I:'), '登记过的盘标层名');
+  assert.ok(html.includes('I:\\ufs'), '根路径直接写出来，能照着去资源管理器看');
+  assert.ok(html.includes('data-action="tier-open-dir"'), '每块盘都能一键打开');
+  assert.ok(html.includes('没有账本，不算'), '没读到账本时不给「几份没记账」的假结论');
+  assert.ok(html.includes('还没有 K:\\ufs'), '没根的新盘也要有一行，不是整块消失');
+  assert.ok(!html.includes('undefined'), '页面上不能出现 undefined');
+  assert.ok(!html.includes('NaN'), '页面上不能出现 NaN');
 });

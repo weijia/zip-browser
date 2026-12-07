@@ -388,6 +388,42 @@ test('layoutModel：清单被截断时 ghost 置 null，不拿「没列到」当
   assert.equal(model.totals.ghost, 0);
 });
 
+test('layoutModel：没有账本时账上两列给 null，不拿 0 冒充「一份都没记过」', () => {
+  // 独立页（此电脑 → 分层落点）在数据组没连上时就是这样：盘上的形状读得到，账一个字都没有。
+  const layoutByLetter = {
+    I: {
+      exists: true,
+      truncated: false,
+      totals: { files: 1, bytes: 10 },
+      files: [{ rel: 'Archive/a.doc', size: 10 }],
+      tree: { dirs: [{ rel: 'Archive', name: 'Archive', depth: 1, files: 1, bytes: 10, dirs: [] }] },
+    },
+  };
+  const model = layoutModel({ disks: [{ tier: '', diskId: '', letter: 'I' }], layoutByLetter, copyIndex: null });
+  const row = model.disks[0];
+  assert.equal(row.exists, true);
+  assert.equal(row.files, 1, '盘上的份数不依赖账本');
+  assert.equal(row.ledger, false);
+  assert.equal(row.records, null, '没读账 → 账上是未知，不是 0');
+  assert.equal(row.unrecorded, null, '没读账就不能说「这几份没记账」');
+  assert.equal(row.ghost, null);
+  assert.equal(row.dirs.length, 1, '结构仍然要渲染出来');
+  assert.equal(row.dirs[0].records, null);
+  assert.equal(model.totals.records, 0);
+});
+
+test('layoutModel：独立页可以喂没登记进配置的盘（tier 空、没有卷 ID）', () => {
+  // 这块盘不在任何一层的 disks 里，盘上有 \ufs——分层页永远看不见它，独立页必须看得见。
+  const layoutByLetter = {
+    K: { exists: true, truncated: false, totals: { files: 1, bytes: 5 }, files: [{ rel: 'Archive/x.bin', size: 5 }], tree: { dirs: [{ rel: 'Archive', name: 'Archive', depth: 1, files: 1, bytes: 5, dirs: [] }] } },
+  };
+  const model = layoutModel({ disks: [{ tier: '', diskId: '', letter: 'K' }], layoutByLetter, copyIndex: { byId: new Map() } });
+  assert.equal(model.disks[0].exists, true);
+  assert.equal(model.disks[0].files, 1);
+  assert.equal(model.disks[0].tier, '');
+  assert.equal(model.totals.withRoot, 1);
+});
+
 test('composeTierView：缺配置时只报缺配置，不编造数字', async () => {
   const view = composeTierView({ rawConfig: null, files: [{ fileKey: 'vol:x/a', size: 1 }], bundles: [], degraded: ['数据同步组未就绪'] });
   assert.equal(view.missingConfig, true);
