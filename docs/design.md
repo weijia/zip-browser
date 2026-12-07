@@ -93,9 +93,9 @@
 缓存分两种，不要混用：
 
 * **内容哈希索引**（`server/index-service.js` → `hashOf` / `hashHexOf`）：按卷共用。哈希是惰性的，没命中且调用方确实要 hash 时才读文件，算完回填；UFS 采集默认 `hash: false` 只取目录树与体积，缺 hash 的节点在界面上标「待补算」，留给发布阶段补。
-* **目录级缓存**（`openScanIndex`）：给 `scan-jobs` 用，逐层比 mtime，未变子树直接回放汇总，脏目录连祖先一起重算。回放出来的记录 `exact: false`，`asOf` 保留原值，因此页面上显示的是「截至某时」而不是「现在」。
+* **目录级缓存**（`openScanIndex` → `openDirIndexSqlite`）：给 `scan-jobs` 用，逐层比 mtime，未变子树直接回放汇总，脏目录连祖先一起重算。回放出来的记录 `exact: false`，`asOf` 保留原值，因此页面上显示的是「截至某时」而不是「现在」。存储是一个卷一个 `scan-cache/dir-index/<卷>/dir.db`（`indexes` / `dirs` / `files` 三表按 `index_key` 分区），不再为每个扫描根散出 `meta.json` + `shards/*.json`；用完必须 `close()`。
 
-旧表面 `openDirIndex` / `openScanIndex` 仍在（`scan-jobs` 的逐目录 batch、超时与 `totalSizeOnDisk` 还没迁到 Service），0.2 周期内保留，迁完即删。
+旧表面 `openDirIndex`（JSON 版，包内保留给 Node 18 与浏览器场景）仍在，`openScanIndex` 已切到 SQLite 版（`server/dir-index-store.js`）。`scan-jobs` 的逐目录 batch、超时与 `totalSizeOnDisk` 还没迁到 Service，0.2 周期内保留，迁完即删。
 
 ### 2.6 网盘登记与配额
 
@@ -461,7 +461,7 @@ bundle 这一段**按原本的层级铺开**，不是压成一个 key：`vol:BED
 | 业务事实 | `/ufs/*.jsonl` 节点、`/selection.json`、`/drive-registry.json`、`/device-registry/*.json` | 用户操作触发 | 不能 |
 | 投影 | `/struct/*`、`/file-list/*` | 由事实派生（含扫描） | 可重建 |
 | 审计 | `/copies/*.json`、`ufs-public-state/*` | 只追加 | 不能（丢了就无法回答「副本在哪」） |
-| 缓存 | `codes/cached/`、程序目录 `scan-cache/`、WMI 缓存 | 本机进程 | 可丢 |
+| 缓存 | `codes/cached/`、程序目录 `scan-cache/`（`jobs.db` + `dir-index/<卷>/{dir,hash}.db`）、WMI 缓存 | 本机进程 | 可丢 |
 
 铁律：**投影不可反写事实**。struct 里出现的目录不等于选择集里有它。
 

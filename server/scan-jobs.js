@@ -6,14 +6,16 @@ import { P } from './platform.js';
 //
 // 缓存位置默认跟着程序目录（<程序根>/scan-cache，见 dir-index-store.js），
 // 与 ZenFS 数据组无关；ZIPB_SCAN_CACHE 可显式改到别处。
+//
+// 快照存 SQLite（`<cacheRoot>/jobs.db`）：任务一行，目录记录按 rowid 追加，
+// 不再一个任务落两个文件。
 import fs from 'node:fs/promises';
-import { createReadStream } from 'node:fs';
-import readline from 'node:readline';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { HttpError } from './util.js';
 import { normalizeLocalPath, isPathAllowed } from './fs-service.js';
 import { cacheRoot, openScanIndex } from './dir-index-store.js';
+import { openJobsStore } from './scan-store.js';
 
 export const MAX_SCAN_DEPTH = 24;
 const FILE_CONCURRENCY = 16;
@@ -47,53 +49,21 @@ async function ensureCacheRoot() {
   return cacheRootPromise;
 }
 
-function jobPaths() {
-  const files = new Set();
+function activeJobIds() {
+  const ids = [];
   // 只保护正在跑的任务；已完成任务的快照按 TTL/容量淘汰。
   for (const [id, job] of jobs) {
-    if (job.state !== 'running') continue;
-    files.add(`${id}.jsonl`);
-    files.add(`${id}.json`);
-    if (job.cacheFile) {
-      const base = path.basename(job.cacheFile);
-      files.add(base);
-      files.add(base.replace(/\.jsonl$/, '.json'));
-    }
+    if (job.state === 'running') ids.push(id);
   }
-  return files;
+  return ids;
 }
 
 /** 清理本机过期快照；正在跑的任务不删。 */
-async function pruneCache(root) {
-  let entries;
+async function pruneCache(store) {
   try {
-    entries = await fs.readdir(root, { withFileTypes: true });
+    await store.prune({ ttlMs: CACHE_TTL_MS, maxJobs: CACHE_MAX_JOBS, keep: activeJobIds() });
   } catch {
-    return;
-  }
-  const active = jobPaths();
-  const metas = entries.filter((entry) => entry.isFile() && entry.name.endsWith('.json'));
-  const rows = [];
-  for (const entry of metas) {
-    if (active.has(entry.name)) continue;
-    const full = path.join(root, entry.name);
-    try {
-      const stat = await fs.stat(full);
-      rows.push({ name: entry.name, full, at: stat.mtimeMs });
-    } catch {
-      // 读不到的旧条目忽略
-    }
-  }
-  rows.sort((a, b) => b.at - a.at);
-  for (let index = 0; index < rows.length; index += 1) {
-    const row = rows[index];
-    if (index < CACHE_MAX_JOBS && Date.now() - row.at <= CACHE_TTL_MS) continue;
-    try {
-      await fs.unlink(row.full);
-      await fs.unlink(row.full.replace(/\.json$/, '.jsonl')).catch(() => {});
-    } catch {
-      // 清理失败不影响新任务
-    }
+    // 清理失败不影响新任务
   }
 }
 
@@ -129,7 +99,10 @@ async function prepareIndexPlan(root, maxDepth, force) {
   const plan = { index, reuse: new Map(), pending: [] };
   if (force) return plan;
   const check = await index.check().catch(() => null);
-  if (!check) return null;
+  if (!check) {
+    await index.close?.().catch(() => {});
+    return null;
+  }
   const dirty = new Set();
   for (const row of check.stale) dirty.add(row.rel);
   for (const row of check.removed) {
@@ -196,10 +169,10 @@ function pushEvent(job, payload) {
   return event;
 }
 
-function rememberSummary(key, result, cacheFile) {
+function rememberSummary(key, result, jobId) {
   if (!key) return;
   summaryCache.delete(key);
-  summaryCache.set(key, { at: Date.now(), result, cacheFile: cacheFile || '' });
+  summaryCache.set(key, { at: Date.now(), result, jobId: jobId || '' });
   if (summaryCache.size > 200) {
     const oldest = summaryCache.keys().next().value;
     if (oldest !== undefined) summaryCache.delete(oldest);
@@ -233,11 +206,23 @@ function emitProgress(job, force = false) {
   });
 }
 
-async function appendLines(handle, lines) {
-  if (!lines.length) return;
-  const text = `${lines.join('\n')}\n`;
-  lines.length = 0;
-  await handle.write(text);
+async function commitDirRecord(job, state, record) {
+  state.batch.push(record);
+  if (state.batch.length >= DIR_BATCH) {
+    const rows = state.batch;
+    state.batch = [];
+    await state.store.appendDirs(job.id, rows);
+    pushEvent(job, { type: 'batch', dirs: rows });
+  }
+}
+
+async function flushDirState(job, state) {
+  if (state.batch.length) {
+    const rows = state.batch;
+    state.batch = [];
+    await state.store.appendDirs(job.id, rows);
+    pushEvent(job, { type: 'batch', dirs: rows });
+  }
 }
 
 async function mapLimit(items, limit, fn) {
@@ -263,24 +248,6 @@ async function statFile(filePath) {
     return { size, onDisk };
   } catch {
     return null;
-  }
-}
-
-async function commitDirRecord(job, state, record) {
-  state.lines.push(JSON.stringify(record));
-  state.batch.push(record);
-  if (state.lines.length >= DIR_BATCH) await appendLines(state.handle, state.lines);
-  if (state.batch.length >= DIR_BATCH) {
-    pushEvent(job, { type: 'batch', dirs: state.batch });
-    state.batch = [];
-  }
-}
-
-async function flushDirState(job, state) {
-  if (state.lines.length) await appendLines(state.handle, state.lines);
-  if (state.batch.length) {
-    pushEvent(job, { type: 'batch', dirs: state.batch });
-    state.batch = [];
   }
 }
 
@@ -451,13 +418,15 @@ async function walkRoot(job, rootAbs, state, plan = null) {
 }
 
 async function runJob(job) {
-  let handle = null;
-  const state = { handle: null, lines: [], batch: [] };
+  const state = { store: null, batch: [] };
   try {
     const root = await ensureCacheRoot();
-    await pruneCache(root);
-    handle = await fs.open(job.cacheFile, 'a');
-    state.handle = handle;
+    const store = await openJobsStore(root);
+    state.store = store;
+    await pruneCache(store);
+    await store.putJob({
+      id: job.id, paths: job.paths, results: [], createdAt: job.createdAt, state: 'running',
+    }).catch(() => {});
     for (const abs of job.paths) {
       if (job.cancelled) break;
       job.progress.current = abs;
@@ -472,29 +441,26 @@ async function runJob(job) {
       delete result.cancelled;
       job.results.push(result);
       if (!result.partial && !result.timedOut) {
-        rememberSummary(job.cacheKeys[abs] || '', result, job.cacheFile);
+        rememberSummary(job.cacheKeys[abs] || '', result, job.id);
       }
     }
     await flushDirState(job, state);
-    await handle?.close();
-    handle = null;
-    state.handle = null;
     if (job.cancelled) {
       job.state = 'cancelled';
       job.endedAt = Date.now();
+      await store.putJob({
+        id: job.id, paths: job.paths, results: job.results,
+        createdAt: job.createdAt, endedAt: job.endedAt, state: 'cancelled',
+      }).catch(() => {});
       pushEvent(job, { type: 'cancelled', progress: job.progress, elapsedMs: job.endedAt - job.startedAt });
       return;
     }
     job.state = 'done';
     job.endedAt = Date.now();
-    await fs.writeFile(job.metaFile, JSON.stringify({
-      id: job.id,
-      paths: job.paths,
-      results: job.results,
-      createdAt: job.createdAt,
-      endedAt: job.endedAt,
-      cacheFile: job.cacheFile,
-    }, null, 2)).catch(() => {});
+    await store.putJob({
+      id: job.id, paths: job.paths, results: job.results,
+      createdAt: job.createdAt, endedAt: job.endedAt, state: 'done',
+    }).catch(() => {});
     pushEvent(job, {
       type: 'done',
       results: job.results,
@@ -502,7 +468,12 @@ async function runJob(job) {
       cached: false,
     });
   } catch (err) {
-    if (handle) await handle.close().catch(() => {});
+    if (state.store) {
+      await state.store.putJob({
+        id: job.id, paths: job.paths, results: job.results,
+        createdAt: job.createdAt, endedAt: Date.now(), state: job.cancelled ? 'cancelled' : 'error',
+      }).catch(() => {});
+    }
     if (job.cancelled) {
       job.state = 'cancelled';
       pushEvent(job, { type: 'cancelled', progress: job.progress, elapsedMs: Date.now() - job.startedAt });
@@ -511,37 +482,41 @@ async function runJob(job) {
       job.error = String(err?.message || err || 'scan failed');
       pushEvent(job, { type: 'error', error: job.error, progress: job.progress });
     }
+  } finally {
+    // 目录索引是 SQLite：连接不关，删缓存目录时 Windows 会报 EBUSY。
+    for (const plan of job.indexPlans?.values?.() ?? []) {
+      try { await plan?.index?.close?.(); } catch { /* 关不掉不影响扫描结果 */ }
+    }
+    job.indexPlans?.clear?.();
   }
 }
 
-async function replaySnapshot(job) {
+async function replaySnapshot(job, sourceJobId = '') {
   const totals = job.results.reduce((sum, item) => ({
     files: sum.files + (Number(item.fileCount) || 0),
     bytes: sum.bytes + (Number(item.totalSize) || 0),
   }), { files: 0, bytes: 0 });
-  const input = createReadStream(job.cacheFile);
-  const reader = readline.createInterface({ input, crlfDelay: Infinity });
   const batch = [];
   let dirs = 0;
+  let cursor = null;
   try {
-    for await (const line of reader) {
+    const store = await openJobsStore(await ensureCacheRoot());
+    cursor = store.dirsOf(sourceJobId || job.id);
+    for (const row of cursor) {
       if (job.cancelled) break;
-      if (!line.trim()) continue;
-      let record;
-      try { record = JSON.parse(line); } catch { continue; }
       // 旧版快照只有本层统计，没有 dirs；那种记录不能当作子树汇总使用。
-      if (!record?.path || !(Number(record.dirs) > 0)) continue;
+      if (!row?.path || !(Number(row.dirs) > 0)) continue;
       batch.push({
-        path: record.path,
-        parent: record.parent || '',
-        depth: Number(record.depth) || 0,
-        fileCount: Number(record.fileCount) || 0,
-        totalSize: Number(record.totalSize) || 0,
-        totalSizeOnDisk: Number(record.totalSizeOnDisk) || 0,
-        dirs: Number(record.dirs) || 1,
-        partial: Boolean(record.partial),
-        exact: record.exact === true,
-        asOf: Number(record.asOf) || 0,
+        path: row.path,
+        parent: row.parent || '',
+        depth: Number(row.depth) || 0,
+        fileCount: Number(row.file_count) || 0,
+        totalSize: Number(row.total_size) || 0,
+        totalSizeOnDisk: Number(row.total_size_on_disk) || 0,
+        dirs: Number(row.dirs) || 1,
+        partial: Boolean(row.partial),
+        exact: Number(row.exact) === 1,
+        asOf: Number(row.as_of) || 0,
       });
       dirs += 1;
       if (batch.length >= DIR_BATCH) {
@@ -571,27 +546,25 @@ async function replaySnapshot(job) {
     job.error = String(err?.message || err || 'replay failed');
     pushEvent(job, { type: 'error', error: job.error, progress: job.progress });
   } finally {
-    reader.close();
-    input.destroy();
+    try { cursor?.return?.(); } catch { /* 迭代器已结束 */ }
   }
 }
 
-function newJob({ paths, cacheKeys, timeoutMs, maxDepth, cachedResults = null, replayFile = '', indexPlans = null }) {
+function newJob({ paths, cacheKeys, timeoutMs, maxDepth, cachedResults = null, replaySource = '', indexPlans = null }) {
   const id = crypto.randomUUID();
   const now = Date.now();
-  const root = cacheRoot();
   const job = {
     id,
     paths,
     cacheKeys,
     timeoutMs,
     maxDepth,
-    state: cachedResults && !replayFile ? 'done' : 'running',
+    state: cachedResults && !replaySource ? 'done' : 'running',
     createdAt: now,
     startedAt: now,
-    endedAt: cachedResults && !replayFile ? now : null,
-    cacheFile: replayFile || path.join(root, `${id}.jsonl`),
-    metaFile: path.join(root, `${id}.json`),
+    endedAt: cachedResults && !replaySource ? now : null,
+    // 快照在 jobs.db 里，任务名就是主键；replaySource 是被重放的那个旧任务。
+    replaySource,
     cached: Boolean(cachedResults),
     results: cachedResults || [],
     progress: { dirs: 0, files: 0, bytes: 0, current: paths[0] || '' },
@@ -632,21 +605,21 @@ export async function startScanJob(rawPaths, opts = {}) {
 
   if (!exactSize && opts.refresh !== true && opts.useSummaryCache !== false) {
     let cached = null;
-    let replayFile = '';
+    let replaySource = '';
     for (const abs of paths) {
       const hit = summaryCache.get(cacheKeys[abs]);
       if (!hit || Date.now() - hit.at > SUMMARY_TTL_MS) { cached = null; break; }
       cached = cached || [];
       // 复用来的数字是「上次量到的」，只能是快照；asOf 原样带回去。
       cached.push({ ...hit.result, exact: false, cached: true });
-      if (hit.cacheFile) replayFile = hit.cacheFile;
+      if (hit.jobId) replaySource = hit.jobId;
     }
     if (cached && cached.length === paths.length) {
-      let replayable = Boolean(replayFile);
+      let replayable = Boolean(replaySource);
       if (replayable) {
         try {
-          const stat = await fs.stat(replayFile);
-          if (!stat.isFile() || stat.size <= 0) replayable = false;
+          const store = await openJobsStore(await ensureCacheRoot());
+          if (!store.countDirs(replaySource)) replayable = false;
         } catch {
           replayable = false;
         }
@@ -654,8 +627,8 @@ export async function startScanJob(rawPaths, opts = {}) {
       if (replayable) {
         // 命中缓存时不重新扫盘，但必须把子目录汇总重新流给前端，
         // 否则刷新页面后只拿得到根汇总，进入子目录看不到大小。
-        const job = newJob({ paths, cacheKeys, timeoutMs, maxDepth, cachedResults: cached, replayFile });
-        setImmediate(() => { replaySnapshot(job).catch(() => {}); });
+        const job = newJob({ paths, cacheKeys, timeoutMs, maxDepth, cachedResults: cached, replaySource });
+        setImmediate(() => { replaySnapshot(job, replaySource).catch(() => {}); });
         return { jobId: job.id, cached: true };
       }
       const job = newJob({ paths, cacheKeys, timeoutMs, maxDepth, cachedResults: cached });
@@ -691,7 +664,6 @@ export function scanJobStatus(id) {
     progress: job.progress,
     results: job.results,
     error: job.error || null,
-    cacheFile: job.cacheFile,
     reusedDirs: job.reusedDirs,
   };
 }

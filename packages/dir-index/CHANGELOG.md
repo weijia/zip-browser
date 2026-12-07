@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1
+
+- 新增 `openDirIndexSqlite()`（`dir-index/sqlite`）：目录索引的 SQLite 后端，参数与返回形状同 `openDirIndex()`，判断逻辑完全一致。
+- 存储从「每份索引一个目录 + `meta.json` + `shards/*.json`」改为「一个卷一个 `dir.db`」，`indexes` / `dirs` / `files` 三表按 `index_key` 隔离；`index_key` 算法不变，与 JSON 后端可互相理解键含义。
+- 返回对象新增 `dbFile` 与 `close()`。**不关连接就删缓存目录时，Windows 会报 EBUSY**。
+- `dir-index/sqlite` 子路径现同时导出 `createSqliteStore()` 与 `openDirIndexSqlite()`，仍要求 Node >= 22.5。
+
 ## Unreleased
 
 ## 0.1.1

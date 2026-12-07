@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openDirIndex, foldKey, safeSegment } from 'dir-index';
+import { foldKey, safeSegment } from 'dir-index';
+import { openDirIndexSqlite } from 'dir-index/sqlite';
 
 // 扫描规则变化时 +1，避免不同规则的缓存互相污染。
 export const INDEX_SCHEMA = 1;
@@ -74,11 +75,16 @@ export function volumeRootFor(abs) {
 /**
  * 打开「目录级」索引：按扫描根与选项隔离，schema/rules 参与键。
  *
- * 文件 hash 不再走这里 —— 那是内容事实、按卷共用，统一由 server/index-service.js
+ * 存储是 SQLite：一个卷一个 `dir.db`（`<cacheDir>/dir-index/<vol>/dir.db`），
+ * 每个 indexKey 在里面占一段行（dirs / files 两表按 index_key 分区），
+ * 不再为每个根路径散出一个目录 + meta.json + shards/*.json。
+ * 用完必须 close()，否则 Windows 上删缓存目录会 EBUSY。
+ *
+ * 文件 hash 不走这里 —— 那是内容事实、按卷共用，统一由 server/index-service.js
  * 的 IndexService 持有，避免同一文件被多个入口各算一遍。
  */
 export async function openScanIndex(root, options = {}, cacheDir = '') {
-  return openDirIndex({
+  return openDirIndexSqlite({
     root,
     cacheDir: cacheDir || cacheRoot(),
     volumeId: volumeIdFor(root),

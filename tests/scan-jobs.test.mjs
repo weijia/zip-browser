@@ -10,8 +10,13 @@ const cacheBase = path.join(tempRoot, 'localappdata');
 // 缓存默认落在程序目录，测试必须显式改到临时地，别写进仓库。
 process.env.ZIPB_SCAN_CACHE = path.join(cacheBase, 'zip-browser', 'scan-cache');
 const mod = await import('../server/scan-jobs.js');
+const { openJobsStore, closeJobsStore } = await import('../server/scan-store.js');
+
+const jobCacheRoot = path.join(cacheBase, 'zip-browser', 'scan-cache');
 
 after(async () => {
+  // jobs.db 句柄不关，Windows 上删不掉临时目录。
+  await closeJobsStore(jobCacheRoot);
   await fs.rm(tempRoot, { recursive: true, force: true });
 });
 
@@ -41,14 +46,15 @@ test('scan-jobs：全量统计在本地缓存，不写同步组', async () => {
   assert.equal(result.dirs, 3);
   assert.equal(result.partial, false);
 
-  const meta = JSON.parse(await fs.readFile(path.join(cacheBase, 'zip-browser', 'scan-cache', `${jobId}.json`), 'utf8'));
+  const store = await openJobsStore(jobCacheRoot);
+  const meta = await store.getJob(jobId);
   assert.equal(meta.paths[0], work);
-  assert.ok(meta.cacheFile.startsWith(path.join(cacheBase, 'zip-browser', 'scan-cache')));
-  // 目录记录按批写在本地 JSONL，不在 ZenFS / 同步组路径下。
-  const jsonl = await fs.readFile(meta.cacheFile, 'utf8');
-  const rows = jsonl.trim().split('\n').map((line) => JSON.parse(line));
+  assert.equal(meta.state, 'done');
+  // 目录记录按批追加在 jobs.db 的 job_dirs 表里，不在 ZenFS / 同步组路径下。
+  const rows = [...store.dirsOf(jobId)];
   assert.equal(rows.length, 3);
   assert.ok(rows.every((row) => row.path.toLowerCase().startsWith(work.toLowerCase())));
+  assert.equal((await fs.readdir(jobCacheRoot)).filter((name) => /\.jsonl?$/.test(name)).length, 0);
 });
 
 test('scan-jobs：NDJSON 流出进度并以 done 结束', async () => {
