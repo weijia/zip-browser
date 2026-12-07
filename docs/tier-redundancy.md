@@ -209,3 +209,21 @@ G: 那 3 条是幽灵。这种情况下「撤到 want」会试图删掉真实存
 
 - 原版那份**只写「原版 · C:」**，不在页面上展示绝对源路径（它永远不进可撤候选，位置不参与任何动作；且截图分享会带出用户名与目录结构）。
 - `allowSourceDrop` **本轮不做，也不留配置位**。它要解决的是另一件事——「别处已有足够副本时把本盘原版撤掉腾空间」，属于「撤原版」，不是「撤多余副本」；字段是否需要，等那件事单独讨论时再定。本轮候选生成处直接排除 `source` 项，靠代码结构保证，不靠开关。
+
+## 11. 实施进度
+
+P0 已落地（`7865bc6`），全量 578 例 577 过 1 skip 0 fail：
+
+| 位置 | 做了什么 |
+|---|---|
+| `web/tier-placement.js` | `planRedundancy()`：按层判定 + K1~K6 贪心保留集；`heldReason` 区分「只有原版」与「账上有盘上没有」 |
+| `web/tier-model.js` | `dashboardView` / `composeTierView` 产出 `redundancy`，`redundancyExistence` 透传 |
+| `web/tier-view.js` | `redundancyHtml()`：目录行六列；撤不了的按原因归堆成一句话 |
+| `web/tier-dashboard.js` | `probeCopyExistence()`：按父目录分组 list，缺失=`ghost`、读不到或 size 不符=`unknown` |
+| `tests/tier-redundancy.test.mjs` | 15 例（含 T10b 原因分类、T11/T12/T12b 渲染） |
+
+用 12-06 快照 + 真盘核对跑真实数据的结果：可撤 0 份、85 条「只有原版落在 Hot」。
+`WIN系统专用` 正是 2 份合规（G: 那条是幽灵，不参与份额），与实测一致。
+
+P1 / P2 未开始；`planRedundancy` 仍不处理「层外副本」（`targetId` 折算不出层），
+`copiesOf` 与 `have` 的统计口径差异也还没合。
