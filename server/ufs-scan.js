@@ -12,12 +12,11 @@ import { once } from 'node:events';
 import path from 'node:path';
 import { HttpError } from './util.js';
 import { normalizeLocalPath, isPathAllowed } from './fs-service.js';
-import { openHashIndex, cachedFileHash, rememberFileHashes } from './dir-index-store.js';
+import { hashInfoOf, hashOf } from './index-service.js';
 
 export const UFS_MAX_DEPTH = 24;
 const FILE_CONCURRENCY = 4;
 const FILE_BATCH = 128;
-const HASH_BATCH = 256;
 const PROGRESS_INTERVAL_MS = 180;
 const SKIP_NAMES = new Set(['.dir-struct-id']);
 
@@ -31,15 +30,8 @@ export async function hashLocalFile(input, { cacheDir = '' } = {}) {
     throw new HttpError(err?.code === 'ENOENT' ? 404 : 403, `cannot open file: ${err.message}`);
   }
   if (!stat.isFile()) throw new HttpError(400, '只接受文件');
-  const index = await openHashIndex(abs, cacheDir).catch(() => null);
-  let hash = await cachedFileHash(index, abs, stat);
-  if (!hash) {
-    hash = await sha256File(abs);
-    await rememberFileHashes(index, [{
-      path: abs, type: 'file', size: Number(stat.size) || 0,
-      mtime: Number(stat.mtimeMs) || 0, hash,
-    }]);
-  }
+  const cached = await hashOf(abs, { priority: 'publish', cacheDir }).catch(() => null);
+  const hash = cached || await sha256File(abs);
   return {
     path: abs,
     name: P.basename(abs) || abs,
@@ -131,10 +123,6 @@ export async function collectUfsTree(root, {
   const visited = new Set();
   let lastProgressAt = 0;
   let current = absRoot;
-  const hashIndex = wantHash && useHashCache
-    ? await openHashIndex(absRoot, cacheDir).catch(() => null)
-    : null;
-  const hashBatch = [];
 
   const ensureLive = () => {
     if (signal?.aborted) throw abortError();
@@ -227,21 +215,15 @@ export async function collectUfsTree(root, {
             };
             if (wantHash) {
               try {
-                row.hash = await cachedFileHash(hashIndex, full, stat);
-                if (row.hash) {
-                  summary.hashReused += 1;
+                // 采集阶段一律走索引：命中就不读内容，没命中由 service 读一次并回填。
+                const info = useHashCache
+                  ? await hashInfoOf(full, { priority: 'scan', signal, cacheDir })
+                  : null;
+                if (info) {
+                  row.hash = info.hash;
+                  if (info.source !== 'computed') summary.hashReused += 1;
                 } else {
                   row.hash = await sha256File(full, signal);
-                  if (hashIndex) {
-                    hashBatch.push({
-                      path: full, type: 'file', size: row.size,
-                      mtime: Number(stat.mtimeMs) || 0, hash: row.hash,
-                    });
-                    if (hashBatch.length >= HASH_BATCH) {
-                      await rememberFileHashes(hashIndex, hashBatch);
-                      hashBatch.length = 0;
-                    }
-                  }
                 }
               } catch (err) {
                 if (err?.name === 'AbortError') throw err;
@@ -288,8 +270,6 @@ export async function collectUfsTree(root, {
     },
   });
   await walk(absRoot, '', 0, true);
-  await rememberFileHashes(hashIndex, hashBatch);
-  hashBatch.length = 0;
   await progress(true);
   return summary;
 }

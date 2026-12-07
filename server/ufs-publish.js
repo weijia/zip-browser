@@ -8,7 +8,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { HttpError } from './util.js';
 import { normalizeLocalPath, isPathAllowed } from './fs-service.js';
-import { openHashIndex, cachedFileHash, rememberFileHashes } from './dir-index-store.js';
+import { hashHexOf } from './index-service.js';
 import { ensureCacheRoot, listEntries, DATA_DIRNAME, parseDirName } from './drive-cache.js';
 import { ufsTagKey } from '../web/tags-sharded.js';
 
@@ -56,10 +56,8 @@ export function sameVolume(sourceAbs, destAbs) {
   return path.parse(sourceAbs).root.toLowerCase() === path.parse(destAbs).root.toLowerCase();
 }
 
-/** 流式哈希；命中本机索引时连文件内容都不读。 */
-async function sha256File(file, stat = null, index = null) {
-  const hit = await cachedFileHash(index, file, stat);
-  if (hit) return String(hit).replace(/^sha256:/i, '').toLowerCase();
+/** 流式哈希。只用于校验「刚写下去的目标文件」，必须真读字节，不能走索引。 */
+async function sha256File(file) {
   const hash = crypto.createHash('sha256');
   await new Promise((resolve, reject) => {
     const stream = createReadStream(file);
@@ -67,14 +65,7 @@ async function sha256File(file, stat = null, index = null) {
     stream.on('data', (chunk) => hash.update(chunk));
     stream.on('end', resolve);
   });
-  const value = hash.digest('hex');
-  if (index && stat) {
-    await rememberFileHashes(index, [{
-      path: file, type: 'file', size: Number(stat.size) || 0,
-      mtime: Number(stat.mtimeMs) || 0, hash: `sha256:${value}`,
-    }]);
-  }
-  return value;
+  return hash.digest('hex');
 }
 
 /** 源文件没带 hash 时，在写入阶段补算并复用缓存，用于冲突比对。 */
@@ -83,8 +74,9 @@ async function expectedHash(source, supplied) {
   if (/^[0-9a-f]{64}$/.test(given)) return given;
   const stat = await fs.stat(source).catch(() => null);
   if (!stat?.isFile()) return '';
-  const index = await openHashIndex(source).catch(() => null);
-  return sha256File(source, stat, index).catch(() => '');
+  const cached = await hashHexOf(source, { priority: 'publish' }).catch(() => '');
+  if (cached) return cached;
+  return sha256File(source).catch(() => '');
 }
 
 async function writeOne(source, destAbs, preferLink) {
