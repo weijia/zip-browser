@@ -13,7 +13,7 @@ import { readCopyRecordsFromGroups, buildCopyIndex, TIER_ROOT_DIRNAME } from './
 import { readCopiesAll } from './copies-lookup.js';
 import { hostDisksCachedDoc } from './host-disks-panel.js';
 import { createDeviceRegistryStore } from './device-registry-store.js';
-import { composeTierView, resolveNodeTags, fileKeyForNode, matrixModel, subtreeGroups, layoutModel } from './tier-model.js';
+import { composeTierView, resolveNodeTags, fileKeyForNode, matrixModel, subtreeGroups, layoutModel, volumeAbsolutePath } from './tier-model.js';
 import {
   runCopyAction,
   runCopyGroup,
@@ -31,6 +31,7 @@ import {
   removeTierAlias,
   runDropDir,
   runDropCopy,
+  runRetireSource,
   runDropDisk,
   runRebalanceDisk,
   runMigrateDir,
@@ -182,6 +183,14 @@ export function initTierDashboard(options = {}) {
     if (dropCopyButton) {
       event.preventDefault();
       runSingleDropCopy(dropCopyButton).catch((error) => {
+        if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
+      });
+      return;
+    }
+    const retireButton = event.target?.closest?.('[data-action="tier-retire-source"]');
+    if (retireButton) {
+      event.preventDefault();
+      runSingleRetireSource(retireButton).catch((error) => {
         if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
       });
       return;
@@ -729,6 +738,37 @@ async function runSingleMigrate(button) {
 }
 
 /** 冗余副本块里单份「撤 I: 这份」：文件进回收站，账上那条标 deleted。 */
+async function runSingleRetireSource(button) {
+  if (button.dataset.running === '1') return;
+  const data = button.dataset;
+  const item = {
+    fileKey: data.fileKey || '',
+    path: data.path || '',
+    letter: String(data.letter || '').replace(/:$/, '').toUpperCase(),
+    size: Number(data.size) || 0,
+    hash: data.hash || '',
+    name: data.name || '',
+  };
+  if (!item.path || !item.letter) {
+    if (typeof hooks.status === 'function') hooks.status('这条退役计划缺源文件路径，刷新一下再看', true);
+    return;
+  }
+  const name = item.name || item.path.split(/[\\/]/).pop() || item.path;
+  if (!confirmDestructive(`退役 ${item.letter}: 上的原版 ${name}？\n\n源文件进回收站（可还原）；归档层的副本一份不动，份数不变。删完之后这个文件不再出现在扫描里。`)) return;
+  button.dataset.running = '1';
+  button.disabled = true;
+  const label = button.textContent;
+  let result;
+  try {
+    result = await runRetireSource({ item }, { api: hooks.api, status: hooks.status });
+  } finally {
+    button.dataset.running = '';
+    button.disabled = false;
+    button.textContent = label;
+  }
+  await refreshInPlace({ rereadFacts: true, message: result?.message || '', bad: result?.ok === false });
+}
+
 async function runSingleDropCopy(button) {
   if (button.dataset.running === '1') return;
   const data = button.dataset;
@@ -1266,6 +1306,69 @@ async function probeCopyExistence(records, hostInfo, { maxDirs = 300 } = {}) {
   return existence;
 }
 
+/**
+ * 原版存在性。和副本那套同一个纪律：读不到一律 `unknown`，绝不把「看不到」当成「没了」。
+ * 源路径由 bundle 的 `source.rel + node.rel` 拼出来，和待写执行器用的是同一个函数。
+ */
+/**
+ * 核对「原版该退役」候选的源文件还在不在。
+ *
+ * 只探候选（错层原版那几条），不扫全部文件——几百个目录挨个 list 既慢又把服务压住，
+ * 而且真需要判断的只有「要求层已达标、原版落在规则不要的层」这一小撮。
+ * 按父目录分组、一个目录只 list 一次；读不到一律 unknown，绝不当成「文件没了」。
+ */
+async function probeSourceExistence(rows, { maxDirs = 300 } = {}) {
+  const existence = new Map();
+  const groups = new Map();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const key = String(row?.fileKey || '');
+    if (!key) continue;
+    const abs = String(row?.path || '');
+    const cut = abs.lastIndexOf('\\');
+    if (!abs || cut <= 2) {
+      existence.set(key, 'unknown');
+      continue;
+    }
+    const dir = abs.slice(0, cut);
+    const groupKey = dir.toLowerCase();
+    if (!groups.has(groupKey)) groups.set(groupKey, { dir, items: [] });
+    groups.get(groupKey).items.push({ id: key, name: abs.slice(cut + 1), size: row.size });
+  }
+  if (!groups.size) return existence;
+  const dirs = [...groups.values()].slice(0, maxDirs);
+  try {
+    await hooks.api('/api/fs/allow', { method: 'POST', body: JSON.stringify({ paths: dirs.map((group) => group.dir) }) });
+  } catch {
+    // 放行失败下面会逐目录报错，全部落 unknown，不动任何判断。
+  }
+  const listing = new Map();
+  await Promise.allSettled(dirs.map(async (group) => {
+    try {
+      const res = await hooks.api(`/api/list?path=${encodeURIComponent(group.dir)}`);
+      listing.set(group.dir.toLowerCase(), Array.isArray(res?.items) ? res.items : null);
+    } catch {
+      listing.set(group.dir.toLowerCase(), null);
+    }
+  }));
+  for (const group of dirs) {
+    const items = listing.get(group.dir.toLowerCase());
+    for (const item of group.items) {
+      if (!items) {
+        existence.set(item.id, 'unknown');
+        continue;
+      }
+      const hit = items.find((entry) => !entry?.dir && String(entry?.name || '').toLowerCase() === String(item.name).toLowerCase());
+      if (!hit) {
+        existence.set(item.id, 'ghost');
+        continue;
+      }
+      const sizeOk = item.size == null || hit.size == null || Number(hit.size) === Number(item.size);
+      existence.set(item.id, sizeOk ? 'present' : 'unknown');
+    }
+  }
+  return existence;
+}
+
 async function loadSnapshot({ configOverride = null } = {}) {
   const degraded = [];
   const connected = getConnectedFs();
@@ -1405,7 +1508,18 @@ async function loadSnapshot({ configOverride = null } = {}) {
       degraded.push(`核对副本是否还在盘上失败：${error?.message || error}（冗余判断只算账面，不给撤）`);
     }
   }
-  return { rawConfig, files, bundles, copyIndex, hostInfo, identity, degraded, layoutByLetter: layouts.byLetter, redundancyExistence };
+  // 原版也要核：不核的话，源在不在全凭 bundle 一句话，删了源系统还当它在。
+  // 只核候选——先按账面算一遍，拿到「错层原版」那几条的源绝对路径，再去盘上逐个核；
+  // 全部 800+ 文件的父目录都 list 一遍又慢又会把服务压住，真需要判断的只有这一小撮。
+  let sourceExistence = null;
+  try {
+    const preview = buildView({ rawConfig, files, bundles, copyIndex, hostInfo, identity, degraded, layoutByLetter: layouts.byLetter, redundancyExistence, sourceExistence: null });
+    const candidates = preview.redundancy?.retire || [];
+    if (candidates.length) sourceExistence = await probeSourceExistence(candidates);
+  } catch (error) {
+    degraded.push(`核对原版是否还在源盘失败：${error?.message || error}（原版一律按未知处理，不给退役）`);
+  }
+  return { rawConfig, files, bundles, copyIndex, hostInfo, identity, degraded, layoutByLetter: layouts.byLetter, redundancyExistence, sourceExistence };
 }
 
 export async function renderTierDashboard(options = {}) {

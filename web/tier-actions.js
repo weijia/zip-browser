@@ -738,6 +738,36 @@ function describeTrash(trash, paths) {
 }
 
 /**
+ * 退役原版：把源盘上那份送进回收站。
+ *
+ * 前提由判定层把住（要求层已达标、bundle 的 hash 与副本记录对得上）；这里只做执行。
+ * 不记账：源本来就没有副本记录，删掉之后靠存在性核对自然变成 ghost，页面如实显示
+ * 「原版不在了」，而不是继续假装它在。
+ */
+export async function runRetireSource({ item } = {}, { api, status } = {}) {
+  if (typeof api !== 'function') throw new Error('缺少 api 通道，无法执行');
+  const abs = String(item?.path || '');
+  const letter = String(item?.letter || '').replace(/:$/, '').toUpperCase();
+  const name = String(item?.name || abs.split(/[\\/]/).pop() || '');
+  if (!abs || !letter) throw new Error('这条退役计划缺源文件路径');
+  const cut = abs.lastIndexOf('\\');
+  const dir = cut > 3 ? abs.slice(0, cut) : abs;
+
+  await api('/api/fs/allow', { method: 'POST', body: JSON.stringify({ paths: [dir, abs] }) });
+  const trash = await api('/api/trash', { method: 'POST', body: JSON.stringify({ dir, paths: [abs] }) });
+  const described = describeTrash(trash, [abs]);
+  if (!described.ok) {
+    const message = `退役 ${name} 失败：${described.message}`;
+    if (typeof status === 'function') status(message, true);
+    return { ok: false, message };
+  }
+
+  const message = `已退役原版 ${name}（${letter}:），归档层那几份没动`;
+  if (typeof status === 'function') status(message);
+  return { ok: true, message };
+}
+
+/**
  * 撤掉一份副本：文件进回收站（可还原），再写一条 `status:'deleted'` 的记录。
  *
  * 顺序不能反：先删文件再写记录，中途断掉就会出现「记录说在、文件没了」的假事实，

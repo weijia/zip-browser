@@ -23,7 +23,7 @@ import {
   rankDisks,
 } from '../web/tier-placement.js';
 import { normalizeConfig, diffSpec, composeTierView } from '../web/tier-model.js';
-import { runDropCopy, runDropDir, runMigrateCopy, runMigrateDir, copyAbsolutePath } from '../web/tier-actions.js';
+import { runDropCopy, runDropDir, runMigrateCopy, runMigrateDir, copyAbsolutePath, runRetireSource } from '../web/tier-actions.js';
 import { copyInto, buildDestPathFromRel } from '../server/tier-copy.js';
 
 const GiB = 1024 ** 3;
@@ -704,4 +704,25 @@ test('runDropCopy：删完文件顺手清镜像空目录，候选从深到浅且
   const stillOk = await runDropCopy({ record, letter: 'G' }, { api: failing.api, connected: fresh.connected });
   assert.equal(stillOk.ok, true, '清目录只是收尾，不能影响撤除结果');
   assert.equal(fresh.writes.length, 1);
+});
+
+test('runRetireSource：只动源文件，进回收站；失败就报错不硬来', async () => {
+  const { api, calls } = fakeApi({
+    '/api/fs/allow': {},
+    '/api/trash': { ok: true, trashed: 1, results: [{ path: 'C:\\Users\\vivia\\a.txt', ok: true }] },
+  });
+  const ok = await runRetireSource({ item: { path: 'C:\\Users\\vivia\\a.txt', letter: 'C', name: 'a.txt', size: 100 } }, { api });
+  assert.equal(ok.ok, true);
+  const trash = calls.find((call) => call.url === '/api/trash');
+  assert.deepEqual(trash.body.paths, ['C:\\Users\\vivia\\a.txt'], '只退役这一个源文件');
+  assert.equal(trash.body.dir, 'C:\\Users\\vivia', '按父目录删，回收站接口只收直接子项');
+  assert.ok(!calls.some((call) => call.url === '/api/rmdir-empty'), '源不在 ufs 落点树里，不该去清落点目录');
+
+  const failing = fakeApi({
+    '/api/fs/allow': {},
+    '/api/trash': { ok: false, trashed: 0, results: [{ path: 'x', ok: false, error: '回收站拒收：目标卷回收站容量不足' }] },
+  });
+  const bad = await runRetireSource({ item: { path: 'C:\\Users\\vivia\\a.txt', letter: 'C', name: 'a.txt' } }, { api: failing.api });
+  assert.equal(bad.ok, false);
+  assert.match(bad.message, /回收站拒收/);
 });
