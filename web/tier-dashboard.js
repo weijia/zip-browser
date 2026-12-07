@@ -280,10 +280,12 @@ function guard(promise) {
 let toastTimer = null;
 
 /**
- * 一句轻提示：改了哪条、算成什么样。3 秒多自己消失，不占地方、不用点确定。
+ * 一句轻提示：改了哪条、算成什么样。
  *
- * 状态栏也会写同一句（那里能回看），但状态栏在页面最底部，改完规则眼睛还在矩阵那块，
- * 所以这里再浮一个。
+ * 成功提示 3.6 秒自己消失；**失败提示不自动消失**，要用户自己点一下——
+ * 真机上出过一次：搬目录停在第 3 组（文件超过回收站上限），错误只闪了 3.6 秒，
+ * 人还在别的窗口，回来只看到「同盘副本还在」，以为动作压根没执行。
+ * 失败是必须被看见的状态，不能按普通提示处理。
  */
 function flash(text, bad = false) {
   if (typeof document === 'undefined' || !text) return;
@@ -293,13 +295,21 @@ function flash(text, bad = false) {
     box.className = 'tier-toast';
     box.setAttribute('role', 'status');
     box.setAttribute('aria-live', 'polite');
+    box.addEventListener('click', () => box.classList.remove('on'));
     document.body.append(box);
   }
   box.textContent = text;
   box.classList.toggle('bad', bad === true);
+  box.title = bad === true ? '点一下关闭' : '';
+  box.style.pointerEvents = bad === true ? 'auto' : 'none';
   box.classList.add('on');
-  if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => box.classList.remove('on'), 3600);
+  if (toastTimer) {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+  }
+  if (bad !== true) {
+    toastTimer = setTimeout(() => box.classList.remove('on'), 3600);
+  }
 }
 
 /** 点格子的摘要行：就地展开/收起编辑区，纯 DOM，不发请求。 */
@@ -369,7 +379,7 @@ async function runOneCopy(button) {
     const result = await runCopyAction(row, { api: hooks.api, status: hooks.status });
     if (result.ok) {
       // 复制成功 = 新事实（多了一条副本记录）。只重读副本账与水位，就地把它从队列里摘掉。
-      const view = await refreshInPlace({ rereadFacts: true, records: result.record ? [result.record] : [], message: result.message || '已复制并记账' });
+      const view = await refreshInPlace({ rereadFacts: true, records: result.record ? [result.record] : [], message: result.message || '已复制并记账', bad: result.ok === false });
       if (!view) {
         cache = null;
         await renderTierDashboard({ kind: 'tier', path: '/refresh' });
@@ -399,7 +409,7 @@ async function runGroupCopy(button) {
   try {
     const result = await runCopyGroup(group, { api: hooks.api, status: hooks.status });
     if (result.ok) {
-      const view = await refreshInPlace({ rereadFacts: true, records: result.records || [], message: result.message || '这一组已搬完' });
+      const view = await refreshInPlace({ rereadFacts: true, records: result.records || [], message: result.message || '这一组已搬完', bad: result.ok === false });
       if (!view) {
         cache = null;
         await renderTierDashboard({ kind: 'tier', path: '/refresh' });
@@ -452,7 +462,7 @@ async function runSubtreeCopy(button) {
     button.textContent = label;
   }
 
-  const view = await refreshInPlace({ rereadFacts: true, records: result.records || [], message: result.message });
+  const view = await refreshInPlace({ rereadFacts: true, records: result.records || [], message: result.message, bad: result.ok === false });
   if (!view) {
     cache = null;
     await renderTierDashboard({ kind: 'tier', path: '/refresh' });
@@ -484,7 +494,7 @@ async function runSpreadMove(button) {
     button.disabled = false;
     button.textContent = label;
   }
-  const view = await refreshInPlace({ rereadFacts: true, records: result.records || [], message: result.message });
+  const view = await refreshInPlace({ rereadFacts: true, records: result.records || [], message: result.message, bad: result.ok === false });
   if (!view) {
     cache = null;
     await renderTierDashboard({ kind: 'tier', path: '/refresh' });
@@ -533,7 +543,7 @@ async function runSpreadSubtree(button) {
     button.disabled = false;
     button.textContent = label;
   }
-  const view = await refreshInPlace({ rereadFacts: true, records, message: result.message });
+  const view = await refreshInPlace({ rereadFacts: true, records, message: result.message, bad: result.ok === false });
   if (!view) {
     cache = null;
     await renderTierDashboard({ kind: 'tier', path: '/refresh' });
@@ -575,7 +585,7 @@ async function runDiskRebalance(button) {
     button.disabled = false;
     button.textContent = label;
   }
-  const view = await refreshInPlace({ rereadFacts: true, records: result.records, message: result.message });
+  const view = await refreshInPlace({ rereadFacts: true, records: result.records, message: result.message, bad: result.ok === false });
   if (!view) {
     cache = null;
     await renderTierDashboard({ kind: 'tier', path: '/refresh' });
@@ -611,7 +621,7 @@ async function runDiskDrop(button) {
     button.disabled = false;
     button.textContent = label;
   }
-  const view = await refreshInPlace({ rereadFacts: true, records: result.records, message: result.message });
+  const view = await refreshInPlace({ rereadFacts: true, records: result.records, message: result.message, bad: result.ok === false });
   if (!view) {
     cache = null;
     await renderTierDashboard({ kind: 'tier', path: '/refresh' });
@@ -666,7 +676,7 @@ async function runDiskReconcile(button) {
     button.disabled = false;
     button.textContent = label;
   }
-  const view = await refreshInPlace({ rereadFacts: true, records: result.records, message: result.message });
+  const view = await refreshInPlace({ rereadFacts: true, records: result.records, message: result.message, bad: result.ok === false });
   if (!view) {
     cache = null;
     await renderTierDashboard({ kind: 'tier', path: '/refresh' });
@@ -701,7 +711,7 @@ async function runSingleMigrate(button) {
     button.disabled = false;
     button.textContent = label;
   }
-  const view = await refreshInPlace({ rereadFacts: true, records: result.records, message: result.message });
+  const view = await refreshInPlace({ rereadFacts: true, records: result.records, message: result.message, bad: result.ok === false });
   if (!view) {
     cache = null;
     await renderTierDashboard({ kind: 'tier', path: '/refresh' });
@@ -732,7 +742,7 @@ async function runSingleDrop(button) {
     button.disabled = false;
     button.textContent = label;
   }
-  const view = await refreshInPlace({ rereadFacts: true, records: result.records, message: result.message });
+  const view = await refreshInPlace({ rereadFacts: true, records: result.records, message: result.message, bad: result.ok === false });
   if (!view) {
     cache = null;
     await renderTierDashboard({ kind: 'tier', path: '/refresh' });
@@ -1582,7 +1592,7 @@ function patchStage(view, names = BLOCK_ORDER) {
  *
  * 返回 null 表示页面还没有可复用的基础（第一次进页面、或本来缺配置），调用方退回整页渲染。
  */
-async function refreshInPlace({ config = null, message = '', rereadFacts = false, records = [] } = {}) {
+async function refreshInPlace({ config = null, message = '', bad = false, rereadFacts = false, records = [] } = {}) {
   // 上一次页面是「缺配置」状态时没有可复用的视图，也没地方就地换块——交回整页渲染。
   if (!lastSnapshot || !lastSnapshot.rawConfig) return null;
   let snapshot = lastSnapshot;
@@ -1631,8 +1641,8 @@ async function refreshInPlace({ config = null, message = '', rereadFacts = false
     paint(view);
   }
   if (message) {
-    if (typeof hooks.status === 'function') hooks.status(message);
-    flash(message);
+    if (typeof hooks.status === 'function') hooks.status(message, bad === true);
+    flash(message, bad === true);
   }
   return view;
 }
