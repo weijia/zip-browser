@@ -952,6 +952,10 @@ button.sel-pill:hover { filter: brightness(.92); }
 .ufs-copy-fact.unknown { color: #8a4b00; background: #fff3d6; border-color: #e8c36a; }
 /* 卷标签：挂在此电脑的磁盘卡片底部，跟着 volumeId 走 */
 .drive-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; margin-top: 5px; }
+/* 此电脑上的「主机磁盘管理」标签：只读展示，笔记放 title；public_target 单独着色。 */
+.drive-meta-tags { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 5px; }
+.drive-meta-tag { font-size: 10px; line-height: 1.6; padding: 0 6px; border-radius: 99px; color: #0b5c46; background: #e1f5ee; border: 1px solid #b7e3d3; white-space: nowrap; }
+.drive-meta-tag.public { color: #8a4b00; background: #fff3d6; border-color: #e8c36a; font-weight: 600; }
 .tz-auto { font-size: 10px; line-height: 1.6; padding: 0 6px; border-radius: 99px; color: #4a5568; background: #f1f3f5; border: 1px dashed #cbd2d9; white-space: nowrap; }
 .tz-manual { display: inline-flex; align-items: center; gap: 2px; font-size: 10px; line-height: 1.6; padding: 0 5px 0 7px; border-radius: 99px; color: #0b5c46; background: #e1f5ee; border: 1px solid #b7e3d3; white-space: nowrap; }
 .tz-public { color: #8a4b00; background: #fff3d6; border-color: #e8c36a; font-weight: 600; }
@@ -1064,7 +1068,9 @@ button.sel-pill:hover { filter: brightness(.92); }
 }
 
 /* 分层存储看板（web/tier-dashboard.js）：只读评估页 */
-.tier-tools { gap: 8px; }
+/* 分层各页共用的工具条：标题、状态、动作一行，间距自己保证——
+   这些页在桌面与紧凑两种排版下都要开，不能指望外层 .stage-tools 的 gap。 */
+.tier-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .tier-tools-title { font-weight: 600; }
 .tier-tools-sub { color: var(--text-3); font-size: 12px; flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tier-scroll { padding: 10px 12px 20px; }
@@ -1181,8 +1187,72 @@ button.sel-pill:hover { filter: brightness(.92); }
 .tier-chip-name { font-weight: 600; }
 .tier-chip-meta { font-size: 11px; opacity: .72; }
 .tier-chip.on .tier-chip-meta { opacity: .9; }
+/* 层位设置：一块存储一行、竖着排。盘一多，横排的 chip 会连成一条读不出边界的流水，
+   竖排之后每块存储各占一行，右边留出「已挂 / 挂上 / 不可选」，长名字也能整行显示。 */
+.tier-layers { display: flex; flex-direction: column; gap: 10px; }
+.tier-layer { border-left: 2px solid var(--line); padding-left: 8px; }
+.tier-layer-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }
+.tier-layer-name { font-weight: 600; }
+.tier-layer-flags { font-size: 11px; color: var(--text-3); }
+.tier-layer-current { font-size: 11px; color: var(--text-2); }
+/* 一行放几个存储由宽度决定：宽屏按 200px 一列自动铺满，窄屏只留一列。
+   这样盘多时在电脑上一行能读三四块，手机上还是一行一块，都不需要横向滚动。 */
+.tier-layer-options {
+  display: grid; gap: 4px 6px;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+}
+.tier-chip-row {
+  display: flex; width: 100%; box-sizing: border-box; min-width: 0;
+  align-items: baseline; gap: 6px; margin: 0; padding: 3px 8px;
+  border-radius: 6px; text-align: left;
+}
+/* 一行三段：名字定宽、类型/剩余可缩、状态靠右。剩余空间是选盘的主要依据，
+   绝不能在小屏上藏掉——装不下就省略号，也不让整行溢出。 */
+.tier-chip-row .tier-chip-name { flex: 0 0 auto; }
+.tier-chip-row .tier-chip-meta {
+  flex: 1 1 auto; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.tier-chip-state { margin-left: auto; flex: 0 0 auto; font-size: 11px; opacity: .8; white-space: nowrap; }
+.tier-chip-row.on .tier-chip-state { opacity: 1; font-weight: 600; }
+/* 剩余可用按档上色：左边一条竖色带，百分比同色。扫一眼就知道哪块快满，
+   不用去读每一块的「剩 xx GiB」——数字仍然写在旁边，颜色只是先说话的那一层。 */
+.tier-chip-row[data-free="ok"] { border-left: 3px solid #1a7f4b; }
+.tier-chip-row[data-free="warn"] { border-left: 3px solid #b26a00; }
+.tier-chip-row[data-free="low"] { border-left: 3px solid var(--danger); }
+.tier-chip-row[data-free="unknown"] { border-left: 3px solid var(--text-3); }
+.tier-chip-pct { flex: 0 0 auto; font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.tier-chip-pct.fp-ok { color: #1a7f4b; }
+.tier-chip-pct.fp-warn { color: #b26a00; }
+.tier-chip-pct.fp-low { color: var(--danger); }
+.tier-chip-pct.fp-unknown { color: var(--text-3); }
+/* 挂上的是实心蓝底：档位色在白字上读不出来，统一走白字。 */
+.tier-chip-row.on .tier-chip-pct { color: #fff; opacity: .92; }
+/* 筛选条：标签直接签在存储身上（别名 / 卷标 / 类型 / 主机），点一下就收窄范围；
+   剩余百分比与排序走下拉，盘一多条按钮会自己把整行撑爆。 */
+.tier-filter {
+  display: flex; flex-direction: column; gap: 6px;
+  margin: 8px 0 10px; padding: 8px 10px;
+  border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-soft);
+}
+.tier-filter-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.tier-filter-label { font-size: 11px; color: var(--text-3); }
+.tier-filter-chip {
+  font: inherit; font-size: 11px; padding: 1px 8px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--bg); color: var(--text-2); cursor: pointer;
+}
+.tier-filter-chip:hover { border-color: var(--accent); color: var(--text); }
+.tier-filter-chip.on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.tier-filter-n { font-size: 10px; opacity: .6; }
+.tier-filter-count { font-size: 11px; color: var(--text-3); margin-left: auto; }
+.tier-select {
+  font-size: 11px; padding: 1px 4px; border: 1px solid var(--border);
+  border-radius: 6px; background: var(--bg); color: var(--text);
+}
 @media (max-width: 640px) {
   .tier-card-value { font-size: 17px; }
+  /* 手机上一行只放一块，名字和状态才不挤。 */
+  .tier-layer-options { grid-template-columns: 1fr; }
   .tier-table td.tier-file { max-width: 150px; }
   /* 窄屏收起次要列：表头和单元格一起藏，避免整行错位。
      「操作」列例外——它是这一页唯一能点的东西，藏了整页就变成只读。 */
@@ -1263,3 +1333,194 @@ button.sel-pill:hover { filter: brightness(.92); }
 .ufs-tags-slot:empty { display: none; }
 .tz-ufs { color: #10506b; background: #e2f1f8; border-color: #b6d9e8; }
 .tz-ufs.tz-public { color: #8a4b00; background: #fff3d6; border-color: #e8c36a; }
+
+/* 主机磁盘管理页：一台主机一张卡，卡内按磁盘分组，卷 / 分区各占一行。
+   宽屏并排多张卡（盘多的机器不用一路往下翻），窄屏自然收成一列。 */
+.hd-hosts { display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); }
+.hd-host { border: 1px solid var(--line); border-radius: var(--radius); padding: 8px 10px; background: var(--bg-soft); min-width: 0; }
+.hd-host-head { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; padding-bottom: 5px; border-bottom: 1px solid var(--line); }
+.hd-host-sub { font-size: 11px; color: var(--text-3); }
+.hd-tag { font-size: 10px; padding: 0 6px; border-radius: 999px; border: 1px solid currentColor; }
+.hd-tag.local { color: var(--accent); }
+.hd-tag.off { color: var(--text-3); }
+.hd-disk { margin-top: 6px; padding-left: 8px; border-left: 2px solid var(--line); }
+.hd-disk-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; font-size: 11px; color: var(--text-3); margin-bottom: 2px; min-width: 0; }
+.hd-sn { font-size: 11px; color: var(--text-1); background: var(--bg); border-radius: 4px; padding: 0 4px; }
+.hd-disk-sub { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 一行存储三段：名字 / 容量与来历 / 百分比。窄屏把容量挪到第二行，
+   百分比仍留在右上——剩多少是这一页最该一眼看到的东西。 */
+.hd-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr) auto;
+  grid-template-areas: "name meta pct";
+  align-items: center; gap: 2px 8px; margin: 2px 0; padding: 3px 8px;
+  border-left: 3px solid var(--line); border-radius: 6px; font-size: 12px; min-width: 0;
+}
+.hd-row-name { grid-area: name; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hd-row-meta { grid-area: meta; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); font-size: 11px; }
+.hd-row-drive { margin-left: 5px; font-size: 10px; color: var(--text-3); border: 1px solid var(--border); border-radius: 4px; padding: 0 3px; }
+.hd-row-local { margin-left: 5px; font-size: 10px; color: var(--accent); }
+.hd-row-empty { font-size: 11px; color: var(--text-3); padding: 2px 0 4px; }
+/* 剩余可用分四档：够用绿、吃紧橙、快满红、不知道灰。左边色带先说话，百分比同色跟上。 */
+.hd-band-ok { border-left-color: #1a7f4b; }
+.hd-band-warn { border-left-color: #b26a00; }
+.hd-band-low { border-left-color: var(--danger); }
+.hd-band-unknown { border-left-color: var(--text-3); }
+.hd-pct {
+  grid-area: pct; flex: 0 0 auto; min-width: 42px; text-align: center;
+  font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums;
+  padding: 0 6px; border-radius: 999px;
+}
+.hd-pct.fp-ok { color: #1a7f4b; background: rgba(26, 127, 75, .12); }
+.hd-pct.fp-warn { color: #8a5400; background: rgba(178, 106, 0, .14); }
+.hd-pct.fp-low { color: var(--danger); background: rgba(212, 85, 61, .14); }
+.hd-pct.fp-unknown { color: var(--text-3); background: rgba(127, 127, 127, .12); }
+.hd-unassigned { margin-top: 8px; }
+.hd-unassigned-title { font-size: 11px; color: var(--text-3); margin-bottom: 2px; }
+.hd-orphans { display: flex; flex-direction: column; gap: 2px; }
+.hd-aliases { display: flex; flex-wrap: wrap; gap: 6px; }
+.hd-alias { border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; font-size: 11px; background: var(--bg-soft); }
+.hd-alias-sub { color: var(--text-3); margin-left: 4px; font-size: 10px; }
+@media (max-width: 640px) {
+  .hd-hosts { grid-template-columns: 1fr; }
+  .hd-row { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "name pct" "meta meta"; }
+}
+
+/* 网盘：没有盘符、也没有遥测，所以单独一列卡片——容量是登记里手填的文本，
+   百分比只在能算出来时才给，算不出来就写「？」而不是 0%。 */
+.hd-nets { display: grid; gap: 8px; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); }
+.hd-net {
+  border: 1px solid var(--line); border-left: 3px solid var(--line);
+  border-radius: var(--radius); padding: 6px 10px; background: var(--bg-soft); min-width: 0;
+}
+.hd-net-head { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.hd-net-head b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hd-tag.net { color: #10506b; }
+.hd-net-type { font-size: 10px; color: var(--text-3); }
+.hd-net-edit { margin-left: auto; flex: 0 0 auto; }
+.hd-net-body { display: flex; align-items: baseline; gap: 8px; margin-top: 2px; font-size: 11px; }
+.hd-net-cap { min-width: 0; flex: 1 1 auto; color: var(--text-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hd-net-meta { margin-top: 2px; font-size: 10px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 640px) {
+  .hd-nets { grid-template-columns: 1fr; }
+}
+
+/* 网盘卡片也要跟着剩余百分比上色（.hd-net 的 border-left 简写会把颜色盖回灰，
+   所以档位色在这些规则里重新声明一次）。 */
+.hd-net.hd-band-ok { border-left-color: #1a7f4b; }
+.hd-net.hd-band-warn { border-left-color: #b26a00; }
+.hd-net.hd-band-low { border-left-color: var(--danger); }
+.hd-net.hd-band-unknown { border-left-color: var(--text-3); }
+
+/* 网盘名可能是邮箱这种长串：让名字可收缩、编辑按钮留在同一行，别把按钮挤到第二行。 */
+.hd-net-head b { flex: 0 1 auto; min-width: 0; }
+
+/* 网盘头一行不换行：名字可省略，标签/后端/编辑按钮固定——按钮被长邮箱挤到第二行更难看。 */
+.hd-net-head { flex-wrap: nowrap; }
+.hd-net-type { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 头一行压缩时，「网盘」标签不许被挤成竖排的「网 / 盘」。 */
+.hd-net-head .hd-tag { flex: 0 0 auto; white-space: nowrap; }
+
+/* 主机磁盘管理页：每一块都能折叠（details 自己管开合，状态由页面记住）。
+   summary 上只留标题与计数，正文缩进在 .hd-fold-body 里。 */
+.hd-fold { padding: 0; }
+.hd-fold > .hd-fold-sum {
+  display: flex; align-items: center; gap: 8px;
+  padding: 10px 12px; cursor: pointer; list-style: none; user-select: none;
+}
+.hd-fold > .hd-fold-sum::-webkit-details-marker { display: none; }
+.hd-fold-sum .tier-block-title { margin-bottom: 0; }
+.hd-fold-caret {
+  width: 0; height: 0; flex: 0 0 auto;
+  border-left: 6px solid var(--text-3);
+  border-top: 5px solid transparent; border-bottom: 5px solid transparent;
+  transition: transform .15s ease;
+}
+.hd-fold[open] .hd-fold-caret { transform: rotate(90deg); }
+.hd-fold > .hd-fold-body { padding: 0 12px 10px; }
+
+/* 所有存储的清单：卷 / 分区 / 网盘同一种行。电脑上两列，手机上一条一行。 */
+.hd-store-list { display: grid; gap: 6px; grid-template-columns: 1fr; }
+.hd-store {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas: "name pct" "meta meta";
+  align-items: center; gap: 2px 8px; padding: 4px 8px; min-width: 0;
+  border: 1px solid var(--line); border-left: 3px solid var(--line);
+  border-radius: 6px; font-size: 12px;
+}
+.hd-store-name { grid-area: name; display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; }
+.hd-store-name b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hd-store-meta { grid-area: meta; font-size: 11px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hd-store .hd-pct { grid-area: pct; }
+@media (min-width: 980px) { .hd-store-list { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* 磁盘这一层单独成块：一块盘一张卡，SN 是主标题，容量与计数压在一行说明里。
+   和卷行分开，盘符变化不会把盘拆成多行。 */
+.hd-disks-list { grid-template-columns: 1fr; }
+@media (min-width: 760px) { .hd-disks-list { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.hd-disk-card {
+  border: 1px solid var(--line); border-left: 3px solid var(--line);
+  border-radius: 6px; padding: 5px 8px; background: #fff; min-width: 0;
+}
+.hd-disk-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.hd-disk-title .hd-pct { margin-left: auto; }
+.hd-disk-meta { font-size: 11px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 网盘上下传配额（手填的另一组字段）：单独一行，装不下就省略。 */
+.hd-net-quota { margin-top: 2px; font-size: 10px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 一行存储 / 网盘卡的详情：点一下展开，纯展示，不记住开合。
+   .hd-store-wrap 只是外壳，行本身的排版仍由 .hd-row / .hd-store 管。 */
+.hd-store-wrap { min-width: 0; cursor: pointer; }
+.hd-detail { margin: 4px 0 2px; padding: 6px 8px; font-size: 11px; line-height: 1.6;
+  background: var(--bg-soft); border: 1px solid var(--line); border-radius: 6px; cursor: text; }
+.hd-detail[hidden] { display: none; }
+.hd-detail-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-bottom: 4px; color: var(--text-3); }
+.hd-detail-meta span i { font-style: normal; color: var(--text-3); margin-right: 4px; }
+.hd-detail-fields { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 10px; margin: 0; }
+.hd-detail-fields dt { color: var(--text-3); white-space: nowrap; }
+.hd-detail-fields dd { margin: 0; min-width: 0; overflow-wrap: anywhere; color: var(--text-1); }
+
+/* 展开详情的那一行占满整行（两列布局时也不憋在半边），读完再点回去。 */
+.hd-store-wrap:has(.hd-detail:not([hidden])) { grid-column: 1 / -1; }
+
+/* 「所有存储」过滤条：名字 / 标签两路，只影响看，不改数据。 */
+.hd-store-filter { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 4px 2px 6px; }
+.hd-store-filter input,
+.hd-store-filter select { padding: 2px 6px; font-size: 11px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); color: var(--text-1); }
+.hd-store-filter input { width: 200px; max-width: 55vw; }
+.hd-store-filter select { max-width: 40vw; }
+.hd-store-filter-count { font-size: 10px; color: var(--text-3); margin-left: auto; }
+
+/* 存储标签 / 笔记：平时是几枚 chip + 一行字，点「＋标签 / 笔记」就地展开输入。 */
+.hd-store-meta-extra { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 8px; padding: 0 2px 2px; font-size: 11px; cursor: text; }
+.hd-store-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.hd-store-tag { padding: 0 6px; border-radius: 999px; background: var(--bg-soft); border: 1px solid var(--line); color: var(--text-1); font-size: 10px; line-height: 16px; }
+.hd-store-tag.public { color: #8a4b00; background: #fff3d6; border-color: #e8c36a; font-weight: 600; }
+.hd-store-note { flex-basis: 100%; color: var(--text-2); overflow-wrap: anywhere; }
+.hd-meta-btn { border: none; background: none; color: var(--text-3); font-size: 10px; padding: 0 2px; cursor: pointer; }
+.hd-meta-btn:hover { color: var(--accent); }
+.hd-store-edit { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; cursor: default; }
+.hd-store-edit[hidden] { display: none; }
+.hd-store-edit label { display: inline-flex; align-items: center; gap: 4px; color: var(--text-3); font-size: 10px; }
+.hd-store-edit input { width: 190px; max-width: 62vw; padding: 2px 6px; font-size: 11px; }
+.hd-store-wrap:has(.hd-store-edit:not([hidden])) { grid-column: 1 / -1; }
+
+/* 指定磁盘：没对应盘的卷才有入口；选已有盘或手填一块新盘。 */
+.hd-disk-edit { border-top: 1px dashed var(--line); padding-top: 4px; }
+/* 「所有存储」行上的归属盘徽标：归过盘就要一眼看出来，不能只藏在详情里。 */
+.hd-row-disk { font-size: 10px; padding: 0 5px; border-radius: 8px; background: var(--chip-bg, #eef2ff); color: var(--text-2); }
+.hd-disk-new { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 8px; }
+.hd-disk-new[hidden] { display: none; }
+.hd-disk-field { flex-direction: column; align-items: flex-start !important; gap: 2px !important; }
+.hd-disk-field select,
+.hd-disk-field input { width: 180px; max-width: 60vw; padding: 2px 6px; font-size: 11px; }
+.hd-disk-actions { flex-basis: 100%; display: flex; gap: 6px; padding-top: 2px; }
+
+/* 「读到的 JSON 文件」：每组一段，文件名等宽字体，后面跟身份 / 类型。 */
+.hd-file-group { margin-top: 6px; font-size: 11px; }
+.hd-file-group b { display: block; margin-bottom: 2px; color: var(--text-2); font-weight: 600; }
+.hd-file { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; padding: 0 0 1px; color: var(--text-3); }
+.hd-file code { color: var(--text-1); overflow-wrap: anywhere; }
+.hd-file span { font-size: 10px; }
+

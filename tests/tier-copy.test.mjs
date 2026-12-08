@@ -20,8 +20,8 @@ import {
 import { allowDirectory } from '../server/fs-service.js';
 import { tierPathFor, makeCopyRecord } from '../web/copy-store.js';
 import { copyActionState, volumeAbsolutePath } from '../web/tier-model.js';
-import { renderTierHtml } from '../web/tier-view.js';
-import { recommendTierDisks, buildDraftConfig, writeTierConfig, destRootFor } from '../web/tier-actions.js';
+import { renderTierHtml, renderConfigHtml } from '../web/tier-view.js';
+import { recommendTierDisks, buildDraftConfig, writeTierConfig, writeTierConfigSynced, destRootFor } from '../web/tier-actions.js';
 
 async function tmpdir(tag) {
   return fs.mkdtemp(path.join(os.tmpdir(), `zb-tier-${tag}-`));
@@ -565,6 +565,34 @@ test('writeTierConfig：没有数据组 fs 时明确报错', async () => {
   await assert.rejects(writeTierConfig({}, { fp: null }), /数据同步组未就绪/);
 });
 
+test('writeTierConfigSynced：写进组 + flush 成功才算「已推送」', async () => {
+  const calls = [];
+  const fp = { writeFile: async (target) => calls.push(['writeFile', target]) };
+  let flushed = 0;
+  const group = { flush: async () => { flushed += 1; } };
+  const ok = await writeTierConfigSynced({ schemaVersion: 2 }, { fp, group });
+  assert.equal(ok.path, 'tier/config/tier-config.json');
+  assert.equal(ok.synced, true);
+  assert.equal(flushed, 1);
+  assert.deepEqual(calls[0], ['writeFile', 'tier/config/tier-config.json']);
+});
+
+test('writeTierConfigSynced：flush 失败要如实说「没推送」，不能当成没保存', async () => {
+  const fp = { writeFile: async () => {} };
+  const group = { flush: async () => { throw new Error('后端离线'); } };
+  const failed = await writeTierConfigSynced({}, { fp, group });
+  assert.equal(failed.path, 'tier/config/tier-config.json', '写进去这件事仍然成立');
+  assert.equal(failed.synced, false);
+  assert.match(failed.reason, /后端离线/);
+});
+
+test('writeTierConfigSynced：没有数据组实例时明确报「未连接」', async () => {
+  const fp = { writeFile: async () => {} };
+  const out = await writeTierConfigSynced({}, { fp, group: null });
+  assert.equal(out.synced, false);
+  assert.match(out.reason, /没有已连接的数据组/);
+});
+
 import { tierEditorModel, toggleTierDisk } from '../web/tier-actions.js';
 
 function cfg(tiers) {
@@ -652,30 +680,20 @@ test('toggleTierDisk：摘掉不存在的卷不报错也不改配置', () => {
   assert.deepEqual(removed.config.tiers[0].disks, ['vol:A401-6B8F']);
 });
 
-test('层位面板渲染：已挂的按钮带 on，点上去能看出是哪一层哪个卷', () => {
+test('层位面板渲染（配置页）：已挂的按钮带 on，点上去能看出是哪一层哪个卷', () => {
   const config = cfg([
     { id: 'Stage', disks: ['vol:A401-6B8F'] },
     { id: 'Cold', offsite: true, disks: [] },
   ]);
-  const html = renderTierHtml({
+  const html = renderConfigHtml({
+    path: 'tier/config/tier-config.json',
+    connected: true,
+    sync: null,
+    degraded: [],
     generatedAt: Date.now(),
     missingConfig: false,
-    degraded: [],
-    bundles: [],
-    summary: { files: 0 },
-    queue: [],
-    cards: {
-      stage: { tier: 'hot', disks: [], worstPercent: -1, warnPercent: 90 },
-      queue: { total: 0, executable: 0, overdue: 0, pendingLanded: false },
-      online: { total: 0, online: 0 },
-      verify: { anomalies: 0 },
-      fleet: null,
-    },
-    alerts: [],
-    devices: [],
-    files: [],
-    fleet: null,
     editor: tierEditorModel({ rawConfig: config, hostInfo: realHostInfo() }),
+    matrix: null,
   });
   assert.match(html, /层位设置/);
   assert.match(html, /data-action="tier-disk-toggle"[^>]*data-tier="Stage"[^>]*data-volume="A401-6B8F"[^>]*data-on="1"/);
@@ -687,6 +705,49 @@ test('层位面板渲染：已挂的按钮带 on，点上去能看出是哪一�
   assert.match(html, /tier-chip-meta">[^<]*(本地卷|USB 盘|内置盘)/);
   // 一层没挂任何卷时写「未设置」，不能留一个盘符或空白。
   assert.match(html, /tier-hint-inline">未设置</, '没有挂卷的层要明确写未设置');
+});
+
+test('层位设置：每层一块，存储按列宽自动铺开，一行不止一块，也不塞进同一个格子', async () => {
+  const config = cfg([
+    { id: 'Stage', disks: ['vol:A401-6B8F'] },
+    { id: 'Cold', offsite: true, disks: [] },
+  ]);
+  const editor = tierEditorModel({ rawConfig: config, hostInfo: realHostInfo() });
+  const html = renderConfigHtml({
+    path: 'tier/config/tier-config.json',
+    connected: true,
+    sync: null,
+    degraded: [],
+    generatedAt: Date.now(),
+    missingConfig: false,
+    editor,
+    matrix: null,
+  });
+
+  // 层是块，不是表格里的行：盘一多，横着排的 chip 会连成一条读不出边界的流水。
+  assert.equal((html.match(/class="tier-layer"/g) || []).length, editor.tiers.length, '每层要有自己的一块');
+  assert.ok(!html.includes('<th>可选卷</th>'), '不再是「可选卷」一格塞全部存储');
+  // 选项都落在层的分组里，块数 = 层数 × 可选存储数。
+  assert.equal(
+    (html.match(/class="tier-chip tier-chip-row/g) || []).length,
+    editor.tiers.length * editor.options.length,
+    '可选存储要逐块列出',
+  );
+  // 一行三件事：哪块存储、它是什么/剩多少、这一块点了会怎样。
+  assert.match(html, /tier-chip-name">C:</);
+  assert.match(html, /tier-chip-state">已挂</);
+  assert.match(html, /tier-chip-state">挂上</);
+  assert.match(html, /tier-chip-state">不可选</, '空间见底的盘要写清为什么点不了');
+
+  // 一行放几块交给列宽：宽屏自动铺多列，窄屏收成一列；两种都不需要横向滚动。
+  const css = await fs.readFile(path.join(ROOT, 'web', 'style.css'), 'utf8');
+  assert.match(css, /\.tier-layer-options\s*\{[^}]*grid-template-columns:\s*repeat\(auto-fill, minmax\(/, '宽屏要自动铺成多列');
+  assert.match(css, /@media \(max-width: 640px\)[\s\S]*?\.tier-layer-options\s*\{[^}]*grid-template-columns:\s*1fr/, '窄屏要收成一列');
+  assert.match(css, /\.tier-chip-row\s*\{[^}]*width:\s*100%/, '每块占满自己那一格，长名字不被挤成一条');
+  assert.match(css, /\.tier-chip-state\s*\{[^}]*margin-left:\s*auto/, '状态要靠右，一眼看出挂没挂上');
+  // 剩余空间是选盘的主要依据：装不下就省略号，不许整段藏掉。
+  assert.match(css, /\.tier-chip-row \.tier-chip-meta\s*\{[^}]*text-overflow:\s*ellipsis/, '类型/剩余装不下时要省略号');
+  assert.ok(!/\.tier-chip-row \.tier-chip-meta\s*\{[^}]*display:\s*none/.test(css), '不能把剩余空间藏掉');
 });
 
 test('renderTierHtml：按目录搬按目录层级铺成树，组挂在所属目录下可整组点执行', () => {

@@ -28,6 +28,7 @@ export function when(ms) {
 // 路径常量与写入侧共用一份，避免「页面说要写这儿、执行器写到那儿」。
 // 注意必须 import 进来再用：直接 `export {} from` 不会在本模块留下局部绑定。
 import { TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH, TIER_ROOT_DIRNAME, bundleDestSegments } from './copy-store.js';
+import { freeBand, optionTagCounts, FREE_FILTERS, OPTION_SORTS } from './tier-storage.js';
 
 export { TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH };
 
@@ -93,9 +94,10 @@ function missingConfigHtml(view) {
     <p class="tier-note">这份配置里只有两样东西：<b>每个层放在哪个卷</b>（<code>tiers[].disks</code>）和
     <b>什么文件该有几份、放哪个层</b>（<code>ruleEngine</code>）。规则部分模板里已经写好了，
     所以真正要填的只是盘位。</p>
-    <p class="tier-note">懒得填就让看板生成一份：会取仓库模板 + 按本机盘的类型猜层位（内置盘 → Hot/Stage，外接 USB 盘 → Cold），
+    <p class="tier-note">配置已经搬到独立页（层位、规则、标签都在那一页改，改完写回数据同步组）。
+    那一页可以一键生成草稿：取仓库模板 + 按本机盘的类型猜层位（内置盘 → Hot/Stage，外接 USB 盘 → Cold），
     写到 <code>${esc(TIER_CONFIG_PATH)}</code>，之后随便改。</p>
-    <p class="tier-note"><button type="button" class="tv-mini" data-action="tier-gen-config">生成草稿配置</button>
+    <p class="tier-note"><button type="button" class="tv-mini" data-action="tier-open-config">打开分层配置</button>
     <span class="tier-hint-inline">Archive 要求异地，不会自动填——那一层留空，等你指定外置/远程盘。</span></p>
     <p class="tier-note">已经读到 ${view.bundles?.length || 0} 个 ufs 快照、${view.files?.length || 0} 个文件节点，说明数据链路是通的，只缺配置。</p>
   </div>`;
@@ -1229,10 +1231,15 @@ function devicesHtml(view) {
   </div>`;
 }
 
-/** 层位设置：每层一行，勾选可用的卷；点一下就存，不另设保存按钮。 */
+/** 层位设置：每层一块，块内把可选存储摆开；点一下就存，不另设保存按钮。 */
 function tierEditorHtml(view) {
   const editor = view.editor;
   if (!editor?.tiers?.length) return '';
+  // 被筛过的那份是 editor，完整清单另存一份 editorAll：标签条与计数要看得到「全部」，
+  // 不然筛完一次，标签条自己就只剩当前这一档了。
+  const all = view.editorAll || editor;
+  const filter = view.filter || editor.filter || { tag: '', free: 'all', sort: 'letter' };
+  const filtered = Boolean(filter.tag) || (filter.free && filter.free !== 'all');
   // 选项是一个「存储」，不是一截盘符：盘符只是它的一个标签，
   // 类型/剩余空间都写在 chip 里，悬停给全量信息——只看字母没人知道是哪块盘、还剩多少。
   const volumeFacts = (option) => {
@@ -1242,32 +1249,78 @@ function tierEditorHtml(view) {
     else if (option.freeBytes > 0) bits.push(`剩 ${formatBytes(option.freeBytes)}`);
     else if (option.sizeBytes > 0) bits.push('没有剩余空间');
     else if (option.known) bits.push('容量未知');
+    else if (option.recorded) bits.push('记录里没容量');
     else bits.push('本机没枚举到');
+    // 记录里的卷补上「哪台机器、哪个盘符」：同名存储有好几块时，这是唯一能区分的线索。
+    if (option.recorded) {
+      const where = [option.recordDrive ? `记录时 ${option.recordDrive}` : '', option.hostname].filter(Boolean).join(' · ');
+      if (where) bits.push(where);
+    }
     return bits.join(' · ');
   };
-  const optionCells = (tier) => editor.options.map((option) => {
-    const on = tier.disks.some((disk) => disk.diskId === `vol:${option.volumeId}`);
+  // 每层一小组：存储一行一块，宽度够就并排铺（电脑上一行读三四块），
+  // 窄屏自动回到一列。横着流成一长条读不出边界，全竖着又白占半屏，交给列宽去决定。
+  const optionRows = (tier) => editor.options.map((option) => {
+    const ref = option.storageRef || `vol:${option.volumeId}`;
+    const on = tier.disks.some((disk) => (disk.storageRef || disk.diskId) === ref);
     const reason = option.blocked ? option.blocked : (on ? '取消挂载' : '挂到这一层');
-    return `<button type="button" class="tier-chip${on ? ' on' : ''}" data-action="tier-disk-toggle"
-      data-tier="${esc(tier.id)}" data-volume="${esc(option.volumeId)}" data-on="${on ? '1' : '0'}"
-      title="${esc(`${option.label} · ${volumeFacts(option)} — ${reason}`)}"${option.blocked && !on ? ' disabled' : ''}
-      ><span class="tier-chip-name">${esc(option.label)}</span><span class="tier-chip-meta">${esc(volumeFacts(option))}</span></button>`;
+    // 剩余百分比既上色也进悬停：颜色一眼扫出「哪块快满了」，具体数字还得能读准。
+    const band = freeBand(option.freePercent);
+    const pct = option.freePercent === null || option.freePercent === undefined
+      ? ''
+      : `<span class="tier-chip-pct fp-${band}">${option.freePercent}%</span>`;
+    const tags = Array.isArray(option.tags) ? option.tags : [];
+    const title = [`${option.label} · ${volumeFacts(option)}`, tags.length ? `标签：${tags.join('、')}` : '', pct ? `剩余可用 ${option.freePercent}%` : '', `— ${reason}`]
+      .filter(Boolean).join(' ');
+    return `<button type="button" class="tier-chip tier-chip-row${on ? ' on' : ''}" data-action="tier-disk-toggle"
+      data-tier="${esc(tier.id)}" data-volume="${esc(option.volumeId)}" data-storage="${esc(ref)}" data-on="${on ? '1' : '0'}" data-free="${band}"
+      title="${esc(title)}"${option.blocked && !on ? ' disabled' : ''}
+      ><span class="tier-chip-name">${esc(option.label)}</span><span class="tier-chip-meta">${esc(volumeFacts(option))}</span>${pct}<span class="tier-chip-state">${on ? '已挂' : (option.blocked ? '不可选' : '挂上')}</span></button>`;
   }).join('');
-  const rows = editor.tiers.map((tier) => {
+  const layers = editor.tiers.map((tier) => {
     // 没挂任何卷时写「未设置」：留一个盘符或留空，都会被读成「已经选好了某块盘」。
+    // 多个卷用「、」隔开，并把「不在本机」贴在它自己那块后面——空格相连的话，
+    // 读起来像「J: 这块盘叫仓库盘、且不在本机」。
     const current = tier.disks.length
-      ? tier.disks.map((disk) => `${disk.label || disk.letter || disk.diskId}${disk.online ? '' : '（不在本机）'}`).join(' ')
+      ? tier.disks.map((disk) => `${disk.label || disk.letter || disk.diskId}${disk.online ? '' : '（不在本机）'}`).join('、')
       : '<span class="tier-hint-inline">未设置</span>';
     const flags = [tier.alwaysOnline ? '常在线' : '', tier.offsite ? '要求异地' : ''].filter(Boolean).join(' · ');
-    return `<tr>
-      <td>${esc(tier.id)}${flags ? `<span class="tier-hint-inline">${esc(flags)}</span>` : ''}</td>
-      <td>${current}</td>
-      <td>${optionCells(tier)}</td>
-    </tr>`;
+    return `<div class="tier-layer">
+      <div class="tier-layer-head">
+        <span class="tier-layer-name">${esc(tier.id)}</span>
+        ${flags ? `<span class="tier-layer-flags">${esc(flags)}</span>` : ''}
+        <span class="tier-layer-current">当前：${current}</span>
+      </div>
+      <div class="tier-layer-options">${optionRows(tier)}</div>
+    </div>`;
   }).join('');
   const empty = editor.options.length
     ? ''
-    : '<p class="tier-note">没有可选卷：本机只认到虚拟盘或拿不到容量，插上真盘再刷新。</p>';
+    : `<p class="tier-note">${filtered ? '这一档筛完没有存储：换个标签或把剩余条件放宽。' : '没有可选卷：本机只认到虚拟盘或拿不到容量，插上真盘再刷新。'}</p>`;
+  // 筛选条：标签直接签在存储身上（别名/卷标/类型/主机），点一下就收窄；
+  // 剩余百分比和排序走下拉——条数会随盘变多，摆成一排按钮会把整条撑爆。
+  const tagCounts = optionTagCounts(all.options || []);
+  const tagBar = tagCounts.length
+    ? `<div class="tier-filter-row">
+        <span class="tier-filter-label">标签</span>
+        <button type="button" class="tier-filter-chip${filter.tag ? '' : ' on'}" data-action="tier-opt-tag" data-tag="">全部 <span class="tier-filter-n">${(all.options || []).length}</span></button>
+        ${tagCounts.map(({ tag, count }) => `<button type="button" class="tier-filter-chip${String(filter.tag).toLowerCase() === tag.toLowerCase() ? ' on' : ''}"
+          data-action="tier-opt-tag" data-tag="${esc(tag)}">${esc(tag)} <span class="tier-filter-n">${count}</span></button>`).join('')}
+      </div>`
+    : '';
+  const selectOf = (list, value) => list.map((item) => `<option value="${item.id}"${value === item.id ? ' selected' : ''}>${esc(item.label)}</option>`).join('');
+  const filterBar = (all.options || []).length
+    ? `<div class="tier-filter">
+        ${tagBar}
+        <div class="tier-filter-row">
+          <span class="tier-filter-label">剩余</span>
+          <select class="tier-select" data-action="tier-opt-free" title="按剩余可用百分比筛选">${selectOf(FREE_FILTERS, filter.free || 'all')}</select>
+          <span class="tier-filter-label">排序</span>
+          <select class="tier-select" data-action="tier-opt-sort" title="按剩余空间或标签排序">${selectOf(OPTION_SORTS, filter.sort || 'letter')}</select>
+          <span class="tier-filter-count">显示 ${editor.options.length} / ${(all.options || []).length}${filter.tag ? ` · 标签「${esc(filter.tag)}」` : ''}</span>
+        </div>
+      </div>`
+    : '';
   return `<div class="tier-block" data-tier-block="editor">
     <div class="tier-block-title">层位设置 <span class="tier-count">点一下就保存</span></div>
     <p class="tier-note">这里改的就是配置里的 <code>tiers[].disks</code>（<code>${esc(editor.path)}</code>）。
@@ -1275,10 +1328,14 @@ function tierEditorHtml(view) {
     <p class="tier-note">层只是一个名字：决定落点目录 <code>&lt;盘&gt;:\\${esc(TIER_ROOT_DIRNAME)}\\&lt;层&gt;\\…</code>，以及它的属性
     （<b>常在线</b>、<b>要求异地</b>）。同一个卷可以同时挂在多层上，一个层也可以挂多个卷；层与层之间没有先后，
     系统不会因为放久了就把文件从一层挪到另一层。</p>
-    <div class="tier-table-wrap"><table class="tier-table">
-      <thead><tr><th>层</th><th>当前挂载</th><th>可选卷</th></tr></thead>
-      <tbody>${rows}</tbody>
-    </table></div>
+    <p class="tier-note">可选项除了本机此刻插着的盘，还包括数据组记录过的卷（别的主机、这次没挂的盘）和登记过的网盘
+    （<code>net:&lt;dir&gt;</code>，例如 WebDAV 的 <code>net:WebDav-2</code>）。每块右边写「已挂 / 挂上 / 不可选」，
+    剩余可用按 <b>≥50%</b> 绿、<b>20–50%</b> 黄、<b>&lt;20%</b> 红标出来，点一下即存。</p>
+    <p class="tier-note">名字、盘符、还剩多少都来自数据组里那份主机磁盘记录：
+    <button type="button" class="tv-mini" data-action="tier-open-host-disks" title="一页看完所有主机、盘、卷与别名（只读）">主机磁盘管理</button>
+    <span class="tier-hint-inline">那一页只读；识别 SN、改别名、写回还在完整面板里。</span></p>
+    ${filterBar}
+    <div class="tier-layers">${layers}</div>
     ${empty}
   </div>`;
 }
@@ -1348,7 +1405,24 @@ function rulesHtml(view) {
     ${matrix.cells.filter((cell) => cell.ret === ret).map(cellHtml).join('')}
   </div>`).join('');
 
-  // 四维释义：`ret:hard` 这种值没人看得懂，页面必须自己解释清楚。
+  return `<div class="tier-block" data-tier-block="rules">
+    <div class="tier-block-title">规则矩阵 <span class="tier-count">点一格展开改</span></div>
+    <p class="tier-note">行是保留等级 <code>ret</code>，列是使用方式 <code>use</code>；每格写「要几份、放哪层」，
+    就是配置里的 <code>ruleEngine.baseMatrix</code>。
+    ${matrix.missingCount ? `<b>${matrix.missingCount} 格缺失</b>，缺格会静默按兜底行处理——建议补齐。` : '九格齐全。'}</p>
+    <div class="tier-rules">${rows}</div>
+  </div>`;
+}
+
+/**
+ * 矩阵标签：四个维度各认哪些值、每个值是什么意思。
+ *
+ * 单独成块挂到配置页：`ret:hard` 这种值没人看得懂，改规则之前必须先能查到释义；
+ * 但它本身不是规则，跟「一格要几份」分开放，改矩阵时不会把释义挤在同一块里。
+ */
+function matrixLegendHtml(view) {
+  const matrix = view.matrix;
+  if (!matrix) return '';
   const legend = (dim, title) => {
     const items = Object.entries(matrix.meanings?.[dim] || {})
       .map(([value, text]) => `<span class="tier-legend-item"><b>${esc(value)}</b>${text ? ` ${esc(text)}` : ''}</span>`)
@@ -1358,22 +1432,18 @@ function rulesHtml(view) {
       : '';
   };
   const thresholds = matrix.sizeThresholds || { small: 100, medium: 1024 };
-  const legendHtml = `<div class="tier-legend">
-    ${legend('ret', '保留等级（这个文件值不值得留）')}
-    ${legend('use', '使用方式（平时怎么用它）')}
-    ${legend('size', `体积档（按字节自动判：< ${esc(thresholds.small)} MB / ${esc(thresholds.small)}–${esc(thresholds.medium)} MB / > ${esc(thresholds.medium)} MB，打 size: 标签可覆盖）`)}
-    ${legend('sec', '敏感度（不参与矩阵，只触发护栏）')}
-    <div class="tier-legend-row"><span class="tier-legend-dim">默认值</span>
-      <span class="tier-legend-item">没打标就是 <b>${esc(matrix.defaults?.ret || 'normal')}</b> · <b>${esc(matrix.defaults?.use || 'migration')}</b> · <b>${esc(matrix.defaults?.sec || 'normal')}</b></span></div>
-  </div>`;
-
-  return `<div class="tier-block" data-tier-block="rules">
-    <div class="tier-block-title">规则矩阵 <span class="tier-count">点一格展开改</span></div>
-    <p class="tier-note">行是保留等级 <code>ret</code>，列是使用方式 <code>use</code>；每格写「要几份、放哪层」，
-    就是配置里的 <code>ruleEngine.baseMatrix</code>。
-    ${matrix.missingCount ? `<b>${matrix.missingCount} 格缺失</b>，缺格会静默按兜底行处理——建议补齐。` : '九格齐全。'}</p>
-    ${legendHtml}
-    <div class="tier-rules">${rows}</div>
+  return `<div class="tier-block" data-tier-block="legend">
+    <div class="tier-block-title">矩阵标签 <span class="tier-count">四个维度各认哪些值</span></div>
+    <p class="tier-note">矩阵的行是 <code>ret</code>、列是 <code>use</code>；<code>size</code> 与 <code>sec</code> 不参与矩阵，
+    只用来判体积档和触发护栏。值本身来自配置里的 <code>labels.&lt;dim&gt;.values</code>，后面的中文是 <code>meanings</code> 给的说明。</p>
+    <div class="tier-legend">
+      ${legend('ret', '保留等级（这个文件值不值得留）')}
+      ${legend('use', '使用方式（平时怎么用它）')}
+      ${legend('size', `体积档（按字节自动判：< ${esc(thresholds.small)} MB / ${esc(thresholds.small)}–${esc(thresholds.medium)} MB / > ${esc(thresholds.medium)} MB，打 size: 标签可覆盖）`)}
+      ${legend('sec', '敏感度（不参与矩阵，只触发护栏）')}
+      <div class="tier-legend-row"><span class="tier-legend-dim">默认值</span>
+        <span class="tier-legend-item">没打标就是 <b>${esc(matrix.defaults?.ret || 'normal')}</b> · <b>${esc(matrix.defaults?.use || 'migration')}</b> · <b>${esc(matrix.defaults?.sec || 'normal')}</b></span></div>
+    </div>
   </div>`;
 }
 
@@ -1453,18 +1523,151 @@ function aliasHtml(view) {
   </div>`;
 }
 
+/**
+ * 分层页上的「配置」只是一行摘要 + 入口。
+ *
+ * 层位、规则、矩阵标签、取值、别名这五块都能改配置，改一次就写一次数据同步组；
+ * 它们已经独立成页（`此电脑 → 分层配置`），这一页只负责「按配置评估」。
+ * 同一份表单在两处各画一遍，迟早有一处漏改；这里只给结论，要改就点进去。
+ */
+function configSummaryHtml(view) {
+  const path = view.editor?.path || TIER_CONFIG_PATH;
+  if (view.missingConfig) {
+    return `<div class="tier-block" data-tier-block="config">
+      <div class="tier-block-title">分层配置</div>
+      <p class="tier-note">还没有配置：层位、规则、标签已独立成一页，那一页可以按本机盘生成草稿，改完写回数据同步组。</p>
+      <div class="tier-label-row">
+        <button type="button" class="tv-mini" data-action="tier-open-config">打开分层配置</button>
+        <span class="tier-hint-inline">写在 <span class="mono">${esc(path)}</span></span>
+      </div>
+    </div>`;
+  }
+  const matrix = view.matrix;
+  const tiers = Array.isArray(view.editor?.tiers) ? view.editor.tiers.length : 0;
+  const cells = matrix ? matrix.cells.length : 0;
+  const missing = matrix ? matrix.missingCount : 0;
+  const values = matrix ? matrix.labels.ret.values.length + matrix.labels.use.values.length : 0;
+  const aliases = matrix ? matrix.aliases.length : 0;
+  const bits = [`${tiers} 层`, `${cells} 格${missing ? `（缺 ${missing}）` : ''}`, `取值 ${values}`, `别名 ${aliases}`];
+  return `<div class="tier-block" data-tier-block="config">
+    <div class="tier-block-title">分层配置 <span class="tier-count">${esc(bits.join(' · '))}</span></div>
+    <p class="tier-note">层位设置、规则矩阵、矩阵标签、标签取值、标签别名都在<b>独立页</b>里改，
+    每一改都直接写回数据同步组的 <span class="mono">${esc(path)}</span>。
+    这一页只按配置评估：不在这里改规则，也不在改完配置后自动搬文件。</p>
+    <div class="tier-label-row">
+      <button type="button" class="tv-mini" data-action="tier-open-config">打开分层配置</button>
+      <span class="tier-hint-inline">改完回到这一页刷新，即按新规则重算</span>
+    </div>
+  </div>`;
+}
+
+/** 配置页缺配置时的引导：在这一页就地生成草稿，不用回看板。 */
+function configMissingHtml(view) {
+  if (!view.connected) {
+    return `<div class="tier-block" data-tier-block="editor">
+      <div class="tier-block-title">同步组还没连上</div>
+      <p class="tier-note">配置读写都离不开数据同步组：这份文件在组里的 <span class="mono">${esc(view.path)}</span>。
+      先点顶部<b>同步收藏</b>连上组，再回来点「重读配置」。</p>
+    </div>`;
+  }
+  return `<div class="tier-block" data-tier-block="editor">
+    <div class="tier-block-title">还没有分层配置</div>
+    <p class="tier-note">这份配置里只有两样东西：<b>每个层放在哪个卷</b>（<code>tiers[].disks</code>）和
+    <b>什么文件该有几份、放哪个层</b>（<code>ruleEngine</code>）。规则部分模板里已经写好了，
+    所以真正要填的只是盘位。</p>
+    <p class="tier-note">懒得填就生成一份：取仓库模板 + 按本机盘的类型猜层位（内置盘 → Hot/Stage，外接 USB 盘 → Cold），
+    写到 <code>${esc(view.path)}</code>，之后在这一页随便改。</p>
+    <p class="tier-note"><button type="button" class="tv-mini" data-action="tier-gen-config">生成草稿配置</button>
+    <span class="tier-hint-inline">Archive 要求异地，不会自动填——那一层留空，等你指定外置/远程盘。</span></p>
+  </div>`;
+}
+
+/**
+ * 配置页顶部的「写到哪、推没推上去」。
+ *
+ * 改一行就写一次组，所以「写进本机副本」和「已经推到远端」必须是两句话说：
+ * 后端离线时 writeFile 会成功、flush 会失败，这时候页面写「已保存」会让人以为别的设备马上能看见。
+ */
+function configSyncHtml(view) {
+  const rows = [];
+  rows.push(`写到 <code>${esc(view.path)}</code>（数据同步组）。`);
+  if (!view.connected) rows.push('<b>同步组未连接：这一页只读，改不了配置。</b>');
+  const sync = view.sync;
+  if (sync) {
+    const at = esc(when(sync.at));
+    rows.push(sync.synced
+      ? `上次保存 ${at}：已写入并推送到远端。`
+      : `上次保存 ${at}：<b>只写进本机副本，还没推送</b>（${esc(sync.reason || '原因未知')}）——后端恢复前别的设备看不到这次改动。`);
+  } else {
+    rows.push('这一次还没保存过：下面显示的是组里现有配置。');
+  }
+  if (Array.isArray(view.degraded) && view.degraded.length) {
+    rows.push(view.degraded.map((line) => esc(line)).join('；'));
+  }
+  return `<div class="tier-block" data-tier-block="sync">
+    <div class="tier-block-title">保存与同步 <span class="tier-count">${view.connected ? '组已连接' : '组未连接'}</span></div>
+    <p class="tier-note">${rows.join('<br>')}</p>
+  </div>`;
+}
+
+/** 分层配置独立页：五块配置编辑，按顺序排。 */
+export function renderConfigHtml(view) {
+  return `<div class="stage-tools tier-tools">
+      <span class="tier-tools-title">分层配置</span>
+      <span class="tier-tools-sub">${esc(view.missingConfig ? (view.connected ? '缺配置' : '未连接') : `读到 ${when(view.generatedAt)}`)}</span>
+      <button type="button" class="tv-mini" data-action="tier-config-refresh">重读配置</button>
+      <!-- 缺配置 / 组没连上时整块层位设置是空态，入口不能跟着消失，所以工具条上再挂一个。 -->
+      <button type="button" class="tv-mini" data-action="tier-open-host-disks" title="盘 / 卷 / 别名 / 网盘一页看完，不依赖数据组">主机磁盘管理</button>
+    </div>
+    <div class="stage-scroll tier-scroll">
+      ${configSyncHtml(view)}
+      ${view.missingConfig ? configMissingHtml(view) : `${tierEditorHtml(view)}${rulesHtml(view)}${matrixLegendHtml(view)}${labelsHtml(view)}${aliasHtml(view)}`}
+    </div>`;
+}
+
+/**
+ * 配置页按块给 HTML：和看板共用 patchTierStage，改一行只换对应块。
+ *
+ * 缺配置时 `editor` 位置放引导块（同名的块），生成之后直接被层位设置替换掉。
+ */
+export function configBlocks(view) {
+  return {
+    sync: configSyncHtml(view),
+    editor: view.missingConfig ? configMissingHtml(view) : tierEditorHtml(view),
+    rules: view.missingConfig ? '' : rulesHtml(view),
+    legend: view.missingConfig ? '' : matrixLegendHtml(view),
+    labels: view.missingConfig ? '' : labelsHtml(view),
+    alias: view.missingConfig ? '' : aliasHtml(view),
+  };
+}
+
+export function configSidebarHtml(view) {
+  const matrix = view.matrix;
+  const tiers = Array.isArray(view.editor?.tiers) ? view.editor.tiers.length : 0;
+  const cells = matrix ? `${matrix.cells.length} 格${matrix.missingCount ? `（缺 ${matrix.missingCount}）` : '（齐全）'}` : '规则未读到';
+  const values = matrix ? `取值 ${matrix.labels.ret.values.length + matrix.labels.use.values.length} 个 · 别名 ${matrix.aliases.length} 条` : '';
+  const syncLine = view.sync
+    ? (view.sync.synced ? `上次保存已推送 · ${when(view.sync.at)}` : `上次保存未推送 · ${when(view.sync.at)}`)
+    : '这次还没保存过';
+  return `<div class="side-title">分层配置</div>
+    <div class="side-empty">${esc(view.missingConfig ? '还没有配置' : `${tiers} 层 · ${cells}`)}</div>
+    <div class="side-empty">${esc(values)}</div>
+    <div class="side-empty">${esc(syncLine)}</div>
+    <div class="side-empty">${esc(view.connected ? '写回数据同步组' : '数据组未连接，只读')}</div>`;
+}
+
 export function renderTierHtml(view) {
   return `<div class="stage-tools tier-tools">
       <span class="tier-tools-title">分层存储</span>
       <span class="tier-tools-sub">${view.missingConfig ? '缺配置' : `评估于 ${esc(when(view.generatedAt))}`}</span>
+      <button type="button" class="tv-mini" data-action="tier-open-config">分层配置</button>
       <button type="button" class="tv-mini" data-action="tier-refresh">重新评估</button>
     </div>
     <div class="stage-scroll tier-scroll">
       ${view.missingConfig ? '' : cardsHtml(view)}
       ${fleetHtml(view)}
       ${view.missingConfig ? missingConfigHtml(view) : `${alertsHtml(view)}${groupsHtml(view)}${rebalanceHtml(view)}${redundancyHtml(view)}${retireHtml(view)}${reconcileHtml(view)}${layoutSummaryHtml(view)}${queueHtml(view)}${devicesHtml(view)}`}
-      ${tierEditorHtml(view)}
-      ${view.missingConfig ? '' : `${rulesHtml(view)}${labelsHtml(view)}${aliasHtml(view)}`}
+      ${configSummaryHtml(view)}
     </div>`;
 }
 
@@ -1487,10 +1690,7 @@ export function tierBlocks(view) {
     layout: view.missingConfig ? '' : layoutSummaryHtml(view),
     queue: view.missingConfig ? '' : queueHtml(view),
     devices: view.missingConfig ? '' : devicesHtml(view),
-    editor: tierEditorHtml(view),
-    rules: view.missingConfig ? '' : rulesHtml(view),
-    labels: view.missingConfig ? '' : labelsHtml(view),
-    alias: view.missingConfig ? '' : aliasHtml(view),
+    config: configSummaryHtml(view),
   };
 }
 
@@ -1501,6 +1701,7 @@ export function tierSidebarHtml(view) {
     ? `${totals.hosts} 台主机 · ${totals.disks} 盘 · ${totals.volumes} 卷${totals.freeBytes == null ? '' : ` · 剩 ${formatBytes(totals.freeBytes)}`}`
     : '还没读到主机与磁盘';
   return `<div class="side-title">分层存储</div>
+    <div class="side-item" data-action="tier-open-config"><span class="icon icon-dir"></span>分层配置（层位/规则/标签）</div>
     <div class="side-empty">${esc(summary)}</div>
     <div class="side-empty">${esc(fleetLine)}</div>
     <div class="side-empty">只读评估，不复制、不删除、不改标签。</div>`;

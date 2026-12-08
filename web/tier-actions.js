@@ -7,7 +7,14 @@
 // 记不上账的话文件已经复制过去了，看板还会一直显示「待写」，下次又会重搬一遍。
 
 import { appendCopyRecords, makeCopyRecord, TIER_ROOT_DIRNAME, TIER_CONFIG_PATH } from './copy-store.js';
-import { getConnectedFs, getDataGroupFs } from './manifest-sync.js';
+import { getConnectedFs, getDataGroupFs, getActiveDataGroup } from './manifest-sync.js';
+import { recordedVolumesFromDoc, freePercentOf, storageTags, parseQuotaSize } from './tier-storage.js';import {
+  isNetRef,
+  netDirOf,
+  normalizeStorageRef,
+  storageRefOfNet,
+  storageRefOfVolume,
+} from './storage-ref.js';
 
 /** 单卷 ≥1 PiB 是虚拟盘占位值（本机 U: 实测 2^50），不能当落点。 */
 const IMPLAUSIBLE_BYTES = 2 ** 50;
@@ -91,6 +98,44 @@ export async function writeTierConfig(config, { fp, path = TIER_CONFIG_PATH } = 
   }
   await fs.writeFile(path, `${JSON.stringify(config, null, 2)}\n`);
   return path;
+}
+
+/** 推送最多等这么久：后端掉线时 flush 可能一直不 settle，页面不能跟着卡住。 */
+const CONFIG_FLUSH_TIMEOUT = 8000;
+
+/**
+ * 写配置并**推送到远端**，返回「写没写成、推没推上去」两件事。
+ *
+ * `writeTierConfig` 只保证文件进了数据组在本机的副本，别的设备要等一次 flush 才能看见。
+ * 这两件事必须分开报：后端离线时 writeFile 成功、flush 失败，若只回一句「已保存」，
+ * 用户会以为那台机器上已经生效。flush 超时按「可能还在传」处理，不当成写失败。
+ */
+export async function writeTierConfigSynced(config, { fp, path, group: groupOption } = {}) {
+  const target = await writeTierConfig(config, { fp, path });
+  let group = null;
+  if (groupOption !== undefined) {
+    group = groupOption;
+  } else {
+    try {
+      group = await getActiveDataGroup();
+    } catch (error) {
+      return { path: target, synced: false, reason: `拿不到当前数据组：${error?.message || error}` };
+    }
+  }
+  if (!group) return { path: target, synced: false, reason: '没有已连接的数据组' };
+  if (typeof group.flush !== 'function') return { path: target, synced: false, reason: '当前数据组没有 flush()' };
+  let timer = null;
+  try {
+    const outcome = await Promise.race([
+      Promise.resolve(group.flush()).then(() => 'ok', (error) => `err:${error?.message || error}`),
+      new Promise((resolve) => { timer = setTimeout(() => resolve('timeout'), CONFIG_FLUSH_TIMEOUT); }),
+    ]);
+    if (outcome === 'ok') return { path: target, synced: true, reason: '' };
+    if (outcome === 'timeout') return { path: target, synced: false, reason: `推送超时（>${CONFIG_FLUSH_TIMEOUT / 1000}s，后台可能还在传）` };
+    return { path: target, synced: false, reason: outcome.replace(/^err:/, '') };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /** 目标卷上的落脚根：`<盘符>:\ufs`（根目录名见 copy-store 的 TIER_ROOT_DIRNAME）。 */
@@ -325,11 +370,11 @@ export async function runCopySubtree(groups, { api, status, onProgress, connecte
  * 换台机器之后都可能没有盘符。所以选项一律以卷为主、盘符只作为它的一种标签，
  * 容量/剩余/总线这些信息都带进选项里，别让人只看一个字母就要猜这是哪块存储。
  *
- * 可选卷只列本机真实挂载、且有可信容量的卷——虚拟盘（≥1 PiB）和空壳卷不参与，
- * 免得点一下就把整个层指到一个假落点；但配置里已经引用到的卷即使当前读不到，
- * 也要列出来（标成「不在本机」），否则那一层会显示成一个没有来历的盘符。
+ * 可选卷 = 本机此刻枚举到并可信的卷 + 数据组里记录过的卷（网盘、别的主机、这次没挂的盘），
+ * 再加上配置里已经引用的卷。前两者给人选，虚拟盘（≥1 PiB）和空壳卷列出来但不让当落点；
+ * 后者只为了「那一层当前挂着什么」有个名字，不能因为读不到就退化成「<id>:」。
  */
-export function tierEditorModel({ rawConfig, hostInfo } = {}) {
+export function tierEditorModel({ rawConfig, hostInfo, recorded = [], aliases = {}, netDrives = [] } = {}) {
   const tiers = Array.isArray(rawConfig?.tiers) ? rawConfig.tiers : [];
   if (!tiers.length) return null;
   const volumes = hostInfo?.volumes || {};
@@ -353,7 +398,14 @@ export function tierEditorModel({ rawConfig, hostInfo } = {}) {
   const storageLabel = (volumeId) => `存储 ${String(volumeId).replace(/^vol:/, '').slice(0, 8)}`;
 
   const byVolume = new Map();
+  /** storageRef（vol: / net:）→ option。层位配置里存的是引用，查当前挂载也按引用查。 */
+  const byRef = new Map();
   const options = [];
+  const pushOption = (option, ref) => {
+    option.storageRef = ref;
+    byRef.set(ref, option);
+    options.push(option);
+  };
   for (const [letter, volumeId] of Object.entries(volumes)) {
     if (!volumeId) continue;
     const id = String(volumeId);
@@ -376,40 +428,143 @@ export function tierEditorModel({ rawConfig, hostInfo } = {}) {
       letter: key,
       label: `${key}:`,
       volumeId: id,
-      kind: placeholder ? '网盘 / 挂载（占位容量）' : kindOfBus(busOfLetter.get(key) || ''),
+      storageRef: storageRefOfVolume(id),
+      kind: placeholder ? '网盘 / 挂载（占位）' : kindOfBus(busOfLetter.get(key) || ''),
       bus: busOfLetter.get(key) || '',
       sizeBytes: placeholder ? 0 : sizeBytes,
       freeBytes: placeholder ? 0 : freeBytes,
       placeholder,
       blocked,
       known: true,
+      source: 'local',
+      recorded: false,
+      freePercent: placeholder ? null : freePercentOf({ sizeBytes, freeBytes }),
+      alias: String(aliases?.[`vol:${id}`] || aliases?.[id] || '').trim(),
+      volumeName: '',
+      fileSystem: '',
+      hostname: '',
     };
+    option.tags = storageTags(option);
     byVolume.set(id, option);
-    options.push(option);
+    pushOption(option, option.storageRef);
   }
 
-  // 配置里引用、但本机这一轮没枚举到的卷（网盘、别的主机、没挂载的盘）：
-  // 它们仍然是一个存储，不能因为没盘符就从界面上消失、更不能退化成「<id>:」。
+  // 系统记录过、但这台机器此刻没枚举到的卷（网盘、别的主机的盘、这次没挂的盘）：
+  // 它们照样是能挂到层上的存储，容量/剩余/主机都从数据组文档里带过来。
+  for (const rec of Array.isArray(recorded) ? recorded : []) {
+    const id = String(rec?.volumeId || '').replace(/^vol:/, '').trim();
+    if (!id || byVolume.has(id)) continue;
+    const sizeBytes = Number(rec.sizeBytes) || 0;
+    const freeBytes = Number(rec.freeBytes) || 0;
+    const placeholder = sizeBytes >= IMPLAUSIBLE_BYTES;
+    const blocked = placeholder
+      ? '容量报成 ≥1 PiB（占位值），不参与选盘'
+      : (sizeBytes > 0 && freeBytes < MIN_USABLE_BYTES
+        ? `只剩 ${Math.floor(freeBytes / 1024 ** 2)} MiB，不够放东西`
+        : '');
+    const recordedAlias = String(rec.alias || aliases?.[`vol:${id}`] || aliases?.[id] || '').trim();
+    const option = {
+      letter: '',
+      label: recordedAlias || rec.volumeName || storageLabel(id),
+      volumeId: id,
+      storageRef: storageRefOfVolume(id),
+      kind: '记录卷',
+      bus: '',
+      sizeBytes: placeholder ? 0 : sizeBytes,
+      freeBytes: placeholder ? 0 : freeBytes,
+      placeholder,
+      blocked,
+      known: false,
+      source: 'record',
+      recorded: true,
+      freePercent: placeholder ? null : freePercentOf({ sizeBytes, freeBytes, percent: rec.percent }),
+      alias: recordedAlias,
+      volumeName: String(rec.volumeName || '').trim(),
+      fileSystem: String(rec.fileSystem || '').trim(),
+      hostname: String(rec.hostname || '').trim(),
+      recordDrive: String(rec.drive || '').trim(),
+    };
+    option.tags = storageTags(option);
+    byVolume.set(id, option);
+    pushOption(option, option.storageRef);
+  }
+
+  // 登记过的网盘（drive-registry 的 networkDrives）：没有盘符、没有 volumeId，
+  // 但同样是层位目标。统一用 net:<dir>，和标签账里的 net:<dir> 是同一个引用。
+  for (const item of Array.isArray(netDrives) ? netDrives : []) {
+    const dir = String(item?.dir || '').trim();
+    if (!dir) continue;
+    const ref = storageRefOfNet(dir);
+    if (byRef.has(ref)) continue;
+    const sizeBytes = parseQuotaSize(String(item?.total || '')) || 0;
+    const freeBytes = parseQuotaSize(String(item?.free || '')) || 0;
+    const label = String(item?.label || item?.name || item?.email || dir).trim() || dir;
+    const option = {
+      letter: '',
+      label,
+      volumeId: ref,
+      storageRef: ref,
+      kind: `网盘（${String(item?.backend || 'WebDAV').trim() || 'WebDAV'}）`,
+      bus: '',
+      sizeBytes,
+      freeBytes,
+      placeholder: false,
+      blocked: '',
+      known: false,
+      source: 'net',
+      recorded: true,
+      freePercent: freePercentOf({ sizeBytes, freeBytes }),
+      alias: label,
+      volumeName: '',
+      fileSystem: '',
+      hostname: String(item?.sourceHost || '').trim(),
+      netDir: dir,
+      netBackend: String(item?.backend || '').trim(),
+      netAddress: String(item?.address || '').trim(),
+    };
+    option.tags = storageTags(option);
+    pushOption(option, ref);
+  }
+
+  // 配置里引用、记录里也没有的卷：仍然是一个存储，不能因为没盘符就从界面上消失、
+  // 更不能退化成「<id>:」。
   for (const tier of tiers) {
     for (const diskId of Array.isArray(tier?.disks) ? tier.disks : []) {
-      const id = String(diskId).replace(/^vol:/, '');
-      if (!id || byVolume.has(id)) continue;
+      const ref = normalizeStorageRef(diskId);
+      if (!ref || byRef.has(ref)) continue;
+      const net = isNetRef(ref);
+      const bare = ref.replace(/^vol:/, '');
       const option = {
         letter: '',
-        label: storageLabel(id),
-        volumeId: id,
-        kind: '网盘 / 挂载',
+        label: net ? ref : storageLabel(bare),
+        volumeId: net ? ref : bare,
+        storageRef: ref,
+        kind: net ? '网盘（未登记）' : '网盘 / 挂载',
         bus: '',
         sizeBytes: 0,
         freeBytes: 0,
         blocked: '',
         known: false,
+        source: 'config',
+        recorded: false,
+        freePercent: null,
+        alias: '',
+        volumeName: '',
+        fileSystem: '',
+        hostname: '',
+        netDir: net ? netDirOf(ref) : '',
       };
-      byVolume.set(id, option);
-      options.push(option);
+      option.tags = storageTags(option);
+      pushOption(option, ref);
     }
   }
-  options.sort((a, b) => (a.letter || 'zz').localeCompare(b.letter || 'zz') || a.volumeId.localeCompare(b.volumeId));
+  options.sort((a, b) => {
+    const rank = (option) => option.letter ? 0 : (isNetRef(option.storageRef) ? 1 : 2);
+    return rank(a) - rank(b)
+      || (a.letter || 'zz').localeCompare(b.letter || 'zz')
+      || a.label.localeCompare(b.label, 'zh-CN')
+      || a.volumeId.localeCompare(b.volumeId);
+  });
 
   return {
     path: TIER_CONFIG_PATH,
@@ -419,13 +574,14 @@ export function tierEditorModel({ rawConfig, hostInfo } = {}) {
       offsite: tier.offsite === true,
       alwaysOnline: tier.alwaysOnline === true,
       disks: (Array.isArray(tier.disks) ? tier.disks : []).map((diskId) => {
-        const id = String(diskId).replace(/^vol:/, '');
-        const option = byVolume.get(id);
+        const ref = normalizeStorageRef(diskId);
+        const option = byRef.get(ref);
         return {
-          diskId: String(diskId),
+          diskId: ref,
+          storageRef: ref,
           letter: option?.letter || '',
-          label: option?.label || storageLabel(id),
-          kind: option?.kind || '网盘 / 挂载',
+          label: option?.label || (isNetRef(ref) ? ref : storageLabel(ref.replace(/^vol:/, ''))),
+          kind: option?.kind || (isNetRef(ref) ? '网盘' : '网盘 / 挂载'),
           freeBytes: Number(option?.freeBytes) || 0,
           online: Boolean(option?.known),
         };
@@ -439,11 +595,11 @@ export function tierEditorModel({ rawConfig, hostInfo } = {}) {
  * 只动 `tiers[].disks`，其余字段（规则矩阵、护栏、信任策略）原样保留。
  */
 export function toggleTierDisk(config, tierId, volumeId, enabled) {
-  const target = `vol:${String(volumeId).replace(/^vol:/, '')}`;
+  const target = normalizeStorageRef(volumeId);
   let changed = false;
   const tiers = (Array.isArray(config?.tiers) ? config.tiers : []).map((tier) => {
     if (String(tier.id) !== String(tierId)) return tier;
-    const current = (Array.isArray(tier.disks) ? tier.disks : []).map(String);
+    const current = (Array.isArray(tier.disks) ? tier.disks : []).map(normalizeStorageRef).filter(Boolean);
     const has = current.includes(target);
     if (enabled && !has) {
       changed = true;

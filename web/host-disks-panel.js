@@ -1071,6 +1071,18 @@ function open() {
 }
 function close() { $('hostDiskModal')?.classList.add('hidden'); }
 
+/**
+ * 从别的页面把面板叫起来（主机磁盘管理页顶部那个「打开完整面板」）。
+ *
+ * 面板是绑定固定 id 的单例，open 又依赖 initHostDisksPanel 装好的事件与视图状态，
+ * 所以这里不复制一套打开逻辑，直接走顶栏那个入口按钮——点它和用户手点完全一样。
+ */
+export function openHostDisksPanel() {
+  const btn = $('hostDiskBtn');
+  if (btn) btn.click();
+  return Boolean(btn);
+}
+
 export function initHostDisksPanel({ status } = {}) {
   // 启动即自动登记本机盘与卷：插了盘、换了机都不用再点按钮。
   // 幂等靠 device-autoregister 的计划比对（没变化就一个字节都不写）；

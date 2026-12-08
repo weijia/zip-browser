@@ -43,10 +43,11 @@
 | FR-12 | 分层存储 | 顶部「分层」 | `web/tier-model.js`、`tier-view.js`、`tier-dashboard.js`、`scripts/tier-plan.mjs` | 只读评估（阶段 0/1） |
 | FR-12.1 | 存储总览（主机 / 盘 / 卷 + 空间） | 顶部「分层」→ 存储总览 | `web/tier-model.js`（`buildFleet`）、`tier-view.js`、`tier-dashboard.js`、`server/hostinfo.js` | 已实现（只读） |
 | FR-12.2 | 动作清单 + 逐条人工执行 | 顶部「分层」→ 待写动作 | `web/tier-model.js`（`copyActionState`）、`tier-actions.js`、`tier-view.js`、`server/tier-copy.js` | 已实现（单文件复制 + 记账） |
-| FR-12.3 | 配置零手写 + 层位界面编辑 | 顶部「分层」→ 缺配置引导 / 层位设置 | `web/tier-actions.js`（`recommendTierDisks`/`buildDraftConfig`/`writeTierConfig`/`tierEditorModel`/`toggleTierDisk`）、`tier-view.js`、`tier-dashboard.js`、`server/index.js`（`/api/tier/config-template`） | 已实现 |
+| FR-12.3 | 配置零手写 + 层位界面编辑 | 此电脑 → 分层配置 | `web/tier-actions.js`（`recommendTierDisks`/`buildDraftConfig`/`writeTierConfigSynced`/`tierEditorModel`/`toggleTierDisk`）、`tier-view.js`（`renderConfigHtml`/`configBlocks`）、`tier-dashboard.js`（`renderConfigPage`）、`server/index.js`（`/api/tier/config-template`） | 已实现（独立页，写回并 flush 推送数据同步组） |
 | FR-12.4 | 目录级搬运 | 顶部「分层」→ 按目录搬 | `web/tier-model.js`（`groupActions`）、`tier-actions.js`（`runCopyGroup`）、`tier-view.js`（`groupsHtml`）、`server/tier-copy.js`（`copyMany`） | 已实现 |
-| FR-12.5 | 规则矩阵界面编辑 | 顶部「分层」→ 规则矩阵 / 标签取值 | `web/tier-model.js`（`matrixModel`/`unknownCellPolicy`）、`tier-actions.js`（`setTierCellCopies`/`setTierCellKeep`/`addTierLabelValue`/`removeTierLabelValue`/`setTierUnknownCell`/`fillTierMatrix`）、`tier-view.js`（`rulesHtml`）、`tier-dashboard.js` | 已实现 |
-    | FR-12.6 | 标签别名（普通标签 → 维度标签） | 顶部「分层」→ 标签别名 | `web/tier-model.js`（`parseTierTags` 展开别名、`normalizeConfig` 校验 `alias.*`、`resolveSpec` 记 `alias:` 规则路径）、`tier-actions.js`（`setTierAlias`/`removeTierAlias`）、`tier-view.js`、`tier-dashboard.js` | 已实现 |
+| FR-12.5 | 规则矩阵界面编辑 | 此电脑 → 分层配置 → 规则矩阵 / 矩阵标签 / 标签取值 | `web/tier-model.js`（`matrixModel`/`unknownCellPolicy`）、`tier-actions.js`（`setTierCellCopies`/`setTierCellKeep`/`addTierLabelValue`/`removeTierLabelValue`/`setTierUnknownCell`/`fillTierMatrix`）、`tier-view.js`（`rulesHtml`/`matrixLegendHtml`/`labelsHtml`）、`tier-dashboard.js` | 已实现 |
+    | FR-12.6 | 标签别名（普通标签 → 维度标签） | 此电脑 → 分层配置 → 标签别名 | `web/tier-model.js`（`parseTierTags` 展开别名、`normalizeConfig` 校验 `alias.*`、`resolveSpec` 记 `alias:` 规则路径）、`tier-actions.js`（`setTierAlias`/`removeTierAlias`）、`tier-view.js`、`tier-dashboard.js` | 已实现 |
+| FR-12.7 | 主机磁盘管理（只读概览 + 完整面板入口） | 此电脑 → 分层配置 → 层位设置 → 主机磁盘管理 | `web/host-disks-page.js`（`hostDisksPageModel`/`renderHostDisksPageHtml`）、`tier-dashboard.js`（`renderHostDisksPage`）、`host-disks-panel.js`（`openHostDisksPanel`）、`web/app.js`（kind `host-disks`） | 已实现（只读，写操作仍在完整面板） |
 | FR-13 | 非本机卷只读浏览 | 侧栏卷树 | `web/volume-tree.js`、`data-group-fs.js` | 已实现 |
 | FR-14 | 杂项工具 | 更多菜单 | `server/thumb.js`、`image-viewer.js`、`markdown.js`、`trash-service.js`、`explorer-service.js`、`version.js`、`web/update-checker.js` | 已实现 |
 
@@ -219,12 +220,22 @@ zip 走 `@zip.js/zip.js`，其余（7z / rar / tar.gz 等）走本机 7z 二进�
 
 - 位置：数据组 fs 的根就是内容根，配置在 `tier/config/tier-config.json`（`web/copy-store.js:TIER_CONFIG_PATH`）；
   带 `app_data/` 前缀的旧路径只当迁移来源读，界面不再拿它当落点提示。
-- 生成：缺配置时页面解释「配置里只有两样东西：`tiers[].disks` 盘位 + `ruleEngine` 规则」，给一个「生成草稿配置」按钮：
+- 生成：缺配置时在「分层配置」页解释「配置里只有两样东西：`tiers[].disks` 盘位 + `ruleEngine` 规则」，给一个「生成草稿配置」按钮：
   服务端 `GET /api/tier/config-template` 返回仓库里的 `configs/tier-config.template.json`（规则只读，不让浏览器凭空造），
   前端 `recommendTierDisks` 按本机物理盘推荐（内置盘 → Stage/Hot，USB → Cold；Warm 与要求异地的 Archive 永远留空），
   `buildDraftConfig` 只替换 `tiers[].disks` 并写 `generated={by,at,notes}`。
-- 编辑：看板底部「层位设置」按层一行，列出可选卷，点一下就写回配置并重新评估，无「保存」按钮。
+- 编辑：`此电脑 → 分层配置`（独立页）里的「层位设置」每层一块，块内把可选卷逐块摆开（宽屏一行多块、窄屏一块一行），
+  点一下就写回配置并重新评估，无「保存」按钮。
+  可选卷不只本机盘符：`host-disks` 文档里记录过的卷（网盘、别的主机的盘、这次没挂载的盘）同样列出来，
+  标成「记录卷」并带上记录时的容量/剩余/主机（`recordedVolumesFromDoc` + `tierEditorModel`）。
+  块上方有筛选条：按标签（卷别名 / 卷标 / 类型 / 主机，来自系统记录）收窄，按剩余可用百分比筛档
+  （≥50% / 20–50% / <20% / 容量未知），并按剩余百分比或剩余空间排序；筛选只改「看」，不写进配置（`filterEditorOptions`）。
+  每块存储显示「剩多少 + 可用百分比」，并按 ≥50% 绿、20–50% 黄、<20% 红、未知灰上色（`freeBand`）。
   只改 `tiers[].disks`，`ruleEngine`/`mediaTrust`/`watermark` 一概不动。
+  层位、规则矩阵、矩阵标签、标签取值、标签别名五块同在这一页：它们都改配置，凑在一起才不会改一行等整页重扫；
+  看板只留「N 层 · N 格 · 取值 N · 别名 N」摘要与入口。
+- 同步：每次保存都走 `writeTierConfigSynced`：写进组（`tier/config/tier-config.json`）后 `flush()` 推远端，最多等 8 秒。
+  页面把「已写进本机副本」和「已推送」分开说：后端离线时明确显示「还没推送（原因）」，不会让人误以为别的设备已经生效。
 - 选盘的单位是「一块存储」，不是一个盘符：选项上显示 `名字`（`D:`，没盘符的写 `存储 <卷 ID 前 8 位>`）+
   `类型 · 剩余`（`内置盘 / USB 盘 / 本地卷 / 网盘 / 挂载`），层上当前没挂卷时写「未设置」，不拿盘符占位。
 - 可选卷的取舍：剩余 <1 GiB 的卷仍列出但按钮置灰并说明原因（本机 `K:`）；容量报成 ≥1 PiB 的占位值盘
@@ -250,6 +261,80 @@ zip 走 `@zip.js/zip.js`，其余（7z / rar / tar.gz 等）走本机 7z 二进�
 
 **验收**：点「搬这个目录」→ 目标盘出现整棵子树且 hash 一致 → 这组从清单消失、单文件明细同步消失；
 重跑返回 `exists` 不重复占空间；中途失败时提示「已到位 M/N，停在某文件——原因」，其余不动。
+
+### FR-12.7 主机磁盘管理页（只读概览，P2）
+
+弹窗只在「要改东西」时才该打开；「这台机器有几块盘、每块还剩多少、哪个卷叫什么」是每天都会问一遍的事，
+所以单独一页（`kind: 'host-disks'`，入口在 `分层配置 → 层位设置`，面包屑 `此电脑 / 分层配置 / 主机磁盘管理`）：
+
+- 数据源与层位设置同一份：`host-disks/host-disks.v2.json`（先 `loadHostDisksDoc`，退本机缓存并说明）；
+  `/api/hostinfo` 只用来给卷打「本机」标记，取不到不影响页面。
+- 九块，每块都能收起、并记住上次收没收起（`localStorage` 的 `zb:host-disks-fold`，只属于这台机器，
+  不进数据组）：概览（主机 / 磁盘 / 卷 / 别名 / 网盘计数 + 来源与读取时间）、所有存储（卷 / 分区 / 网盘一张清单）、
+  磁盘（一块物理盘一张卡，以 SN 为标题，见下）、主机（一台主机一张卡，卡内按磁盘分组，分区与卷各占一行，
+  写「名字 + 盘符 / 剩多少 · 总共 / 来历」）、网盘、卷别名与分区别名、按树看（入口，见下）、
+  读到的 JSON 文件（本次实际读了哪几份）、记录从哪来（路径与「只读」说明）。
+- 「所有存储」顶部有过滤条：一个按名字的输入框（认显示名、盘符、卷 ID、主机、所属盘 SN / 型号，也认标签文字），
+  一个按标签的下拉（选项就是当前行上的标签），加「清空」和「显示 N / N」计数；只显隐行、不改数据、不重读遥测，
+  过滤条件留在本次会话里。没有匹配时给一句提示，不显示空白。
+- 「所有存储」里网盘与卷对等：同一张清单、同一种行，用「卷 / 分区 / 网盘」标来源，按名称排序；
+  网盘行写容量与剩余百分比，登记里填了上传 / 下载配额（`upQuota`/`downQuota`/`upRemaining`/`downRemaining`/
+  `quotaResetDay`）就把「上传 10 GB/月 · 下载 30 GB/月 · 每月 1 日重算」照原文写出来，不折算。
+- 「主机磁盘」只有一个入口：这一页。原来单开的「主机磁盘（数据组）」目录树并进来，作为页内「按树看」一块
+  （`data-action="hd-open-tree"` → `kind: 'hd'`，面包屑 `此电脑 / 主机磁盘管理 / 按树看`）；
+  此电脑首屏的卡片与侧栏那一项都撤掉，避免两个只读入口看同一份记录、名字还都叫「主机磁盘」。
+  树仍按数据组里的 `host/… → disk/… → volume/…` 逐层点，卷里的目录结构与文件列表照旧只读浏览。
+- 网盘也在这一页：网盘没有盘符、不在 host-disks 文档里，来自「网盘信息登记」（`/drive-registry.json`，
+  由 `/api/drives` 的 `networkDrives` 带回）。每张卡写名称、后端 `#seq`、总容量 / 剩余（手填原文）、剩余百分比、
+  目录与来源主机；容量文本认不出来就不给百分比（`parseQuotaSize` 返回 null，不写成 0%）。卡片上的「编辑」走原来的
+  网盘信息弹窗（`data-action="net-drive-edit"`），只列「此电脑」里可见的登记，隐藏的仍在登记清单里。
+  网盘清单与 host-disks 记录互不依赖：记录没读到，网盘照样显示。
+- 同一块空间只画一次：`logicalDisks` 与 `volumes` 常指向同一个盘符（`C:`），分区优先，被分区占掉的卷不再单列
+  （分区的别名取分区别名，没有就用同一盘符那条卷的别名）。
+- 「磁盘」单独成一块（在「所有存储」之后、主机卡片之前，可折叠、记住开合）：一块物理盘一张卡，
+  主标题是 SN（没有 SN 才退型号 / 盘 ID），说明行写型号、主机、盘上分区合计容量与剩余、分区数 / 卷数、温度与 SMART。
+  盘身份只认 SN / 盘 ID，**不认盘符**——`host-disks.v2.json` 里的 `drive` 是卷 / 分区的挂载盘符（`C:`、`Z:`），
+  一块盘挂多个卷就会有多个 `drive`，换盘符也不该把盘拆成另一块。点卡展开详情：SN、盘 ID、设备 ID、所属主机、
+  分区合计容量 / 剩余、分区数 / 已登记卷数、SMART 报的盘容量、接口、介质、健康、温度，以及这块盘的来源文件。
+  磁盘和卷、分区、网盘一样能就地打标签 / 写笔记（同一份 `host-disks/storage-meta.json`，key 用 `disk:<SN>`；
+  没有 SN 才退盘 ID / 设备 ID），标签与笔记显示在盘卡上，「＋标签 / 笔记」就地编辑。
+- 没有对应磁盘的卷（不是网盘、也没被分区覆盖）可以在「所有存储」行上「＋指定磁盘」：归到已有磁盘，或
+  磁盘列表里也没记录时手建一块（SN 必填，型号 / 主机选填）。已归好的卷可以「改磁盘 / 解除」。
+  只有下拉选到「新建一块盘」才展开手填字段；直接往 SN 框里填字、下拉没动，也按新建算，不会被当成空选择解绑。
+  指定存在数据组 `host-disks/volume-disk-map.json`（本机副本兜底），key 是 `vol:<volumeId>`，只记录盘身份
+  （SN / 盘 ID / 设备 ID），不改遥测、不改 `host-disks.v2.json`；手建盘在「磁盘」块里标「手建」，来源写这份文件。
+  归好之后卷并进那块盘（分区数 / 卷数 / 合计容量都会算上），不再出现在「未归属的卷」里。
+- 剩余可用按 ≥50% 绿、20–50% 黄、<20% 红、容量未知灰上色，与层位设置同一套口径（`freeBand`）。
+- 写操作一份都不复制：识别 SN 映射、改卷/分区别名、写回组都在原面板里做；页面顶部「打开完整面板」等于点顶栏那个入口
+  （`openHostDisksPanel` 走同一个按钮，不另建一套打开逻辑）。
+- 打开这一页就读一次设备上报：RemoteStorage 账户根下 `ufs-nodes/*.json`（CPP daemon / home_cloud 上报的
+  主机明细与 SMART 盘记录），现场 `normalize → merge → build` 成与写回同一份文档结构，只用于显示，
+  **不写回数据组**。读不到（没连组 / 没 RS 凭据 / 网络失败）才退数据组里的 `host-disks.v2.json`，再退本机缓存；
+  概览会写明「设备上报（实时归并）· 读到几点」和读了几份，降级时把原因写进「这份记录从哪来」。
+  点「重新读取」跳过 ufs 读取的 2 分钟缓存重新拉一遍。目录树仍按数据组文档走，不跟实时归并变。
+- 卷 / 分区 / 网盘的行都能点开详情（同页展开，不弹窗）：数据来源要**指名到文件**，不按整页来源一刀切——
+  分区写它那台主机的 `ufs-nodes/<uuid>_disks.json`，卷写清单分片 `struct/<volumeId>.json`（有遥测来源时再并上
+  对应的 `ufs-nodes/*.json`），网盘写 `/drive-registry.json`。另列「读到的 JSON 文件」一块：这次实际读过的
+  `ufs-nodes/*.json`（带主机 / 类型）、`struct/*.json`、以及标签笔记的 `host-disks/storage-meta.json`。
+  实时归并时 `generatedAt` 就是读到的时间，不能当上报时间，记录自身没写就显示「记录里没写」。
+  再把这条记录里的字段逐个列出来（认得出的用中文名，
+  对象拍平成 `k=v`，时间字段换成可读时间）；行上另补所属主机、所在磁盘 SN / 型号 / 健康 / 温度。
+  再点一次收起，每次打开都是当前记录，不做跨次记忆。
+- 「所有存储」每一行都能打标签、写一句笔记（就地展开输入，不弹窗）：标签用空格 / 逗号 / 顿号分隔，最多 8 个、
+  每个 16 字；笔记最多 200 字。存在数据同步组的 `host-disks/storage-meta.json`（本机再留一份副本），
+  按稳定 key 挂到存储上——卷用 `vol:<volumeId>`、分区用 `part:<主机>/<磁盘SN>/<盘符>`、网盘用 `net:<登记目录>`；
+  重新归并遥测、写回 v2 都不会冲掉。组没连上时先存本机并提示，连上后补写。
+  另外两本标签账要互相看得见：主机磁盘页读网盘标签与卷标签分片（`tags-sharded`）里的标签合并显示
+  （`public_target` 单独着色，不改写回 storage-meta）；此电脑的磁盘卡读 `storage-meta`，把主机磁盘页打的标签
+  以只读 chip 显示出来，笔记放 chip 的悬浮提示，同一份文件同一套 key，不另存一份。
+- 宽屏按 360px 一列自动铺满（一台主机一张卡），窄屏一列；网盘卡 300px 一列；行内装不下就省略号，不藏「剩多少」。
+
+**验收**：进这一页 → 读到设备上报就直接显示实时归并的主机 / 盘 / 卷（概览标「设备上报 · 实时归并」），
+没凭据 / 没连组时退回数据组记录或本机缓存并写明原因；网盘数与「网盘信息」一致、容量与百分比能对上；
+点「打开完整面板」→ 原管理窗口打开；点网盘卡「编辑」→ 网盘信息弹窗打开；点「重新读取」→ 读到刷新的记录；
+点「打开目录树」→ 进到按树看（面包屑带「主机磁盘管理」），此电脑首屏与侧栏不再出现第二个「主机磁盘」入口；
+点任一行 → 同页展开详情（来源 / 上报时间 / 全部字段 / 所属主机与所在磁盘），再点收起，行与行之间互不影响；
+没连组时明确写「读的是本机缓存 / 都没有」，不留白屏。
 
 ### FR-13 非本机卷只读浏览（P1）
 

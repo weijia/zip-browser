@@ -6,12 +6,18 @@
 //
 // 分工：tier-model 负责算（纯函数），tier-view 负责拼 HTML（纯字符串），本文件只负责取数与挂载。
 
-import { getDataGroupFs, getConnectedFs } from './manifest-sync.js';
+import { getDataGroupFs, getConnectedFs, waitForDataGroupFs } from './manifest-sync.js';
 import { listBundleYears, listBundles, readBundle } from './ufs-store.js';
 import { readUfsTags } from './tags-sharded.js';
+import { readNetDriveTags, readVolumeTags } from './tags-sharded.js';
 import { readCopyRecordsFromGroups, buildCopyIndex, TIER_ROOT_DIRNAME } from './copy-store.js';
 import { readCopiesAll } from './copies-lookup.js';
-import { hostDisksCachedDoc } from './host-disks-panel.js';
+import { hostDisksCachedDoc, openHostDisksPanel } from './host-disks-panel.js';
+import { loadHostDisksDoc, volumeAliasesFor } from './host-disks-browser.js';
+import { loadLiveHostDisks } from './host-disks-live.js';
+import { loadStorageMeta, saveStorageMeta, parseTags } from './storage-meta-store.js';
+import { loadVolumeDiskMap, saveVolumeDiskMap } from './volume-disk-map-store.js';
+import { hostDisksPageModel, renderHostDisksPageHtml, hostDisksPageSidebar, diskAssignEntryOf, HOST_DISKS_FOLD_KEY, readFoldState, serializeFoldState } from './host-disks-page.js';
 import { createDeviceRegistryStore } from './device-registry-store.js';
 import { composeTierView, resolveNodeTags, fileKeyForNode, matrixModel, subtreeGroups, layoutModel, volumeAbsolutePath } from './tier-model.js';
 import {
@@ -20,6 +26,7 @@ import {
   runCopySubtree,
   buildDraftConfig,
   writeTierConfig,
+  writeTierConfigSynced,
   tierEditorModel,
   toggleTierDisk,
   setTierCellCopies,
@@ -38,14 +45,16 @@ import {
   runMigrateDir,
   runReconcileDisk,
 } from './tier-actions.js';
-import { renderTierHtml, tierSidebarHtml, tierBlocks, layoutHtml, esc, when, formatBytes, TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH } from './tier-view.js';
+import { renderTierHtml, tierSidebarHtml, tierBlocks, layoutHtml, renderConfigHtml, configBlocks, configSidebarHtml, esc, when, formatBytes, TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH } from './tier-view.js';
 import { describeMove, describeMoves } from './tier-placement.js';
+import { recordedVolumesFromDoc, filterEditorOptions } from './tier-storage.js';
 import {
   patchTierStage,
   syncDirRows as applyDirRows,
   syncRuleCells as applyRuleCells,
   createDirState,
   TIER_BLOCK_ORDER,
+  CONFIG_BLOCK_ORDER,
 } from './tier-dom.js';
 
 const CONFIG_FALLBACKS = [TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH];
@@ -64,14 +73,234 @@ const dirState = createDirState();
 const openCells = new Set();
 // 页面上的块，按这个顺序决定「新出现的一块该插在哪」。
 const BLOCK_ORDER = TIER_BLOCK_ORDER;
+// 当前挂的是哪一页：'tier' 看板 / 'config' 分层配置 / 'layout' 落点结构。
+// 配置的编辑动作在两页上共用同一个处理器，写完之后该刷哪一页由这个值决定。
+let pageMode = 'tier';
+// 最近一次配置保存的结果（写没写成 / 推没推上去），配置页顶部照它说话。
+let lastConfigSync = null;
+// 配置页的视图缓存：只依赖「配置 + 本机卷 + 数据组的卷记录」，不读 ufs 快照，重进页面不必再扫一遍。
+let configPageView = null;
+// 层位设置的筛选/排序（标签、剩余百分比、排序口径）。只影响「看」，不写进配置；
+// 留在模块里，切页回来还是刚才那个视角。
+const configFilter = { tag: '', free: 'all', sort: 'letter' };
+// 上一次读到的「数据组记录过的卷」：host-disks 文档 + 卷别名。
+// 它跟 /api/hostinfo 是两份事实，各自异步：本机枚举不到的网盘就靠这份才列得出来。
+let lastConfigDisks = null;
+// 上一次读到的网盘登记（drive-registry 的 networkDrives）：层位设置里要能挂 net: 目标。
+let lastNetDrives = [];
+// 主机磁盘管理页的视图缓存：只依赖「host-disks 文档 + 本机卷」，进来先画一份再重读。
+let hostDisksPageView = null;
+/** 存储标签 / 笔记（数据组 storage-meta.json 或本机副本）；page 内编辑后立刻更新这份。 */
+let hostDisksStorageMeta = {};
+/** 卷 → 磁盘的人工指定（volume-disk-map.json 或本机副本）。 */
+let hostDisksDiskMap = {};
+// 上一次建 view 的输入（文档 / 网盘 / 主机），保存标签或归盘后只重建、不重读遥测。
+let hostDisksModelInputs = null;
+// 各块收没收起：用户点一次就记住，下次进来照上次（localStorage，只属于这台机器这个人）。
+let hostDisksFold = null;
+// 「所有存储」的过滤：只影响看，留在模块里，切页回来还是刚才那个过滤。
+const hostDisksStoreFilter = { text: '', tag: '' };
+
+function hostDisksFoldState() {
+  if (!hostDisksFold) {
+    let raw = '';
+    try { raw = localStorage.getItem(HOST_DISKS_FOLD_KEY) || ''; } catch { raw = ''; }
+    hostDisksFold = readFoldState(raw);
+  }
+  return hostDisksFold;
+}
+
+function rememberHostDisksFold(name, open) {
+  if (!name) return;
+  hostDisksFold = { ...hostDisksFoldState(), [name]: !open };
+  try { localStorage.setItem(HOST_DISKS_FOLD_KEY, serializeFoldState(hostDisksFold)); } catch { /* 存不了就只记在本次会话 */ }
+}
+
+/** 按名字 / 标签过滤「所有存储」的行；不重画，只显隐，输入框不会丢焦点。 */
+function applyHostDisksStoreFilter() {
+  const stage = document.getElementById('stage');
+  if (!stage) return;
+  const rows = [...stage.querySelectorAll('[data-hd-store-row]')];
+  const text = String(hostDisksStoreFilter.text || '').trim().toLowerCase();
+  const tag = String(hostDisksStoreFilter.tag || '').trim();
+  let shown = 0;
+  for (const row of rows) {
+    const name = String(row.dataset.hdName || '');
+    const tags = String(row.dataset.hdTags || '').split(/\s+/).filter(Boolean);
+    const hitText = !text || `${name} ${tags.join(' ')}`.toLowerCase().includes(text);
+    const hitTag = !tag || tags.includes(tag);
+    const hide = !(hitText && hitTag);
+    row.hidden = hide;
+    if (!hide) shown += 1;
+  }
+  const input = stage.querySelector('[data-hd-store-q]');
+  const select = stage.querySelector('[data-hd-store-tag]');
+  if (input && input.value !== hostDisksStoreFilter.text) input.value = hostDisksStoreFilter.text;
+  if (select) {
+    const has = [...select.options].some((opt) => opt.value === tag);
+    if (!has) hostDisksStoreFilter.tag = '';
+    if (select.value !== hostDisksStoreFilter.tag) select.value = hostDisksStoreFilter.tag;
+  }
+  const count = stage.querySelector('[data-hd-store-count]');
+  if (count) count.textContent = `显示 ${shown} / ${rows.length}`;
+  const empty = stage.querySelector('[data-hd-store-empty]');
+  if (empty) empty.hidden = shown > 0 || rows.length === 0;
+}
 
 export function initTierDashboard(options = {}) {
   hooks = options;
   document.getElementById('tierBtn')?.addEventListener('click', () => {
     if (typeof hooks.navigate === 'function') hooks.navigate({ kind: 'tier', path: '/' });
   });
+  // 折叠是 <details> 自己的事，不重绘整页；监听用捕获，因为 toggle 不冒泡。
+  document.addEventListener('toggle', (event) => {
+    const fold = event.target?.closest?.('[data-hd-fold]');
+    if (fold) rememberHostDisksFold(fold.dataset.hdFold, fold.open);
+  }, true);
+  // 归盘下拉选到「新建」时才露出 SN / 型号 / 主机，平时不占地方也不误导。
+  function syncDiskNewFields(editor) {
+    const box = editor?.querySelector('[data-hd-disk-new]');
+    if (!box) return;
+    const target = editor.querySelector('[data-hd-disk-target]')?.value || '';
+    box.hidden = target !== '__new__';
+  }
+  document.addEventListener('input', (event) => {
+    const q = event.target?.closest?.('[data-hd-store-q]');
+    if (q) {
+      hostDisksStoreFilter.text = q.value || '';
+      applyHostDisksStoreFilter();
+    }
+  });
+  document.addEventListener('change', (event) => {
+    const select = event.target?.closest?.('[data-hd-disk-target]');
+    if (select) syncDiskNewFields(select.closest('[data-hd-disk-editor]'));
+    const tag = event.target?.closest?.('[data-hd-store-tag]');
+    if (tag) {
+      hostDisksStoreFilter.tag = tag.value || '';
+      applyHostDisksStoreFilter();
+    }
+  });
   // 一次性委托：stage 每次渲染都会换内容，但 stage 元素本身不变。
   document.addEventListener('click', (event) => {
+    // 点一行存储 / 一张网盘卡展开详情（纯展示，不写状态）；点在按钮上时不触发，
+    // 否则「编辑」「改标签」会被详情开合抢掉。
+    const storeRow = event.target?.closest?.('[data-hd-store]');
+    if (storeRow && !event.target?.closest?.('[data-action]') && !event.target?.closest?.('.hd-detail')
+      && !event.target?.closest?.('.hd-store-edit')) {
+      const panel = storeRow.querySelector('.hd-detail');
+      if (panel) {
+        panel.hidden = !panel.hidden;
+        event.preventDefault();
+        return;
+      }
+    }
+    // 「所有存储」过滤条：名字 + 标签只筛当前清单，不动数据。
+    const storeFilterClear = event.target?.closest?.('[data-action="hd-store-filter-clear"]');
+    if (storeFilterClear) {
+      event.preventDefault();
+      hostDisksStoreFilter.text = '';
+      hostDisksStoreFilter.tag = '';
+      applyHostDisksStoreFilter();
+      document.getElementById('stage')?.querySelector('[data-hd-store-q]')?.focus();
+      return;
+    }
+    // 标签 / 笔记：就地展开、保存后改视图里的行再重画（不重拉遥测）。
+    const metaEdit = event.target?.closest?.('[data-action="hd-meta-edit"]');
+    if (metaEdit) {
+      event.preventDefault();
+      const editor = metaEdit.closest('.hd-store-wrap')?.querySelector('.hd-store-edit');
+      if (editor) {
+        editor.hidden = false;
+        editor.querySelector('[data-hd-meta-tags]')?.focus();
+      }
+      return;
+    }
+    const metaCancel = event.target?.closest?.('[data-action="hd-meta-cancel"]');
+    if (metaCancel) {
+      event.preventDefault();
+      const editor = metaCancel.closest('.hd-store-edit');
+      if (editor) editor.hidden = true;
+      return;
+    }
+    const metaSave = event.target?.closest?.('[data-action="hd-meta-save"]');
+    if (metaSave) {
+      event.preventDefault();
+      const editor = metaSave.closest('.hd-store-edit');
+      const key = metaSave.dataset.hdMetaKey || '';
+      const tags = parseTags(editor?.querySelector('[data-hd-meta-tags]')?.value || '');
+      const note = editor?.querySelector('[data-hd-meta-note]')?.value || '';
+      saveStorageMeta(key, { tags, note }).then((res) => {
+        hostDisksStorageMeta = res.map || hostDisksStorageMeta;
+        if (hostDisksPageView) {
+          const patch = (row) => (row.metaKey === key ? { ...row, tags, note: String(note).trim() } : row);
+          hostDisksPageView.storages = (hostDisksPageView.storages || []).map(patch);
+          // 磁盘块也是同一个 store，保存后要一起更新，否则一重画标签就没了。
+          hostDisksPageView.disks = (hostDisksPageView.disks || []).map(patch);
+          paintHostDisksPage(hostDisksPageView);
+        }
+        if (typeof hooks.status === 'function') {
+          const label = metaSave.dataset.hdMetaLabel || key;
+          hooks.status(res.saved
+            ? `已保存「${label}」的标签 / 笔记（写回数据组）`
+            : `「${label}」的标签只存在本机：${res.error}`, !res.saved);
+        }
+      }).catch((error) => {
+        if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
+      });
+      return;
+    }
+    // 没对应磁盘的卷：就地选一块已有的盘，或手建一块（磁盘列表里没有记录时）。
+    const diskAssign = event.target?.closest?.('[data-action="hd-disk-assign"]');
+    if (diskAssign) {
+      event.preventDefault();
+      const editor = diskAssign.closest('.hd-store-wrap')?.querySelector('[data-hd-disk-editor]');
+      if (editor) {
+        editor.hidden = false;
+        syncDiskNewFields(editor);
+        editor.querySelector('[data-hd-disk-target]')?.focus();
+      }
+      return;
+    }
+    const diskAssignCancel = event.target?.closest?.('[data-action="hd-disk-assign-cancel"]');
+    if (diskAssignCancel) {
+      event.preventDefault();
+      const editor = diskAssignCancel.closest('[data-hd-disk-editor]');
+      if (editor) editor.hidden = true;
+      return;
+    }
+    const diskAssignSave = event.target?.closest?.('[data-action="hd-disk-assign-save"]');
+    if (diskAssignSave) {
+      event.preventDefault();
+      const editor = diskAssignSave.closest('[data-hd-disk-editor]');
+      const key = diskAssignSave.dataset.hdDiskKey || '';
+      const label = diskAssignSave.dataset.hdDiskLabel || key;
+      const target = editor?.querySelector('[data-hd-disk-target]')?.value || '';
+      const parsed = diskAssignEntryOf({
+        target,
+        serial: editor?.querySelector('[data-hd-disk-serial]')?.value || '',
+        model: editor?.querySelector('[data-hd-disk-model]')?.value || '',
+        hostname: editor?.querySelector('[data-hd-disk-host]')?.value || '',
+        disks: hostDisksPageView?.disks || [],
+      });
+      if (parsed.error) {
+        if (typeof hooks.status === 'function') hooks.status(parsed.error, true);
+        return;
+      }
+      const entry = parsed.entry;
+      saveVolumeDiskMap(key, entry).then((res) => {
+        hostDisksDiskMap = res.map || hostDisksDiskMap;
+        rebuildHostDisksPage();
+        const diskName = entry ? (entry.serial || entry.model || entry.deviceId || '指定磁盘') : '';
+        if (typeof hooks.status === 'function') {
+          hooks.status(res.saved
+            ? (entry ? `已把「${label}」归到盘「${diskName}」（写回数据组）` : `已解除「${label}」的磁盘关联（写回数据组）`)
+            : (entry ? `「${label}」已归到盘「${diskName}」，但只存在本机：${res.error}` : `「${label}」的磁盘关联只存在本机：${res.error}`), !res.saved);
+        }
+      }).catch((error) => {
+        if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
+      });
+      return;
+    }
     const refresh = event.target?.closest?.('[data-action="tier-refresh"]');
     if (refresh) {
       event.preventDefault();
@@ -94,6 +323,63 @@ export function initTierDashboard(options = {}) {
       renderLayoutPage().catch((error) => {
         if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
       });
+      return;
+    }
+    // 配置已经独立成页：层位、规则、标签、别名都在那一页改，看板上只留入口。
+    const openConfig = event.target?.closest?.('[data-action="tier-open-config"]');
+    if (openConfig) {
+      event.preventDefault();
+      if (typeof hooks.navigate === 'function') hooks.navigate({ kind: 'tier-config' });
+      return;
+    }
+    // 主机磁盘管理也独立成页：层位设置只留一个入口，盘/卷/别名摊在那一页看。
+    const openHostDisks = event.target?.closest?.('[data-action="tier-open-host-disks"]');
+    if (openHostDisks) {
+      event.preventDefault();
+      if (typeof hooks.navigate === 'function') hooks.navigate({ kind: 'host-disks' });
+      return;
+    }
+    // 目录树原来是单独一页（侧栏「主机磁盘（数据组）」），现在只从这一页进去：
+    // 树本身没改，还是走 kind hd，只是不再挂第二个入口。
+    const openTree = event.target?.closest?.('[data-action="hd-open-tree"]');
+    if (openTree) {
+      event.preventDefault();
+      if (typeof hooks.navigate === 'function') hooks.navigate({ kind: 'hd', path: '' });
+      return;
+    }
+    const panelOpen = event.target?.closest?.('[data-action="hd-open-panel"]');
+    if (panelOpen) {
+      event.preventDefault();
+      if (!openHostDisksPanel() && typeof hooks.status === 'function') {
+        hooks.status('管理面板没装上（顶栏入口不存在），刷新页面再试', true);
+      }
+      return;
+    }
+    const hostDisksRefresh = event.target?.closest?.('[data-action="hd-page-refresh"]');
+    if (hostDisksRefresh) {
+      event.preventDefault();
+      renderHostDisksPage({ force: true }).catch((error) => {
+        if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
+      });
+      return;
+    }
+    const configRefresh = event.target?.closest?.('[data-action="tier-config-refresh"]');
+    if (configRefresh) {
+      event.preventDefault();
+      configPageView = null;
+      renderConfigPage().catch((error) => {
+        if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
+      });
+      return;
+    }
+    // 层位设置的筛选：点标签只换视角，不写配置——它不是配置内容。
+    const optTag = event.target?.closest?.('[data-action="tier-opt-tag"]');
+    if (optTag) {
+      event.preventDefault();
+      const tag = String(optTag.dataset.tag || '');
+      const same = String(configFilter.tag || '').toLowerCase() === tag.toLowerCase();
+      configFilter.tag = same ? '' : tag;
+      applyConfigFilter();
       return;
     }
     const dirToggle = event.target?.closest?.('[data-action="tier-dir-toggle"]');
@@ -291,6 +577,9 @@ export function initTierDashboard(options = {}) {
     else if (action === 'tier-unknown-cell') guard(runUnknownCell(target, target.value));
     else if (action === 'tier-unknown-audit') guard(runUnknownCell(target, undefined, target.checked));
     else if (action === 'tier-alias-dim') guard(runAliasDim(target));
+    // 剩余百分比 / 排序：同样是「看」的开关，重画即可，别写盘。
+    else if (action === 'tier-opt-free') { configFilter.free = target.value || 'all'; applyConfigFilter(); }
+    else if (action === 'tier-opt-sort') { configFilter.sort = target.value || 'letter'; applyConfigFilter(); }
   });
 }
 
@@ -881,6 +1170,30 @@ async function runSingleDrop(button) {
   if (!result.ok && typeof hooks.status === 'function') hooks.status(result.message, true);
 }
 
+// ---------------------------------------------------------------------------
+// 保存配置：写进数据组 + 推送远端，并把结果记在 lastConfigSync 里
+//
+// 配置页与看板共用这几个函数：写完之后刷哪一页由 pageMode 决定，
+// 但「写没写成、推没推上去」两件事在两页上都要如实说。
+// ---------------------------------------------------------------------------
+
+async function saveConfig(config) {
+  const result = await writeTierConfigSynced(config);
+  lastConfigSync = {
+    at: Date.now(),
+    path: result.path,
+    synced: result.synced === true,
+    reason: result.reason || '',
+  };
+  return lastConfigSync;
+}
+
+function syncSuffix(sync) {
+  return sync?.synced
+    ? '已推送到数据同步组'
+    : `只写进本机副本，还没推送（${sync?.reason || '原因未知'}）`;
+}
+
 /** 生成草稿配置：模板（服务端只读提供）+ 按本机盘类型推荐的层位 → 写进数据组。 */
 async function generateConfig(button) {
   if (button.dataset.running === '1') return;
@@ -892,10 +1205,16 @@ async function generateConfig(button) {
     if (typeof hooks.status === 'function') hooks.status('正在取配置模板…');
     const template = await hooks.api('/api/tier/config-template');
     const { config, notes } = buildDraftConfig({ template, hostInfo: lastHostInfo });
-    const written = await writeTierConfig(config);
-    if (typeof hooks.status === 'function') hooks.status(`已写入 ${written}：${notes.join('；')}`);
+    const sync = await saveConfig(config);
+    if (typeof hooks.status === 'function') {
+      hooks.status(`已写入 ${sync.path}（${syncSuffix(sync)}）：${notes.join('；')}`);
+    }
     // 写完立刻重算：能算出动作就直接列出来，算不出来（层位留空）也会说明原因。
     lastRawConfig = config;
+    if (pageMode === 'config') {
+      updateConfigView(config, { message: `已生成草稿配置，${syncSuffix(sync)}` });
+      return;
+    }
     const view = await refreshInPlace({ config });
     if (!view) {
       cache = null;
@@ -908,11 +1227,11 @@ async function generateConfig(button) {
   }
 }
 
-/** 点一下层位按钮：改 tiers[].disks → 立刻写回数据组 → 重算。 */
+/** 点一下层位按钮：改 tiers[].disks → 立刻写回数据组并推送 → 重算。 */
 async function toggleDisk(chip) {
   if (chip.dataset.running === '1') return;
   const tier = chip.dataset.tier;
-  const volumeId = chip.dataset.volume;
+  const storageRef = chip.dataset.storage || chip.dataset.volume;
   const wantOn = chip.dataset.on !== '1';
   if (!lastRawConfig) {
     if (typeof hooks.status === 'function') hooks.status('还没有配置，先点「生成草稿配置」', true);
@@ -921,16 +1240,21 @@ async function toggleDisk(chip) {
   chip.dataset.running = '1';
   chip.disabled = true;
   try {
-    const { config, changed } = toggleTierDisk(lastRawConfig, tier, volumeId, wantOn);
+    const { config, changed } = toggleTierDisk(lastRawConfig, tier, storageRef, wantOn);
     if (!changed) {
       if (typeof hooks.status === 'function') hooks.status('这一层已经就是这个状态了');
       return;
     }
-    await writeTierConfig(config);
-    if (typeof hooks.status === 'function') hooks.status(`${tier} ${wantOn ? '挂上' : '摘掉'} ${volumeId}：已写回配置`);
+    const sync = await saveConfig(config);
+    const message = `${tier} ${wantOn ? '挂上' : '摘掉'} ${storageRef}，${syncSuffix(sync)}`;
+    if (typeof hooks.status === 'function') hooks.status(message);
     lastRawConfig = config;
+    if (pageMode === 'config') {
+      updateConfigView(config, { message });
+      return;
+    }
     // 层位只改配置，事实没变：就地重算，不重扫 ufs，也不重建整个页面。
-    const view = await refreshInPlace({ config, message: `${tier} ${wantOn ? '挂上' : '摘掉'} ${volumeId}，已写回配置` });
+    const view = await refreshInPlace({ config, message });
     if (!view) {
       cache = null;
       await renderTierDashboard({ rawConfig: config });
@@ -978,9 +1302,15 @@ function queueRulesSave(task) {
 
 async function persistRules(config, message) {
   if (!config) return;
-  const before = queueStats(cache);
-  await writeTierConfig(config);
+  const before = pageMode === 'config' ? null : queueStats(cache);
+  const sync = await saveConfig(config);
   lastRawConfig = config;
+  const tail = `${message}，${syncSuffix(sync)}`;
+  if (pageMode === 'config') {
+    // 配置页上没有队列可算，也不重扫盘：只换配置相关的五块，再把「推没推上去」写进状态栏。
+    updateConfigView(config, { message: tail });
+    return;
+  }
   // 只换了配置：复用上次读到的事实重算，整页不动，改完只看见这一块和状态栏变了。
   let view = await refreshInPlace({ config });
   if (!view) {
@@ -990,9 +1320,9 @@ async function persistRules(config, message) {
   }
   const after = queueStats(view);
   if (typeof hooks.status === 'function') {
-    hooks.status(`${message}：队列 ${before.rows} → ${after.rows} 条，待写 ${formatBytes(before.bytes)} → ${formatBytes(after.bytes)}`);
+    hooks.status(`${tail}：队列 ${before.rows} → ${after.rows} 条，待写 ${formatBytes(before.bytes)} → ${formatBytes(after.bytes)}`);
   }
-  flash(`已保存 · ${message} · 队列 ${before.rows} → ${after.rows} 条，待写 ${formatBytes(before.bytes)} → ${formatBytes(after.bytes)}`);
+  flash(`已保存 · ${tail} · 队列 ${before.rows} → ${after.rows} 条，待写 ${formatBytes(before.bytes)} → ${formatBytes(after.bytes)}`);
 }
 
 function describeCell(ret, use, copies) {
@@ -1492,11 +1822,18 @@ async function loadSnapshot({ configOverride = null } = {}) {
   }
 
   let hostInfo = null;
+  let netDrives = [];
   if (typeof hooks.api === 'function') {
     try {
       hostInfo = await hooks.api('/api/hostinfo');
     } catch (error) {
       degraded.push(`取 /api/hostinfo 失败：${error?.message || error}`);
+    }
+    try {
+      const payload = await hooks.api('/api/drives');
+      netDrives = Array.isArray(payload?.networkDrives) ? payload.networkDrives : [];
+    } catch (error) {
+      degraded.push(`取 /api/drives 失败：${error?.message || error}（网盘的容量与名称不参与这次评估）`);
     }
   }
   if (!hostInfo) {
@@ -1556,16 +1893,17 @@ async function loadSnapshot({ configOverride = null } = {}) {
   // 全部 800+ 文件的父目录都 list 一遍又慢又会把服务压住，真需要判断的只有这一小撮。
   let sourceExistence = null;
   try {
-    const preview = buildView({ rawConfig, files, bundles, copyIndex, hostInfo, identity, degraded, layoutByLetter: layouts.byLetter, redundancyExistence, sourceExistence: null });
+    const preview = buildView({ rawConfig, files, bundles, copyIndex, hostInfo, netDrives, identity, degraded, layoutByLetter: layouts.byLetter, redundancyExistence, sourceExistence: null });
     const candidates = preview.redundancy?.retire || [];
     if (candidates.length) sourceExistence = await probeSourceExistence(candidates);
   } catch (error) {
     degraded.push(`核对原版是否还在源盘失败：${error?.message || error}（原版一律按未知处理，不给退役）`);
   }
-  return { rawConfig, files, bundles, copyIndex, hostInfo, identity, degraded, layoutByLetter: layouts.byLetter, redundancyExistence, sourceExistence };
+  return { rawConfig, files, bundles, copyIndex, hostInfo, netDrives, identity, degraded, layoutByLetter: layouts.byLetter, redundancyExistence, sourceExistence };
 }
 
 export async function renderTierDashboard(options = {}) {
+  pageMode = 'tier';
   const stage = document.getElementById('stage');
   if (cache) {
     paint(cache);
@@ -1730,6 +2068,7 @@ function paintLayoutPage(view) {
 }
 
 export async function renderLayoutPage() {
+  pageMode = 'layout';
   const stage = document.getElementById('stage');
   if (stage) {
     stage.innerHTML = `<div class="stage-tools tier-tools"><span class="tier-tools-title">落点结构</span><span class="tier-tools-sub">正在读每块盘的 \\${TIER_ROOT_DIRNAME}…</span></div>
@@ -1738,6 +2077,358 @@ export async function renderLayoutPage() {
   const view = await loadLayoutFacts();
   view.generatedAt = Date.now();
   paintLayoutPage(view);
+}
+
+/**
+ * 配置页要用的「数据组记录过的卷」：先读组里的 host-disks 文档，读不到退回面板缓存。
+ * 两条都拿不到就只记一句降级，不让页面因为少一份事实而炸掉——但也不能装作没有这回事。
+ */
+async function readHostDisksForConfig(degraded = []) {
+  try {
+    const live = await loadHostDisksDoc();
+    if (live?.doc) return { doc: live.doc, from: live.from || 'group' };
+  } catch (error) {
+    degraded.push(`读数据组的卷记录失败：${error?.message || error}（可选卷只列本机枚举到的）`);
+  }
+  const cached = hostDisksCachedDoc();
+  if (cached?.doc) {
+    degraded.push('数据组卷记录没读到，先用本机缓存的那份（卷列表可能不是最新）');
+    return { doc: cached.doc, from: 'cache' };
+  }
+  degraded.push('没有读到数据组的卷记录：可选卷只列本机枚举到的盘，网盘要等记录写回后才出现');
+  return null;
+}
+
+/** 只换筛选/排序的视角重画配置页：不写配置、不重读事实，改的是「看」不是「存」。 */
+function applyConfigFilter() {
+  if (!configPageView?.rawConfig) return;
+  configPageView = buildConfigView({
+    rawConfig: configPageView.rawConfig,
+    hostInfo: lastHostInfo,
+    degraded: configPageView.degraded || [],
+    hostDisks: lastConfigDisks,
+    netDrives: lastNetDrives,
+  });
+  if (!patchConfigStage(configPageView)) paintConfigPage(configPageView);
+}
+
+/**
+ * 分层配置独立页（`此电脑 → 分层配置`，路由 `kind: 'tier-config'`）。
+ *
+ * 和看板分开的理由：看板讲「盘上、账上现在是什么样」，读的是 ufs 快照、标签、副本账，
+ * 一次评估要扫很多东西；这一页只讲「配置写成什么样」，只依赖「组里的 tier-config.json + 本机卷」。
+ * 两种内容混在一页时，改一行配置要等整页重算，而重算失败又会让人以为配置没保存上。
+ *
+ * 页面上五块：保存与同步、层位设置、规则矩阵、矩阵标签、标签取值、标签别名。
+ * 每一改都直接写回数据组的 `tier/config/tier-config.json` 并 flush 推送——
+ * 别的设备看到的是上一次推送的结果，所以「写进本机」与「已推送」在这里分开说。
+ */
+function buildConfigView({ rawConfig, hostInfo, degraded = [], hostDisks = null, netDrives = [] }) {
+  const doc = hostDisks?.doc || null;
+  const aliases = doc ? volumeAliasesFor(doc) : {};
+  const recorded = doc ? recordedVolumesFromDoc(doc, aliases) : [];
+  // editorAll 是完整清单（标签条与「显示 N / 全部 M」要看得到它），
+  // editor 是筛完的那份，渲染按它摆块——筛选只改「看」，不改配置。
+  const editorAll = rawConfig ? tierEditorModel({ rawConfig, hostInfo, recorded, aliases, netDrives }) : null;
+  const editor = editorAll ? filterEditorOptions(editorAll, configFilter) : null;
+  return {
+    path: TIER_CONFIG_PATH,
+    rawConfig,
+    hostInfo,
+    hostDisks,
+    missingConfig: !rawConfig,
+    connected: Boolean(getConnectedFs()?.fp),
+    degraded: [...degraded],
+    editor,
+    editorAll,
+    filter: { ...configFilter },
+    matrix: rawConfig ? matrixModel({ rawConfig }) : null,
+    sync: lastConfigSync,
+    generatedAt: Date.now(),
+  };
+}
+
+function paintConfigPage(view) {
+  const stage = document.getElementById('stage');
+  if (!stage) return;
+  const sidebar = document.getElementById('sidebar');
+  if (sidebar) sidebar.innerHTML = configSidebarHtml(view);
+  stage.innerHTML = renderConfigHtml(view);
+  // 与看板同一条规矩：工具条 + 单个 .stage-scroll，必须进 list-mode 才有受限高度。
+  stage.classList.add('list-mode');
+  syncRuleCells(stage);
+}
+
+function patchConfigStage(view) {
+  const stage = document.getElementById('stage');
+  if (!stage) return false;
+  const patched = patchTierStage({
+    stage,
+    html: configBlocks(view),
+    order: CONFIG_BLOCK_ORDER,
+    dirState,
+    openCells,
+    names: CONFIG_BLOCK_ORDER,
+  });
+  if (!patched) return false;
+  const sidebar = document.getElementById('sidebar');
+  if (sidebar) sidebar.innerHTML = configSidebarHtml(view);
+  return true;
+}
+
+/**
+ * 保存之后就地换配置页的块，并把结果写回状态栏。
+ *
+ * 看板那份视图是按旧规则算出来的：事实没变（改的只是配置），所以有上次的快照
+ * 就按新配置重算一份，没有就让看板下次自己重读——绝不能留一份旧结论在缓存里。
+ */
+function updateConfigView(config, { message = '', bad = false } = {}) {
+  configPageView = buildConfigView({
+    rawConfig: config,
+    hostInfo: lastHostInfo,
+    degraded: configPageView?.degraded || [],
+    hostDisks: lastConfigDisks,
+    netDrives: lastNetDrives,
+  });
+  if (!patchConfigStage(configPageView)) paintConfigPage(configPageView);
+  if (lastSnapshot) {
+    lastSnapshot = { ...lastSnapshot, rawConfig: config };
+    try { cache = buildView(lastSnapshot); } catch { cache = null; }
+  } else {
+    cache = null;
+  }
+  if (message) {
+    if (typeof hooks.status === 'function') hooks.status(message, bad === true);
+    flash(message, bad === true);
+  }
+  return configPageView;
+}
+
+export async function renderConfigPage() {
+  pageMode = 'config';
+  const stage = document.getElementById('stage');
+  const previous = configPageView;
+  // 有缓存先画一份（不闪），随后照样重读一遍：别的设备改过配置时，回到这页要看得见。
+  if (previous) paintConfigPage(previous);
+  if (!previous && stage) {
+    stage.innerHTML = `<div class="stage-tools tier-tools"><span class="tier-tools-title">分层配置</span><span class="tier-tools-sub">正在读配置…</span></div>
+      <div class="stage-scroll tier-scroll"><div class="tier-block"><p class="tier-note">读数据同步组里的 <span class="mono">${esc(TIER_CONFIG_PATH)}</span> 与本机卷信息。</p></div></div>`;
+  }
+  const degraded = [];
+  // 刚打开页面时组可能还在连：等一次，别把「还没连上」显示成「没有配置」。
+  if (!getConnectedFs()?.fp) await waitForDataGroupFs(4000);
+  const connected = getConnectedFs();
+  let rawConfig = null;
+  if (connected?.fp) {
+    rawConfig = await readRawConfigBestEffort(degraded);
+  } else {
+    degraded.push('数据同步组未连接：配置读写都在组里，连上之后再点「重读配置」');
+  }
+  let hostInfo = null;
+  if (typeof hooks.api === 'function') {
+    try {
+      hostInfo = await hooks.api('/api/hostinfo');
+    } catch (error) {
+      degraded.push(`取 /api/hostinfo 失败：${error?.message || error}（可选卷只能列出配置里已有的卷）`);
+    }
+  }
+  if (hostInfo) lastHostInfo = hostInfo;
+  // 数据组记录过的卷：本机枚举不到的网盘/别的主机的盘全靠这份才列得进选项。
+  // 读不到不算错误——只是可选卷会少一截，说清楚比假装没有强。
+  lastConfigDisks = await readHostDisksForConfig(degraded);
+  // 网盘是另一本账（drive-registry）：层位设置要能挂 net:<dir>，不能只认卷。
+  lastNetDrives = [];
+  if (typeof hooks.api === 'function') {
+    try {
+      const payload = await hooks.api('/api/drives');
+      lastNetDrives = Array.isArray(payload?.networkDrives) ? payload.networkDrives : [];
+    } catch (error) {
+      degraded.push(`取 /api/drives 失败：${error?.message || error}（网盘不会出现在层位可选项里）`);
+    }
+  }
+  lastRawConfig = rawConfig;
+  const next = buildConfigView({ rawConfig, hostInfo, degraded, hostDisks: lastConfigDisks, netDrives: lastNetDrives });
+  const unchanged = previous
+    && next.connected === previous.connected
+    && JSON.stringify(next.rawConfig) === JSON.stringify(previous.rawConfig);
+  configPageView = next;
+  if (!unchanged) paintConfigPage(next);
+}
+
+/**
+ * 读主机磁盘记录：先按打开这一页的时机读一次设备上报（ufs-nodes/），现场归并；
+ * 读不到（没连组 / 没 RS 凭据 / 网络失败）再退数据组文档、最后本机缓存。
+ *
+ * 现场归并只用于显示，不写回数据组——打开页面不该改数据。
+ */
+async function readHostDisksForPage(notes = [], { force = false } = {}) {
+  try {
+    const live = await loadLiveHostDisks({ force });
+    if (live?.doc) {
+      notes.push(`数据是打开这一页时读的：${live.rawCount} 份设备上报（ufs-nodes/）+ ${live.sources?.structFiles?.length || 0} 份清单分片（struct/）现场归并，未写回数据组`);
+      return { doc: live.doc, from: 'telemetry', at: Number(live.at) || Date.now(), sources: live.sources || null };
+    }
+  } catch (error) {
+    notes.push(`读设备上报（ufs-nodes/）失败，这一页改用数据组记录：${error?.message || error}`);
+  }
+  try {
+    const stored = await loadHostDisksDoc();
+    if (stored?.doc) return { doc: stored.doc, from: stored.from || 'group', at: Number(stored.at) || Date.now() };
+  } catch (error) {
+    notes.push(`读数据组的主机磁盘记录失败：${error?.message || error}`);
+  }
+  const cached = hostDisksCachedDoc();
+  if (cached?.doc) {
+    notes.push('数据组没读到，先用本机缓存的那份（卷与主机可能不是最新）');
+    return { doc: cached.doc, from: 'cache', at: Number(cached.at) || Date.now() };
+  }
+  notes.push('设备上报、数据组和本机缓存里都没有：先打开完整面板读一次并写回');
+  return null;
+}
+
+/** 标签 / 归盘保存后只重建 view 再重画：不重读遥测，也不丢已展开的详情之外的状态。 */
+function rebuildHostDisksPage() {
+  if (!hostDisksModelInputs) return;
+  hostDisksPageView = hostDisksPageModel({
+    ...hostDisksModelInputs,
+    storageMeta: hostDisksStorageMeta,
+    diskMap: hostDisksDiskMap,
+  });
+  paintHostDisksPage(hostDisksPageView);
+}
+
+function paintHostDisksPage(view) {
+  const stage = document.getElementById('stage');
+  if (!stage) return;
+  const sidebar = document.getElementById('sidebar');
+  if (sidebar) sidebar.innerHTML = hostDisksPageSidebar(view);
+  // 每次重画都按记住的折叠状态来，不然点过收起、刷新一次又全摊开。
+  view.folded = hostDisksFoldState();
+  stage.innerHTML = renderHostDisksPageHtml(view);
+  // 过滤是第一人称状态，重画后按原样再套一次，不然一保存标签就全放出来了。
+  applyHostDisksStoreFilter();
+  // 与看板/配置页同一条规矩：工具条 + 单个 .stage-scroll，必须进 list-mode 才有受限高度。
+  stage.classList.add('list-mode');
+}
+
+/**
+ * 读「另一本标签账」：网盘标签与卷标签存在 tags-sharded 分片里，此电脑页就是读那份。
+ * 读不到只影响显示，不影响 storage-meta 里的标签 / 笔记，也不影响归盘。
+ */
+async function loadHostDisksSharedTags(doc, netDrives = []) {
+  const out = { volumes: {}, nets: {} };
+  const connected = getConnectedFs();
+  if (!connected?.fp) return out;
+  const volumeIds = new Set();
+  const addVolume = (row) => {
+    const id = String(row?.volumeId || row?.id || '').trim();
+    if (id) volumeIds.add(id);
+  };
+  for (const row of Array.isArray(doc?.volumes) ? doc.volumes : []) addVolume(row);
+  for (const row of Array.isArray(doc?.orphans) ? doc.orphans : []) addVolume(row);
+  for (const host of Array.isArray(doc?.hosts) ? doc.hosts : []) {
+    for (const disk of Array.isArray(host.disks) ? host.disks : []) {
+      for (const row of Array.isArray(disk.volumes) ? disk.volumes : []) addVolume(row);
+    }
+    for (const row of Array.isArray(host.unassigned) ? host.unassigned : []) addVolume(row);
+  }
+  await Promise.all([...volumeIds].map(async (id) => {
+    try { out.volumes[id.toLowerCase()] = await readVolumeTags(connected, id); } catch { /* 一片坏了不拖垮整页 */ }
+  }));
+  await Promise.all((Array.isArray(netDrives) ? netDrives : []).map(async (item) => {
+    const dir = String(item?.dir || '').trim();
+    if (!dir) return;
+    try { out.nets[dir] = await readNetDriveTags(connected, dir); } catch { /* 同上 */ }
+  }));
+  return out;
+}
+
+/**
+ * 主机磁盘管理独立页（`此电脑 / 分层配置 → 层位设置 → 主机磁盘管理`，路由 `kind: 'host-disks'`）。
+ *
+ * 用户要的是「盘都在哪儿、哪个卷还剩多少」能一页看完，而不是每次点开弹窗；
+ * 但识别 SN、改别名、写回这些真的会改数据的动作，仍然只留在原来那个面板里一份，
+ * 避免同一件事有两个写法、两份状态。
+ */
+export async function renderHostDisksPage({ force = false } = {}) {
+  pageMode = 'host-disks';
+  const stage = document.getElementById('stage');
+  const previous = hostDisksPageView;
+  if (previous) paintHostDisksPage(previous);
+  if (!previous && stage) {
+    stage.innerHTML = `<div class="stage-tools tier-tools"><span class="tier-tools-title">主机磁盘管理</span><span class="tier-tools-sub">正在读设备上报…</span></div>
+      <div class="stage-scroll tier-scroll"><div class="tier-block"><p class="tier-note">打开这一页时直接读 RemoteStorage 上的设备上报（<span class="mono">ufs-nodes/</span>），现场归并显示，不写回数据组。</p></div></div>`;
+    stage.classList.add('list-mode');
+  }
+  const notes = [];
+  // 刚打开页面时组可能还在连：等一次，别把「还没连上」显示成「没有记录」。
+  if (!getConnectedFs()?.fp) await waitForDataGroupFs(4000);
+  const disks = await readHostDisksForPage(notes, { force });
+  // 标签 / 笔记另一本账：跟遥测、数据组文档都无关，读不到只影响这两样。
+  try {
+    const meta = await loadStorageMeta();
+    hostDisksStorageMeta = meta.map || {};
+    if (meta.from === 'local') {
+      notes.push(`存储标签用的是本机副本${meta.error ? `（${meta.error}）` : ''}，连上数据组后会自动补写`);
+    }
+  } catch (error) {
+    notes.push(`读存储标签失败：${error?.message || error}（这一页暂时看不到标签 / 笔记）`);
+  }
+  // 卷 → 磁盘的人工指定：另一本账，读不到只影响「没对应磁盘的卷」能不能归盘。
+  try {
+    const diskMap = await loadVolumeDiskMap();
+    hostDisksDiskMap = diskMap.map || {};
+    if (diskMap.from === 'local') {
+      notes.push(`卷的磁盘指定用的是本机副本${diskMap.error ? `（${diskMap.error}）` : ''}，连上数据组后会自动补写`);
+    }
+  } catch (error) {
+    notes.push(`读卷的磁盘指定失败：${error?.message || error}（这一页暂时不能归盘）`);
+  }
+  let hostInfo = null;
+  if (typeof hooks.api === 'function') {
+    try {
+      hostInfo = await hooks.api('/api/hostinfo');
+    } catch (error) {
+      notes.push(`取 /api/hostinfo 失败：${error?.message || error}（卷列表里没有「本机」标记）`);
+    }
+  }
+  if (hostInfo) lastHostInfo = hostInfo;
+  // 网盘是另一本账（drive-registry），由 /api/drives 一起带回来；拿不到不影响磁盘那部分。
+  let netDrives = [];
+  if (typeof hooks.api === 'function') {
+    try {
+      const drivesPayload = await hooks.api('/api/drives');
+      netDrives = Array.isArray(drivesPayload?.networkDrives) ? drivesPayload.networkDrives : [];
+    } catch (error) {
+      notes.push(`取 /api/drives 失败：${error?.message || error}（网盘登记没列出来）`);
+    }
+  }
+  // 网盘 / 卷的 public_target 这类标签在另一份分片里：一起读进来显示，编辑仍走 storage-meta。
+  const sharedTags = await loadHostDisksSharedTags(disks?.doc, netDrives);
+  hostDisksModelInputs = {
+    doc: disks?.doc || null,
+    hostInfo,
+    netDrives,
+    from: disks?.from || '',
+    at: disks?.at || 0,
+    error: disks ? '' : '数据组与本机缓存都没有这份 host-disks 文档',
+    notes,
+    sharedTags,
+    sources: disks?.sources || null,
+  };
+  const view = hostDisksPageModel({
+    ...hostDisksModelInputs,
+    storageMeta: hostDisksStorageMeta,
+    diskMap: hostDisksDiskMap,
+  });
+  hostDisksPageView = view;
+  paintHostDisksPage(view);
+  if (typeof hooks.status === 'function') {
+    const netText = view.stats.netdrives ? ` / 网盘 ${view.stats.netdrives} 个` : '';
+    hooks.status(view.doc
+      ? `就绪 · 只读浏览（${view.stats.hosts} 主机 / ${view.stats.disks} 盘 / ${view.stats.volumes} 卷${netText}）`
+      : `没有读到主机磁盘记录${view.stats.netdrives ? `（网盘 ${view.stats.netdrives} 个仍可看）` : ''}`, !view.doc);
+  }
 }
 
 /** 用一份「事实 + 配置」算出整页视图。改规则时换掉配置、复用事实。 */
@@ -1749,9 +2440,10 @@ function buildView(snapshot) {
     connected: Boolean(getConnectedFs()?.fp),
     generatedAt: Date.now(),
   });
-  // 层位编辑面板只依赖「已有配置 + 本机卷」，缺配置时不渲染。
+  // 层位/规则模型留在视图里只是为了看板上的配置摘要（层数、格数、取值、别名）；
+// 真正能改的那五块已经在「分层配置」独立页（configBlocks），这里不再渲染表单。
   view.editor = tierEditorModel({ rawConfig: snapshot.rawConfig, hostInfo: snapshot.hostInfo });
-  // 规则矩阵面板：行/列取自 labels，格子取自 baseMatrix，缺格要显式标出来。
+  // 规则矩阵模型：行/列取自 labels，格子取自 baseMatrix，缺格要显式标出来。
   view.matrix = snapshot.rawConfig ? matrixModel({ rawConfig: snapshot.rawConfig }) : null;
   return view;
 }
@@ -1854,4 +2546,14 @@ async function refreshInPlace({ config = null, message = '', bad = false, reread
 
 export function resetTierCache() {
   cache = null;
+  configPageView = null;
+}
+
+// 数据组是晚于首屏就绪的：本地兜底 / 远端连接拿到 fs 后会派发这个事件。
+// 主机页首屏可能已经按「还没 fs」画完，所以这里等它到了再整页重读一次。
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('zb:host-disks-change', () => {
+    if (pageMode !== 'host-disks') return;
+    void renderHostDisksPage({ force: true });
+  });
 }

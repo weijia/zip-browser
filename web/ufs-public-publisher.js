@@ -27,13 +27,14 @@ import {
   verdictAtRemote,
   volumeFileKey,
 } from './copy-store.js';
+import { PUBLIC_TAG as PUBLIC_TAG_NAME, PUBLIC_TARGET_TAG } from './tags/constants.js';
 
 // 模块可能被 Node 测试直接导入，顶层不假设 window 存在。
 const ZB_HOST = (typeof window !== 'undefined' && window.ZB_HOST) || {};
 const BASE = String(ZB_HOST.basePath || '').replace(/\/+$/, '');
 const AUTH_MODE = ZB_HOST.auth === 'bearer';
-const PUBLIC_TAG = 'public';
-const TARGET_TAG = 'public_target';
+const PUBLIC_TAG = PUBLIC_TAG_NAME;
+const TARGET_TAG = PUBLIC_TARGET_TAG;
 // 服务端对授权和发布都有 500 条/次的限制；按批切分，避免大批次被 413/400 拒绝。
 const BATCH_CHUNK = 500;
 

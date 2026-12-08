@@ -1,0 +1,1320 @@
+// 主机磁盘管理页：把数据组记录下来的「主机 → 磁盘 → 卷 / 分区」摊平成一页看，
+// 再加上登记过的网盘（它们没有本地盘符，是另一本账：drive-registry）。
+//
+// 这一页只读：识别盘、改别名、写回数据组仍然在原来的完整面板里做（地址栏里那个弹窗），
+// 网盘信息在「网盘信息登记」弹窗里改；这边负责「一眼看清有哪些存储、还剩多少」。
+// 纯函数，不做 IO、不碰 DOM，这样 Node 里能直接单测（IO 在 tier-dashboard 里）。
+
+import { esc, formatBytes, when } from './tier-view.js';
+import { recordedVolumesFromDoc, freePercentOf, freeBand, parseQuotaSize } from './tier-storage.js';
+export { parseQuotaSize } from './tier-storage.js';
+import { normalizeStorageMeta } from './storage-meta-store.js';
+import { storageMetaKey } from './tags/bindings.js';
+import { PUBLIC_TARGET_TAG } from './tags/constants.js';
+import { VOLUME_DISK_MAP_PATH, normalizeVolumeDiskMap } from './volume-disk-map-store.js';
+
+export const HOST_DISKS_PAGE_PATH = 'host-disks/host-disks.v2.json';
+// 网盘登记清单的落点（drive-cache-store.js:REGISTRY_PATH），页面上要写清楚它不在 host-disks 里。
+export const NET_DRIVE_REGISTRY_PATH = '/drive-registry.json';
+
+/**
+ * 折叠状态的存放处：每个块收没收起来，用户点过一次就记住，下次进来照上次的样子。
+ * 存 localStorage（本机、按浏览器），不进数据组——这纯属看的人自己的习惯，没必要跨端同步。
+ */
+export const HOST_DISKS_FOLD_KEY = 'zb:host-disks-fold';
+/** 缺省都是展开的：第一次进来先看全貌，收起是用户自己做的选择。 */
+export const HOST_DISKS_FOLD_DEFAULT = {
+  stats: false,
+  storages: false,
+  disks: false,
+  hosts: false,
+  netdrives: false,
+  aliases: false,
+  tree: false,
+  files: false,
+  notes: false,
+};
+
+/** 只认得出块名的布尔值，坏数据当没存过（不因为一条脏值把整页折光）。 */
+export function readFoldState(raw) {
+  const state = { ...HOST_DISKS_FOLD_DEFAULT };
+  let parsed = raw;
+  if (typeof raw === 'string') {
+    try { parsed = JSON.parse(raw); } catch { return state; }
+  }
+  if (!parsed || typeof parsed !== 'object') return state;
+  for (const [key, value] of Object.entries(parsed)) {
+    if (key in state && typeof value === 'boolean') state[key] = value;
+  }
+  return state;
+}
+
+export function serializeFoldState(state) {
+  const clean = readFoldState(state || {});
+  return JSON.stringify(clean);
+}
+
+/** 页面上的块顺序：概览 / 所有存储 / 磁盘 / 主机 / 网盘 / 别名 / 按树看 / 读到的文件 / 从哪来。 */
+export const HOST_DISKS_PAGE_BLOCKS = ['stats', 'storages', 'disks', 'hosts', 'netdrives', 'aliases', 'tree', 'files', 'notes'];
+
+const lower = (value) => String(value ?? '').trim().toLowerCase();
+const bareVol = (value) => String(value ?? '').replace(/^vol:/, '').trim();
+
+/** host.disks[].volumes 里既有 'vol:xxx' 字符串，也有 { volumeId } 对象，两种都要接。 */
+function volumeIdOf(entry) {
+  if (typeof entry === 'string') return bareVol(entry);
+  if (entry && typeof entry === 'object') return bareVol(entry.volumeId || entry.vol || entry.id);
+  return '';
+}
+
+function percentOfPartition(disk) {
+  const sizeBytes = Number(disk?.sizeGB) * 1024 ** 3 || 0;
+  const freeBytes = Number(disk?.freeSpaceGB) * 1024 ** 3 || 0;
+  const used = Number(disk?.usagePercent);
+  if (sizeBytes > 0 && Number.isFinite(Number(disk?.freeSpaceGB))) {
+    return freePercentOf({ sizeBytes, freeBytes });
+  }
+  return Number.isFinite(used) ? Math.max(0, Math.min(100, Math.round(100 - used))) : null;
+}
+
+/**
+ * 网盘登记（`/api/drives` 的 `networkDrives`，来自 drive-registry）→ 页面行。
+ *
+ * 网盘没有盘符、没有遥测：容量是登记时手填的文本，所以百分比只在两段都能解析时才给。
+ * 独立于 host-disks 文档——那份记录没读到，网盘清单照样该看得见。
+ */
+export function netDriveRows(entries = []) {
+  return (Array.isArray(entries) ? entries : [])
+    .filter((item) => item && (item.dir || item.label))
+    .map((item) => {
+      const totalBytes = parseQuotaSize(item.total);
+      const freeBytes = parseQuotaSize(item.free);
+      const percent = totalBytes && freeBytes !== null
+        ? Math.max(0, Math.min(100, Math.round((freeBytes / totalBytes) * 100)))
+        : null;
+      return {
+        dir: String(item.dir || ''),
+        name: String(item.label || item.backend || item.dir || '网盘'),
+        backend: String(item.backend || ''),
+        seq: Number(item.seq) || 0,
+        totalText: String(item.total || '').trim(),
+        freeText: String(item.free || '').trim(),
+        sizeBytes: totalBytes || 0,
+        freeBytes: freeBytes || 0,
+        percent: Number.isFinite(percent) ? percent : null,
+        band: freeBand(Number.isFinite(percent) ? percent : null),
+        hostname: String(item.sourceHost || '').trim(),
+        volumeId: bareVol(item.volumeId || ''),
+        drive: String(item.drive || '').trim(),
+        hasInfo: item.hasInfo !== false,
+        note: String(item.remark || item.extra?.remark || '').trim(),
+        percentKnown: Number.isFinite(percent),
+        // 上传 / 下载配额是登记表单里的另一组字段（同样手填），原样留着给下面拼一句话。
+        upQuota: String(item.upQuota || '').trim(),
+        downQuota: String(item.downQuota || '').trim(),
+        upRemaining: String(item.upRemaining || '').trim(),
+        downRemaining: String(item.downRemaining || '').trim(),
+        resetDay: String(item.quotaResetDay || '').trim(),
+        // 原始登记整条留着：点开详情要把「数据来源 / 上报时间 / 全部字段」摊出来，
+        // 而不是只给页面已经用上的那几列。
+        raw: item,
+        updatedAt: String(item.updatedAt || '').trim(),
+      };
+    })
+    .sort((a, b) => a.backend.localeCompare(b.backend, 'zh-CN') || a.name.localeCompare(b.name, 'zh-CN'));
+}
+
+/**
+ * 网盘登记里的上传 / 下载配额（`upQuota`/`downQuota`/`upRemaining`/`downRemaining`/`quotaResetDay`）。
+ * 这些同样是手填文本，认不出单位就不折算，按原文照抄——显示「填的是什么」比编一个百分比诚实。
+ */
+export function quotaTextOf(row) {
+  const bits = [];
+  const resetDay = row.resetDay || row.quotaResetDay || '';
+  if (row.upQuota) bits.push(`上传 ${row.upQuota}/月`);
+  if (row.downQuota) bits.push(`下载 ${row.downQuota}/月`);
+  if (row.upRemaining) bits.push(`上传剩 ${row.upRemaining}`);
+  if (row.downRemaining) bits.push(`下载剩 ${row.downRemaining}`);
+  if (resetDay) bits.push(`每月 ${resetDay} 日重算`);
+  return bits.join(' · ');
+}
+
+/**
+ * 网盘也当成一个「存储」行：网盘跟卷在清单里是对等的，只是账本不同、没有盘符。
+ * 这条不依赖 host-disks 文档，记录读不到时它照样在。
+ */
+function netStorageRow(row) {
+  return {
+    kind: 'net',
+    tag: '网盘',
+    label: row.name,
+    volumeId: row.volumeId || '',
+    dir: row.dir || '',
+    hostname: row.hostname || '',
+    drive: '',
+    sizeBytes: row.sizeBytes || 0,
+    freeBytes: row.freeBytes || 0,
+    percent: row.percent === null || row.percent === undefined ? null : row.percent,
+    band: row.band || 'unknown',
+    local: false,
+    quota: quotaTextOf(row),
+    raw: row.raw || null,
+    rawKind: 'net',
+    updatedAt: row.updatedAt || '',
+  };
+}
+
+/** 卷 / 分区 → 同一个「存储」形状，好跟网盘摆在一张清单里。 */
+function diskStorageRow(row, host, kind) {
+  return {
+    kind,
+    tag: kind === 'partition' ? '分区' : '卷',
+    label: row.label || row.name || row.volumeId || '未命名',
+    volumeId: row.volumeId || '',
+    deviceId: row.deviceId || '',
+    dir: '',
+    hostname: row.hostname || host?.hostname || '',
+    drive: String(row.drive || '').trim(),
+    sizeBytes: Number(row.sizeBytes) || 0,
+    freeBytes: Number(row.freeBytes) || 0,
+    percent: row.percent === null || row.percent === undefined ? null : row.percent,
+    band: row.band || 'unknown',
+    local: Boolean(row.local) || Boolean(host?.local),
+    quota: '',
+    raw: row.raw || null,
+    rawKind: kind,
+    updatedAt: '',
+    disk: row.disk || null,
+    diskAssigned: Boolean(row.diskAssigned),
+    hostRaw: host || null,
+  };
+}
+
+/**
+ * 文档 → 页面视图。
+ *
+ * `hostInfo` 是本机 /api/hostinfo 的结果（卷的本地身份证），只用来给卷打「本机」标记；
+ * `netDrives` 是网盘登记清单；两者拿不到都不影响文档那部分——只是少一块。
+ */
+export function hostDisksPageModel({
+  doc = null,
+  hostInfo = null,
+  netDrives = [],
+  from = '',
+  at = 0,
+  error = '',
+  notes = [],
+  storageMeta = {},
+  diskMap = {},
+  // 「另一本标签账」：网盘标签与卷标签都在数据组的分片里（tags-sharded），此电脑页就是读那份；
+  // 这里只合并进来显示，改标签仍然写 storage-meta，两边都不互相覆盖。
+  sharedTags = null,
+  sources = null,
+} = {}) {
+  const netRows = netDriveRows(netDrives);
+  if (!doc) {
+    return {
+      doc: null,
+      path: HOST_DISKS_PAGE_PATH,
+      from,
+      at,
+      generatedAt: at || Date.now(),
+      error: error || '没有读到主机磁盘文档',
+      notes: [...notes],
+      sources: sources || null,
+      stats: { hosts: 0, localHosts: 0, disks: 0, volumes: 0, orphans: 0, aliases: 0, netdrives: netRows.length },
+      hosts: [],
+      orphans: [],
+      netdrives: netRows,
+      storages: netRows.map(netStorageRow),
+      aliasRows: [],
+      partitionRows: [],
+    };
+  }
+
+  const aliases = doc.volumeAliases || {};
+  const aliasFor = (volumeId) => {
+    const key = bareVol(volumeId);
+    return String(aliases[`vol:${key}`] || aliases[key] || '').trim();
+  };
+  const recorded = recordedVolumesFromDoc(doc, aliases);
+  const byId = new Map(recorded.map((row) => [lower(row.volumeId), row]));
+  // 原始卷记录留着：点开某一行要能说「这条来自哪、什么时候上报的、原始字段都是什么」。
+  const rawVolumeById = new Map((Array.isArray(doc.volumes) ? doc.volumes : [])
+    .map((entry) => [lower(bareVol(entry?.volumeId || entry?.id)), entry])
+    .filter(([key]) => key));
+  const localIds = new Set(Object.values(hostInfo?.volumes || {}).map(lower).filter(Boolean));
+
+  const volumeRow = (volumeId) => {
+    const id = bareVol(volumeId);
+    const base = byId.get(lower(id)) || { volumeId: id, drive: '', alias: aliasFor(id) };
+    // 一律走 freePercentOf：它优先用容量算并取整，容量读不到才退回记录里的百分比。
+    // 记录里那条是「100 - 已用」，没取整，直接拿来会渲染出 8.299999999999997%。
+    const percent = freePercentOf(base);
+    return {
+      volumeId: id,
+      drive: String(base.drive || '').trim(),
+      alias: String(base.alias || '').trim(),
+      volumeName: String(base.volumeName || '').trim(),
+      hostname: String(base.hostname || '').trim(),
+      sizeBytes: Number(base.sizeBytes) || 0,
+      freeBytes: Number(base.freeBytes) || 0,
+      percent: Number.isFinite(percent) ? percent : null,
+      band: freeBand(Number.isFinite(percent) ? percent : null),
+      local: localIds.has(lower(id)),
+      label: String(base.alias || base.volumeName || (base.drive ? `${base.drive} 卷` : `卷 ${id.slice(0, 10)}`)),
+      raw: rawVolumeById.get(lower(id)) || null,
+      rawKind: 'volume',
+    };
+  };
+
+  // 盘符归一：'C:' / 'c:' / 'C' 都是同一个分区，别因为写法不同漏了去重。
+  const driveKey = (value) => lower(String(value || '').replace(/:$/, ''));
+
+  const hostRows = (Array.isArray(doc.hosts) ? doc.hosts : []).map((host) => {
+    const disks = (Array.isArray(host.disks) ? host.disks : []).map((disk) => {
+      // 分区和卷常常是同一块空间（C: 既是 logicalDisk 也登记成 vol:xxx）：
+      // 两边都画会在同一页重复一遍容量，所以分区优先，被分区占掉的卷不再单列。
+      // 分区的别名：显式分区别名优先，没有就用同一盘符那条卷的别名。
+      const volumeRows = (Array.isArray(disk.volumes) ? disk.volumes : []).map(volumeIdOf).filter(Boolean).map(volumeRow);
+      const partitions = (Array.isArray(disk.logicalDisks) ? disk.logicalDisks : []).map((part) => {
+        const percent = percentOfPartition(part);
+        const key = driveKey(part.deviceId);
+        const keyed = key ? volumeRows.find((row) => driveKey(row.drive) === key) : null;
+        const explicit = String((doc.partitionAliases || {})[`/partition/${host.hostname || host.hostId}/${disk.serial || disk.diskId}/${part.deviceId}`] || '').trim();
+        return {
+          deviceId: String(part.deviceId || ''),
+          name: String(part.volumeName || part.deviceId || '分区'),
+          fileSystem: String(part.fileSystem || ''),
+          sizeBytes: Number(part.sizeGB) * 1024 ** 3 || 0,
+          freeBytes: Number(part.freeSpaceGB) * 1024 ** 3 || 0,
+          percent: Number.isFinite(percent) ? percent : null,
+          band: freeBand(Number.isFinite(percent) ? percent : null),
+          alias: explicit || (keyed ? keyed.alias : ''),
+          volumeId: keyed ? keyed.volumeId : '',
+          driveKey: key,
+          raw: part,
+          rawKind: 'partition',
+          // 分区本身没有上报时间，时间只能挂在文档上；磁盘与主机信息一起带着，详情里才说得清「这块空间在哪」。
+          disk: disk,
+          host,
+        };
+      });
+      const covered = new Set(partitions.map((part) => part.driveKey).filter(Boolean));
+      const leftoverVolumes = volumeRows.filter((row) => !covered.has(driveKey(row.drive)));
+      return {
+        serial: String(disk.serial || disk.diskId || ''),
+        diskId: String(disk.diskId || ''),
+        model: String(disk.model || ''),
+        deviceId: String(disk.deviceId || ''),
+        health: String(disk.health || ''),
+        temperature: disk.temperature == null ? '' : `${disk.temperature}°C`,
+        capacity: String(disk.capacity || ''),
+        interfaceType: String(disk.interfaceType || ''),
+        mediaType: String(disk.mediaType || ''),
+        raw: disk,
+        partitions,
+        volumes: leftoverVolumes,
+      };
+    });
+    return {
+      hostId: String(host.hostId || ''),
+      hostname: String(host.hostname || host.deviceName || host.hostId || '未命名主机'),
+      deviceName: String(host.deviceName || ''),
+      uuid: String(host.deviceUuid || host.hostId || ''),
+      local: Boolean(host.local)
+        || Boolean(hostInfo?.hostname) && lower(hostInfo.hostname) === lower(host.hostname),
+      online: host.online !== false,
+      disks,
+      // 卡片头上写「N 盘 · M 个存储」：分区和卷是同一块空间时只算一次，
+      // 没归到磁盘的卷也算这台机器的存储，不能让它看起来比实际少。
+      storageCount: disks.reduce((sum, disk) => sum + disk.partitions.length + disk.volumes.length, 0)
+        + (Array.isArray(host.unassigned) ? host.unassigned.length : 0),
+      unassigned: (Array.isArray(host.unassigned) ? host.unassigned : []).map(volumeIdOf).filter(Boolean).map(volumeRow),
+    };
+  });
+
+  // 人工把「没有对应磁盘的卷」归到某块盘：归已有的按 SN / 设备 ID 对；对不上的就是一块手建盘。
+  // 指定只影响「这块卷挂在哪块盘」，不改遥测，也不把卷从所有存储里拿掉。
+  const manualDisks = [];
+  const diskRefs = hostRows.flatMap((host) => host.disks.map((disk) => ({ host, disk })));
+  const diskByVolume = new Map();
+  const findDiskRef = (entry) => {
+    const keys = [entry?.serial, entry?.deviceId, entry?.diskId].map(lower).filter(Boolean);
+    if (!keys.length) return null;
+    return diskRefs.find(({ disk }) => keys.includes(lower(disk.serial))
+      || keys.includes(lower(disk.deviceId)) || keys.includes(lower(disk.diskId))) || null;
+  };
+  const hostByName = (name) => (name ? hostRows.find((host) => lower(host.hostname) === lower(name)) || null : null);
+  for (const [key, entry] of Object.entries(normalizeVolumeDiskMap(diskMap))) {
+    const id = bareVol(key);
+    if (!id) continue;
+    const vol = volumeRow(id);
+    const target = findDiskRef(entry);
+    if (target) {
+      target.disk.volumes.push({ ...vol, diskAssigned: true });
+      diskByVolume.set(lower(id), target.disk);
+      continue;
+    }
+    // 手建盘：没有遥测明细，字段就是人填的这几个；盘上也只有一个（或多个）卷。
+    const host = hostByName(entry.hostname);
+    const manualDisk = {
+      serial: entry.serial,
+      diskId: entry.diskId,
+      deviceId: entry.deviceId,
+      model: entry.model,
+      health: '',
+      temperature: '',
+      capacity: '',
+      interfaceType: '',
+      mediaType: '',
+      partitions: [],
+      volumes: [{ ...vol, diskAssigned: true }],
+      raw: { ...entry, manual: true },
+      manual: true,
+    };
+    manualDisks.push({ host, disk: manualDisk });
+    diskRefs.push({ host, disk: manualDisk });
+    if (host) host.disks.push(manualDisk);
+    diskByVolume.set(lower(id), manualDisk);
+  }
+  // 已归到盘的卷不再留在「未归属 / 未关联」里，否则同一卷会出现两次、还互相矛盾。
+  for (const host of hostRows) {
+    host.unassigned = host.unassigned.filter((row) => !diskByVolume.has(lower(row.volumeId)));
+    host.storageCount = host.disks.reduce((sum, disk) => sum + disk.partitions.length + disk.volumes.length, 0)
+      + host.unassigned.length;
+  }
+  const assignedIds = new Set([...diskByVolume.keys()]);
+  const orphanIds = (Array.isArray(doc.orphans) ? doc.orphans : []).map(volumeIdOf).filter(Boolean)
+    .filter((id) => !assignedIds.has(lower(id)));
+
+  // 磁盘是一层独立事实：一块物理盘（SN）上可能挂着多个分区 / 卷，不能被卷行拆散。
+  // 这里把每块盘抽出来单独成行，容量按盘上分区与未覆盖卷合计；盘身份只认 SN / 盘 ID，不认盘符。
+  const metaMap = normalizeStorageMeta(storageMeta);
+  const diskRowOf = (host, disk) => {
+    const allocations = [
+      ...disk.partitions.map((part) => ({ sizeBytes: part.sizeBytes, freeBytes: part.freeBytes })),
+      ...disk.volumes.map((row) => ({ sizeBytes: row.sizeBytes, freeBytes: row.freeBytes })),
+    ];
+    const sizeBytes = allocations.reduce((sum, item) => sum + (Number(item.sizeBytes) || 0), 0);
+    const freeBytes = allocations.reduce((sum, item) => sum + (Number(item.freeBytes) || 0), 0);
+    const percent = sizeBytes > 0 ? Math.round((freeBytes / sizeBytes) * 100) : null;
+    const metaKey = storageMetaKey({ kind: 'disk', disk, serial: disk.serial, diskId: disk.diskId, deviceId: disk.deviceId, hostname: host?.hostname });
+    const meta = metaMap[metaKey] || {};
+    return {
+      kind: 'disk',
+      serial: disk.serial,
+      diskId: disk.diskId,
+      deviceId: disk.deviceId,
+      model: disk.model,
+      health: disk.health,
+      temperature: disk.temperature,
+      capacity: disk.capacity,
+      interfaceType: disk.interfaceType,
+      mediaType: disk.mediaType,
+      hostname: host?.hostname || '',
+      hostRaw: host || null,
+      local: Boolean(host?.local),
+      sizeBytes,
+      freeBytes,
+      percent,
+      band: freeBand(percent),
+      partitionsCount: disk.partitions.length,
+      volumesCount: disk.volumes.length,
+      label: disk.serial || disk.model || disk.diskId || disk.deviceId || '未命名磁盘',
+      volumeName: disk.model,
+      manual: Boolean(disk.manual),
+      metaKey,
+      tags: Array.isArray(meta.tags) ? meta.tags : [],
+      note: meta.note || '',
+      sourceFiles: disk.manual ? [VOLUME_DISK_MAP_PATH] : null,
+      raw: disk.raw || null,
+      rawKind: 'disk',
+    };
+  };
+  const diskRows = hostRows.flatMap((host) => host.disks.map((disk) => diskRowOf(host, disk)));
+  // 手建盘如果没对上主机，就单独成一行（不能因为「主机没记录」把人工指定又藏起来）。
+  for (const item of manualDisks) {
+    if (!item.host) diskRows.push(diskRowOf(null, item.disk));
+  }
+
+
+  const aliasRows = Object.entries(aliases || {})
+    .map(([key, alias]) => ({ key: String(key), volumeId: bareVol(key), alias: String(alias || '').trim() }))
+    .filter((row) => row.alias)
+    .sort((a, b) => a.alias.localeCompare(b.alias, 'zh-CN'));
+
+  const partitionRows = Object.entries(doc.partitionAliases || {})
+    .map(([key, alias]) => ({ key: String(key), alias: String(alias || '').trim() }))
+    .filter((row) => row.alias)
+    .sort((a, b) => a.alias.localeCompare(b.alias, 'zh-CN'));
+
+  // 「所有存储」一张清单：卷、分区、网盘并排列，网盘不因为是另一本账就被塞到角落。
+  // 分区已经代表了同一块空间，它下面的卷在 hosts 里不单列，这里按同一口径去重。
+  const sourceFilesFor = (row) => {
+    if (!sources) return [];
+    const files = [];
+    if (row.kind === 'net') return [NET_DRIVE_REGISTRY_PATH];
+    if (row.kind === 'volume') {
+      files.push(...(sources.volumeSources?.[bareVol(row.volumeId)] || []));
+      // 人工归盘的卷：它自己不在目标主机的遥测里，别再借那块盘的 ufs 文件冒充来源。
+      if (row.diskAssigned) return [...new Set([...files, VOLUME_DISK_MAP_PATH])];
+    }
+    // 遥测文件按主机 UUID 认（没有 UUID 才退回主机名），别把整页都说成「来自 ufs-nodes」。
+    const hostRaw = row.hostRaw;
+    const match = (file) => (
+      (hostRaw?.deviceUuid && file.identity === hostRaw.deviceUuid)
+      || (lower(hostRaw?.hostname || row.hostname) && lower(file.hostname) === lower(hostRaw?.hostname || row.hostname))
+    );
+    const candidates = (sources.files || []).filter(match);
+    // 同主机会有好几种上报（明细 / 心跳 / 控制节点），盘的来源只能是明细。
+    const ufs = candidates.find((file) => file.kind === 'detail' || file.kind === 'disk') || candidates[0];
+    if (ufs?.name) files.push(`ufs-nodes/${ufs.name}`);
+    return [...new Set(files.filter(Boolean))];
+  };
+  const storageRows = [];
+  for (const host of hostRows) {
+    for (const disk of host.disks) {
+      for (const part of disk.partitions) storageRows.push(diskStorageRow(part, host, 'partition'));
+      for (const row of disk.volumes) storageRows.push(diskStorageRow({ ...row, disk }, host, 'volume'));
+    }
+    for (const row of host.unassigned) storageRows.push(diskStorageRow(row, host, 'volume'));
+  }
+  for (const row of orphanIds.map(volumeRow)) storageRows.push(diskStorageRow(row, null, 'volume'));
+  // 手建盘如果没对上主机，卷还是要进「所有存储」，并带上这块盘，不然人工指定又看不见了。
+  for (const item of manualDisks) {
+    if (item.host) continue;
+    for (const row of item.disk.volumes) storageRows.push(diskStorageRow({ ...row, disk: item.disk }, null, 'volume'));
+  }
+  // 记录里有卷、但没挂到任何主机磁盘也没进 orphans 的，别漏——清单叫「所有」就得真的是所有。
+  const seenIds = new Set(storageRows.map((row) => lower(row.volumeId)).filter(Boolean));
+  for (const row of recorded) {
+    if (row.volumeId && !seenIds.has(lower(row.volumeId))) {
+      storageRows.push(diskStorageRow({ ...volumeRow(row.volumeId), disk: diskByVolume.get(lower(row.volumeId)) || null }, null, 'volume'));
+    }
+  }
+  // 同一块空间只出现一次：C: 常常既是遥测里的逻辑分区、又被登记成一个卷（还可能是兜底补录进来的）。
+  // 分区已经代表这块空间了，同主机同盘符的卷让位；同一个 volumeId 也只留第一行。
+  const partitionDrives = new Set();
+  const localPartitionDrives = new Set();
+  const partitionVolumeIds = new Set();
+  for (const row of storageRows) {
+    if (row.kind !== 'partition') continue;
+    const dk = lower(String(row.deviceId || row.drive || '').replace(/:$/, ''));
+    if (dk) {
+      partitionDrives.add(`${lower(row.hostname)}|${dk}`);
+      if (row.disk?.serial) partitionDrives.add(`${lower(row.hostname)}|${lower(row.disk.serial)}|${dk}`);
+      // 补录进来的卷可能没有主机名，只剩「本机」标记；本机盘符是另一条可用的对齐线。
+      if (row.local) localPartitionDrives.add(dk);
+    }
+    if (row.volumeId) partitionVolumeIds.add(lower(row.volumeId));
+  }
+  const seenVolumeIds = new Set();
+  const seenPartitionKeys = new Set();
+  const dedupedStorageRows = storageRows.filter((row) => {
+    if (row.kind === 'partition') {
+      // 同一台机器的同一个盘符只画一次（遥测重复上报、别名归并都可能造出两条）。
+      const key = storageMetaKey(row);
+      if (seenPartitionKeys.has(key)) return false;
+      seenPartitionKeys.add(key);
+      return true;
+    }
+    if (row.kind !== 'volume') return true;
+    const id = lower(row.volumeId);
+    if (id && partitionVolumeIds.has(id)) return false;
+    if (id && seenVolumeIds.has(id)) return false;
+    const dk = lower(String(row.drive || row.deviceId || '').replace(/:$/, ''));
+    if (dk) {
+      const hostKey = lower(row.hostname);
+      if (partitionDrives.has(`${hostKey}|${dk}`)) return false;
+      if (row.disk?.serial && partitionDrives.has(`${hostKey}|${lower(row.disk.serial)}|${dk}`)) return false;
+      if (row.local && localPartitionDrives.has(dk)) return false;
+    }
+    if (id) seenVolumeIds.add(id);
+    return true;
+  });
+
+  const storages = [...dedupedStorageRows, ...netRows.map(netStorageRow)]
+    .map((row) => {
+      // 人工标签 / 笔记跟遥测无关，按稳定 key 挂到行上；没有就是空，不编默认标签。
+      const key = storageMetaKey(row);
+      const meta = metaMap[key] || {};
+      // 网盘 / 卷还可能有另一本账上的标签（public_target 这类发布用标签就在那儿）：
+      // 只读合并，不把 storage-meta 里的标签写回去，标题提示一下来源。
+      // 分区行如果代表同一块卷空间（带 volumeId），也要查卷标签账：
+      // 否则同盘符的卷被分区去重后，卷上的 public_target 就整条消失。
+      const volumeKey = row.volumeId ? lower(bareVol(row.volumeId)) : '';
+      const rawCommon = row.kind === 'net'
+        ? sharedTags?.nets?.[row.dir]
+        : volumeKey
+          ? sharedTags?.volumes?.[volumeKey]
+          : [];
+      // 分片读取返回 Set；storage-meta 那条路是数组。两种都要能合。
+      const common = rawCommon instanceof Set
+        ? [...rawCommon]
+        : Array.isArray(rawCommon)
+          ? rawCommon
+          : [];
+      const tags = [...new Set([...(Array.isArray(meta.tags) ? meta.tags : []), ...(Array.isArray(common) ? common : [])])];
+      return { ...row, metaKey: key, tags, note: meta.note || '', sharedTags: Array.isArray(common) ? common : [], sourceFiles: sourceFilesFor(row) };
+    })
+    .sort((a, b) => a.label.localeCompare(b.label, 'zh-CN') || a.tag.localeCompare(b.tag, 'zh-CN'));
+
+  const stats = {
+    hosts: hostRows.length,
+    localHosts: hostRows.filter((host) => host.local).length,
+    disks: diskRows.length,
+    volumes: recorded.length,
+    orphans: orphanIds.length,
+    aliases: aliasRows.length,
+    netdrives: netRows.length,
+  };
+
+  return {
+    doc,
+    path: HOST_DISKS_PAGE_PATH,
+    from,
+    at,
+    generatedAt: at || Date.now(),
+    error: '',
+    notes: [...notes],
+    sources: sources || null,
+    stats,
+    hosts: hostRows,
+    disks: diskRows,
+    orphans: orphanIds.map(volumeRow),
+    netdrives: netRows,
+    storages,
+    aliasRows,
+    partitionRows,
+  };
+}
+
+function card(label, value, hint, tone = '') {
+  return `<div class="tier-card${tone ? ` ${tone}` : ''}">
+    <div class="tier-card-label">${esc(label)}</div>
+    <div class="tier-card-value">${value}</div>
+    <div class="tier-card-hint">${esc(hint)}</div>
+  </div>`;
+}
+
+function pctHtml(percent, band) {
+  const text = percent === null || percent === undefined ? '容量未知' : `${percent}%`;
+  return `<span class="hd-pct fp-${band}" title="还剩 ${text} 可用">${esc(percent === null || percent === undefined ? '?' : text)}</span>`;
+}
+
+function capacityText(row) {
+  if (!row.sizeBytes) return '容量未知';
+  return `剩 ${formatBytes(row.freeBytes)} / ${formatBytes(row.sizeBytes)}`;
+}
+
+/**
+ * 点开一行看详情：数据来源、上报时间、以及记录里能拿到的全部字段。
+ *
+ * 字段不做筛选——原始那条记录有什么就摆什么（`telemetry` 这类嵌套拍平成「key=value」），
+ * 这样「为什么这个卷显示 8%」能自己查，不用猜页面的计算口径。
+ */
+const FIELD_LABELS = {
+  volumeId: '卷 ID',
+  drive: '盘符',
+  volumeName: '卷名',
+  fileSystem: '文件系统',
+  sizeGB: '容量（GB）',
+  freeSpaceGB: '剩余（GB）',
+  usagePercent: '已用（%）',
+  hostname: '主机名',
+  serial: '磁盘 SN',
+  model: '型号',
+  health: '健康',
+  temperature: '温度',
+  deviceId: '设备 ID',
+  backend: '后端',
+  label: '名称',
+  seq: '序号',
+  dir: '目录',
+  url: '地址',
+  username: '用户名',
+  remotePath: '远端路径',
+  keepassId: '密码记录 ID',
+  sourceHost: '来源主机',
+  fileCount: '文件数',
+  totalSize: '记录总量',
+  total: '总容量（手填）',
+  free: '剩余（手填）',
+  upQuota: '上传配额/月',
+  downQuota: '下载配额/月',
+  upRemaining: '上传剩余',
+  downRemaining: '下载剩余',
+  quotaResetDay: '配额重算日',
+  visible: '显示',
+  hasInfo: '有 info.json',
+  updatedAt: '更新时间',
+  telemetry: '遥测',
+  extra: '附加信息',
+  generatedAt: '生成时间',
+  online: '在线',
+  local: '本机',
+  unassigned: '未归属',
+};
+
+function fieldLabel(key) {
+  return FIELD_LABELS[key] || String(key);
+}
+
+function formatFieldValue(value) {
+  if (value === null || value === undefined || value === '') return '';
+  if (typeof value === 'boolean') return value ? '是' : '否';
+  if (Array.isArray(value)) {
+    return value.map((item) => (item && typeof item === 'object' ? JSON.stringify(item) : String(item))).join('、');
+  }
+  if (typeof value === 'object') {
+    return Object.entries(value)
+      .map(([key, inner]) => `${key}=${formatFieldValue(inner)}`)
+      .filter((bit) => bit.includes('=') && bit.split('=')[1])
+      .join(' · ');
+  }
+  return String(value);
+}
+
+/** 时间可能来自 ISO 文本、毫秒数或已经是人话；认不出来的就原样写，不编一个日期。 */
+export function timeText(value) {
+  if (value === null || value === undefined || value === '') return '';
+  const stamp = typeof value === 'number' ? value : Date.parse(String(value));
+  if (!Number.isFinite(stamp)) return String(value);
+  const date = new Date(stamp);
+  if (Number.isNaN(date.getTime())) return String(value);
+  return date.toLocaleString('zh-CN', { hour12: false });
+}
+
+function rawFieldRows(raw) {
+  const rows = [];
+  for (const [key, value] of Object.entries(raw || {})) {
+    if (value === null || value === undefined || value === '') continue;
+    if (Array.isArray(value) && !value.length) continue;
+    // 时间字段统一变人话：记录里存的是 ISO 文本，原样摆出来没人愿意算时区。
+    const text = /^(updatedAt|generatedAt|createdAt|at)$/i.test(key) && typeof value === 'string'
+      ? timeText(value)
+      : formatFieldValue(value);
+    if (text) rows.push([fieldLabel(key), text]);
+  }
+  return rows;
+}
+
+/** 主机卡片里的行没带 sourceFiles：用主机名 / UUID 去对读到的 ufs-nodes 文件，对上就指名。 */
+function filesForHost(view, host, row) {
+  const files = Array.isArray(view?.sources?.files) ? view.sources.files : [];
+  if (!files.length) return [];
+  const keys = [host?.hostname, host?.name, host?.uuid, row?.hostname, row?.hostRaw?.hostname, row?.hostRaw?.deviceUuid]
+    .map(lower).filter(Boolean);
+  return files
+    .filter((file) => file.kind === 'detail' || file.kind === 'disk')
+    .filter((file) => keys.includes(lower(file.hostname)) || keys.includes(lower(file.identity)))
+    .map((file) => `ufs-nodes/${file.name}`);
+}
+
+function detailHtml(view, row, extraFields = [], host = null) {
+  const known = Array.isArray(row.sourceFiles) && row.sourceFiles.length
+    ? row.sourceFiles.filter(Boolean)
+    : filesForHost(view, host, row);
+  const source = known.length
+    ? known.join(' + ')
+    : row.kind === 'net'
+      ? `${NET_DRIVE_REGISTRY_PATH}（网盘信息登记）`
+      : view.from === 'telemetry'
+        ? 'ufs-nodes/*.json（设备上报遥测）+ struct/*.json（清单卷）'
+        : `${view.path}（host-disks 文档）`;
+  // 上报时间：网盘看登记自己的 updatedAt；卷 / 分区看整份文档的 generatedAt。
+  // 实时归并的文档 generatedAt 就是「读到的时间」，不能当上报时间用，所以遥测模式下只认记录自己写的字段。
+  const reportAt = row.kind === 'net'
+    ? (row.updatedAt || row.raw?.updatedAt || '')
+    : view.from === 'telemetry'
+      ? (row.raw?.updatedAt || row.raw?.reportedAt || '')
+      : (view.doc?.generatedAt || row.raw?.updatedAt || '');
+  const metaBits = [
+    ['数据来源', source],
+    ['上报 / 更新', reportAt ? timeText(reportAt) : '记录里没写'],
+    ['读到时间', view.at ? timeText(view.at) : ''],
+  ].filter(([, value]) => value);
+  const rows = [...extraFields, ...rawFieldRows(row.raw)];
+  return `<div class="hd-detail" hidden>
+      <div class="hd-detail-meta">${metaBits.map(([key, value]) => `<span><i>${esc(key)}</i>${esc(value)}</span>`).join('')}</div>
+      ${rows.length
+        ? `<dl class="hd-detail-fields">${rows.map(([key, value]) => `<dt>${esc(key)}</dt><dd>${esc(value)}</dd>`).join('')}</dl>`
+        : '<p class="tier-note">记录里除了上面这些，没有别的字段。</p>'}
+    </div>`;
+}
+
+/** 分区 / 卷：把「这块空间挂在哪台机器的哪块盘上」也写进详情，不然只剩一串 ID。 */
+function diskExtraFields(row, host = null, disk = null) {
+  const bits = [];
+  // host 卡片里的行没带 hostRaw（那里主机是外层传进来的），两种来源都认。
+  const hostRaw = row.hostRaw || host;
+  const diskRaw = row.disk || disk;
+  if (hostRaw?.hostname) bits.push(['所属主机', hostRaw.hostname]);
+  if (hostRaw?.deviceUuid) bits.push(['主机 UUID', hostRaw.deviceUuid]);
+  if (diskRaw?.serial) bits.push(['所在磁盘 SN', diskRaw.serial]);
+  if (diskRaw?.model) bits.push(['磁盘型号', diskRaw.model]);
+  if (diskRaw?.health) bits.push(['磁盘健康', `SMART ${diskRaw.health}`]);
+  if (diskRaw?.temperature) bits.push(['磁盘温度', `${diskRaw.temperature}°C`]);
+  if (row.kind === 'partition') bits.push(['类型', '逻辑分区']);
+  if (row.kind === 'volume') bits.push(['类型', row.volumeId ? '卷' : '未命名卷']);
+  return bits;
+}
+
+/** 一行存储：左边名字（+盘符），中间容量与来历，右边百分比徽标；点整行展开详情。 */
+function storageRow(row, { tag = '', view = null, host = null, disk = null, extraFields = null } = {}) {
+  const bits = [capacityText(row)];
+  if (row.hostname) bits.push(row.hostname);
+  if (row.volumeName && row.volumeName !== row.label) bits.push(row.volumeName);
+  if (tag) bits.push(tag);
+  const drive = row.drive ? `<span class="hd-row-drive">${esc(row.drive)}</span>` : '';
+  const local = row.local ? '<span class="hd-row-local">本机</span>' : '';
+  return `<div class="hd-store-wrap hd-row-wrap" data-hd-store>
+      <div class="hd-row hd-band-${row.band}" data-volume="${esc(row.volumeId)}">
+        <div class="hd-row-name"><b>${esc(row.label)}</b>${drive}${local}</div>
+        <div class="hd-row-meta">${esc(bits.join(' · '))}</div>
+        ${pctHtml(row.percent, row.band)}
+      </div>
+      ${view ? detailHtml(view, row, extraFields || diskExtraFields(row, host, disk), host) : ''}
+    </div>`;
+}
+
+function partitionRow(part, view = null, host = null, disk = null) {
+  const bits = [];
+  if (part.fileSystem) bits.push(part.fileSystem);
+  bits.push(capacityText(part));
+  if (part.alias) bits.push(`「${part.alias}」`);
+  return `<div class="hd-store-wrap hd-row-wrap" data-hd-store>
+      <div class="hd-row hd-band-${part.band} hd-row-part">
+        <div class="hd-row-name">${esc(part.name)}</div>
+        <div class="hd-row-meta">${esc(bits.join(' · '))}</div>
+        ${pctHtml(part.percent, part.band)}
+      </div>
+      ${view ? detailHtml(view, part, diskExtraFields(part, host, disk), host) : ''}
+    </div>`;
+}
+
+function statsSpec(view) {
+  const stats = view.stats;
+  const missing = !view.doc;
+  const fromText = view.from === 'cache'
+    ? '本机缓存'
+    : view.from === 'group'
+      ? '数据组'
+      : view.from === 'telemetry' ? '设备上报（实时归并）' : (view.from || '没有读到');
+  const srcHint = view.at ? `${fromText} · 读到 ${when(view.at)}` : fromText;
+  return {
+    title: '概览',
+    hint: '',
+    body: `<div class="tier-cards">
+        ${card('主机', `${stats.hosts}`, missing ? '记录没读到' : (stats.localHosts ? `其中本机 ${stats.localHosts} 台` : '没有标出本机主机'))}
+        ${card('磁盘', `${stats.disks}`, missing ? '记录没读到' : '按 SN 归组，同一块盘的多分区算一块')}
+        ${card('卷', `${stats.volumes}`, missing ? '记录没读到，不是 0 个卷' : (stats.orphans ? `其中 ${stats.orphans} 个未归属任何主机` : '都已经归到了主机上'), stats.orphans ? 'warn' : '')}
+        ${card('别名', `${stats.aliases}`, missing ? '记录没读到' : (view.partitionRows.length ? `另有 ${view.partitionRows.length} 条分区别名` : '卷别名会显示在层位设置里'))}
+        ${card('网盘', `${stats.netdrives}`, stats.netdrives ? '登记在网盘信息里（容量是手填的）' : '还没登记过网盘')}
+      </div>
+      ${view.from === 'telemetry' ? `<p class="tier-note">这份数据是打开这一页时现读的：主机与盘来自 RemoteStorage 账户根下
+        <code>ufs-nodes/</code> 的设备上报（<code>*.json</code>），卷清单来自数据组 <code>struct/*.json</code>，
+        现场归并；只用于显示，没有写回数据组。</p>` : ''}
+      <p class="tier-note">这份数据来自 ${esc(srcHint)}。本机当前挂着的盘在打开面板时自动登记，
+      换机器 / 拔掉的盘仍然留在记录里——层位设置能选的存储就是这份清单。</p>
+      <p class="tier-note">网盘不在 host-disks 记录里：它们是「网盘信息登记」的另一本账（<code>${esc(NET_DRIVE_REGISTRY_PATH)}</code>），
+      容量填多少就显示多少，不是实时测出来的。</p>`,
+  };
+}
+
+function hostHtml(host, view) {
+  const head = `<div class="hd-host-head">
+      <b>${esc(host.hostname)}</b>
+      ${host.local ? '<span class="hd-tag local">本机</span>' : ''}
+      ${host.online ? '' : '<span class="hd-tag off">离线</span>'}
+      <span class="hd-host-sub">${esc(host.uuid ? `UUID ${host.uuid}` : '没有 UUID')}</span>
+      <span class="hd-host-sub">${host.disks.length} 盘 · ${host.storageCount} 个存储</span>
+    </div>`;
+  const disks = host.disks.map((disk) => {
+    const bits = [];
+    if (disk.model) bits.push(disk.model);
+    if (disk.health) bits.push(`SMART ${disk.health}`);
+    if (disk.temperature) bits.push(disk.temperature);
+    if (disk.deviceId) bits.push(disk.deviceId);
+    const counts = [disk.partitions.length ? `${disk.partitions.length} 分区` : '', disk.volumes.length ? `${disk.volumes.length} 卷` : '']
+      .filter(Boolean)
+      .join(' · ');
+    return `<div class="hd-disk">
+        <div class="hd-disk-head"><code class="hd-sn">${esc(disk.serial || '没有 SN')}</code>
+          <span class="hd-disk-sub">${esc(bits.join(' · '))}</span>
+          <span class="hd-disk-sub">${esc(counts)}</span>
+        </div>
+        ${disk.partitions.map((part) => partitionRow(part, view, host, disk)).join('')}
+        ${disk.volumes.map((row) => storageRow(row, { view, host, disk })).join('')}
+        ${disk.partitions.length || disk.volumes.length ? '' : '<div class="hd-row-empty">这块盘在记录里还没有分区或卷</div>'}
+      </div>`;
+  }).join('');
+  const unassigned = host.unassigned.length
+    ? `<div class="hd-unassigned"><div class="hd-unassigned-title">没归到具体磁盘的卷</div>
+        ${host.unassigned.map((row) => storageRow(row, { tag: '未归属', view, host })).join('')}</div>`
+    : '';
+  return `<div class="hd-host" data-host="${esc(host.hostId)}">${head}${disks}${unassigned}</div>`;
+}
+
+function hostsSpec(view) {
+  if (!view.doc) {
+    return {
+      title: '没有读到主机磁盘记录',
+      hint: '',
+      body: `<p class="tier-note">${esc(view.error)}</p>
+        <p class="tier-note">先在完整面板里读一次并写回数据同步组，再回到这里。
+        另外：这一页要连上数据组才能读到别的主机，没连上时读的是本机缓存。
+        网盘登记是另一本账，下面的网盘清单不受这份记录影响。</p>
+        <p class="tier-note"><button type="button" class="tv-mini" data-action="hd-open-panel">打开完整面板</button>
+        <button type="button" class="tv-mini" data-action="hd-page-refresh">重新读取</button></p>`,
+    };
+  }
+  if (!view.hosts.length) {
+    return {
+      title: '主机',
+      hint: '',
+      body: `<p class="tier-note">记录里还没有主机。打开完整面板跑一次「重新读取」并写回，
+        或者在本机插入一块盘后回到这里刷新。</p>`,
+    };
+  }
+  const orphans = view.orphans.length
+    ? `<div class="hd-sub-block">
+        <div class="tier-block-title">未归属的卷 <span class="tier-hint-inline">${view.orphans.length} 个——记录里的卷没有落到任何主机的磁盘上</span></div>
+        <div class="hd-orphans">${view.orphans.map((row) => storageRow(row, { tag: '未归属', view })).join('')}</div>
+      </div>`
+    : '';
+  return {
+    title: '主机',
+    hint: `${view.hosts.length} 台主机 · ${view.stats.disks} 块盘`,
+    body: `<div class="hd-hosts">${view.hosts.map((host) => hostHtml(host, view)).join('')}</div>${orphans}`,
+  };
+}
+
+function netDriveHtml(row, view) {
+  const headBits = [row.backend || '未知后端', row.seq ? `#${row.seq}` : ''].filter(Boolean).join(' · ');
+  const capBits = row.totalText || row.freeText
+    ? `总 ${row.totalText || '未填'} · 剩 ${row.freeText || '未填'}`
+    : '没填容量';
+  const quota = quotaTextOf(row);
+  const extras = [];
+  if (row.drive) extras.push(`记录时盘符 ${row.drive}`);
+  if (row.hostname) extras.push(row.hostname);
+  if (row.volumeId) extras.push(`卷 ${row.volumeId}`);
+  if (row.hasInfo === false) extras.push('info.json 缺失或损坏');
+  return `<div class="hd-store-wrap hd-net-wrap" data-hd-store>
+      <div class="hd-net hd-band-${row.band}" data-dir="${esc(row.dir)}">
+        <div class="hd-net-head">
+          <b title="${esc(row.name)}">${esc(row.name)}</b>
+          <span class="hd-tag net">网盘</span>
+          <span class="hd-net-type">${esc(headBits)}</span>
+          <button type="button" class="tv-mini hd-net-edit" data-action="net-drive-edit" data-dir="${esc(row.dir)}" title="改这个网盘的登记信息（后端、账号、容量）">编辑</button>
+        </div>
+        <div class="hd-net-body">
+          <span class="hd-net-cap">${esc(capBits)}</span>
+          ${pctHtml(row.percent, row.band)}
+        </div>
+        ${quota ? `<div class="hd-net-quota">${esc(quota)}</div>` : ''}
+        <div class="hd-net-meta">${[esc(row.dir), esc(extras.join(' · '))].filter(Boolean).join(' ｜ ')}</div>
+      </div>
+      ${view ? detailHtml(view, netStorageRow(row)) : ''}
+    </div>`;
+}
+
+function netdrivesSpec(view) {
+  const rows = Array.isArray(view.netdrives) ? view.netdrives : [];
+  if (!rows.length) {
+    return {
+      title: '网盘',
+      hint: '',
+      body: `<p class="tier-note">还没有登记网盘。网盘没有盘符，是另一本账（<code>${esc(NET_DRIVE_REGISTRY_PATH)}</code>）：
+        先点顶部「网盘信息」登记后端、账号与容量，写回数据组之后这里就会列出来。</p>`,
+    };
+  }
+  const quotaCount = rows.filter((row) => quotaTextOf(row)).length;
+  const hint = `${rows.length} 个网盘 · 容量填多少显示多少，不是实时测的${quotaCount ? ` · ${quotaCount} 个填了上传/下载配额` : ''}`;
+  return {
+    title: '网盘',
+    hint,
+    body: `<div class="hd-nets">${rows.map((row) => netDriveHtml(row, view)).join('')}</div>
+      <p class="tier-note">这里列的是「此电脑」里看得见的登记；在网盘信息里标了隐藏的仍然留在登记清单里，只是不摆在这儿。</p>`,
+  };
+}
+
+/**
+ * 所有存储的清单：卷、分区、网盘摆在一起。
+ *
+ * 「网盘跟卷实际上是对等的」——都是能存东西的地方，所以这张表不分两截，
+ * 只是用「卷 / 分区 / 网盘」标出来源；网盘那几行把上传、下载配额也写进去。
+ */
+/**
+ * 一行存储的人工标签 / 笔记：平时只显示 chips 与笔记，点「＋标签 / 笔记」就地展开输入。
+ * 不弹窗：这一页的原则是一眼看全，编辑也只占这一行。
+ */
+function storageMetaHtml(row) {
+  const tags = (row.tags || []).map((tag) => `<span class="hd-store-tag${tag === PUBLIC_TARGET_TAG ? ' public' : ''}"${(row.sharedTags || []).includes(tag) ? ' title="来自网盘 / 卷标签（在网盘信息或此电脑页改）"' : ''}>${esc(tag)}</span>`).join('');
+  const note = row.note ? `<div class="hd-store-note">${esc(row.note)}</div>` : '';
+  const key = esc(row.metaKey || '');
+  const label = esc(row.label || '');
+  return `<div class="hd-store-meta-extra">
+      <div class="hd-store-tags" data-hd-meta-chips>${tags}<button type="button" class="hd-meta-btn" data-action="hd-meta-edit" data-hd-meta-key="${key}" data-hd-meta-label="${label}" title="给这条存储加标签或写一句笔记">＋标签 / 笔记</button></div>
+      ${note}
+      <div class="hd-store-edit" hidden>
+        <label>标签<input type="text" data-hd-meta-tags value="${esc((row.tags || []).join(', '))}" placeholder="空格或逗号分隔，最多 8 个"></label>
+        <label>笔记<input type="text" data-hd-meta-note value="${esc(row.note || '')}" placeholder="一句话说明，最多 200 字"></label>
+        <button type="button" class="tv-mini" data-action="hd-meta-save" data-hd-meta-key="${key}" data-hd-meta-label="${label}">保存</button>
+        <button type="button" class="tv-mini" data-action="hd-meta-cancel">取消</button>
+      </div>
+    </div>`;
+}
+
+/** 磁盘这一层：一块物理盘一行，身份是 SN；盘上的分区 / 卷只作为计数，不再各占一行。
+ *  和「所有存储」分开的好处是：一块盘换盘符、挂多个卷时，盘本身还在原处，不会被卷行拆成几条。 */
+function diskSpec(view) {
+  const rows = Array.isArray(view.disks) ? view.disks : [];
+  if (!rows.length) {
+    return {
+      title: '磁盘',
+      hint: '0 块',
+      body: '<p class="tier-note">这次没读到物理盘记录（`ufs-nodes` 里的主机明细或 SMART 记录）。先在完整面板里读一次本机磁盘，或确认同步组的 RS 凭据能读 <code>ufs-nodes/</code>。</p>',
+    };
+  }
+  const localCount = rows.filter((row) => row.local).length;
+  const bits = [`${rows.length} 块`];
+  if (localCount) bits.push(`本机 ${localCount}`);
+  const diskExtra = (row) => [
+    ['盘标识（SN）', row.serial || '记录里没写'],
+    ['盘 ID', row.diskId || '记录里没写'],
+    ['设备 ID', row.deviceId || '记录里没写'],
+    ['所属主机', row.hostname || '记录里没写'],
+    ['容量（分区合计）', row.sizeBytes ? formatBytes(row.sizeBytes) : '记录里没写'],
+    ['剩余（分区合计）', row.sizeBytes ? formatBytes(row.freeBytes) : '记录里没写'],
+    ['分区数', String(row.partitionsCount)],
+    ['已登记卷数', String(row.volumesCount)],
+    ['盘容量（SMART 报）', row.capacity || '记录里没写'],
+    ['接口', row.interfaceType || '记录里没写'],
+    ['介质', row.mediaType || '记录里没写'],
+    ['健康', row.health || '记录里没写'],
+    ['温度', row.temperature || '记录里没写'],
+    ['这块盘的来历', row.manual ? `人工指定（${VOLUME_DISK_MAP_PATH}）` : '遥测 / 清单记录'],
+  ];
+  const body = `<div class="hd-store-list hd-disks-list">${rows.map((row) => {
+    const bit = [row.model, row.hostname, capacityText(row), `${row.partitionsCount} 分区`, row.volumesCount ? `${row.volumesCount} 卷` : '', row.temperature ? `${row.temperature}` : '', row.health ? `SMART ${row.health}` : '']
+      .filter(Boolean).join(' · ');
+    return `<div class="hd-store-wrap" data-hd-store>
+      <div class="hd-disk-card hd-band-${row.band}">
+        <div class="hd-disk-title"><b class="hd-sn">${esc(row.serial || row.label)}</b><span class="hd-tag">${row.manual ? '手建' : '磁盘'}</span>${row.local ? '<span class="hd-row-local">本机</span>' : ''}${pctHtml(row.percent, row.band)}</div>
+        <div class="hd-disk-meta">${esc(bit)}</div>
+      </div>
+      ${storageMetaHtml(row)}
+      ${detailHtml(view, row, diskExtra(row), row.hostRaw)}
+    </div>`;
+  }).join('')}</div>
+    <p class="tier-note">一块盘一个身份（SN）：盘符 <code>C:</code> / <code>Z:</code> 是卷的挂载名，换台机器、换个盘符都不影响这块盘。
+    点任意一行展开详情，能看到它挂在哪台主机、这块盘上报的全部字段与具体来源文件。</p>`;
+  return { title: '磁盘', hint: bits.join(' · '), body };
+}
+
+/**
+ * 归盘编辑器的保存判定：把下拉与手填字段变成一个指定条目。
+ *
+ * 只看下拉是不够的：用户经常直接往 SN 输入框里填字、下拉还停在「选一块盘…」，
+ * 那种情况必须按「新建一块盘」算；否则会被当成空选择，一保存反而把原有关联删掉。
+ * 返回 `{ entry, error }`：entry 为 null 且 error 为空表示「解除关联」。
+ */
+export function diskAssignEntryOf({ target = '', serial = '', model = '', hostname = '', disks = [] } = {}) {
+  const choice = String(target ?? '').trim();
+  const sn = String(serial ?? '').trim();
+  if (choice === '__clear__') return { entry: null, error: '' };
+  if (choice === '__new__' || (!choice && sn)) {
+    if (!sn) return { entry: null, error: '新建磁盘至少要填 SN（手建盘靠它做身份）' };
+    return {
+      entry: {
+        serial: sn,
+        diskId: '',
+        deviceId: '',
+        model: String(model ?? '').trim(),
+        hostname: String(hostname ?? '').trim(),
+        manual: true,
+      },
+      error: '',
+    };
+  }
+  if (!choice) return { entry: null, error: '先在下拉里选一块盘，或者选「新建一块盘（手填）」并填 SN' };
+  const disk = disks[Number(choice)];
+  if (!disk) return { entry: null, error: '选中的磁盘已经不在列表里，刷新页面再试' };
+  return {
+    entry: {
+      serial: String(disk.serial || '').trim(),
+      diskId: String(disk.diskId || '').trim(),
+      deviceId: String(disk.deviceId || '').trim(),
+      model: String(disk.model || '').trim(),
+      hostname: String(disk.hostname || '').trim(),
+      manual: false,
+    },
+    error: '',
+  };
+}
+
+function storagesSpec(view) {
+  const rows = Array.isArray(view.storages) ? view.storages : [];
+  if (!rows.length) {
+    return {
+      title: '所有存储',
+      hint: '0 个',
+      body: '<p class="tier-note">记录里没有任何卷，也还没登记网盘。先在完整面板里读一次本机磁盘，或去「网盘信息」登记一个网盘。</p>',
+    };
+  }
+  const counts = {
+    volume: rows.filter((row) => row.kind === 'volume').length,
+    partition: rows.filter((row) => row.kind === 'partition').length,
+    net: rows.filter((row) => row.kind === 'net').length,
+  };
+  const bits = [`${counts.volume} 卷`];
+  if (counts.partition) bits.push(`${counts.partition} 分区`);
+  if (counts.net) bits.push(`${counts.net} 网盘`);
+  // 按名字 / 标签过滤：标签从当前行里收集，不另存一份；名字同时认盘符、卷 ID、主机与所属盘。
+  const allTags = [...new Set(rows.flatMap((row) => row.tags || []))].sort((a, b) => a.localeCompare(b, 'zh-CN'));
+  const filterBar = `<div class="hd-store-filter" data-hd-store-filter>
+      <input type="search" data-hd-store-q placeholder="按名字 / 盘符 / 卷 ID 过滤" aria-label="按名字过滤">
+      <select data-hd-store-tag aria-label="按标签过滤">
+        <option value="">全部标签</option>
+        ${allTags.map((tag) => `<option value="${esc(tag)}">${esc(tag)}</option>`).join('')}
+      </select>
+      <button type="button" class="hd-meta-btn" data-action="hd-store-filter-clear">清空</button>
+      <span class="hd-store-filter-count" data-hd-store-count>显示 ${rows.length} / ${rows.length}</span>
+    </div>`;
+  // 归盘编辑器：所有卷都能改（归错了要能改、能解除）；网盘不是本地卷，不参与。
+  const assignBlock = (row) => {
+    if (row.kind !== 'volume') return '';
+    const disks = Array.isArray(view.disks) ? view.disks : [];
+    const current = row.disk
+      ? disks.findIndex((disk) => (row.disk.serial && lower(disk.serial) === lower(row.disk.serial))
+        || (row.disk.deviceId && lower(disk.deviceId) === lower(row.disk.deviceId)))
+      : -1;
+    const options = disks.map((disk, index) => (
+      `<option value="${index}"${index === current ? ' selected' : ''}>${esc([disk.serial || disk.label, disk.hostname, disk.model, disk.manual ? '手建' : ''].filter(Boolean).join(' · '))}</option>`
+    )).join('');
+    const key = esc(row.volumeId || '');
+    return `<button type="button" class="hd-meta-btn" data-action="hd-disk-assign" data-hd-disk-key="${key}" data-hd-disk-label="${esc(row.label)}">${row.disk ? '改磁盘 / 解除' : '＋指定磁盘'}</button>
+      <div class="hd-store-edit hd-disk-edit" data-hd-disk-editor data-hd-disk-key="${key}" hidden>
+        <label class="hd-disk-field">归到已有的盘
+          <select data-hd-disk-target>
+            <option value="">选一块盘…</option>
+            ${options}
+            <option value="__new__">新建一块盘（手填）</option>
+            ${row.disk ? '<option value="__clear__">取消关联</option>' : ''}
+          </select>
+        </label>
+        <div class="hd-disk-new" data-hd-disk-new hidden>
+          <label class="hd-disk-field">SN（新建必填）<input data-hd-disk-serial placeholder="新盘的 SN"></label>
+          <label class="hd-disk-field">型号（新建）<input data-hd-disk-model placeholder="如 WD Red / Samsung 980"></label>
+          <label class="hd-disk-field">主机（新建）<input data-hd-disk-host placeholder="不填就跟卷所在主机一致"></label>
+        </div>
+        <div class="hd-disk-actions">
+          <button type="button" class="tv-mini" data-action="hd-disk-assign-save" data-hd-disk-key="${key}" data-hd-disk-label="${esc(row.label)}">保存</button>
+          <button type="button" class="tv-mini" data-action="hd-disk-assign-cancel">取消</button>
+        </div>
+      </div>`;
+  };
+  const body = `${filterBar}<div class="hd-store-list">${rows.map((row) => `<div class="hd-store-wrap" data-hd-store data-hd-store-row data-hd-name="${esc([
+    row.label, row.drive, row.volumeId, row.hostname, row.disk?.serial, row.disk?.model, row.dir,
+  ].filter(Boolean).join(' '))}" data-hd-tags="${esc((row.tags || []).join(' '))}">
+      <div class="hd-store hd-band-${row.band}" data-kind="${row.kind}"${row.dir ? ` data-dir="${esc(row.dir)}"` : ''}${row.volumeId ? ` data-volume="${esc(row.volumeId)}"` : ''}>
+        <div class="hd-store-name"><b>${esc(row.label)}</b><span class="hd-tag${row.kind === 'net' ? ' net' : ''}">${esc(row.tag)}</span>${row.local ? '<span class="hd-row-local">本机</span>' : ''}${row.kind === 'volume' && row.disk
+    ? `<span class="hd-row-disk" data-hd-row-disk="${esc(row.disk.serial || row.disk.model || row.disk.deviceId || '')}">盘 ${esc(row.disk.serial || row.disk.model || row.disk.deviceId || '未命名')}${row.disk.manual ? ' · 手建' : ''}</span>` : ''}</div>
+        <div class="hd-store-meta">${esc([
+          capacityText(row),
+          row.hostname,
+          row.drive,
+          row.quota,
+          row.kind === 'net' ? row.dir : '',
+        ].filter(Boolean).join(' · '))}</div>
+        ${pctHtml(row.percent, row.band)}
+      </div>
+      ${storageMetaHtml(row)}
+      ${assignBlock(row)}
+      ${detailHtml(view, row, row.kind === 'net' ? [] : diskExtraFields(row))}
+    </div>`).join('')}</div>
+    <p class="tier-note" data-hd-store-empty hidden>没有匹配的存储：换个名字，或者把标签调回「全部标签」。</p>
+    <p class="tier-note">卷与网盘在同一张清单里：网盘没有盘符、容量靠手填，所以「剩多少」能算才算，算不出来写「?」。
+    点任意一行展开详情：数据来源、上报时间与记录里的全部字段；改名入口在下面的块与完整面板。
+    没有对应磁盘的卷可以在行上「指定磁盘」：归到已有盘，或者磁盘列表里没有记录时手建一块；
+    指定写数据组的 <code>${esc(VOLUME_DISK_MAP_PATH)}</code>，不改遥测，重新归并也不会被冲掉。
+    标签与笔记存在数据组的 <code>host-disks/storage-meta.json</code>。</p>`;
+  return { title: '所有存储', hint: bits.join(' · '), body };
+}
+
+function aliasSpec(view) {
+  const rows = view.aliasRows;
+  const parts = view.partitionRows;
+  if (!rows.length && !parts.length) {
+    return {
+      title: '卷别名 / 分区别名',
+      hint: '',
+      body: `<p class="tier-note">还没有起过别名。别名在完整面板里改（卷别名、分区别名两块）；
+        改完这里会跟着变，层位设置里的存储名字也会跟着变。</p>`,
+    };
+  }
+  const chips = rows.map((row) => `<div class="hd-alias">
+      <b>${esc(row.alias)}</b><span class="hd-alias-sub">→ ${esc(row.volumeId)}</span>
+    </div>`).join('');
+  const partChips = parts.map((row) => `<div class="hd-alias">
+      <b>${esc(row.alias)}</b><span class="hd-alias-sub">→ ${esc(row.key.replace('/partition/', ''))}</span>
+    </div>`).join('');
+  return {
+    title: '卷别名 / 分区别名',
+    hint: `${rows.length} 卷 · ${parts.length} 分区`,
+    body: `${rows.length ? `<div class="hd-aliases">${chips}</div>` : '<p class="tier-note">卷还没有别名。</p>'}
+      ${parts.length ? `<div class="hd-aliases">${partChips}</div>` : ''}`,
+  };
+}
+
+/**
+ * 「按树看」：原来「主机磁盘（数据组）」是单独一页，入口挂在侧栏和此电脑卡片上。
+ * 那页看的是同一份记录，收进这一页只留一个入口最省事——树仍然按数据组里的层级点，
+ * 只是不再单开一页、也不在侧栏里跟概览抢位置。
+ */
+function treeSpec(view) {
+  const hosts = view.hosts.length;
+  const disks = view.stats.disks;
+  const live = view.from === 'telemetry';
+  return {
+    title: '按树看',
+    hint: live ? '树读数据组文档；实时归并只覆盖这一页' : '主机 → 盘 → 卷 → 目录',
+    body: `<p class="tier-note">上面是账，这里是分层点：从主机点进盘、卷，再看卷里的目录结构与文件列表——
+      只读，不碰本机磁盘。${hosts ? `现在是 ${hosts} 台主机 / ${disks} 块盘。` : '记录没读到，树里也只有网盘那部分能看。'}
+      ${live ? '目录树仍按数据组里的 <code>host-disks.v2.json</code> 走，不跟着这一页的实时归并变；要树也看到新盘，得在完整面板写回一次。' : ''}</p>
+      <button type="button" class="tv-mini" data-action="hd-open-tree" title="按数据组里的 host-disks 文档逐层浏览（只读）">打开目录树（只读）</button>`,
+  };
+}
+
+const FILE_KIND_LABELS = {
+  detail: '主机明细',
+  disk: 'SMART 盘',
+  heartbeat: '心跳',
+  'node-control': '控制节点',
+};
+
+function filesSpec(view) {
+  const files = Array.isArray(view.sources?.files) ? view.sources.files : [];
+  const structFiles = Array.isArray(view.sources?.structFiles) ? view.sources.structFiles : [];
+  const total = files.length + structFiles.length;
+  const fileRow = (name, extra = '') => `<div class="hd-file"><code>${esc(name)}</code>${extra ? `<span>${esc(extra)}</span>` : ''}</div>`;
+  const ufs = files.length
+    ? `<div class="hd-file-group"><b>设备上报 · ufs-nodes/（${files.length}）</b>
+        ${files.map((file) => fileRow(`ufs-nodes/${file.name}`, [
+          FILE_KIND_LABELS[file.kind] || file.kind || '',
+          file.hostname || '',
+          file.identity || '',
+        ].filter(Boolean).join(' · '))).join('')}</div>`
+    : '<div class="hd-file-group"><b>设备上报 · ufs-nodes/</b><p class="tier-note">这次没读到（没连组 / 没 RS 凭据），下面的来源是数据组文档或本机缓存。</p></div>';
+  const struct = structFiles.length
+    ? `<div class="hd-file-group"><b>清单卷 · struct/（${structFiles.length}）</b>
+        ${structFiles.map((file) => fileRow(file.name, file.volumeId || '')).join('')}</div>`
+    : '<div class="hd-file-group"><b>清单卷 · struct/</b><p class="tier-note">这次没读到清单分片，卷只来自遥测或文档。</p></div>';
+  return {
+    title: '读到的 JSON 文件',
+    hint: `${total} 份`,
+    body: `<p class="tier-note">这一页显示的内容逐项对得上文件：主机与盘来自 <code>ufs-nodes/</code> 的设备上报，
+      卷清单来自数据组的 <code>struct/</code>，人工标签 / 笔记在 <code>${esc('host-disks/storage-meta.json')}</code>。
+      卷归哪块盘（含手建盘）在 <code>${esc(VOLUME_DISK_MAP_PATH)}</code>；点某一行详情里的「数据来源」就是它的具体文件名。</p>
+      ${ufs}${struct}
+      <div class="hd-file-group"><b>人工标注 / 指定</b>${fileRow('host-disks/storage-meta.json', '标签 / 笔记，写回数据组')}${fileRow(VOLUME_DISK_MAP_PATH, '卷归哪块盘（含手建盘），写回数据组')}</div>`,
+  };
+}
+
+function notesSpec(view) {
+  const notes = view.notes.filter(Boolean);
+  const live = view.from === 'telemetry';
+  return {
+    title: '这份记录从哪来',
+    hint: '',
+    body: `${live
+      ? `<p class="tier-note">这一页打开时直接读 RemoteStorage 账户根下的 <code>ufs-nodes/</code>
+        （设备上报的 <code>*.json</code>），现场归并成主机 / 盘 / 卷，只用于显示，不写回数据组；
+        读不到才退到数据组里的 <code>${esc(view.path)}</code>。</p>`
+      : `<p class="tier-note">文件位置 <code>${esc(view.path)}</code>，属于数据同步组里的 host-disks 文档；
+        这一页只读，不写盘。</p>`}
+      <p class="tier-note">要改东西（识别 SN 映射、卷别名、分区别名、写回组）点顶部<b>打开完整面板</b>——
+      那边还是原来那个管理窗口，改完写回，这一页刷新就能看到。</p>
+      ${notes.map((note) => `<p class="tier-note tier-warn">${esc(note)}</p>`).join('')}`,
+  };
+}
+
+/** 一个块：`<details>` 折叠，标题在 summary 上；收没收起按上次记下的状态来。 */
+function foldBlock(view, spec) {
+  const folded = view.folded || HOST_DISKS_FOLD_DEFAULT;
+  const collapsed = Boolean(folded[spec.name]);
+  const hint = spec.hint ? `<span class="tier-hint-inline">${esc(spec.hint)}</span>` : '';
+  return `<details class="tier-block hd-fold" data-hd-block="${spec.name}" data-hd-fold="${spec.name}"${collapsed ? '' : ' open'}>
+      <summary class="hd-fold-sum"><span class="hd-fold-caret" aria-hidden="true"></span><span class="tier-block-title">${esc(spec.title)}</span>${hint}</summary>
+      <div class="hd-fold-body">${spec.body}</div>
+    </details>`;
+}
+
+export function hostDisksPageBlocks(view) {
+  const specs = [
+    { name: 'stats', ...statsSpec(view) },
+    { name: 'storages', ...storagesSpec(view) },
+    { name: 'disks', ...diskSpec(view) },
+    { name: 'hosts', ...hostsSpec(view) },
+    { name: 'netdrives', ...netdrivesSpec(view) },
+    { name: 'aliases', ...aliasSpec(view) },
+    { name: 'tree', ...treeSpec(view) },
+    { name: 'files', ...filesSpec(view) },
+    { name: 'notes', ...notesSpec(view) },
+  ];
+  const blocks = {};
+  for (const spec of specs) blocks[spec.name] = foldBlock(view, spec);
+  return blocks;
+}
+
+export function hostDisksPageSidebar(view) {
+  const netCount = Array.isArray(view.netdrives) ? view.netdrives.length : 0;
+  const netLine = netCount ? `${netCount} 个网盘登记` : '还没登记网盘';
+  if (!view.doc) {
+    return `<div class="side-title">主机磁盘</div>
+      <div class="side-empty">没读到主机磁盘记录</div>
+      <div class="side-empty">${esc(view.error)}</div>
+      <div class="side-empty">${esc(netLine)}</div>
+      <div class="side-empty">先在完整面板里读一次并写回，再刷新这一页</div>
+      <div class="side-item" data-action="tier-config"><span class="icon icon-dir"></span>分层配置（用这份清单）</div>
+      <div class="side-item" data-action="layout"><span class="icon icon-dir"></span>分层落点</div>`;
+  }
+  const stats = view.stats;
+  const fromText = view.from === 'cache'
+    ? '本机缓存'
+    : view.from === 'group'
+      ? '数据组'
+      : view.from === 'telemetry' ? '设备上报 · 实时归并' : (view.from || '未知');
+  return `<div class="side-title">主机磁盘</div>
+    <div class="side-empty">${esc(`${stats.hosts} 主机 · ${stats.disks} 盘 · ${stats.volumes} 卷`)}</div>
+    <div class="side-empty">${esc(netLine)}</div>
+    <div class="side-empty">${esc(stats.orphans ? `${stats.orphans} 个卷未归属主机` : '所有卷都归到了主机')}</div>
+    <div class="side-empty">${esc(view.at ? `${fromText} · ${when(view.at)}` : fromText)}</div>
+    <div class="side-empty">只读；改别名与写回在完整面板</div>
+    <div class="side-item" data-action="tier-config"><span class="icon icon-dir"></span>分层配置（用这份清单）</div>
+    <div class="side-item" data-action="layout"><span class="icon icon-dir"></span>分层落点</div>`;
+}
+
+export function renderHostDisksPageHtml(view) {
+  const blocks = hostDisksPageBlocks(view);
+  const subBits = [];
+  if (view.doc) subBits.push(`读到 ${when(view.at)}`);
+  else subBits.push('记录没读到');
+  if (view.netdrives?.length) subBits.push(`网盘 ${view.netdrives.length} 个`);
+  const tools = `<div class="stage-tools tier-tools">
+      <span class="tier-tools-title">主机磁盘管理</span>
+      <span class="tier-tools-sub">${esc(subBits.join(' · '))}</span>
+      <button type="button" class="tv-mini" data-action="hd-page-refresh" title="重新读数据组里的 host-disks 文档与网盘登记">重新读取</button>
+      <button type="button" class="tv-mini" data-action="hd-open-panel" title="打开原来的管理面板：识别 SN、改别名、写回数据组">打开完整面板</button>
+    </div>`;
+  return `${tools}<div class="stage-scroll tier-scroll">
+      ${HOST_DISKS_PAGE_BLOCKS.map((name) => blocks[name] || '').join('')}
+    </div>`;
+}
+
+
+
+

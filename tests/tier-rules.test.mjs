@@ -19,7 +19,7 @@ import {
   removeTierAlias,
   fillTierMatrix,
 } from '../web/tier-actions.js';
-import { renderTierHtml, tierBlocks } from '../web/tier-view.js';
+import { renderTierHtml, renderConfigHtml, configBlocks, tierBlocks } from '../web/tier-view.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -255,30 +255,18 @@ test('resolveSpec：旧字符串形式仍退回 normal（不因为改成可配�
   assert.ok(spec.rulePath.some((item) => item.includes('unknownCell:archive.migration->normal.migration')));
 });
 
-test('renderTierHtml：矩阵面板可展开编辑，并提示缺格', async () => {
+test('renderConfigHtml：矩阵面板可展开编辑，并提示缺格', async () => {
   const before = await rawConfig();
   delete before.ruleEngine.baseMatrix.normal.rare;
   const model = matrixModel({ rawConfig: before });
-  const html = renderTierHtml({
+  const html = renderConfigHtml({
+    path: 'tier/config/tier-config.json',
+    connected: true,
+    sync: null,
+    degraded: [],
     missingConfig: false,
     generatedAt: 1700000000000,
     matrix: model,
-    cards: {
-      stage: { tier: 'Stage', disks: [], worstPercent: -1, warnPercent: 80 },
-      queue: { total: 0, executable: 0, groups: 0, overdue: 0, pendingLanded: false },
-      online: { total: 0, online: 0 },
-      verify: { anomalies: 0 },
-      fleet: null,
-    },
-    alerts: [],
-    degraded: [],
-    fleet: null,
-    devices: [],
-    queue: [],
-    groups: [],
-    files: [],
-    summary: { files: 0, bytes: 0, byStatus: {}, byTier: {}, violations: 0 },
-    tiers: [],
     editor: null,
   });
 
@@ -391,33 +379,21 @@ test('resolveSpec：只打 ARCHIVE 的文件按别名映射的格子落副本，
   assert.ok(spec.rulePath.some((item) => item === 'base:normal.rare'), spec.rulePath.join(','));
 });
 
-test('matrixModel / renderTierHtml：别名区能看能改，四个维度都有下拉', async () => {
+test('matrixModel / renderConfigHtml：别名区能看能改，四个维度都有下拉', async () => {
   const before = await rawConfig();
   before.labels.aliases = { ARCHIVE: ['ret:normal', 'use:rare'] };
   const model = matrixModel({ rawConfig: before });
   assert.deepEqual(model.aliases, [{ alias: 'ARCHIVE', dims: { ret: 'normal', use: 'rare', size: '', sec: '' }, raw: ['ret:normal', 'use:rare'] }]);
   assert.deepEqual(model.dimValues.ret, ['hard', 'normal', 'easy']);
 
-  const html = renderTierHtml({
+  const html = renderConfigHtml({
+    path: 'tier/config/tier-config.json',
+    connected: true,
+    sync: null,
+    degraded: [],
     missingConfig: false,
     generatedAt: 1700000000000,
     matrix: model,
-    cards: {
-      stage: { tier: 'Stage', disks: [], worstPercent: -1, warnPercent: 80 },
-      queue: { total: 0, executable: 0, groups: 0, overdue: 0, pendingLanded: false },
-      online: { total: 0, online: 0 },
-      verify: { anomalies: 0 },
-      fleet: null,
-    },
-    alerts: [],
-    degraded: [],
-    fleet: null,
-    devices: [],
-    queue: [],
-    groups: [],
-    files: [],
-    summary: { files: 0, bytes: 0, byStatus: {}, byTier: {}, violations: 0 },
-    tiers: [],
     editor: null,
   });
   assert.ok(html.includes('标签别名'), '缺别名区块');
@@ -457,17 +433,69 @@ function blankView(over = {}) {
   };
 }
 
-test('tierBlocks：每块自带 data-tier-block，规则/标签/别名拆成三个能分别替换的块', async () => {
+test('renderConfigHtml：配置页把「写进去」和「推上去」分开说', () => {
+  const base = {
+    path: 'tier/config/tier-config.json',
+    connected: true,
+    degraded: [],
+    missingConfig: false,
+    generatedAt: 1700000000000,
+    editor: null,
+    matrix: null,
+  };
+  const pending = renderConfigHtml({ ...base, sync: { at: 1700000000000, synced: false, reason: '后端离线' } });
+  assert.ok(pending.includes('保存与同步'));
+  assert.ok(pending.includes('还没推送'));
+  assert.ok(pending.includes('后端离线'), '失败原因要写出来，不能只说「失败了」');
+  assert.ok(pending.includes('tier/config/tier-config.json'), '要写清写到哪儿');
+
+  const synced = renderConfigHtml({ ...base, sync: { at: 1700000000000, synced: true, reason: '' } });
+  assert.ok(synced.includes('已写入并推送到远端'));
+  assert.ok(!synced.includes('还没推送'));
+  const never = renderConfigHtml({ ...base, sync: null });
+  assert.ok(never.includes('这一次还没保存过'));
+});
+
+test('tierBlocks：看板只留评估块，配置编辑已经搬到独立页', async () => {
   const model = matrixModel({ rawConfig: await rawConfig() });
   const blocks = tierBlocks(blankView({ matrix: model }));
   assert.deepEqual(Object.keys(blocks).sort(),
-    ['alerts', 'alias', 'cards', 'devices', 'editor', 'fleet', 'groups', 'labels', 'layout', 'queue', 'rebalance', 'reconcile', 'redundancy', 'retire', 'rules']);
+    ['alerts', 'cards', 'config', 'devices', 'fleet', 'groups', 'layout', 'queue', 'rebalance', 'reconcile', 'redundancy', 'retire']);
 
   for (const [name, html] of Object.entries(blocks)) {
     if (!html) continue;
     assert.ok(html.includes(`data-tier-block="${name}"`), `${name} 块缺自己的标识`);
     assert.ok(html.trimStart().startsWith('<div'), `${name} 必须是单根节点，否则替换时会带走邻居`);
   }
+  // 配置编辑不在看板上：规则矩阵、标签取值、别名一个都不许再出现在这一页。
+  assert.ok(blocks.config.includes('打开分层配置'), '看板要留一个入口');
+  assert.ok(!blocks.config.includes('data-action="tier-rule-open"'), '看板不再画矩阵');
+  assert.ok(!blocks.devices.includes('标签取值'));
+});
+
+test('configBlocks：五块配置各自成块，能分别替换', async () => {
+  const model = matrixModel({ rawConfig: await rawConfig() });
+  const blocks = configBlocks({
+    path: 'tier/config/tier-config.json',
+    connected: true,
+    sync: null,
+    degraded: [],
+    missingConfig: false,
+    generatedAt: 1700000000000,
+    matrix: model,
+    editor: null,
+  });
+  assert.deepEqual(Object.keys(blocks), ['sync', 'editor', 'rules', 'legend', 'labels', 'alias']);
+  for (const [name, html] of Object.entries(blocks)) {
+    if (!html) continue;
+    assert.ok(html.includes(`data-tier-block="${name}"`), `${name} 块缺自己的标识`);
+    assert.ok(html.trimStart().startsWith('<div'), `${name} 必须是单根节点`);
+  }
+  assert.ok(blocks.rules.includes('规则矩阵'));
+  // 矩阵标签（四维释义）单独一块：改矩阵时不该把释义一起冲掉。
+  assert.ok(blocks.legend.includes('矩阵标签'));
+  assert.ok(blocks.legend.includes('保留等级'));
+  assert.ok(!blocks.rules.includes('保留等级（这个文件值不值得留）'));
   // 三块各管一段：替换矩阵不能把标签取值和别名一起冲掉。
   assert.ok(!blocks.rules.includes('标签取值'));
   assert.ok(!blocks.rules.includes('标签别名'));

@@ -51,7 +51,17 @@ export function placementPolicy(diskId, config) {
  * `letterByVolume` 是 `Map<volumeId, 'D'>`，`volumeUsage` 是 hostinfo 的 `{ D: {sizeBytes, freeBytes, usedPercent} }`。
  * 拿不到遥测时三项都是 null —— 调用方据此走「未知容量」分支，不用 0 冒充。
  */
-export function capacityOf(diskId, { letterByVolume, volumeUsage } = {}) {
+export function capacityOf(diskId, { letterByVolume, volumeUsage, netCapacity } = {}) {
+  const id = str(diskId);
+  if (id.startsWith('net:')) {
+    return netCapacity?.get?.(id) || {
+      diskId: id,
+      letter: '',
+      sizeBytes: null,
+      freeBytes: null,
+      usedPercent: null,
+    };
+  }
   const bare = bareId(diskId);
   const letter = letterByVolume?.get?.(bare) || letterByVolume?.get?.(str(diskId)) || '';
   const row = letter ? (volumeUsage?.[letter] || volumeUsage?.[`${letter}:`]) : null;
@@ -157,9 +167,9 @@ export function assessDisk({ diskId, capacity, needBytes = 0, policy } = {}) {
  */
 export function rankDisks(disks, ctx = {}) {
   const list = Array.isArray(disks) ? disks : [];
-  const { needBytes = 0, capacity, policyOf, letterByVolume, volumeUsage } = ctx;
+  const { needBytes = 0, capacity, policyOf, letterByVolume, volumeUsage, netCapacity } = ctx;
   const rows = list.map((diskId, index) => {
-    const cap = capacity || capacityOf(diskId, { letterByVolume, volumeUsage });
+    const cap = capacity || capacityOf(diskId, { letterByVolume, volumeUsage, netCapacity });
     const policy = typeof policyOf === 'function' ? policyOf(diskId) : ctx.policy;
     const row = assessDisk({ diskId, capacity: cap, needBytes, policy });
     // 0 = 正常可选，1 = 勉强能放（超水位），2 = 放不下
@@ -392,6 +402,9 @@ export function planRebalance({
     const sourceKey = physical(source.diskId);
     const candidates = (devicesByTier.get(source.tier) || [])
       .filter((device) => device.diskId !== source.diskId)
+      // 网盘可以进层位、参与容量评估，但再平衡执行器只会写本机盘；
+      // 目标必须有盘符，否则计划会生成“挪到空盘符”的假动作。
+      .filter((device) => device.movable !== false && str(device.letter))
       .filter((device) => {
         const key = physical(device.diskId);
         return !key || key !== sourceKey;

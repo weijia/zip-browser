@@ -9,6 +9,10 @@
 // 连接就绪/重连时按 updatedAt 决定谁赢：远端新则采用，本地新则推上去。
 // 「本次浏览显示隐藏目录」是会话开关，不写 localStorage，也不进数据组。
 
+import { HIDE_TAG } from './tags/constants.js';
+
+export { HIDE_TAG };
+
 const KEY_CUSTOM = 'zb-hidden-dirs:custom';
 const KEY_DISABLED = 'zb-hidden-dirs:disabled';
 const KEY_UPDATED = 'zb-hidden-dirs:updatedAt';
@@ -17,7 +21,6 @@ const KEY_UPDATED = 'zb-hidden-dirs:updatedAt';
 export const HIDDEN_DIRS_DATA_PATH = '/hidden-dirs.json';
 
 /** 特殊标签：打在磁盘（卷）、目录或文件上都按隐藏处理。 */
-export const HIDE_TAG = 'hide';
 
 export function isHideTag(tag) {
   return String(tag ?? '').trim().toLowerCase() === HIDE_TAG;

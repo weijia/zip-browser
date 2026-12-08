@@ -17,6 +17,8 @@ import {
   pickPlacement,
   rankDisks,
 } from './tier-placement.js';
+import { parseQuotaSize } from './tier-storage.js';
+import { isNetRef, netDirOf } from './storage-ref.js';
 
 export { capacityOf, placementPolicy, planRebalance, planRedundancy };
 
@@ -678,6 +680,7 @@ export function diffSpec(spec, copyIndex, config, ctx = {}) {
       needBytes: num(spec.size, 0),
       letterByVolume: ctx.letterByVolume,
       volumeUsage: ctx.volumeUsage,
+      netCapacity: ctx.netCapacity,
       policyOf: (diskId) => placementPolicy(diskId, cfg),
     };
     for (let index = 0; index < need; index += 1) {
@@ -791,6 +794,25 @@ export function composeTierView(input = {}) {
     onlineDiskIds.add(`vol:${str(volumeId)}`);
   }
   const diffs = [];
+  // 网盘登记里的手填容量：net: 目标没有盘符遥测，但选盘 / 水位也要有同一套容量口径。
+  const netCapacity = new Map();
+  const netLabels = new Map();
+  for (const entry of asArray(input.netDrives)) {
+    const dir = str(entry?.dir).trim();
+    if (!dir) continue;
+    const ref = `net:${dir}`;
+    const sizeBytes = parseQuotaSize(str(entry?.total)) || null;
+    const freeBytes = parseQuotaSize(str(entry?.free));
+    const usedPercent = sizeBytes && freeBytes != null ? 1 - freeBytes / sizeBytes : null;
+    netCapacity.set(ref, {
+      diskId: ref,
+      letter: '',
+      sizeBytes,
+      freeBytes,
+      usedPercent,
+    });
+    netLabels.set(ref, str(entry?.label || entry?.name || entry?.email || dir).trim() || dir);
+  }
   const physicalMap = physicalDiskOf(input.hostInfo);
   const physicalOfDisk = (diskId) => physicalMap.get(bareDiskId(diskId).toLowerCase()) || null;
   // 选盘要按真实剩余空间算，所以把「卷 → 盘符」「盘符 → 容量」也带进 diff。
@@ -814,9 +836,10 @@ export function composeTierView(input = {}) {
       physicalOf: physicalOfDisk,
       letterByVolume,
       volumeUsage,
+      netCapacity,
     }));
   }
-  const view = dashboardView({ config, diffs, hostInfo: input.hostInfo, copyIndex: index, generatedAt: input.generatedAt, fleet, layoutByLetter: input.layoutByLetter, redundancyExistence: input.redundancyExistence, sourceExistence: input.sourceExistence });
+  const view = dashboardView({ config, diffs, hostInfo: input.hostInfo, netCapacity, netLabels, copyIndex: index, generatedAt: input.generatedAt, fleet, layoutByLetter: input.layoutByLetter, redundancyExistence: input.redundancyExistence, sourceExistence: input.sourceExistence });
   view.degraded = [...new Set([...degraded, ...view.degraded])];
   view.bundles = bundles;
   view.configErrors = config.errors;
@@ -1116,7 +1139,8 @@ export function copyActionState({ spec, action, letterByVolume } = {}) {
   else if (kind === 'zip') blockers.push('来源是压缩包内条目，无法直接复制');
   else if (kind === 'volume' && !letters.get(str(source?.volumeId))) blockers.push('源卷不在本机（未挂载）');
   else if (kind !== 'volume' && kind !== 'local') blockers.push(`不支持的来源类型：${kind || '未知'}`);
-  if (!targetVolumeId) blockers.push('目标不是可写的卷标识');
+  if (isNetRef(targetDisk)) blockers.push('目标是网盘：层位副本上传通道尚未接入（配置已保存，执行前会拦下）');
+  else if (!targetVolumeId) blockers.push('目标不是可写的卷标识');
   else if (!letters.get(targetVolumeId)) blockers.push('目标盘不在本机（离线只排队）');
 
   const sourcePath = kind === 'volume'
@@ -1461,6 +1485,8 @@ export function dashboardView(input = {}) {
   const diffs = asArray(input.diffs);
   const summary = summarizeSpecs(diffs);
   const hostInfo = input.hostInfo || null;
+  const netCapacity = input.netCapacity instanceof Map ? input.netCapacity : new Map();
+  const netLabels = input.netLabels instanceof Map ? input.netLabels : new Map();
   const copyIndex = input.copyIndex || null;
   const fleet = input.fleet || null;
   // 卷 → 主机名：盘与层表要显示「这块盘在哪台机器上」
@@ -1564,25 +1590,32 @@ export function dashboardView(input = {}) {
     for (const diskId of tier.disks) {
       const props = diskProps(diskId, cfg);
       const policy = placementPolicy(diskId, cfg);
-      const letter = letterByVolume.get(bareDiskId(diskId)) || '';
-      const online = diskId.startsWith('net:') ? null : (hostInfo ? Boolean(letter) : null);
-      const usageRow = letter ? usage[letter] : null;
+      const net = isNetRef(diskId);
+      const letter = net ? '' : (letterByVolume.get(bareDiskId(diskId)) || '');
+      const online = net ? null : (hostInfo ? Boolean(letter) : null);
+      const usageRow = net ? (netCapacity.get(diskId) || null) : (letter ? usage[letter] : null);
+      const netSizeBytes = net ? (usageRow?.sizeBytes ?? null) : null;
+      const netFreeBytes = net ? (usageRow?.freeBytes ?? null) : null;
+      const netUsedPercent = net ? (usageRow?.usedPercent == null ? null : usageRow.usedPercent * 100) : null;
       devices.push({
         diskId,
         tier: tier.id,
         letter,
         // 盘符只是这块存储在本机的一种挂法：没盘符的网盘/挂载也要有个能认的名字，
         // 否则页面上只剩一串卷 id，看着像「盘符坏了」。
-        storageLabel: letter ? `${letter}:` : `存储 ${bareDiskId(diskId).slice(0, 8)}`,
+        storageLabel: net
+          ? (netLabels.get(diskId) || `网盘 ${netDirOf(diskId)}`)
+          : (letter ? `${letter}:` : `存储 ${bareDiskId(diskId).slice(0, 8)}`),
         online,
-        hostname: hostOfVolume.get(bareDiskId(diskId).toLowerCase()) || '',
+        hostname: net ? '' : (hostOfVolume.get(bareDiskId(diskId).toLowerCase()) || ''),
         physicalDisk: physicalOf(diskId),
         isSyncDisk: props.isSyncDisk,
         offsite: props.offsite,
         trust: mediaTrustOf(diskId, cfg),
-        usedPercent: usageRow ? num(usageRow.usedPercent, 0) * 100 : null,
-        sizeBytes: usageRow ? bytesOrNull(usageRow.sizeBytes) : null,
-        freeBytes: usageRow ? bytesOrNull(usageRow.freeBytes) : null,
+        movable: !net,
+        usedPercent: net ? netUsedPercent : (usageRow ? num(usageRow.usedPercent, 0) * 100 : null),
+        sizeBytes: net ? netSizeBytes : (usageRow ? bytesOrNull(usageRow.sizeBytes) : null),
+        freeBytes: net ? netFreeBytes : (usageRow ? bytesOrNull(usageRow.freeBytes) : null),
         // 这块盘自己的水位：页面要说清「为什么它已经不让写了」。
         maxPercent: policy.maxPercent,
         keepFreeBytes: policy.keepFreeBytes,

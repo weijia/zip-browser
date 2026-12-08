@@ -12,9 +12,11 @@ import { tagEntries, matchTagEntries, tagCounts, filterTagCounts, pickTagForQuer
 import { initVault, openVault, openVaultForPassword, saveZipPassword, getVaultSessionId, getDefaultPassword, openDefaultPasswordModal } from './vault.js';
 import { initManifestSync, scheduleSync, fetchLocalHostInfo, getDataGroupFs, getConnectedFs, getActiveDataGroup, waitForDataGroupFs, syncState } from './manifest-sync.js';
 import { readUfsTags, setUfsNodeTags, setUfsNodesTags, readNetDriveTags, setNetDriveTag, setNetDriveTags, readVolumeTags, setVolumeTags } from './tags-sharded.js';
+import { PUBLIC_TAG, PUBLIC_TARGET_TAG } from './tags/constants.js';
+import { loadStorageMeta } from './storage-meta-store.js';
 import { installPublisherCommand, runPublicPublish, readPublishHistory, setPublicTarget, resolveSource as ufsResolveSource, volumeLetters as ufsVolumeLetters } from './ufs-public-publisher.js';
 import { initDriveCache } from './drive-cache.js';
-import { initTierDashboard, renderTierDashboard, renderLayoutPage } from './tier-dashboard.js';
+import { initTierDashboard, renderTierDashboard, renderLayoutPage, renderConfigPage, renderHostDisksPage } from './tier-dashboard.js';
 import { initManifestVolumeImport } from './manifest-volume-import.js';
 import { initHostDisksPanel, hostDisksCacheInfo, hostDisksCachedDoc, cacheHostDisksDoc, restoreHostDisksFromCache, writeHostDisksDoc, rememberManualSerial } from './host-disks-panel.js';
 import { loadHostDisksDoc, describeVirtual, describeTreePath, treePath, probeVolumeSources, readHideNoDisk, writeHideNoDisk, invalidateHostDisksDoc, volumeAliasesFor, setLocalVolumeAlias, applyManualDiskSerial, readPendingSerials, addPendingSerial, clearPendingSerial, applyDerivedSerials, attachVolumeAliases, partitionAliasesFor, setLocalPartitionAlias } from './host-disks-browser.js';
@@ -179,7 +181,7 @@ let mtimeSort = (() => {
 })();
 const state = { index: 0, depth: 0, target: { kind: 'drives' } };
 let crumbTargets = [];
-let hdCrumbParts = [{ label: '主机磁盘（数据组）', path: '' }];
+let hdCrumbParts = [{ label: '按树看', path: '' }];
 
 // 手机端行操作菜单：把一行里被 CSS 收起的按钮原样搬到底部面板，
 // 复用原有 data-action 事件委托，不复制任何业务逻辑。
@@ -1036,7 +1038,7 @@ const ufsLocalTagsByPath = new Map();
 function ufsTagChipsHtml(tags) {
   if (!Array.isArray(tags) || !tags.length) return '';
   return tags
-    .map((tag) => `<span class="tz-manual tz-ufs${tag === 'public' ? ' tz-public' : ''}" title="来自 /ufs/ 快照的标签（在 UFS 树页里改）">${esc(tag)}</span>`)
+    .map((tag) => `<span class="tz-manual tz-ufs${tag === PUBLIC_TAG ? ' tz-public' : ''}" title="来自 /ufs/ 快照的标签（在 UFS 树页里改）">${esc(tag)}</span>`)
     .join('');
 }
 
@@ -1667,13 +1669,20 @@ function renderCrumbs(target) {
   const parts = [{ label: rootLabel, target: { kind: 'drives' } }];
 
   if (target.kind === 'hd') {
+    // 目录树只有一个入口：主机磁盘管理页里的「按树看」，所以面包屑也从那一页下来。
+    parts.push({ label: '主机磁盘管理', target: { kind: 'host-disks' } });
     for (const part of hdCrumbParts) parts.push({ label: part.label, target: { kind: 'hd', path: part.path } });
   } else if (target.kind === 'tags') {
     parts.push({ label: '标签视图' });
   } else if (target.kind === 'tier') {
     parts.push({ label: '分层存储' });
+  } else if (target.kind === 'tier-config') {
+    parts.push({ label: '分层配置' });
   } else if (target.kind === 'layout') {
     parts.push({ label: '分层落点' });
+  } else if (target.kind === 'host-disks') {
+    parts.push({ label: '分层配置', target: { kind: 'tier-config' } });
+    parts.push({ label: '主机磁盘管理' });
   } else if (target.kind === 'ufs') {
     parts.push({ label: 'UFS 虚拟网盘', target: { kind: 'ufs', path: UFS_ROOT } });
     const year = /^\/ufs\/(\d{4})/.exec(target.path || '')?.[1];
@@ -1710,9 +1719,11 @@ function renderCrumbs(target) {
     zip: '压缩包内',
     preview: '文件预览',
     'file-detail': '文件详情',
-    hd: '数据组视图',
+    hd: '按树看',
     tags: '标签视图',
     tier: '分层存储',
+    'tier-config': '分层配置',
+    'host-disks': '主机磁盘管理',
   };
   $('mode').textContent = modeLabels[target.kind]
     || ((target.kind === 'ufs' || target.kind === 'ufs-tree') ? 'UFS 虚拟网盘' : (LABELS.mode || '本地磁盘'));
@@ -2075,7 +2086,7 @@ async function refreshNetDriveTags(entries) {
 
 function syncPublicTargets() {
   publicTargets = new Set([...netDriveTagsCache]
-    .filter(([, tags]) => tags.includes('public_target'))
+    .filter(([, tags]) => tags.includes(PUBLIC_TARGET_TAG))
     .map(([dir]) => dir));
 }
 let ufsTreeView = null;
@@ -2218,7 +2229,7 @@ function ufsListTagChips(tags) {
   const list = Array.isArray(tags) ? tags : [];
   if (!list.length) return '';
   const chips = list.map((tag) => {
-    const cls = tag === 'public' ? 'tz-manual tz-public' : 'tz-manual';
+    const cls = tag === PUBLIC_TAG ? 'tz-manual tz-public' : 'tz-manual';
     return `<span class="${cls}">${esc(tag)}</span>`;
   }).join('');
   return `<span class="row-tags ufs-list-tags" title="整份快照标签：${esc(list.join('、'))}">${chips}</span>`;
@@ -3061,7 +3072,7 @@ function openUfsHashFailedDialog() {
 }
 
 function ufsTagChip(tag, rel) {
-  const cls = tag === 'public' ? 'tz-manual tz-public' : 'tz-manual';
+  const cls = tag === PUBLIC_TAG ? 'tz-manual tz-public' : 'tz-manual';
   return `<span class="${cls}">${esc(tag)}<button type="button" class="tz-x" data-action="ufs-tag-remove" data-rel="${esc(rel)}" data-tag="${esc(tag)}" title="移除这个标签">×</button></span>`;
 }
 
@@ -3559,10 +3570,13 @@ async function removeUfsById(id) {  const fs = getDataGroupFs();
 
 async function renderDrives(seq) {
   hiddenDirItemsHere = []; // 磁盘视图没有当前目录可打开
-  const [{ drives, networkDrives }, hdState] = await Promise.all([
+  const [{ drives, networkDrives }, hdState, metaState] = await Promise.all([
     api('/api/drives'),
     loadHostDisksDoc(),
+    // 主机磁盘管理页打的标签在 storage-meta 里：此电脑也读同一份，两页看到的是一套。
+    loadStorageMeta().catch(() => ({ map: {} })),
   ]);
+  const driveMeta = metaState?.map || {};
   // 本机卷身份不参与这个 await：/api/hostinfo 要跑 PowerShell + vol，慢的时候能把「此电脑」拖住几秒。
   // 先用缓存里的值渲染，取到之后再补到卡片/侧栏上（冷启动时预热点已经在后台拉过一次）。
   const hostInfo = localHostCache.value;
@@ -3573,10 +3587,16 @@ async function renderDrives(seq) {
   const registered = Array.isArray(networkDrives) ? networkDrives : [];
   await refreshNetDriveTags(registered).catch(() => {});
   syncPublicTargets();
-  const hdDoc = hdState.doc;
-  const hdMeta = hdDoc
-    ? `主机 ${hdDoc.hosts?.length || 0} · 卷 ${hdDoc.volumes?.length || 0}${hdDoc.generatedAt ? ` · 更新 ${esc(hdDoc.generatedAt)}` : ''}`
-    : '未写回数据组（点顶部「主机磁盘」读取并写回）';
+  // 主机磁盘管理页里的标签 / 笔记（storage-meta）：此电脑只显示标签，笔记放 title 里，不占版面。
+  const driveMetaTagsHtml = (key, existing = []) => {
+    const entry = driveMeta[key];
+    const tags = (Array.isArray(entry?.tags) ? entry.tags : [])
+      .filter((tag) => !(existing || []).includes(tag));
+    if (!tags.length) return '';
+    const title = entry?.note ? ` title="${esc(entry.note)}"` : '';
+    const chips = tags.map((tag) => `<span class="drive-meta-tag${tag === PUBLIC_TARGET_TAG ? ' public' : ''}">${esc(tag)}</span>`).join('');
+    return `<div class="drive-meta-tags"${title}>${chips}</div>`;
+  };
   const mounts = HOST.drivesMode === 'mounts';
   // 卷标签在数据组里，先等它们读到再决定是否隐藏；否则首屏会闪一下再消失。
   const volumeIdOf = (drive) => drive?.volumeId
@@ -3604,7 +3624,7 @@ async function renderDrives(seq) {
       return `<div class="drive-card${lowSpace ? ' drive-low' : ''}" data-action="drive" data-path="${esc(drive.path)}" data-name="${esc(label)}">
         <div class="drive-head"><span class="drive-letter"><span class="icon icon-dir"></span></span><span class="drive-name">${esc(label)}</span></div>
         <div class="drive-bar"><div style="width:${used ?? 0}%"></div></div>
-        <div class="drive-meta">${drive.total ? `${formatSize(drive.free)} 可用 / ${formatSize(drive.total)}` : '容量未知'}${usedText ? ` · <span class="drive-used">${usedText}</span>` : ''} · ${esc(drive.kind || '存储')}<br><code>${esc(drive.path || '')}</code>${volumeID}</div>
+        <div class="drive-meta">${drive.total ? `${formatSize(drive.free)} 可用 / ${formatSize(drive.total)}` : '容量未知'}${usedText ? ` · <span class="drive-used">${usedText}</span>` : ''} · ${esc(drive.kind || '存储')}<br><code>${esc(drive.path || '')}</code>${volumeID}${driveMetaTagsHtml(`vol:${String(drive.volumeId || localVolumeId || '').trim()}`)}</div>
       </div>`;
     }
     const kindClass = drive.kind === '可移动' ? ' removable' : (drive.kind === '网络映射' ? ' network' : '');
@@ -3618,7 +3638,7 @@ async function renderDrives(seq) {
     return `<div class="drive-card${lowSpace ? ' drive-low' : ''}" data-action="drive" data-path="${esc(drive.path)}" data-name="${esc(label)}" data-drive-letter="${esc(letter)}"${cardTitle}>
       <div class="drive-head"><span class="drive-letter${kindClass}">${drive.letter}:</span><span class="drive-name">${esc(label)}</span></div>
       <div class="drive-bar"><div style="width:${used ?? 0}%"></div></div>
-      <div class="drive-meta">${drive.total ? `${formatSize(drive.free)} 可用 / ${formatSize(drive.total)}` : '容量未知'}${usedText ? ` · <span class="drive-used">${usedText}</span>` : ''} · ${esc(drive.kind)}${volumeTag}</div>
+      <div class="drive-meta">${drive.total ? `${formatSize(drive.free)} 可用 / ${formatSize(drive.total)}` : '容量未知'}${usedText ? ` · <span class="drive-used">${usedText}</span>` : ''} · ${esc(drive.kind)}${volumeTag}${driveMetaTagsHtml(`vol:${String(drive.volumeId || localVolumeId || '').trim()}`)}</div>
     </div>`;
   }).join('');
 
@@ -3640,15 +3660,12 @@ async function renderDrives(seq) {
     return `<div class="drive-card network-storage${canOpen ? '' : ' net-static'}"${canOpen ? ` data-action="drive" data-path="${esc(item.path)}"` : ''} title="${canOpen ? '点击进入该网盘的本地缓存目录' : '登记的网络存储信息'}">
       <div class="drive-head"><span class="drive-letter net">网</span><span class="drive-name" title="${esc(name)}">${esc(name)}</span><button type="button" class="net-edit dc-mini" data-action="net-drive-edit" data-dir="${esc(item.dir)}" title="编辑这个网盘的信息">编辑</button><button type="button" class="dc-mini" data-action="net-drive-tag" data-dir="${esc(item.dir)}" title="切换 public_target 标签">${publicTargets.has(item.dir) ? '取消 public_target' : '设为 public_target'}</button></div>
       <div class="drive-meta net-meta"><span class="net-type">${esc(item.backend || '未知后端')}</span> #${esc(item.seq)}<br>${meta}${item.hasInfo === false ? '<br><span class="dc-warn">info.json 缺失或损坏</span>' : ''}</div>
-      ${item.dir ? netDriveTagsHtml(item.dir) : ''}
+      ${item.dir ? netDriveTagsHtml(item.dir) : ''}${item.dir ? driveMetaTagsHtml(`net:${item.dir}`, netDriveTagsCache.get(item.dir) || []) : ''}
     </div>`;
   }).join('');
 
   // 虚拟挂载点：读数据组写回的 host-disks.json，不是本机真实磁盘。
-  const hdCard = `<div class="drive-card network-storage" data-action="hd" data-path="" title="数据同步组里的主机磁盘归并结果，只读">
-    <div class="drive-head"><span class="drive-letter net">主</span><span class="drive-name">主机磁盘（数据组）</span></div>
-    <div class="drive-meta net-meta">${hdMeta}</div>
-  </div>`;
+  // 这里不再单独出卡片：主机磁盘只有「主机磁盘管理」一个入口，目录树从那一页点进去。
   // /ufs/ 虚拟网盘：只登记目录/文件指针，索引分片也在数据组里。
   const ufsCard = `<div class="drive-card network-storage" data-action="ufs" data-path="/ufs" title="虚拟网盘：按年份归档已加入的目录与文件">
     <div class="drive-head"><span class="drive-letter net">U</span><span class="drive-name">UFS · 虚拟网盘</span></div>
@@ -3661,6 +3678,12 @@ async function renderDrives(seq) {
     <div class="drive-meta net-meta">\\ufs\\&lt;层&gt;\\&lt;年&gt;\\vol_&lt;源卷&gt;\\…<br>块数 / 份数 / 体积 · 与副本账对差</div>
   </div>`;
 
+  // 分层配置：层位 / 规则 / 标签 / 别名，读写数据组里的 tier-config.json。
+  const tierConfigCard = `<div class="drive-card network-storage" data-action="tier-config" data-path="" title="层位设置、规则矩阵、矩阵标签、标签取值、标签别名；改完写回数据同步组">
+    <div class="drive-head"><span class="drive-letter net">配</span><span class="drive-name">分层配置（规则与层位）</span></div>
+    <div class="drive-meta net-meta">tier/config/tier-config.json<br>点选即保存 · 写回数据同步组</div>
+  </div>`;
+
   const title = LABELS.drivesTitle || '此电脑 · 磁盘';
   const unit = LABELS.drivesUnit || '磁盘';
   const empty = LABELS.drivesEmpty || '没有检测到可用磁盘';
@@ -3671,9 +3694,9 @@ async function renderDrives(seq) {
     ? `本机 ${esc(hostInfo.host)} · 卷 ID 取卷根的 <code>.dir-struct-id</code>，没有标记文件时为 Windows 卷序列号`
     : '';
   const hiddenSwitch = `<div class="stage-tools"><div class="view-switch"><button type="button" data-action="hidden-show-all" class="sort-toggle${showHiddenItems ? ' active' : ''}" title="切换显示/隐藏所有被隐藏的磁盘、目录和文件（本次浏览有效）">${showHiddenItems ? '隐藏已隐藏项' : `显示隐藏项 (${hiddenDrives.length})`}</button></div></div>`;
-  stage.innerHTML = `<h2 class="stage-title">${esc(title)}（${shownDrives.length + registered.length + 3}）</h2>
+  stage.innerHTML = `<h2 class="stage-title">${esc(title)}（${shownDrives.length + registered.length + 4}）</h2>
     ${hiddenSwitch}
-    <div class="drive-grid">${hdCard}${ufsCard}${layoutCard}${cards}${networkCards || (shownDrives.length ? '' : `<div class="empty">${esc(empty)}</div>`)}</div>
+    <div class="drive-grid">${ufsCard}${layoutCard}${tierConfigCard}${cards}${networkCards || (shownDrives.length ? '' : `<div class="empty">${esc(empty)}</div>`)}</div>
     ${hint ? `<p class="stage-hint">${esc(hint)}</p>` : ''}<p class="stage-hint" id="driveLocalHint"${localHint ? '' : ' hidden'}>${localHint}</p>`;
   const sidebarRoot = LABELS.sidebarRoot || LABELS.root || '此电脑';
   const localSidebar = shownDrives.map((drive) => {
@@ -3692,9 +3715,11 @@ async function renderDrives(seq) {
         : `<div class="side-item net-side-item" title="${esc(nameTip)}">网 ${esc(name)}</div>`;
     }).join('')}`
     : '';
-  const hdSidebar = `<div class="side-title side-sub">数据组视图</div><div class="side-item" data-action="hd" data-path=""><span class="icon icon-dir"></span>主机磁盘（数据组）</div>
+  const hdSidebar = `<div class="side-title side-sub">数据组视图</div>
     <div class="side-item" data-action="ufs" data-path="/ufs"><span class="icon icon-dir"></span>UFS 虚拟网盘</div>
-    <div class="side-item" data-action="layout" data-path=""><span class="icon icon-dir"></span>分层落点（盘上结构）</div>`;
+    <div class="side-item" data-action="layout" data-path=""><span class="icon icon-dir"></span>分层落点（盘上结构）</div>
+    <div class="side-item" data-action="tier-config" data-path=""><span class="icon icon-dir"></span>分层配置（规则与层位）</div>
+    <div class="side-item" data-action="host-disks" data-path=""><span class="icon icon-dir"></span>主机磁盘管理（盘 / 卷 / 别名）</div>`;
   const taggedCount = tagEntries(getAnnotationStore()?.snapshot() || { tags: {}, paths: {} }).length;
   const tagSidebar = `<div class="side-title side-sub">标签</div><div class="side-item" data-action="tags-view"><span class="icon icon-dir"></span>标签视图${taggedCount ? ` <span class="anno-count">${taggedCount}</span>` : ''}</div>`;
   sidebar.innerHTML = `<div class="side-title">${esc(sidebarRoot)}</div>${localSidebar}${networkSidebar}${hdSidebar}${tagSidebar}`;
@@ -3857,7 +3882,7 @@ function openVolumeTagInput(button) {
 function netDriveTagsHtml(dir) {
   const tags = netDriveTagsCache.get(dir) || [];
   const chips = tags.map((tag) => {
-    const cls = tag === 'public_target' ? 'tz-manual tz-public' : 'tz-manual';
+    const cls = tag === PUBLIC_TARGET_TAG ? 'tz-manual tz-public' : 'tz-manual';
     return `<span class="${cls}">${esc(tag)}<button type="button" class="tz-x" data-action="net-tag-remove" data-dir="${esc(dir)}" data-tag="${esc(tag)}" title="移除这个标签">×</button></span>`;
   }).join('');
   return `<div class="drive-tags" data-net-dir="${esc(dir)}">${chips}<button type="button" class="tz-add" data-action="net-tag-add" data-dir="${esc(dir)}" title="给这个网盘加标签">+标签</button></div>`;
@@ -3995,6 +4020,11 @@ async function renderHostDisks(target) {
   if (!view) view = describeVirtual(doc, target.path || '', { hideNoDiskHosts: hideNoDisk, local: localHost, volumeAliases: volumeAliasesFor(doc) });
   hdLastDoc = doc;
   if (seq !== hdRenderSeq) return;
+  // 这一页已经收进「主机磁盘管理」下面，名字统一成「按树看」：旧的「主机磁盘（数据组）」
+  // 会让人以为还有第二个入口。
+  if (view.title === '主机磁盘（数据组）') view.title = '按树看';
+  const crumbs = Array.isArray(view.crumbs) ? view.crumbs : [];
+  if (crumbs[0]?.label === '主机磁盘（数据组）') crumbs[0] = { ...crumbs[0], label: '按树看' };
   hdCrumbParts = view.crumbs;
   const openAttrs = (path, extra = '') => (path !== undefined && path !== null
     ? ` data-action="hd" data-path="${esc(path)}"${extra} style="cursor:pointer"` : '');
@@ -4147,7 +4177,7 @@ async function renderHostDisks(target) {
     const active = index === view.crumbs.length - 1;
     return `<div class="side-item${active ? ' active' : ''}" data-action="hd" data-path="${esc(part.path)}">${active ? '· ' : '<span class="icon icon-dir"></span>'}${esc(part.label)}</div>`;
   }).join('');
-  sidebar.innerHTML = `<div class="side-title">主机磁盘（数据组）</div>${side}`;
+  sidebar.innerHTML = `<div class="side-title">按树看</div>${side}`;
 }
 
 /** 把卷 / 逻辑分区详情的那一行切成行内别名编辑器（Enter 保存 / Esc 取消）。 */
@@ -4764,7 +4794,9 @@ async function render(target) {
     else if (target.kind === 'ufs-tree') await renderUfsTree(target);
     else if (target.kind === 'tags') renderTagView(target);
     else if (target.kind === 'tier') await renderTierDashboard(target);
+    else if (target.kind === 'tier-config') await renderConfigPage(target);
     else if (target.kind === 'layout') await renderLayoutPage(target);
+    else if (target.kind === 'host-disks') await renderHostDisksPage();
     else if (target.kind === 'hd') await renderHostDisks(target);
     else if (target.kind === 'dir') await renderDir(target.path, seq);
     else if (target.kind === 'zip') renderZip(target);
@@ -5066,8 +5098,8 @@ document.addEventListener('click', async (event) => {
     event.stopPropagation();
     const dir = element.dataset.dir;
     const tags = netDriveTagsCache.get(dir) || [];
-    const on = tags.includes('public_target');
-    const next = on ? tags.filter((tag) => tag !== 'public_target') : [...tags, 'public_target'];
+    const on = tags.includes(PUBLIC_TARGET_TAG);
+    const next = on ? tags.filter((tag) => tag !== PUBLIC_TARGET_TAG) : [...tags, PUBLIC_TARGET_TAG];
     try {
       await commitNetTags(dir, next);
       status(on ? `已取消 ${dir} 的 public_target` : `已设置 ${dir} 为 public_target`);
@@ -5100,6 +5132,14 @@ document.addEventListener('click', async (event) => {
   }
   if (action === 'layout') {
     navigate({ kind: 'layout' });
+    return;
+  }
+  if (action === 'tier-config') {
+    navigate({ kind: 'tier-config' });
+    return;
+  }
+  if (action === 'host-disks') {
+    navigate({ kind: 'host-disks' });
     return;
   }
   if (action === 'ufs') {

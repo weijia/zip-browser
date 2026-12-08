@@ -62,7 +62,8 @@
 
 | 模块 | 职责 |
 |---|---|
-| `web/tags-sharded.js` | 标签分片读写（目录 / 卷 / 网络盘各自命名空间） |
+| `web/tags/` | 标签机制库：路径 / 稳定键 / 作用域绑定 / 读写门面；命名空间仍分开。完整定义见 `docs/tags.md` |
+| `web/tags-sharded.js` | 标签分片读写引擎（目录 / 卷 / 网络盘各自命名空间）；路径函数委托 `web/tags/paths.js` |
 | `web/tag-filter.js` | 按标签筛选与计数 |
 | `web/annotations-store.js` / `annotations-ui.js` | 书签与标注的存取与面板（`/annotations`） |
 | `server/tag-rules.js` | 目录自动标签规则表（移植 dir-struct-gen，同口径） |
@@ -176,7 +177,7 @@
 |---|---|
 | `web/tier-model.js` | 规则内核：解析副本规格、合并规则链、校验、算差集、产出 write 队列、容量预检；另有 `buildFleet()` 归出「主机 → 盘 → 卷 + 空间」总览 |
 | `web/tier-view.js` | 渲染（纯函数，输入快照输出 HTML 片段）：存储总览、卡片、告警、待写队列（含逐条「复制」按钮/不可执行原因）、盘与层 |
-| `web/tier-dashboard.js` | 看板挂载与数据装配（含读身份注册表合并后的分片）；点击委托 → 执行一条动作 → 重读快照 |
+| `web/tier-dashboard.js` | 看板挂载与数据装配（含读身份注册表合并后的分片）；点击委托 → 执行一条动作 → 重读快照；`renderConfigPage` 挂「分层配置」独立页（只读配置 + 本机卷） |
 | `web/tier-actions.js` | 执行一条动作：放行源 → `POST /api/tier/copy` → 写 `/copies` 记账；失败原样返回，不假装成功。另有撤副本 `runDropCopy`、换盘搬迁 `runMigrateCopy`、盘级批量 `runRebalanceDisk`/`runDropDisk`；配置侧 `recommendTierDisks`/`buildDraftConfig`/`writeTierConfig`/`tierEditorModel`/`toggleTierDisk` |
 | `web/tier-placement.js` | 选盘与再平衡的纯函数：容量策略（水位/保底/权重）、`assessDisk` 三态、`rankDisks`、`pickPlacement`、`planRebalance`；不碰 DOM/fs，也不 import `tier-model`（避免循环依赖） |
 | `server/tier-copy.js` | 受控写入：`sanitizeRel`/`buildDestPath` 防越界，`copyFile(EXCL)` + `sha256` 校验，重复执行幂等（`exists`） |
@@ -432,11 +433,68 @@ bundle 这一段**按原本的层级铺开**，不是压成一个 key：`vol:BED
 | 环节 | 谁做 | 关键约束 |
 |---|---|---|
 | 常量归属 | `web/copy-store.js` | `TIER_CONFIG_PATH='tier/config/tier-config.json'`、`TIER_CONFIG_LEGACY_PATH='app_data/…'`（只当迁移来源）。放在 copy-store 是为了让渲染层与执行侧共用一份，且不产生 `tier-actions ↔ tier-view` 循环依赖 |
-| 缺配置引导 | `tier-view.js:missingConfigHtml` | 说明「只有盘位 + 规则」，给「生成草稿配置」按钮；不再引导人去写旧路径 |
+| 缺配置引导 | `tier-view.js:configMissingHtml`（看板上另有 `missingConfigHtml` 只说一句「去分层配置」） | 说明「只有盘位 + 规则」，给「生成草稿配置」按钮；不再引导人去写旧路径 |
 | 取模板 | `server/index.js:GET /api/tier/config-template` | 只读仓库里的 `configs/tier-config.template.json`；规则不由浏览器生成 |
 | 推荐盘位 | `tier-actions.js:recommendTierDisks` | 按 `hostinfo.physicalDisks.busType`：内置 → Stage/Hot，USB → Cold；Warm 与要求异地的 Archive 永远留空；总线未知时只认系统盘；≥1 PiB 虚拟盘排除 |
 | 写盘 | `tier-actions.js:writeTierConfig` | `mkdir` 先试 `recursive` 再退单层，最后 `writeFile(JSON+'\n')`；无数据组 fs 直接报「未就绪」 |
+| 写盘 + 推送 | `tier-actions.js:writeTierConfigSynced` | 在写盘之后 `getActiveDataGroup().flush()`（8 s 超时）；返回 `{path, synced, reason}`，写成功与推送成功分开报 |
 | 点选编辑 | `tier-actions.js:tierEditorModel/toggleTierDisk` + `tier-view.js:tierEditorHtml` | 只改 `tiers[].disks`，其余段原样保留；卷不存在则标「不在线」；剩余 <1 GiB 置灰；点击即写回并重算，无保存按钮 |
+
+**配置编辑独立成页**（2026-12-07）：层位设置、规则矩阵、矩阵标签、标签取值、标签别名这五块都会**改配置**，
+而看板讲的是「盘上、账上现在是什么样」——两者混在一页时，改一行要等整页重算，重算失败还会让人以为配置没保存上。
+现在它们独立成 `此电脑 → 分层配置`（路由 `kind: 'tier-config'`）：
+只依赖「组里的 `tier/config/tier-config.json` + `/api/hostinfo`」，不读 ufs 快照、不读副本账，所以打开很快；
+看板上只留一行摘要（`N 层 · N 格 · 取值 N · 别名 N`）+「打开分层配置」按钮。
+
+写入路径统一为 `tier-actions.js:writeTierConfigSynced`：先 `writeTierConfig` 落盘，再 `getActiveDataGroup().flush()`
+推送到远端（最多等 8 秒）。返回里 `{ path, synced, reason }` 三件事分开说——
+后端离线时 `writeFile` 成功、`flush` 失败，页面写「只写进本机副本，还没推送（原因）」，绝不把「已保存」当成「别的设备已经看得见」。
+
+**层位设置的存储来源与筛选**（2026-12-08）：可选存储 = 本机枚举到的卷 ∪ `host-disks` 文档里记录过的卷 ∪ 配置引用的卷。
+前两者给人选（本机优先，重复的以本机实测为准），最后那类只为了「这一层当前挂着什么」有名字、不退化成 `<id>:`。
+纯函数都在 `web/tier-storage.js`（不依赖同步组，单测不用拉起浏览器链路）：
+
+| 能力 | 函数 | 口径 |
+|---|---|---|
+| 记录 → 可选卷 | `recordedVolumesFromDoc(doc, aliases)` | 遥测 `usagePercent` 是「已用」，换成「可用 = 100 − 已用」；没容量记 0、百分比 null，不猜 |
+| 剩余百分比 | `freePercentOf` / `freeBand` | 有容量就按 `free/size` 算；<20% 红、20–50% 黄、≥50% 绿、null 灰 |
+| 标签 | `storageTags` / `optionTagCounts` | 名字（别名优先，没有才用卷标）+ 类型 + 主机；别名与卷标是同一样东西，不重复挂 |
+| 筛选排序 | `filterEditorOptions` | 标签 + 剩余档（≥50/20–50/<20/未知）+ 排序（盘符/可用升降/剩余空间升降/标签）；「不知道」永远垫底 |
+| 加载记录 | `tier-dashboard.js:readHostDisksForConfig` | 先读组里的 `host-disks` 文档，读不到退回本机面板缓存，再读不到就降级说明（不假装存储变少） |
+
+筛选状态只活在 `configFilter`（模块内存）里，不写进 `tier-config.json`——它描述的是「怎么看」，
+而某层当前挂的卷必须永远显示在该层的 `当前：` 上，不能因为筛掉就一起消失。
+配置页顶部常驻这块状态；侧栏同步显示「上次保存已推送 / 未推送」。
+
+**主机磁盘管理页**（2026-12-08）：`web/host-disks-page.js` 纯函数出视图与 HTML，`tier-dashboard.js:renderHostDisksPage`
+负责 IO（先 `loadHostDisksDoc`、退 `hostDisksCachedDoc`、再 `/api/hostinfo` 打「本机」标记）；
+路由是 `kind: 'host-disks'`（`app.js` 分派、面包屑 `此电脑 / 分层配置 / 主机磁盘管理`、`location.js` 的
+`{k:'host-disks'}` hash，刷新后仍在这一页），入口在层位设置块（`data-action="tier-open-host-disks"`）、配置页工具条与侧栏。
+
+原先单开的「主机磁盘（数据组）」页（`kind:'hd'`）并进这一页，只作为页内「按树看」一块的落点：
+首屏卡片与侧栏那一项都撤掉，树页面包屑变成 `此电脑 / 主机磁盘管理 / 按树看`，页标题也统一成「按树看」。
+
+| 决定 | 做法 | 原因 |
+|---|---|---|
+| 只读还是全功能 | 只读；顶部「打开完整面板」= `openHostDisksPanel()` 点顶栏入口 | 识别 SN、改别名、写回只有一套实现、一份状态，避免两处写盘 |
+| 分区与卷重影 | 分区优先，盘符（`C:`/`c`/`C` 归一）被分区占掉的卷不再单列 | 同一块空间画两行，容量与百分比看起来像两份 |
+| 容量口径 | `freePercentOf` + `freeBand`，与层位设置同一套 | 「剩多少」在两页必须一致，否则用户会以为数据错 |
+| 宽窄屏 | `.hd-hosts` `repeat(auto-fill, minmax(360px,1fr))`；≤640px 一列，行内 meta 换到第二行 | 电脑上一屏看多台主机，手机上不横向滚 |
+| 读不到记录 | 明确写「数据组与本机缓存都没有」，并给两个按钮；侧栏不写「所有卷都归到了主机」 | 空状态不能说成「没有卷」，那是在编事实 |
+| 网盘从哪来 | `/api/drives` 的 `networkDrives`（drive-registry，另一本账），与 host-disks 文档并行读 | 网盘没有盘符、没有遥测，塞进 host-disk 树只会被当成「未归属卷」 |
+| 网盘容量 | `parseQuotaSize` 认「1.5 TB / 1000GB / 2,000 GiB」，两段都认得出才算百分比，否则「?」 | 那串是登记时手填的文本；解析不出来按 0% 会误读成「满了」 |
+| 网盘编辑 | 卡片上的 `data-action="net-drive-edit"` 走 app.js 原有分支（`driveCache.edit(dir)`） | 登记表单只有一份，页面只提供入口 |
+| 隐藏的网盘 | 不列（`visible:false` 只在登记清单里），块下注明 | 与「此电脑」同一口径，避免同一批登记两处不一致 |
+| 主机磁盘只有一个入口 | 目录树收进概览页「按树看」，首屏卡片与侧栏那条去掉；树仍走 `kind:'hd'`，只作为页内子视图 | 三个入口看同一份记录、两个都叫「主机磁盘」，用户无法判断该点哪个 |
+| 块可折叠 | 每块是 `<details class="tier-block hd-fold" data-hd-fold="name">`，`summary` 上放标题与计数；状态存 `localStorage['zb:host-disks-fold']`（只管块名 + 布尔，脏值当没存过） | 一页九块，全摊开要滚很久；收起是看的人自己的习惯，不该跨端同步进数据组 |
+| 所有存储清单 | 卷 / 分区 / 网盘收进同一个 `storages` 数组与同一种行，按名称排序，标签区分来源 | 网盘和卷都能存东西，分成两块会让人以为网盘是「附属信息」 |
+| 网盘配额 | `quotaTextOf` 把上传 / 下载 / 剩余 / 重算日拼成一句，原样显示 | 这些都是手填文本，折算成百分比只会编出假数字 |
+| 磁盘单独成块 | `hostDisksPageModel` 从 `hostRows[].disks` 抽出 `disks[]`：`serial` 做主键与标题，容量 / 剩余按盘上分区与未覆盖卷合计算 `percent`，分区数 / 卷数只做计数；`diskSpec` 渲染 `.hd-disks-list` 两列卡片（窄屏一列），详情复用 `detailHtml` 并带 SN / 盘 ID / 设备 ID / 主机 / 合计容量 / SMART 容量 / 接口 / 介质 / 健康 / 温度 | 盘是一层独立事实：一块盘可切多个卷、换盘符，按卷或盘符拆行会把同一块盘画成多条；盘身份只认 SN / 盘 ID，`drive` 只是卷的挂载名。盘卡的标签 / 笔记走同一份 `storage-meta.json`，key `disk:<SN>`（退盘 ID / 设备 ID） |
+| 卷归盘（含手建盘） | 输入 `diskMap`（`host-disks/volume-disk-map.json`，key 是 `vol:<volumeId>`）；先按 SN / 设备 ID / 盘 ID 对已有盘，对上就把卷并进 `disk.volumes` 并从 `unassigned / orphans` 移除；对不上就造一块 `manual:true` 的盘（SN 必填，型号 / 主机选填），有主机名就挂进那台主机。`sourceFiles` 对人归卷只指 `volume-disk-map.json`，不借目标主机的 `ufs-nodes` 冒充。行上「＋指定磁盘 / 改磁盘 / 解除」就地编辑，保存后只重建 view，不重读遥测 | 清单卷（OpenList 等）和拔盘后的卷常常没有物理盘记录，不给人一个落点，它们永远停在「未归属」；指定是意图事实，不能塞进每次整份重建的 v2 快照 |
+| 行内详情 | 每个卷 / 分区 / 网盘行外包 `data-hd-store`，内含默认隐藏的 `.hd-detail`：数据来源指名到具体文件（分区→`ufs-nodes/<uuid>_disks.json`、卷→`struct/<volumeId>.json` 并按主机并上遥测、网盘→`/drive-registry.json`；主机卡片没有逐行 `sourceFiles` 时按主机名 / UUID 去 `view.sources.files` 里对，且只认 `detail/disk` 不拿心跳冒充）、上报 / 更新、读到时间，再按 `FIELD_LABELS` 把原始记录逐字段列出（对象拍平成 `k=v`）；另有一块「读到的 JSON 文件」列出本次读过的 `ufs-nodes/*.json`、`struct/*.json` 与 `host-disks/storage-meta.json`。卷行把 `disk` 一起带上，所有存储与主机卡片里都能说清「这块盘在哪」 | 一条记录里的字段远比行上那几列多，摊在行里会撑爆；放进抽屉才看得下，又不用再开一个弹窗。整页一个来源标签会骗人：卷来自 `struct`、主机来自 `ufs-nodes`，必须逐行指名文件 |
+| 打开页面即读设备上报 | `host-disks-live.js`：开页时用 `getRsCredentials()` 直连 RS，读 `ufs-nodes/*.json` → `normalizeUfsNodes` → `mergeHostsWithVolumes`（注册表 / 本机卷身份照旧）→ `buildHostDiskDocument`，得到与写回同构的文档，`from:'telemetry'`；失败按 `数据组文档 → 本机缓存` 降级，原因写进 notes。不发写操作 | 打开一页只为看清楚现状，不该因为看一眼就把数据组改动一遍；现场归并顺带保证「上报过的盘」一定出现，不用先去面板读+写回 |
+| 存储标签 / 笔记 | 行内 chip + `＋标签 / 笔记` 就地编辑；存 `host-disks/storage-meta.json`（`{v:1, items:{key:{tags,note,updatedAt}}}`），本机 localStorage 副本兜底；key 用 `vol:<volumeId>` / `part:<主机>/<SN>/<盘符>` / `net:<dir>` / `disk:<SN>`（退盘 ID / 设备 ID）。主机磁盘页额外只读合并 `tags-sharded` 里的网盘标签与卷标签（`sharedTags`）；此电脑磁盘卡读同一份 storage-meta 显示 chip | 不塞进 v2：那份是归并产物，每次写回整份重建，人工标注一定丢；网盘 / 卷的 `public_target` 与发布流程共用分片，不能被复制成第二份真值，所以只合并显示、不回写 |
+| 所有存储过滤 | 名字输入 + 标签下拉 + 清空 + `显示 N / N`；只看 `[data-hd-store-row]` 的 `data-hd-name` / `data-hd-tags` 做显隐，不重画、不重建模型 | 每敲一个字都重建 view 会丢输入焦点、还会重算排序；过滤是「看」的状态，不该进数据管道 |
 
 ### 2.12 基础设施
 

@@ -17,10 +17,13 @@
 //     file-tags 的 key = 卷稳定身份 volumeId，回退 <host>::<盘符>。
 //   * 本工具只读本地磁盘，不写 .dir-struct-id；volumeId 由 /api/hostinfo 只读探测。
 
+import { fileTagPath } from './tags/paths.js';
+import { BOOKMARK_TAG, ZIP_BOOKMARK_TAG } from './tags/constants.js';
+
+export { BOOKMARK_TAG, ZIP_BOOKMARK_TAG };
+
 export const GENERATOR = 'zip-browser';
 export const MANIFEST_BASE = 'app_data/folders';
-export const BOOKMARK_TAG = '书签';
-export const ZIP_BOOKMARK_TAG = 'zip-bookmark';
 export const FILE_PREFIX = 'zip-browser';
 
 const RESERVED_TAGS = new Set([BOOKMARK_TAG, ZIP_BOOKMARK_TAG]);
@@ -98,7 +101,7 @@ export function shardBaseFor(host, volumeKey) {
 }
 
 export function tagFileFor(volumeKey) {
-  return `file-tags/${sanitizeKey(volumeKey)}.json`;
+  return fileTagPath(volumeKey);
 }
 
 /**

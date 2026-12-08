@@ -148,21 +148,43 @@ async function serveIndex(res) {
 
 // 前端资源按扩展名直接放行：以前是手写白名单，新增模块忘了登记就会 404，
 // 整个 ESM 图崩掉、页面停在「正在连接…」且没有任何报错线索。
-// 只接受 web/ 根下的单段文件名（path.basename 已挡掉目录穿越），并且文件必须真实存在。
+// 允许 `web/` 根下与 `tags/*` 这类子目录资源；每段都必须是安全文件名，
+// 用 resolve 后再校验仍在 WEB_DIR 内，挡掉 ../、绝对路径和编码穿越。
 const WEB_ASSET_EXT = new Set(['.js', '.css', '.svg', '.webmanifest', '.png', '.ico']);
 
+function webAssetOf(pathname) {
+  if (typeof pathname !== 'string' || !pathname.startsWith('/')) return null;
+  let decoded;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return null;
+  }
+  if (decoded.includes('\\') || decoded.includes('\0')) return null;
+  const rel = decoded.replace(/^\//, '');
+  if (!rel) return null;
+  const segments = rel.split('/');
+  if (segments.some((segment) => !segment || segment === '.' || segment === '..')) return null;
+  const name = segments.pop();
+  if (!WEB_ASSET_EXT.has(path.extname(name).toLowerCase())) return null;
+  if (!segments.every((segment) => /^[A-Za-z0-9._-]+$/.test(segment))) return null;
+  const full = path.resolve(WEB_DIR, ...segments, name);
+  if (!full.startsWith(`${path.resolve(WEB_DIR)}${path.sep}`)) return null;
+  return { name, full };
+}
+
 async function isWebAsset(pathname) {
-  const name = path.basename(pathname);
-  if (!name || name !== pathname.replace(/^\//, '')) return false;
-  if (!WEB_ASSET_EXT.has(path.extname(name).toLowerCase())) return false;
-  return fs.access(path.join(WEB_DIR, name)).then(() => true, () => false);
+  const asset = webAssetOf(pathname);
+  if (!asset) return false;
+  return fs.access(asset.full).then(() => true, () => false);
 }
 
 async function serveStatic(res, pathname) {
-  const name = path.basename(pathname);
-  const buffer = await fs.readFile(path.join(WEB_DIR, name));
+  const asset = webAssetOf(pathname);
+  if (!asset) throw new HttpError(404, 'not found');
+  const buffer = await fs.readFile(asset.full);
   res.writeHead(200, {
-    'Content-Type': mimeOf(name),
+    'Content-Type': mimeOf(asset.name),
     'Content-Length': buffer.length,
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',

@@ -3,9 +3,10 @@
 // 曾经踩过两次：新增 `web/tier-actions.js` / `web/ufs-local-id.js` 被 app.js import，
 // 但服务端没放行，浏览器拿到 404 → 整个模块图崩 → 页面永远停在「正在连接」，
 // 而且控制台只有一行含糊的 404，看起来像「网络断了」。
-// 现在服务端按扩展名放行（isWebAsset），这里锁住两条不变式：
-// 1) 服务端仍然是「按扩展名 + 文件存在」放行，而不是回到手写白名单；
-// 2) web/ 下的文件名必须是安全的单段名（不允许带目录或特殊字符）。
+// 现在服务端按扩展名放行（isWebAsset），这里锁住三条不变式：
+// 1) 服务端仍然是「按扩展名 + 文件存在 + 路径安全」放行，而不是回到手写白名单；
+// 2) web/ 下相对路径的每一段必须是安全文件名，允许 tags/ 这类模块子目录；
+// 3) app.js 与子目录模块的相对 import 都能在 web/ 找到真实文件。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -23,15 +24,24 @@ test('服务端按扩展名放行静态资源，而不是手写文件白名单',
   assert.ok(bigList.length < 10, `静态白名单又回来了（${bigList.length} 条），新增模块很容易漏登记`);
 });
 
-test('web/ 下的文件名都是可被直接放行的单段名', () => {
-  const files = fs.readdirSync(webDir, { withFileTypes: true }).filter((entry) => entry.isFile());
+function listWebFiles(dir, prefix = '') {
+  const out = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) out.push(...listWebFiles(path.join(dir, entry.name), rel));
+    else out.push(rel);
+  }
+  return out;
+}
+
+test('web/ 下每个相对路径的每一段都是可被安全放行的文件名', () => {
+  const files = listWebFiles(webDir);
   assert.ok(files.length > 10, 'web 目录扫描结果异常');
-  const weird = files
-    .map((entry) => entry.name)
-    .filter((name) => !/^[A-Za-z0-9._-]+$/.test(name));
-  assert.deepEqual(weird, [], `这些文件名含有特殊字符，isWebAsset 无法放行：${weird.join('、')}`);
-  const scripts = files.map((entry) => entry.name).filter((name) => name.endsWith('.js'));
-  assert.ok(scripts.length > 10, 'web/*.js 数量异常');
+  const weird = files.filter((rel) => rel.split('/').some((segment) => !/^[A-Za-z0-9._-]+$/.test(segment)));
+  assert.deepEqual(weird, [], `这些路径含有特殊字符，isWebAsset 无法安全放行：${weird.join('、')}`);
+  const scripts = files.filter((rel) => rel.endsWith('.js'));
+  assert.ok(scripts.length > 10, 'web/**/*.js 数量异常');
+  assert.ok(scripts.some((rel) => rel.startsWith('tags/')), 'tags/ 子目录模块没有被纳入静态资源校验');
 });
 
 test('app.js 的每个相对 import 都能在 web/ 找到文件', () => {

@@ -6,12 +6,13 @@
 // 不再自建 createConfigRepo('zip-browser')。显式 repoFactory 仅供单测。
 
 import { getConfigRepo, onConfigRepo } from './config-repo.js';
+import { ANNOTATIONS_DATA_PATH } from './tags/paths.js';
 
 export const STORAGE_KEY = 'zip-browser:annotations:v1';
 export const CONFIG_KEY = '/annotations';
 // 应用数据只存数据同步组（单一 default 组）根下的这个文件；不再写配置同步组，
 // 也不再维护 localStorage 镜像（数据组自带的 IndexedDB 本地副本就是缓存）。
-export const DATA_PATH = '/annotations.json';
+export const DATA_PATH = ANNOTATIONS_DATA_PATH;
 export const APP_ID = 'dir-struct-gen';
 
 const MAX_TAGS_PER_KEY = 24;

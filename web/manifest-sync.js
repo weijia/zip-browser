@@ -48,6 +48,10 @@ let appFs = null;
 let prefix = null;
 let activeGroupId = null;
 let activeConnection = null;
+// 纯本地 fallback：configurator 还没给连接时，仍用 IndexedDB 里的数据组读标签 / 清单。
+// 它是与「远端连接」分开的一件事；库的 connect(appId) 不传 backendInfo 就是本地主后端。
+let localGroupConnection = null;
+let localGroupConnectPromise = null;
 let blockReason = '尚未连接同步组';
 let getSnapshot = () => null;
 let getFileSelection = () => null;
@@ -103,6 +107,8 @@ async function applyConnection(detail, { keepIfMissing = false } = {}) {
   if (!conn) {
     // sync 事件只是刷新状态：没有新 detail 时不要凭一次空快照把已生效的数据组拆掉。
     if (keepIfMissing && appFs) return;
+    // 纯本地数据组也是有效句柄；远端没连上不等于本地 IndexedDB 不能读。
+    if (localGroupConnection && appFs) return;
     appFs = null; prefix = null; activeGroupId = null;
     // 无连接：撤回已发布的 repo，让 store 退回各自的 localStorage 镜像。
     publishConfigRepo(null);
@@ -137,6 +143,7 @@ async function applyConnection(detail, { keepIfMissing = false } = {}) {
   }
   if (!group?.fs) {
     if (keepIfMissing && appFs) return;
+    if (localGroupConnection && appFs) return;
     appFs = null; prefix = null; activeGroupId = null;
     blockReason = '未找到 app-data 数据同步组，请在下方配置并连接一个含远端后端的组';
     report(blockReason, false);
@@ -154,6 +161,14 @@ async function applyConnection(detail, { keepIfMissing = false } = {}) {
   appFs = group.fs;
   prefix = '';
   activeGroupId = group.groupId || group.id || null;
+  // 远端连接已接管：纯本地 fallback 的 repo 不再需要，释放它的 watcher。
+  if (localGroupConnection && localGroupConnection.repo !== conn?.repo) {
+    const stale = localGroupConnection;
+    localGroupConnection = null;
+    if (typeof stale.repo?.dispose === 'function') {
+      setTimeout(() => { void stale.repo.dispose().catch(() => {}); }, 0);
+    }
+  }
   if (activeGroupId) writeRaw(DATA_GROUP_KEY, activeGroupId);
   blockReason = '';
   clearConnectRetry();
@@ -169,6 +184,55 @@ async function applyConnection(detail, { keepIfMissing = false } = {}) {
     window.dispatchEvent(new CustomEvent('zb:host-disks-change'));
   }
   if (remotes.length) scheduleSync(0);
+}
+
+/**
+ * configurator 还没给出连接时的本地兜底。
+ *
+ * zen-fs-config 的 connectV2(appId) 不传 backendInfo 就是纯本地组：IndexedDB 是主后端，
+ * 读写与远端是否在线无关。这里只取它返回的 AppRepo + 默认 DataGroup.fs，让主机页 /
+ * 标签读取在首屏就能拿到句柄；后来 configurator 连上远端时，applyConnection 会改用它。
+ */
+async function connectLocalDataGroup() {
+  if (appFs) return getConnectedFs();
+  if (localGroupConnectPromise) return localGroupConnectPromise;
+  localGroupConnectPromise = (async () => {
+    // 全局 zen-fs-config 的旧 connect 在当前包里 preload 不兼容；UI 包导出的
+    // connectV2 是同版本的可用入口，且返回官方 AppRepo 小接口。
+    const api = globalThis.ZenFSConfigUI || (typeof window !== 'undefined' ? window.ZenFSConfigUI : null);
+    if (!api || typeof api.connectV2 !== 'function') return null;
+    let appRepo;
+    try {
+      appRepo = await api.connectV2(APP_ID);
+    } catch (err) {
+      console.warn('[manifest-sync] 本地数据组连接失败：', err);
+      return null;
+    }
+    const group = await appRepo.getDefaultDataGroup().catch(() => null);
+    if (!group?.fs) return null;
+    // 远端连接抢在前面：本地 fallback 不再覆盖它。
+    if (appFs) return getConnectedFs();
+    const conn = typeof api.getUiConnection === 'function'
+      ? api.getUiConnection(appRepo)
+      : { appId: APP_ID, repo: null, dataGroup: group };
+    appFs = group.fs;
+    prefix = '';
+    activeGroupId = group.id || group.groupId || 'default';
+    activeConnection = conn;
+    localGroupConnection = conn;
+    blockReason = '';
+    clearConnectRetry();
+    publishConfigRepo(conn.repo || null);
+    report('已就绪：本地数据组（IndexedDB，未连接远端）', true);
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      const event = typeof CustomEvent === 'function'
+        ? new CustomEvent('zb:host-disks-change')
+        : { type: 'zb:host-disks-change' };
+      window.dispatchEvent(event);
+    }
+    return getConnectedFs();
+  })().finally(() => { localGroupConnectPromise = null; });
+  return localGroupConnectPromise;
 }
 
 function tagsByRelFrom(data) {
@@ -675,6 +739,8 @@ export function initManifestSync(options = {}) {
   // 解析一次连接；成功分支会派发 zb:host-disks-change 让视图刷新。
   configurator.addEventListener('sync', () => { void applyConnection(undefined, { keepIfMissing: true }); });
   void applyConnection();
+  // configurator 可能还在等用户选组；标签 / 清单读取不等它，先用本地 IndexedDB 组兜底。
+  void connectLocalDataGroup();
   return { ok: true };
 }
 
