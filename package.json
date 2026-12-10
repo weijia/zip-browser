@@ -18,9 +18,9 @@
     "dir-index": "^0.2.0",
     "hash-wasm": "^4.13.0",
     "kdbxweb": "^2.1.1",
-    "zen-fs-config": "file:vendor/zen-fs-config-0.11.6.tgz",
+    "zen-fs-config": "file:vendor/zen-fs-config-0.13.1.tgz",
     "zen-fs-config-ui": "^0.6.6",
-    "zen-fs-sync": "^0.4.20"
+    "zen-fs-sync": "^0.4.21"
   },
   "optionalDependencies": {
     "sharp": "^0.35.5"
