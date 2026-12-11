@@ -104,6 +104,40 @@ test('T3 幽灵不算份额：存在性不是 present 的那条不参与', () =>
   assert.equal(plan.droppableCopies, 0);
 });
 
+test('T3b 同一目标同一内容记两条（bundleKey 世代残留）只算一份', () => {
+  const diff = diffOf({
+    copies: [{ tier: 'Archive', count: 1 }],
+    placed: [
+      placedOfSource(),
+      {
+        tier: 'Archive',
+        diskId: 'vol:I',
+        record: record('cp_old', 'vol:I', 'Archive/2026/vol_C-fxcvr3/a.txt', { contentHash: 'sha256:same', publishedAt: 100 }),
+      },
+      {
+        tier: 'Archive',
+        diskId: 'vol:I',
+        record: record('cp_new', 'vol:I', 'Archive/2026/vol_C-fxcvr3-00f9cf52/a.txt', { contentHash: 'sha256:same', publishedAt: 200 }),
+      },
+    ],
+  });
+  const plan = planRedundancy({ diffs: [diff], existence: allPresent(diff), physicalKeyOf: phys });
+  assert.equal(plan.rows.length, 0, '目录名换了、内容还是一份：不该算成两份副本，更不该出冗余行');
+  assert.equal(plan.droppableCopies, 0);
+
+  // 换成两份真的不同内容，仍然要按 2 份算。
+  const two = diffOf({
+    copies: [{ tier: 'Archive', count: 1 }],
+    placed: [
+      placedOfSource(),
+      { tier: 'Archive', diskId: 'vol:I', record: record('cp_a', 'vol:I', 'Archive/2026/vol_C/a.txt', { contentHash: 'sha256:a' }) },
+      { tier: 'Archive', diskId: 'vol:I', record: record('cp_b', 'vol:I', 'Archive/2026/vol_C/b.txt', { contentHash: 'sha256:b' }) },
+    ],
+  });
+  const planTwo = planRedundancy({ diffs: [two], existence: allPresent(two), physicalKeyOf: phys });
+  assert.equal(planTwo.rows.length, 1, '两份不同内容仍是 2 份，超出 1 份要识别出来');
+});
+
 test('T4 证据不足：bundle 不完整时一条都不判', () => {
   const diff = diffOf({ copies: [{ tier: 'Archive', count: 1 }], placed: [placedOfSource()], status: 'insufficient' });
   diff.spec.incomplete = true;
@@ -418,7 +452,7 @@ test('T19 渲染：被总账卡住的行写清「别层还欠着」，可撤那�
   assert.ok(html.includes('要求 1 份，实际 2 份'), '份数仍要摆出来');
 });
 
-test('T20 渲染：层外副本拆两句——有盘符没登记层的能修，网盘的不用管', () => {
+test('T20 渲染：层外副本拆两句——有盘符没登记层的能修，网盘没登记层的也能修', () => {
   const html = redundancyHtml({
     redundancy: {
       rows: [], held: [],
@@ -432,7 +466,7 @@ test('T20 渲染：层外副本拆两句——有盘符没登记层的能修，�
   assert.ok(html.includes('5 份') && html.includes('I:'), '有盘符的那几份要单独说，并点出盘符');
   assert.ok(html.includes('没登记进任何层'), '要说清这是配置缺口、勾一下就能修');
   assert.ok(html.includes('545 份'), '网盘那份要单独说');
-  assert.ok(html.includes('不用管'), '网盘副本不该被当成要处理的问题');
+  assert.ok(html.includes('只算数、不给删除'), '网盘副本算份数但不提供删除，不能被读成可清理');
 });
 
 test('T21 目录名取自 bundle：bundleId 里的卷内路径要接在目录前，否则只剩「(bundle 根)」', () => {
@@ -838,6 +872,33 @@ test('T34 原版退役的渲染：按钮字段齐全，hash 对不上不给按�
   assert.doesNotMatch(noHash, /tier-retire-source/, '缺 hash 不出按钮');
   assert.match(noHash, /缺 hash/);
   assert.equal(retireHtml({ redundancy: { retire: [] } }), '', '没有可退役的就不渲染整块');
+});
+
+test('T34b 批量退役：两个以上可退役才出总按钮，只数能退的，灰行不算进去', () => {
+  const ready = (i, size) => ({
+    fileKey: `vol:C/d${i}.apk`, name: `d${i}.apk`, rel: `d${i}.apk`, dir: '', dirLabel: 'C:',
+    tier: 'Hot', letter: 'C', path: `C:\\codes\\AllBackup\\d${i}.apk`, absDir: 'C:\\codes\\AllBackup',
+    size, hash: `sha256:h${i}`, hashOk: true, sourceState: 'present', retirable: true,
+  });
+  const blocked = {
+    fileKey: 'vol:C/x.apk', name: 'x.apk', rel: 'x.apk', dir: '', dirLabel: 'C:',
+    tier: 'Hot', letter: 'C', path: 'C:\\codes\\AllBackup\\x.apk', absDir: 'C:\\codes\\AllBackup',
+    size: 999, hash: '', hashOk: false, sourceState: 'present', retirable: false,
+  };
+  const html = retireHtml({
+    redundancy: { retire: [ready(1, 1024), ready(2, 2048), blocked], retireBytes: 3072 },
+  });
+  assert.match(html, /data-action="tier-retire-ready"/, '可退役有两个以上就要有一键按钮');
+  assert.match(html, /data-count="2"/, '只数现在真能退的那几个，灰行不算');
+  assert.match(html, /data-size="3072"/, '体积也只算能退的那些');
+  assert.match(html, /退役全部可退役 · 2 个/);
+  assert.match(html, /另外 1 个点不了的不会被它碰/, '要写清灰行不受影响');
+  assert.match(html, /data-action="tier-retire-source"/, '逐行按钮还在，不是被批量按钮替换掉');
+
+  const single = retireHtml({
+    redundancy: { retire: [ready(1, 1024), blocked], retireBytes: 1024 },
+  });
+  assert.doesNotMatch(single, /tier-retire-ready/, '只剩一个能退时不必给总按钮');
 });
 
 // 目录级退役的公共夹具：一棵 `C:\Users\vivia\Docs` 下的树，每个文件两份 Archive（异地）。

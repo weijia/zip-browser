@@ -63,6 +63,8 @@ let syncGroupsPoll = null;
 let running = false;
 let queued = false;
 let connectRetry = null;
+/** 上一次广播 zb:host-disks-change 时的「组 + 后端」签名，用来吞掉重复广播。 */
+let lastBroadcastKey = '';
 
 function readRaw(key) {
   try { return localStorage.getItem(key); } catch { return null; }
@@ -81,6 +83,38 @@ function dirname(rel) {
   const parts = String(rel).split('/');
   parts.pop();
   return parts.join('/');
+}
+
+/**
+ * 写进同步组之前用来判「有没有真的变」的键。
+ *
+ * 这些字段是「什么时候生成的」，每次打包都会变，但不说明结构变过：
+ * 只要它们不同就重写文件，等于每轮同步都给数据组造一个新提交（struct/<host>.json
+ * 的 generatedAt 是最典型的例子）。比较时先剔掉，只在结构真变了的时候才落盘。
+ */
+const VOLATILE_KEYS = new Set([
+  'generatedAt', 'updatedAt', 'scannedAt', 'syncedAt', 'checkedAt',
+  // 每次打包都 +1 的导出计数器（part.revision），只服务 UI 显示，不表示结构变过。
+  // 留着它进签名，书签分片/扫描分片就会每轮「内容变了」→ 每轮一个提交。
+  'revision',
+]);
+
+/** 递归剔掉易变时间戳并按键排序，得到只反映「内容」的签名。 */
+function stableValue(value) {
+  if (Array.isArray(value)) return value.map(stableValue);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value).sort()) {
+      if (VOLATILE_KEYS.has(key)) continue;
+      out[key] = stableValue(value[key]);
+    }
+    return out;
+  }
+  return value;
+}
+
+function writeSignature(json) {
+  try { return JSON.stringify(stableValue(json)); } catch { return null; }
 }
 
 function report(text, ok = null, detail = '') {
@@ -180,10 +214,23 @@ async function applyConnection(detail, { keepIfMissing = false } = {}) {
   }
   // 连接是异步晚于首屏渲染建立的：首屏 hd 视图可能在未连接时缓存了错误结果，
   // 就绪后通知虚拟挂载点重渲染一次，避免一直停留在「同步组未连接」提示。
-  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
-    window.dispatchEvent(new CustomEvent('zb:host-disks-change'));
+  //
+  // 只在「连上的组/后端真的变了」时广播：zen-fs-config 每完成一轮 sync 都会
+  // 触发一次 'sync' 事件（心跳文件 struct/<host>.json 自己也会让内容变），
+  // 于是 applyConnection 每十几秒重跑一次。无条件广播的话，等于把「同步完成」
+  // 说成「主机磁盘变了」，整个页面跟着重读重画——它看起来就是一直在刷新。
+  const broadcastKey = `${activeGroupId || ''}|${remotes.map((b) => b.id || b.type).sort().join(',')}`;
+  const connectionChanged = broadcastKey !== lastBroadcastKey;
+  if (connectionChanged) {
+    lastBroadcastKey = broadcastKey;
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('zb:host-disks-change'));
+    }
   }
-  if (remotes.length) scheduleSync(0);
+  // 只在「连接真的建立 / 换了组或后端」时补一次导出。
+  // 每次 'sync' 事件都补导出会变成自我喂养：导出写 struct/<host>.json → 触发一轮同步
+  // → 又来一个 sync 事件 → 再导出，于是数据组每十几秒多一个提交。启动首屏那一次仍然会导。
+  if (remotes.length && connectionChanged) scheduleSync(0);
 }
 
 /**
@@ -439,11 +486,16 @@ async function writeExport(fp, composed, host, now) {
   }
   let written = 0;
   for (const file of composed.files) {
-    if (file.kind === 'file-list' || file.kind === 'file-list-picked') {
-      const signature = fileListSignature(file.json);
+    // 幂等：只要「内容」没变就不落盘。file-list 有自己更严格的签名口径（只认行与标志位），
+    // 其余文件（主机索引 / 书签分片 / 标签文件）用剔掉 generatedAt 这类易变时间戳的签名。
+    // 否则每轮导出都会重写它们，数据组就被自己刷出提交。
+    const isFileList = file.kind === 'file-list' || file.kind === 'file-list-picked';
+    const signature = isFileList ? fileListSignature(file.json) : writeSignature(file.json);
+    if (signature !== null) {
       try {
         const previous = JSON.parse(await fp.readFile(pathFor(file.path), 'utf8'));
-        if (fileListSignature(previous) === signature) continue; // 幂等：内容未变零写入
+        const previousSignature = isFileList ? fileListSignature(previous) : writeSignature(previous);
+        if (previousSignature === signature) continue;
       } catch { /* 不存在或不可读：直接写 */ }
     }
     await fp.writeFile(pathFor(file.path), `${JSON.stringify(file.json, null, 2)}\n`);

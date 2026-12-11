@@ -592,13 +592,57 @@ export function planRedundancy({
     for (const tier of tiers) {
       const wanted = wantByTier.get(tier) || { tier, count: 0, offsite: false };
       const items = (placedByTier.get(tier) || []).map((item) => ({ item, state: stateOf(item) }));
-      const present = items.filter((entry) => entry.state === 'present').map((entry) => entry.item);
-      const stale = items.filter((entry) => entry.state !== 'present').length;
+      // `ledger`（网盘副本，账上有、盘上核不到）算份数，但不进排序、不进可撤集合：
+      // 撤它等于盲删，删完还没法复核。
+      // `bundleKeyFor` 把清单摘要写进了目录名（`copy-store.js:127`），清单一变就换目录，
+      // 老目录里的记录不会被置成新状态——数据组里 960 条 active 有 403 组是同一目标同一内容的两条。
+      // 份数必须按「目标 + 内容」去重，否则一份副本被数成两份，退役门槛吃的是假数据。
+      const rawPresent = items
+        .filter((entry) => entry.state === 'present' || entry.state === 'ledger');
+      const present = [];
+      const seenContent = new Map();
+      let duplicateRecords = 0;
+      for (const entry of rawPresent) {
+        const item = entry.item;
+        const record = item.record;
+        const hash = str(record?.contentHash).trim().toLowerCase();
+        if (!record || !hash) {
+          present.push(item);
+          continue;
+        }
+        const key = `${str(record.targetId)}\u0000${hash}`;
+        const kept = seenContent.get(key);
+        if (!kept) {
+          seenContent.set(key, { item, state: entry.state });
+          present.push(item);
+          continue;
+        }
+        duplicateRecords += 1;
+        // 留哪条：实物（盘上核得到）优先于纯账本，其次 publishedAt 大的。
+        const keptPhysical = kept.state === 'present';
+        const itemPhysical = entry.state === 'present';
+        const keepNew = keptPhysical !== itemPhysical
+          ? itemPhysical
+          : num(record.publishedAt) > num(kept.item.record?.publishedAt);
+        if (keepNew) {
+          const at = present.indexOf(kept.item);
+          if (at >= 0) present[at] = item;
+          seenContent.set(key, { item, state: entry.state });
+        }
+      }
+      const verifiedOnly = new Set(
+        items.filter((entry) => entry.state === 'present').map((entry) => str(entry.item.record?.id)),
+      );
+      const stale = items.filter((entry) => entry.state !== 'present' && entry.state !== 'ledger').length;
+      const ledger = items.filter((entry) => entry.state === 'ledger').length;
       perTier.push({
         tier,
         wanted,
         present,
+        verifiedOnly,
+        ledger,
         stale,
+        duplicateRecords,
         have: present.length,
         copies: present.filter((item) => item.source !== true).length,
       });
@@ -706,9 +750,24 @@ export function planRedundancy({
         const bareHash = (value) => str(value).trim().replace(/^sha256:/i, '').toLowerCase();
         const wantHash = str(spec.hash);
         const copies = perTier.reduce((list, entry) => list.concat(entry.present.filter((item) => item.source !== true)), []);
+        // 「至少一份可核实」：网盘那份只算数不算证据。若所有对得上 hash 的副本都在核不到的盘上，
+        // 删原版就是删掉唯一被证实的实物——宁可把候选列出来但不开按钮（`retirable: false`）。
+        const verifiedCopies = perTier.reduce(
+          (list, entry) => list.concat(
+            entry.present.filter((item) => item.source !== true && (entry.verifiedOnly || new Set()).has(str(item.record?.id))),
+          ),
+          [],
+        );
         // 副本记录里的 hash 是复制时和源逐字节比对过的；对得上才敢说「归档的那份就是这个源」。
         const hashOk = Boolean(wantHash) && copies.some((item) => bareHash(item.record?.contentHash) === bareHash(wantHash));
-        const retirable = srcState === 'present' && hashOk;
+        const hashOkVerified = Boolean(wantHash) && verifiedCopies.some((item) => bareHash(item.record?.contentHash) === bareHash(wantHash));
+        // 这一轮没实核过、但**核得动**的那份（WebDAV 有 HEAD/PROPFIND，蓝奏没有）：把它当作
+        // 「可核实」，否则网盘副本永远只能算账、永远撤不了任何原版。
+        // TODO: 点删除时对这类副本补一次远端 stat，核不到就拒绝——那需要密码库会话，本次未接。
+        const verifiableCopies = copies.filter((item) => /^webdav$/i.test(str(item.record?.targetKind)));
+        const hashOkVerifiable = Boolean(wantHash)
+          && verifiableCopies.some((item) => bareHash(item.record?.contentHash) === bareHash(wantHash));
+        const retirable = srcState === 'present' && hashOk && (hashOkVerified || hashOkVerifiable);
         const cut = sourcePath.lastIndexOf('\\');
         const absDir = cut > 2 ? sourcePath.slice(0, cut) : '';
         retireRows.push({
@@ -728,9 +787,14 @@ export function planRedundancy({
           size: num(spec.size, 0),
           hash: wantHash,
           hashOk,
+          hashOkVerified,
           sourceState: srcState,
           retirable,
-          reason: !hashOk ? 'off-tier-source-no-hash' : srcState === 'present' ? 'off-tier-source' : 'off-tier-source-not-checked',
+          reason: !hashOk
+            ? 'off-tier-source-no-hash'
+            : !(hashOkVerified || hashOkVerifiable)
+              ? 'off-tier-source-unverified'
+              : srcState === 'present' ? 'off-tier-source' : 'off-tier-source-not-checked',
         });
         if (absDir) {
           for (const node of retireDirChain(sourcePath, str(spec.bundleId), str(spec.rel))) {
@@ -753,6 +817,7 @@ export function planRedundancy({
       const tier = entry.tier;
       const wanted = entry.wanted;
       const present = entry.present;
+      const verifiedOnly = entry.verifiedOnly || new Set();
       const stale = entry.stale;
       const have = entry.have;
       const surplus = Math.max(0, have - wanted.count);
@@ -787,7 +852,7 @@ export function planRedundancy({
       const perDisk = new Set(present.map((item) => phys(item.diskId)).filter(Boolean));
       const thin = wanted.offsite === true && wanted.count >= 2 && perDisk.size < wanted.count;
       // 候选只是「层内多出来的」；最终撤几份由上面那把总账预算再卡一刀——预算小于候选，说明别层还欠着。
-      const candidates = thin ? [] : rest.filter((item) => !item.source);
+      const candidates = thin ? [] : rest.filter((item) => !item.source && verifiedOnly.has(str(item.record?.id)));
       tierPlans.push({ tier, wanted, present, stale, have, surplus, thin, kept, candidates, drop: [] });
     }
 
@@ -824,6 +889,7 @@ export function planRedundancy({
     for (const plan of tierPlans) {
       const { tier, wanted, present, stale, have, surplus, thin, kept } = plan;
       const drop = plan.drop;
+      const ledger = num(plan.ledger, 0);
       const capped = plan.candidates.length - drop.length;
       rows.push({
         fileKey: str(diff?.fileKey),
@@ -848,7 +914,8 @@ export function planRedundancy({
         // 超额但被总账夹住时，这几份的正当去处；空数组表示没有别的层在等。
         cappedTo: capped > 0 ? shortfalls : [],
         // 撤不了的那条为什么撤不了：页面按原因归堆，别把「只有原版」和「账上有盘上没有」混成一句。
-        heldReason: drop.length ? '' : capped > 0 ? 'capped' : stale > 0 ? 'stale' : present.length === 1 && present[0].source === true ? 'source-only' : 'other',
+        heldReason: drop.length ? '' : capped > 0 ? 'capped' : ledger > 0 && stale === 0 ? 'ledger' : stale > 0 ? 'stale' : present.length === 1 && present[0].source === true ? 'source-only' : 'other',
+        ledger,
         drop: drop.map((item) => ({
           // 撤单份要按 fileKey + 盘 + 路径记账，页面按钮就靠这三个字段拼出一条 record。
           fileKey: str(diff?.fileKey),

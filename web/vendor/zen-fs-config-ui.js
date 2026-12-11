@@ -5659,8 +5659,17 @@ var ZenFSConfigUI = (() => {
             const { dir: parentPath, base: fname } = parse(path);
             const parent = await this.findInode(tx, parentPath);
             const listing = decodeDirListing(await tx.get(parent.data) ?? _throw(withErrno("ENOENT")));
-            if (listing[fname])
-              throw withErrno("EEXIST");
+            if (listing[fname]) {
+              // 目录项还在、但指向的东西已经没了时算「陈旧目录项」（本机副本被清过、某个后端
+              // 删数据只删了一半）。照旧一律判 EEXIST 会让这个路径永远写不进去，同步每轮都报
+              // file already exists。所以只有「inode 在、且它的数据块也在」才算真的存在。
+              const existing = await tx.get(listing[fname]).catch(() => null);
+              let alive = Boolean(existing);
+              if (alive && (existing.mode & S_IFDIR) === 0 && existing.size > 0) {
+                alive = Boolean(await tx.get(existing.data).catch(() => null));
+              }
+              if (alive) throw withErrno("EEXIST");
+            }
             const id = this.allocNew(path);
             const inode = new Inode({
               ...options,
@@ -5701,8 +5710,17 @@ var ZenFSConfigUI = (() => {
             const { dir: parentPath, base: fname } = parse(path);
             const parent = this.findInodeSync(tx, parentPath);
             const listing = decodeDirListing(tx.getSync(parent.data) ?? _throw(withErrno("ENOENT")));
-            if (listing[fname])
-              throw withErrno("EEXIST");
+            if (listing[fname]) {
+              // 同 commitNew：只有 inode 和数据块都在才算存在，否则按陈旧目录项覆盖。
+              let existingSync = null;
+              try { existingSync = tx.getSync(listing[fname]); } catch { existingSync = null; }
+              if (existingSync && (existingSync.mode & S_IFDIR) === 0 && existingSync.size > 0) {
+                let dataSync = null;
+                try { dataSync = tx.getSync(existingSync.data); } catch { dataSync = null; }
+                if (!dataSync) existingSync = null;
+              }
+              if (existingSync) throw withErrno("EEXIST");
+            }
             const id = this.allocNew(path);
             const inode = new Inode({
               ...options,

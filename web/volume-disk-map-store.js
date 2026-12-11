@@ -57,8 +57,18 @@ export function normalizeVolumeDiskMap(raw) {
   return out;
 }
 
+/** 序列化：键排序、不写文档级 updatedAt（原因同 storage-meta：少造一次提交）。 */
 export function serializeVolumeDiskMap(map) {
-  return JSON.stringify({ v: 1, updatedAt: new Date().toISOString(), items: normalizeVolumeDiskMap(map) }, null, 2);
+  const items = normalizeVolumeDiskMap(map);
+  const sorted = {};
+  for (const key of Object.keys(items).sort()) sorted[key] = items[key];
+  return JSON.stringify({ v: 1, items: sorted }, null, 2);
+}
+
+function sameEntry(a, b) {
+  if (!a || !b) return false;
+  return a.serial === b.serial && a.diskId === b.diskId && a.deviceId === b.deviceId
+    && a.model === b.model && a.hostname === b.hostname && a.manual === b.manual;
 }
 
 function readLocal() {
@@ -115,21 +125,31 @@ export async function loadVolumeDiskMap() {
 export async function saveVolumeDiskMap(key, entry = null) {
   const id = bareVol(key);
   if (!id) throw new Error('缺少卷 ID');
-  const { map } = await readRemote();
+  const { map, error: readError } = await readRemote();
   const base = map || readLocal();
   const next = { ...base };
+  let changed = true;
   if (!entry) delete next[`vol:${id}`];
   else {
     const clean = cleanEntry(entry);
     if (!clean) throw new Error('至少要填 SN、盘 ID 或设备 ID 之一，才能算一块盘');
     clean.updatedAt = new Date().toISOString();
-    next[`vol:${id}`] = clean;
+    changed = !sameEntry(base[`vol:${id}`], clean);
+    // 一模一样就别刷时间戳，也别重写文件。
+    next[`vol:${id}`] = changed ? clean : base[`vol:${id}`];
   }
   writeLocal(next);
 
   const { getConnectedFs } = await import('./manifest-sync.js');
   const connected = getConnectedFs();
   if (!connected?.fp) return { map: next, saved: false, error: '同步组未连接：指定只存在本机' };
+  // 读失败（不是「没有」）就别整份覆盖：base 只是本机残留副本。
+  if (readError) {
+    return { map: next, saved: false, error: `读不到数据组里的卷盘指定（${readError}），这次只写本机，避免覆盖其他设备` };
+  }
+  if (!changed && serializeVolumeDiskMap(next) === serializeVolumeDiskMap(base)) {
+    return { map: next, saved: false, skipped: true, error: '' };
+  }
   try {
     const path = connected.pathFor(VOLUME_DISK_MAP_PATH);
     await ensureDir(connected.fp, path.slice(0, path.lastIndexOf('/')));

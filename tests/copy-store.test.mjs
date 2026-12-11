@@ -7,7 +7,6 @@ import {
   copyIdFor,
   hostPathForFileKey,
   makeCopyRecord,
-  manifestDigest,
   normalizeRel,
   readAllCopyRecords,
   readCopyRecords,
@@ -74,23 +73,22 @@ test('remotePath 由年 + bundleKey + rel 唯一决定', () => {
   assert.equal(remotePathFor(2026, 'k', '/Photos//a.jpg'), '2026/k/Photos/a.jpg');
 });
 
-test('bundleKey 随内容变：同清单重扫不变，改了大小或 mtime 就换 key', () => {
+test('bundleKey 只由 bundleId 决定：内容、mtime 怎么变都不换目录', () => {
   const nodes = [
     { type: 'dir', rel: 'Photos' },
     { type: 'file', rel: 'Photos/a.jpg', size: 10, mtime: 1000 },
     { type: 'file', rel: 'Photos/b.jpg', size: 20, mtime: 2000 },
   ];
   const key = bundleKeyFor('bundle-1', nodes);
-  assert.match(key, /^bundle-1-[^/]+-[0-9a-f]{8}$/);
-  assert.equal(bundleKeyFor('bundle-1', [...nodes].reverse()), key, '节点顺序不影响指纹');
-  assert.equal(bundleKeyFor('bundle-1', nodes.map((n) => ({ ...n }))), key, '同清单重扫得到同一个 key');
-  assert.equal(manifestDigest(nodes), manifestDigest(nodes), '指纹可复现');
+  assert.match(key, /^bundle-1-[^/]+$/);
+  assert.equal(key, bundleKeyFor('bundle-1'), '不传节点也是同一个 key');
+  assert.equal(bundleKeyFor('bundle-1', nodes.map((n) => ({ ...n }))), key, '重扫得到同一个 key');
 
   const touched = nodes.map((n) => (n.rel === 'Photos/a.jpg' ? { ...n, mtime: 1001 } : n));
   const grown = nodes.map((n) => (n.rel === 'Photos/a.jpg' ? { ...n, size: 11 } : n));
-  assert.notEqual(bundleKeyFor('bundle-1', touched), key, 'mtime 变 → 新 key → 新远端路径');
-  assert.notEqual(bundleKeyFor('bundle-1', grown), key, 'size 变 → 新 key → 新远端路径');
-  assert.notEqual(bundleKeyFor('bundle-2', nodes), key, '换了 bundle 就是另一个 key');
+  assert.equal(bundleKeyFor('bundle-1', touched), key, 'mtime 变 → 同一目录');
+  assert.equal(bundleKeyFor('bundle-1', grown), key, 'size 变 → 同一目录');
+  assert.notEqual(bundleKeyFor('bundle-2', nodes), key, '换了 bundle 才是另一个目录');
 });
 
 test('CopyRecord 不含 url，目录与文件名从 remotePath 派生', () => {
@@ -112,7 +110,7 @@ test('CopyRecord 不含 url，目录与文件名从 remotePath 派生', () => {
   assert.equal(makeCopyRecord({ fileKey: 'x', contentHash: '', targetId: 't', remotePath: 'a' }), null);
 });
 
-test('三态判定：无记录可写、同内容跳过、异内容冲突、删除后可重写', () => {
+test('判定：无记录可写、同内容跳过、同文件换内容更新、异文件占位冲突、删除后可重写', () => {
   const base = {
     fileKey: 'vol:v/a.jpg', contentHash: 'h1', targetId: 'T', remotePath: '2026/k/a.jpg', publishedAt: 1,
   };
@@ -121,6 +119,10 @@ test('三态判定：无记录可写、同内容跳过、异内容冲突、删�
   const at = { targetId: 'T', remotePath: '2026/k/a.jpg' };
 
   assert.equal(verdictAtRemote(index, { ...at, contentHash: 'h1' }).verdict, 'same');
+  // 同一条路径、同一个 fileKey、内容变了 → 原地更新，不另开目录
+  assert.equal(verdictAtRemote(index, { ...at, contentHash: 'h2', fileKey: 'vol:v/a.jpg' }).verdict, 'update');
+  // 路径被别的文件占着 → 仍然冲突
+  assert.equal(verdictAtRemote(index, { ...at, contentHash: 'h2', fileKey: 'vol:v/b.jpg' }).verdict, 'conflict');
   assert.equal(verdictAtRemote(index, { ...at, contentHash: 'h2' }).verdict, 'conflict');
   assert.equal(verdictAtRemote(buildCopyIndex([]), { ...at, contentHash: 'h1' }).verdict, 'write');
   assert.equal(verdictAtRemote(buildCopyIndex([{ ...active, status: 'deleted' }]), { ...at, contentHash: 'h2' }).verdict, 'write');

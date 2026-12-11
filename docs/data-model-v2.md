@@ -45,7 +45,7 @@
 
 4. **命名按事实类别，不按流程阶段**：`selection` 是旧流程词（“勾选 / 选择”），既不代表草稿也不代表作业，本次全部弃用。作业 `/export/jobs/`、副本 `/copies/`、草稿留在本机。
 
-5. **远端路径不版本化、不归档**：同一 `remotePath` 只写一次，冲突即拒绝；要保留历史就重扫出新的 bundle（新 `bundleKey`、新路径）。
+5. **远端路径由 `(年, bundleId, rel)` 决定、不版本化**：同一份文件换了内容就在原路径更新；路径被别的文件占着才拒绝。历史版本看副本记录里的 `contentHash`，不靠换目录。
 
 6. 已按“需求能实现即可”删掉 12 处多余设计（§5.3），加上此前的归档版本化，共 17 个概念退出模型。还剩 4 个点待定（§10）：草稿是否跨设备、`file-tags` 是否与 onenav 同步改分片、副本保留策略、路径改名范围。
 
@@ -327,16 +327,18 @@ fileKey = "vol:<volumeId>/<volume-rel>"
 public/<年>/<bundleKey>/<rel>
 ```
 
-写入规则三态：
+写入规则（2026-12-10 修订）：
 
-| 远端现状 | 内容相同 | 内容不同 |
-|---|---|---|
-| 不存在 | 正常写入，记 `active` | 正常写入，记 `active` |
-| 已存在 | 幂等跳过，记 `skipped`，不改记录 | **冲突，拒绝写入**，记 `conflict` + 现有 `contentHash` |
+| 远端现状 | 内容相同 | 内容不同、同 `fileKey` | 内容不同、不同 `fileKey` |
+|---|---|---|---|
+| 不存在 | 正常写入，记 `active` | 正常写入，记 `active` | 正常写入，记 `active` |
+| 已存在 | 幂等跳过，记 `skipped`，不改记录 | **原地覆盖**，记 `active`（新 `contentHash`） | **冲突，拒绝写入**，记 `conflict` + 现有 `contentHash` |
 
-冲突的解法只有一个：**换一个新的 `bundleKey`**，而不是覆盖。
+`remotePath` 由 `(年, bundleId, rel)` 唯一决定，同一份文件的新内容就落在原路径上。
 
-这里有个容易漏掉的前提：UFS 的 `bundleId` 是**源路径身份**（`vol:<volumeId>/<rel>`、`local:<hostId>:<abs>`），重扫同一个目录得到的是同一个 id。若 `bundleKey` 只由 `bundleId` 派生，那么“内容改了再发布”永远落在同一个 `remotePath` 上、永远冲突，等于新内容永远发不出去。所以 `bundleKey` 必须带内容指纹：
+> **2026-12-10 变更**：`bundleKey` 去掉内容指纹，只保留 `ufsTagKey(bundleId)`。原方案（下面这段）用“换 bundleKey”解决内容变化，实测代价是：bundle 内任一文件的 size/mtime 变动会让整包换目录、几百个文件重传一遍，旧目录还删不掉——Lanzou-1 下 `-fxcvr3` 与 `-fxcvr3-00f9cf52` 两代 303 条记录就是这么产生的。现在目录 = 目录身份，内容版本交给记录的 `contentHash`。
+
+原方案的取舍（保留为历史依据）：
 
 ```
 bundleKey = ufsTagKey(bundleId) + "-" + sha1(按 rel 排序的 "rel\0size\0mtime" 清单).slice(0,8)
@@ -763,9 +765,10 @@ meta 首行：
 |---|---|---|
 | 不存在 | 写入 | `active` |
 | 存在，内容 hash 相同 | 跳过，不改任何记录 | `skipped` |
-| 存在，内容 hash 不同 | **拒绝写入**，记冲突与远端现有 hash | `conflict` |
+| 存在，内容 hash 不同、同 `fileKey` | 原地覆盖（同一份文件的新内容） | `active` |
+| 存在，内容 hash 不同、不同 `fileKey` | **拒绝写入**，记冲突与远端现有 hash | `conflict` |
 
-* 内容变化的合法路径是**换一个 bundle**：重扫生成新 `bundleId` → 新 `bundleKey` → 新路径。旧路径与旧记录原样保留，两者是并列的发布结果，不是“版本”。
+* `remotePath` 由 `(年, bundleId, rel)` 决定，内容变化就在原路径更新；版本由 `contentHash` 表达，不靠换目录（2026-12-10 起）。
 
 * 读：按 `fileKey` 查询时，顺序读该目标当年的片并在内存建 `fileKey → 记录[]` 索引；索引缓存到本机，不落数据组。同 `id` 取最后一条，`status` 以最后事件为准。
 
@@ -1379,7 +1382,7 @@ meta 首行：
 | `<xx>`（hash 索引）        | 若将来落盘索引时的分片前缀            | **直接取** `contentHashHex.slice(0, 2)`；不再做 SHA-1。当前不落盘，仅备查 | `hashc9f.jsonl`（未启用）                    |
 | `<hash12>`             | 内容 hash 的短版本（仅显示用）              | 去掉 `sha256:` 后取前 12 位小写十六进制；不再用于路径                                                                | `9f2c1d7a3b5e`                               |
 | `<volumeKey>`          | 卷在路径 / 文件名里的安全形式          | `safeKey(volumeId)`；旧回退 `<host>::<盘符>` 仅迁移用                                                | `vol-550e8400...`                            |
-| `<bundleKey>`          | 发布目录名                      | `ufsTagKey(bundleId)` = `sanitize(bundleId)` 截 64 位 + `-` + FNV-1a base36；再拼 `-` + 内容指纹前 8 位（rel/size/mtime 清单的 SHA-1） | `vol_...-1abc2-9f3c1d7a`                     |
+| `<bundleKey>`          | 发布目录名                      | `ufsTagKey(bundleId)` = `sanitize(bundleId)` 截 64 位 + `-` + FNV-1a base36；**不再拼内容指纹**（旧数据可能带 `-<8hex>`，仍可读） | `vol_...-1abc2`                              |
 | `<safeDir>`            | 网盘目标 `dir` 的安全形式          | `safeKey(dir)`；`dir` 是不可变 ID，改展示名只改 `label`                                                | `WebDav-1`                                   |
 | `<jobId>`              | 导出作业 ID                   | `job_<毫秒时间戳>_<6hex>`；创建后不变                                                                 | `job_1764669600000_a1b2c3`                   |
 | `<runId>`              | 发布运行 ID                   | `YYYYMMDD-HHMMSS-<6hex>`，与现有 `stamp()` 一致                                                  | `20261202-100000-abcdef`                     |

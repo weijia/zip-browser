@@ -107,25 +107,16 @@ export function tierPathFor(tier, year, bundleKey, rel) {
 }
 
 /**
- * bundle 内容指纹：按 rel 排序后对 `rel\0size\0mtime` 求 SHA-1。
- * 只描述「这次扫到的是什么」，不含扫描时刻，因此同一份内容重扫得到同一个值。
+ * 发布用的 bundleKey：就是标签 key（`ufsTagKey(bundleId)`），只由 bundle 身份决定。
+ *
+ * 曾经在后面拼过 8 位清单摘要（`rel\0size\0mtime`），想让「内容变了」自动变成新目录。
+ * 后果是：改一个文件、甚至只是 mtime 动一下，整包的 key 就变，
+ * 几百个文件全部落到新一代目录、全部重传一遍，旧目录没人删——2026-12-06 那批
+ * 303 个文件的两代目录就是这么来的。目录 = 目录身份，内容变化在原路径上更新，
+ * 版本交给副本记录的 `contentHash`，不再进路径。
  */
-export function manifestDigest(nodes = []) {
-  const rows = (Array.isArray(nodes) ? nodes : [])
-    .filter((node) => node && node.type === 'file')
-    .map((node) => `${normalizeRel(node.rel)}\u0000${Number(node.size) || 0}\u0000${Number(node.mtime) || 0}`)
-    .sort();
-  return sha1Hex(rows.join('\n'));
-}
-
-/**
- * 发布用的 bundleKey：标签 key + 内容指纹前 8 位。
- * 内容一变指纹就变 → 新 bundleKey → 新 remotePath，旧路径原样留着；
- * 内容没变重扫得到同一个 key，重复发布落到同一路径，探测后记 skipped。
- * 标签仍按 bundleId（ufsTagKey 前缀）寻址，不受指纹影响。
- */
-export function bundleKeyFor(bundleId, nodes) {
-  return `${ufsTagKey(bundleId)}-${manifestDigest(nodes).slice(0, 8)}`;
+export function bundleKeyFor(bundleId) {
+  return ufsTagKey(bundleId);
 }
 
 export function copiesDir(targetId) {
@@ -375,16 +366,20 @@ export function recordAtRemote(index, targetId, remotePath) {
 }
 
 /**
- * 三态判定：这条内容能不能写到这个远端路径。
- * `write` 只在没有记录时给出；有记录且 hash 相同才是 `same`；
- * 记录本身是 conflict 时永远 conflict（不因为 hash 相同就放行）。
+ * 能不能往这个远端路径写。
+ * `write`：没有记录，直接写；
+ * `same`：记录里就是这份内容，跳过；
+ * `update`：同一条远端路径、同一个源文件（fileKey 相同）、内容不同——同一份副本的新内容，原地覆盖；
+ * `conflict`：路径被别的文件占着，或记录本身是 conflict，拒绝覆盖。
  */
-export function verdictAtRemote(index, { targetId, remotePath, contentHash }) {
+export function verdictAtRemote(index, { targetId, remotePath, contentHash, fileKey = '' }) {
   const record = recordAtRemote(index, targetId, remotePath);
   if (!record) return { verdict: 'write', record: null };
   if (record.status === 'conflict') return { verdict: 'conflict', record };
   if (record.status === 'deleted' || record.status === 'missing') return { verdict: 'write', record };
   if (normalizeHash(record.contentHash) === normalizeHash(contentHash)) return { verdict: 'same', record };
+  // 路径由 (年, bundleId, rel) 唯一决定：同路径同 fileKey 就是同一份文件换了内容。
+  if (fileKey && String(record.fileKey || '') === String(fileKey)) return { verdict: 'update', record };
   return { verdict: 'conflict', record };
 }
 
@@ -437,6 +432,100 @@ export function hostPathForFileKey(fileKey, letters) {
   const letter = letters?.get?.(volumeId);
   if (!letter) return '';
   return `${letter}:\\${rel.split('/').join('\\')}`;
+}
+
+/**
+ * 每片账的清单：属于哪个目标、几条记录、有没有被后来的一片整片取代。
+ *
+ * 为什么需要：`bundleKeyFor` 把清单摘要写进了目录名，清单一变就换目录，
+ * 同一份内容会在两代目录里各记一条。记录的 id 只由 fileKey + contentHash + targetId 决定，
+ * 两片里是同一个 id，`buildCopyIndex` 只留 publishedAt 新的那条——
+ * 于是老片对结论零贡献，只剩体积和误导（页面上「账上 960 条 active」就是被它撑起来的）。
+ */
+export async function readCopyShardInventory(connected) {
+  if (!connected?.fp) return { shards: [], superseded: [] };
+  const targets = await listCopyTargets(connected);
+  const shards = [];
+  for (const target of targets) {
+    const list = await listShards(connected, copiesDir(target));
+    for (const shard of list) {
+      const doc = shard.doc || {};
+      const records = Array.isArray(doc.records) ? doc.records.filter(Boolean) : [];
+      const shardAt = Number(doc.at) || 0;
+      shards.push({
+        target,
+        path: shard.path,
+        name: shard.name,
+        at: shardAt,
+        records: records.length,
+        items: records.map((record) => ({
+          id: String(record?.id || ''),
+          at: Number(record?.publishedAt) || shardAt,
+        })),
+      });
+    }
+  }
+  return { shards, superseded: planSupersededShards(shards) };
+}
+
+/**
+ * 纯函数：整片都被别的片取代的分片。
+ *
+ * 判据：这片里每条带 id 的记录，在**同一个目标**的别处都存在同 id、时间更晚的记录。
+ * 一条对不上就不算——半片还有用，删了就是丢事实；跨目标也不算（同一个 id 落到两个目标
+ * 就是两份真的副本，谁都不能替谁作证）。
+ */
+export function planSupersededShards(shards = []) {
+  const keyOf = (shard, item) => `${shard?.target || ''}\u0000${item.id}`;
+  const newest = new Map();
+  for (const shard of Array.isArray(shards) ? shards : []) {
+    for (const item of Array.isArray(shard?.items) ? shard.items : []) {
+      if (!item?.id) continue;
+      const key = keyOf(shard, item);
+      const previous = newest.get(key);
+      if (!previous || item.at > previous.at) newest.set(key, { at: item.at, path: shard.path });
+    }
+  }
+  const out = [];
+  for (const shard of Array.isArray(shards) ? shards : []) {
+    const items = (Array.isArray(shard?.items) ? shard.items : []).filter((item) => item?.id);
+    if (!items.length) continue;
+    const sources = new Set();
+    let covered = true;
+    for (const item of items) {
+      const best = newest.get(keyOf(shard, item));
+      if (!best || best.path === shard.path || best.at <= item.at) {
+        covered = false;
+        break;
+      }
+      sources.add(best.path);
+    }
+    if (!covered) continue;
+    out.push({
+      target: shard.target,
+      path: shard.path,
+      name: shard.name,
+      records: shard.records,
+      supersededBy: sources.size === 1 ? [...sources][0] : `${sources.size} 个更新的分片`,
+    });
+  }
+  return out;
+}
+
+/**
+ * 删掉一整片账。
+ *
+ * 只做普通文件删除：数据同步组自己会写墓碑、把删除同步出去，
+ * 不要去动 `.mtime` sidecar 之类的细节——手工补反而会把状态弄拧。
+ */
+export async function deleteCopyShard(connected, shardPath) {
+  if (!connected?.fp) throw new Error('数据同步组尚未就绪');
+  const path = String(shardPath || '');
+  if (!path.startsWith(`${COPIES_ROOT}/`) || path.includes('..') || path.includes('\\')) {
+    throw new Error('只能删 copies/ 下的分片');
+  }
+  await connected.fp.unlink(connected.pathFor(path));
+  return path;
 }
 
 export { stamp };

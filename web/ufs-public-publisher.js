@@ -200,9 +200,9 @@ export async function preparePublish() {
       const tagged = [...tags.entries()].filter(([, list]) => list.includes(PUBLIC_TAG)).map(([rel]) => rel);
       if (!tagged.length) continue;
       const { nodes } = await readBundle(fs, bundle.bundlePath);
-      // bundleKey = 标签 key + 内容指纹：内容变了就是新 bundleKey → 新远端路径，
-      // 旧路径不再被写入，历史副本原样保留。
-      const bundleKey = bundleKeyFor(bundleId, nodes);
+      // bundleKey 只由 bundle 身份决定：同一个目录永远同一个目录，
+      // 内容变化在原地覆盖，不再靠内容指纹另开一代目录。
+      const bundleKey = bundleKeyFor(bundleId);
       for (const node of nodes) {
         if (node.type !== 'file') continue;
         if (String(bundle.source?.kind || '') === 'zip') { skipped.zip += 1; continue; }
@@ -335,6 +335,7 @@ export async function executePublish(plan, options = {}) {
     // 1) 判定：哪能写、哪跳过、哪冲突。远端探测只读。
     const staged = [];
     const upload = [];
+    const overwrite = new Set();
     let probe = new Map();
     if (isWebDav(target)) {
       for (const group of chunkBy(prepared, 100)) {
@@ -367,11 +368,18 @@ export async function executePublish(plan, options = {}) {
       if (!hit.exists) { staged.push(file); upload.push(file); continue; }
 
       const { verdict, record } = verdictAtRemote(index, {
-        targetId, remotePath: file.remotePath, contentHash: file.hash,
+        targetId, remotePath: file.remotePath, contentHash: file.hash, fileKey: file.fileKey,
       });
       if (verdict === 'same') {
         if (!record) remember(file, 'skipped');
         emit(file, { action: 'skipped', reason: '远端已是同一内容' });
+        continue;
+      }
+      if (verdict === 'update') {
+        // 同一路径、同一个文件换了内容：覆盖这一份副本，别另开目录。
+        overwrite.add(keyOf(file));
+        staged.push(file);
+        upload.push(file);
         continue;
       }
       if (verdict === 'write') {
@@ -423,11 +431,13 @@ export async function executePublish(plan, options = {}) {
         if (!result) { emit(file, { action: 'failed', reason: '中转站未返回结果' }); continue; }
         if (result.action === 'conflict') { emit(file, { action: 'conflict', stage: 'stage', reason: result.reason || '拒绝覆盖' }); continue; }
         if (result.action === 'failed') { emit(file, { action: 'failed', stage: 'stage', reason: result.reason || '中转失败' }); continue; }
-        // 中转站说「已存在同内容」时，若记录里已有这条事实就不重复追加同一行。
-        const known = result.action === 'skipped'
-          && verdictAtRemote(index, { targetId, remotePath: file.remotePath, contentHash: file.hash }).verdict === 'same';
-        if (!known) remember(file, result.action === 'skipped' ? 'skipped' : 'active');
-        if (result.action !== 'skipped') copies += 1;
+        // 账里已经有「这个路径上就是这份内容」的记录时，这次落盘只是把中转文件重新铺一遍
+        // （上传器清过中转站），不是新事实，不再追加一行——否则每发布一次就多一整套行。
+        const alreadyKnown = verdictAtRemote(index, {
+          targetId, remotePath: file.remotePath, contentHash: file.hash, fileKey: file.fileKey,
+        }).verdict === 'same';
+        if (!alreadyKnown) remember(file, result.action === 'skipped' ? 'skipped' : 'active');
+        if (result.action !== 'skipped' && !alreadyKnown) copies += 1;
         emit(file, {
           action: result.action,
           stage: 'stage',
@@ -455,6 +465,8 @@ export async function executePublish(plan, options = {}) {
             files: group.map((file) => ({
               key: keyOf(file), bundleId: file.bundleId, year: file.year,
               destRel: file.destRel, size: file.size,
+              // 同一文件换了内容：允许覆盖这一份副本（服务端仍会用探测到的 ETag 兜底）。
+              overwrite: overwrite.has(keyOf(file)),
             })),
             vaultSessionId,
             allowPartial: true,
@@ -471,13 +483,14 @@ export async function executePublish(plan, options = {}) {
             continue;
           }
           if (result.action === 'uploaded' || result.action === 'skipped') {
+            const updated = overwrite.has(keyOf(file));
             remember(file, 'active');
             copies += 1;
             emit(file, {
-              action: result.action,
+              action: updated ? 'updated' : result.action,
               stage: 'upload',
               bytes: Number(result.bytes) || 0,
-              reason: result.reason || '',
+              reason: result.reason || (updated ? '同一路径的内容已更新，覆盖旧副本' : ''),
             });
             continue;
           }
@@ -634,7 +647,7 @@ export async function runPublicPublish(options = {}) {
     throw err;
   }
   if (result.ok) {
-    const okCount = (result.results || []).filter((r) => ['linked', 'uploaded', 'copied', 'skipped'].includes(r.action)).length;
+    const okCount = (result.results || []).filter((r) => ['linked', 'uploaded', 'copied', 'overwritten', 'updated', 'skipped'].includes(r.action)).length;
     progress(`发布完成：${okCount} 个成功，${(result.results || []).length} 条结果（目标 ${plan.targets.map((t) => t.name).join('、')}）`);
   } else {
     progress(`发布未完成：${result.reason || '未知原因'}`, true);
@@ -674,6 +687,8 @@ export async function readPublishHistory(connected = getConnectedFs()) {
         linked: count('linked'),
         copied: count('copied'),
         uploaded: count('uploaded'),
+        overwritten: count('overwritten'),
+        updated: count('updated'),
         skipped: count('skipped'),
         conflict: count('conflict'),
         failed: count('failed'),

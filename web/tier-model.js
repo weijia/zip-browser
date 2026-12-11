@@ -122,6 +122,17 @@ export function normalizeConfig(raw = {}) {
       diskToTier.set(disk, tier.id);
     }
   }
+  // 存储引用有两种写法：配置里是 `net:Lanzou-1` / `vol:A401-6B8F`，而副本账本里的 `targetId`
+  // 和扫描出来的 `volumeId` 都是裸名。少了这层别名，盘明明挂进了层，查表却一字不中——
+  // 副本就成了「不属于任何层」的孤儿，冗余和达标都算不出来。
+  // 别名只在正式引用之外补一条兜底，不参与冲突判定（`vol:1EFA-B734` 与 `1EFA-B734-1` 这类不冲突）。
+  for (const tier of tiers) {
+    for (const disk of tier.disks) {
+      const bare = /^(?:net|vol):(.+)$/i.exec(disk)?.[1];
+      if (!bare || diskToTier.has(bare)) continue;
+      diskToTier.set(bare, diskToTier.get(disk) || tier.id);
+    }
+  }
 
   const labels = source.labels && typeof source.labels === 'object' ? source.labels : {};
 

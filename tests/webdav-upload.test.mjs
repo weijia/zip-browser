@@ -194,7 +194,14 @@ test('WebDAV 上传到中转站文件，HEAD 幂等跳过，配额记账与超�
     const second = await uploadWebdav(request, options);
     assert.equal(second.results[0].action, 'skipped');
     assert.equal(second.bytes, 0);
+    assert.equal(second.droppedStaging, 0, '中转站已清空时不应再删一遍');
 
+    // 中转站上传成功后就该被清掉：留着硬链接会让「退役原版」永远释放不出空间。
+    const stagedFile = path.join(stagedDir, 'file.txt');
+    await assert.rejects(() => fs.stat(stagedFile), /ENOENT/);
+
+    // 要再传一次必须重新 publish（重新落中转站）。
+    await fs.writeFile(stagedFile, content);
     upRemaining = '1 B';
     await assert.rejects(() => uploadWebdav(request, options), /超过本期可用/);
   } finally {
@@ -246,6 +253,52 @@ test('同一远端路径只写一次：探测报存在，异内容拒绝覆盖',
     assert.equal(uploaded.results[0].action, 'conflict');
     assert.equal(uploaded.bytes, 0);
     assert.deepEqual(dav.files.get(`/dav/public/${destRel}`), remote, '远端内容必须原样保留');
+    // 冲突时不能删中转站：那份文件还得留着重新对账或换路径重试。
+    assert.equal(uploaded.droppedStaging, 0);
+    await fs.stat(path.join(stagedDir, 'file.txt'));
+  } finally {
+    dav.server.close();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('同一文件换了内容：带 overwrite 标记时原地覆盖旧副本', async () => {
+  const dav = fakeDav();
+  await new Promise((resolve) => dav.server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${dav.server.address().port}`;
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'zb-webdav-'));
+  const key = ufsTagKey('bundle-1');
+  const destRel = `2026/${key}/dir/file.txt`;
+  const stagedDir = path.join(root, 'WebDav-1', 'data', 'public', '2026', key, 'dir');
+  await fs.mkdir(stagedDir, { recursive: true });
+  await fs.writeFile(path.join(stagedDir, 'file.txt'), Buffer.from('new content'));
+
+  const options = {
+    readCache: async () => ({
+      cacheRoot: root,
+      entries: [{
+        dir: 'WebDav-1', backend: 'WebDav', url: base, username: 'davuser',
+        keepassId: 'kp-1', remotePath: '/dav', upRemaining: '1 GB', quotaResetDay: 5,
+      }],
+    }),
+    getPassword: () => 'davpass',
+  };
+  const request = {
+    target: 'WebDav-1',
+    files: [{
+      key: 'bundle-1|dir/file.txt|WebDav-1', bundleId: 'bundle-1', year: '2026',
+      destRel, overwrite: true,
+    }],
+    vaultSessionId: 'test-session',
+  };
+
+  try {
+    const old = Buffer.from('old content');
+    dav.files.set(`/dav/public/${destRel}`, old);
+
+    const result = await uploadWebdav(request, options);
+    assert.equal(result.results[0].action, 'uploaded', result.results[0].reason);
+    assert.equal(String(dav.files.get(`/dav/public/${destRel}`)), 'new content', '旧副本应被新内容替换');
   } finally {
     dav.server.close();
     await fs.rm(root, { recursive: true, force: true });

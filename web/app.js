@@ -2352,10 +2352,11 @@ function publishHistoryHtml() {
       const detailRows = expanded ? `<div class="ph-detail">${entries.map(([name, item]) => {
         const action = String(item?.action || 'unknown');
         // uploaded = 已 PUT 到远端 WebDAV，和本机中转一样算成功。
-        const kind = ['linked', 'copied', 'uploaded'].includes(action) ? 'ok'
+        const kind = ['linked', 'copied', 'uploaded', 'overwritten', 'updated'].includes(action) ? 'ok'
           : action === 'skipped' ? 'skip' : 'bad';
         const label = {
-          linked: '链接', copied: '复制', uploaded: '上传', skipped: '跳过', conflict: '冲突', failed: '失败',
+          linked: '链接', copied: '复制', uploaded: '上传', overwritten: '覆盖', updated: '更新',
+          skipped: '跳过', conflict: '冲突', failed: '失败',
         }[action] || action;
         const reason = item?.reason ? `<div class="ph-reason">原因：${esc(String(item.reason))}</div>` : '';
         return `<div class="ph-detail-row">
@@ -2369,7 +2370,7 @@ function publishHistoryHtml() {
         <div class="ph-run-head" data-action="ufs-publish-history-toggle" data-shard="${esc(row.shard)}">
           <span class="ph-arrow">${expanded ? '▾' : '▸'}</span>
           <span class="ph-time">${esc(new Date(row.at).toLocaleString())}</span>
-          <span class="ph-counts">成功 ${counts.linked + counts.copied + (counts.uploaded || 0)} · 上传 ${counts.uploaded || 0} · 跳过 ${counts.skipped}${conflicts} · 失败 ${counts.failed}</span>
+          <span class="ph-counts">成功 ${counts.linked + counts.copied + (counts.uploaded || 0) + (counts.overwritten || 0) + (counts.updated || 0)} · 上传 ${counts.uploaded || 0} · 覆盖 ${(counts.overwritten || 0) + (counts.updated || 0)} · 跳过 ${counts.skipped}${conflicts} · 失败 ${counts.failed}</span>
           <span class="ph-meta">${esc(row.host || '未知主机')} · ${esc(row.targets.join('、') || '无目标')} · ${counts.total} 个文件</span>
         </div>${preflight}${detailRows}</div>`;
     }).join('');
@@ -2986,8 +2987,10 @@ function ufsTreeHeaderHtml(view) {
   const summary = meta.summary || {};
   const isFile = meta.type === 'file';
   const badge = ufsLocalStateBadge(view.localState, meta.type);
+  // 单个文件快照：能打开文件，也要能打开它所在的本机目录。
   const localButton = view.localState?.kind === 'ok'
     ? `<button type="button" data-action="ufs-open-local" style="margin-left:8px">${isFile ? '打开本地文件' : '打开本地目录'}</button>`
+      + (isFile ? '<button type="button" data-action="ufs-open-local-parent" style="margin-left:6px">打开所在目录</button>' : '')
     : '';
   const partial = summary.partial ? `<span style="color:#c0392b;margin-left:8px">部分不可读</span>` : '';
   const hashFailedCount = Number(summary.hashFailed) || 0;
@@ -3509,6 +3512,30 @@ async function ufsOpenLocalDirectory() {
     return;
   }
   navigate({ kind: 'dir', path: view.localState.localPath });
+}
+
+/**
+ * 单个文件快照：在应用里打开它所在的本机目录。
+ * 服务端的「本次会话已打开」白名单只在内存里，服务重启后快照路径不再放行，
+ * 所以先像「打开位置」一样显式放行目录，再导航，避免直接撞 403。
+ */
+async function ufsOpenLocalParentDirectory() {
+  const view = ufsTreeView;
+  const localPath = view?.localState?.kind === 'ok' ? view.localState.localPath : '';
+  if (!localPath) {
+    status('本地来源不可用，只能查看 UFS 快照信息', true);
+    return;
+  }
+  const dir = winDirname(localPath);
+  try {
+    const auth = await api('/api/fs/allow', { method: 'POST', body: JSON.stringify({ paths: [dir] }) });
+    const denied = (auth.results || []).find((item) => !item?.ok);
+    if (denied) throw new Error(denied.reason || '目录不存在');
+  } catch (err) {
+    status(`打开所在目录失败：${err.message}`, true);
+    return;
+  }
+  navigate({ kind: 'dir', path: dir });
 }
 
 async function ufsOpenFileNode(nodeIdValue) {
@@ -5171,6 +5198,11 @@ document.addEventListener('click', async (event) => {
   if (action === 'ufs-open-local') {
     event.preventDefault();
     await ufsOpenLocalDirectory();
+    return;
+  }
+  if (action === 'ufs-open-local-parent') {
+    event.preventDefault();
+    await ufsOpenLocalParentDirectory();
     return;
   }
   if (action === 'ufs-select-all') {

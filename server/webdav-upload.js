@@ -198,6 +198,8 @@ function prepareItems(files, entry, dataDir, target) {
       localPath: path.join(dataDir, 'public', parts[0], parts[1], ...rel),
       remoteUrl: remoteFileUrl(entry, destRel),
       size: Number(item?.size) || 0,
+      // 同一个文件换了内容：发布器会带这个标记，允许覆盖这一步的旧副本。
+      overwrite: item?.overwrite === true,
     };
   });
 }
@@ -309,9 +311,17 @@ export async function uploadWebdav(body, options = {}) {
   const { entry, dataDir } = await getTarget(target, options, body);
   const prepared = prepareItems(files, entry, dataDir, target);
 
-  const estimates = await Promise.all(prepared.map(async (item) => {
-    try { return (await fs.stat(item.localPath)).size; } catch { return 0; }
+  // 中转站现在「上传完就删」，所以文件不在是常态：可能上一次已经传完并清理了。
+  // 这里把「在不在」和「多大」分开记，下面探测时按远端状态决定是 skipped 还是失败。
+  const staged = await Promise.all(prepared.map(async (item) => {
+    try {
+      const stat = await fs.stat(item.localPath);
+      return { size: stat.size, present: true };
+    } catch {
+      return { size: 0, present: false };
+    }
   }));
+  const estimates = staged.map((row) => row.size);
   const estimatedBytes = estimates.reduce((sum, size) => sum + size, 0);
   const quota = await checkWebdavQuota({ target, estimatedBytes, entry: body?.entry }, options);
   // 非 partial 保持原行为：超额度整批拒绝。partial 交给下面的挑文件逻辑。
@@ -322,12 +332,37 @@ export async function uploadWebdav(body, options = {}) {
   // 1) 先探测三态（不写任何东西）：远端已存在的不占额度，冲突的也不写。
   const probed = await mapLimit(prepared, CONCURRENCY, async (item, index) => {
     const size = estimates[index] || 0;
+    const present = staged[index].present;
     try {
       const stat = await remoteStat(item.remoteUrl, headers);
       if (stat.error && /^HTTP (401|403)$/.test(stat.error)) {
         throw new HttpError(401, 'WebDAV 认证失败，请检查网盘登记的应用密码');
       }
+      // 中转站没有这个文件：要么上一轮传完被清掉了，要么根本没 publish。
+      // 远端在 → 就是前者，按已上传处理；远端不在 → 如实报错，让调用方重新 publish。
+      if (!present) {
+        if (stat.exists) {
+          return {
+            item, size: stat.size ?? 0,
+            action: 'skipped',
+            result: {
+              key: item.key, action: 'skipped', bytes: 0, remoteUrl: item.remoteUrl,
+              reason: '中转站已清理，远端已有该文件',
+            },
+          };
+        }
+        return {
+          item, size: 0,
+          action: 'failed',
+          result: {
+            key: item.key, action: 'failed', bytes: 0, remoteUrl: item.remoteUrl,
+            reason: '中转站没有这个文件，请重新发布后再上传',
+          },
+        };
+      }
       if (!stat.exists) return { item, size, need: true };
+      // 内容已更新：沿用探测到的 ETag 做前置条件，只覆盖「还是刚才那份」的旧副本。
+      if (item.overwrite) return { item, size, need: true, etag: stat.etag || '', overwritten: true };
       if (stat.size === size) {
         return { item, size, action: 'skipped', result: { key: item.key, action: 'skipped', bytes: 0, remoteUrl: item.remoteUrl, reason: '远端已存在同大小文件' } };
       }
@@ -346,7 +381,7 @@ export async function uploadWebdav(body, options = {}) {
   });
 
   // 用本地实测字节数填 size，不信任请求里可能缺/虚报的 size。
-  const need = probed.filter((row) => row.need).map((row) => ({ ...row.item, size: row.size }));
+  const need = probed.filter((row) => row.need).map((row) => ({ ...row.item, size: row.size, ifMatch: row.etag || '' }));
   const needBytes = need.reduce((sum, item) => sum + (Number(item.size) || 0), 0);
   // 额度以真正需要上传的字节数重算：已 skipped 的不该吃掉保底余额。
   const spendQuota = allowPartial
@@ -391,7 +426,11 @@ export async function uploadWebdav(body, options = {}) {
           ...headers,
           'Content-Type': 'application/octet-stream',
           'Content-Length': String(stat.size),
-          'If-None-Match': '*',
+          // 新文件用 If-None-Match 抢独占；覆盖旧副本用 If-Match 锁住刚才探测到的那一份
+          // （服务端不给 ETag 时就只能不带前置条件，直接覆盖）。
+          ...(item.overwrite
+            ? (item.ifMatch ? { 'If-Match': item.ifMatch } : {})
+            : { 'If-None-Match': '*' }),
         }, () => createReadStream(item.localPath));
         if (put.status === 412) {
           return { item, result: { key: item.key, action: 'conflict', bytes: 0, remoteUrl: item.remoteUrl, reason: '远端路径在写入前已被占用，拒绝覆盖' } };
@@ -414,11 +453,36 @@ export async function uploadWebdav(body, options = {}) {
 
   const bytes = uploadedRows.reduce((sum, row) => sum + (row.result.action === 'uploaded' ? row.result.bytes : 0), 0);
   await addLedger(dataDir, spendQuota.period, bytes);
+
+  // 5) 中转站用完即删：数据已经在远端了，本地这条留着只有一个后果——它多半是
+  //    publish 时 fs.link() 出来的硬链接，和源文件共享同一个 inode。于是「退役原版」
+  //    只是把 5 个名字减到 4 个，一个字节都释放不出来。
+  //    只删确认已经在远端的（uploaded / skipped）；conflict、failed、deferred 保留，
+  //    它们还要重试，删了就得重新 publish。
+  const doneKeys = new Set();
+  for (const row of uploadedRows) if (row.result.action === 'uploaded') doneKeys.add(row.item.key);
+  for (const row of probed) if (row.action === 'skipped') doneKeys.add(row.item.key);
+  let droppedStaging = 0;
+  for (const item of prepared) {
+    if (!doneKeys.has(item.key)) continue;
+    try {
+      await fs.unlink(item.localPath);
+      droppedStaging += 1;
+    } catch (err) {
+      // ENOENT：上一轮已经删过，或并发上传的另一次请求删掉了，都不算错。
+      if (String(err?.code || '') !== 'ENOENT') {
+        // 删不掉不影响本次上传结果（远端已经写完），只是中转站会残留，留给清理脚本。
+        item.keepReason = String(err?.message || err);
+      }
+    }
+  }
+
   return {
     target, results, quota: spendQuota, bytes, period: spendQuota.period,
     skippedCount: probed.filter((row) => row.action === 'skipped').length,
     deferredCount: deferredRows.length,
     deferredBytes: pick.deferred.reduce((sum, item) => sum + (Number(item.size) || 0), 0),
+    droppedStaging,
   };
 }
 

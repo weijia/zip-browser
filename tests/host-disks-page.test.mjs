@@ -773,8 +773,37 @@ test('数据组晚到：主机页监听 zb:host-disks-change 自动重读', asyn
   const dashboard = await fs.readFile(path.join(ROOT, 'web', 'tier-dashboard.js'), 'utf8');
   assert.match(
     dashboard,
-    /addEventListener\('zb:host-disks-change',\s*\(\)\s*=>\s*\{[\s\S]*?pageMode\s*!==\s*'host-disks'[\s\S]*?renderHostDisksPage\(\{\s*force:\s*true\s*\}\)/,
+    /addEventListener\('zb:host-disks-change',[\s\S]*?pageMode\s*===\s*'host-disks'[\s\S]*?renderHostDisksPage\(\{\s*force:\s*true\s*\}\)/,
     '本地数据组就绪后，主机页要自己重读，不能等用户手动刷新',
+  );
+});
+
+test('数据组晚到：分层页与分层配置页也跟着重读，不停在「缺配置」', async () => {
+  const dashboard = await fs.readFile(path.join(ROOT, 'web', 'tier-dashboard.js'), 'utf8');
+  assert.match(
+    dashboard,
+    /pageMode\s*===\s*'tier'[\s\S]*?renderTierDashboard\(/,
+    '分层页整页读自数据组：连上之后要自己重算一遍冗余与退役',
+  );
+  assert.match(
+    dashboard,
+    /pageMode\s*===\s*'config'[\s\S]*?renderConfigPage\(/,
+    '分层配置页同理，不能把「还没连上」留在屏幕上',
+  );
+  assert.match(
+    dashboard,
+    /cache\?\.connected\s*!==\s*true/,
+    '只在上一份结论是断网时算的才重读，别让每次磁盘事件都整页重算',
+  );
+  assert.match(
+    dashboard,
+    /async function loadSnapshot[\s\S]{0,900}?await waitDataGroupReady\(\)/,
+    '分层页也要先等数据组就绪，别把「还没连上」画成「没有配置」',
+  );
+  assert.match(
+    dashboard,
+    /async function waitDataGroupReady[\s\S]{0,900}?waitForDataGroupFs\(/,
+    '等待要可重试：冷启动时组要几十秒才能列目录，只等一次 4 秒不够',
   );
 });
 

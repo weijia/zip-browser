@@ -265,8 +265,8 @@ test('readPublishHistory 跨 runId 与年目录枚举，按片名升序并统计
   });
   const rows = await readPublishHistory(connected(fp));
   assert.deepEqual(rows.map((row) => row.run), [runA, runB]);
-  assert.deepEqual(rows[0].counts, { total: 2, linked: 1, copied: 0, uploaded: 0, skipped: 1, conflict: 0, failed: 0 });
-  assert.deepEqual(rows[1].counts, { total: 2, linked: 0, copied: 1, uploaded: 0, skipped: 0, conflict: 0, failed: 1 });
+  assert.deepEqual(rows[0].counts, { total: 2, linked: 1, copied: 0, uploaded: 0, overwritten: 0, updated: 0, skipped: 1, conflict: 0, failed: 0 });
+  assert.deepEqual(rows[1].counts, { total: 2, linked: 0, copied: 1, uploaded: 0, overwritten: 0, updated: 0, skipped: 0, conflict: 0, failed: 1 });
   assert.deepEqual(rows[1].targets, ['Lanzou-1', 'WebDav-1']);
   assert.equal(rows[1].results['vol:x/b.jpg|Lanzou-1'].reason, '源文件未在本次会话中打开');
 });
@@ -296,6 +296,6 @@ test('readPublishHistory 忽略损坏片，缺 results 的记录计数全零', a
   });
   const rows = await readPublishHistory(connected(fp));
   assert.equal(rows.length, 1);
-  assert.deepEqual(rows[0].counts, { total: 0, linked: 0, copied: 0, uploaded: 0, skipped: 0, conflict: 0, failed: 0 });
+  assert.deepEqual(rows[0].counts, { total: 0, linked: 0, copied: 0, uploaded: 0, overwritten: 0, updated: 0, skipped: 0, conflict: 0, failed: 0 });
   assert.deepEqual(rows[0].results, {});
 });

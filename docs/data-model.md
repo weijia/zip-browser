@@ -135,20 +135,21 @@ local:<hostId>:<abs>              # 不属于任何已登记卷的本机路径
 
 ```
 remotePath = <年>/<bundleKey>/<rel>
-bundleKey  = ufsTagKey(bundleId) + "-" + sha1(按 rel 排序的 "rel\0size\0mtime" 清单)[0..8]
+bundleKey  = ufsTagKey(bundleId)
 ```
 
-- `bundleId` 是源路径身份，重扫不变；`bundleKey` 里的内容指纹让「内容变了」变成「另一个 bundle」。
-- 同一 `remotePath` 只允许写一次。发布前三态探测：
+- `bundleId` 是源路径身份，重扫不变；`bundleKey` 只跟它走，**同一个目录永远同一个目录**。
+- 2026-12-10 起去掉了曾在 `bundleKey` 尾部拼的 8 位清单摘要（`rel\0size\0mtime`）：清单一变（改一个文件、甚至只是 mtime 动一下）整包就换目录、全量重传，旧目录无人清理，`2026/<key>-fxcvr3/` 与 `2026/<key>-fxcvr3-00f9cf52/` 两代并存就是这么来的。版本交给记录的 `contentHash`，不再进路径。
+- 同一 `remotePath` 的写入判定：
 
 | 远端现状 | 处理 | 记录状态 |
 |---|---|---|
 | 不存在 | 写入 | `active` |
 | 存在，hash 相同 | 跳过，不搬字节 | `skipped`（无记录时补记） |
-| 存在，hash 不同 | **拒绝**，不覆盖 | `conflict` |
+| 存在，hash 不同、同 `fileKey` | **原地覆盖**（同一份文件的新内容） | `active` |
+| 存在，hash 不同、不同 `fileKey` | **拒绝**，不覆盖 | `conflict` |
 
-- 内容变化的正路：重扫 → 新指纹 → 新 `bundleKey` → 新路径；旧路径与旧记录原样保留，两者并列。
-- 服务端只放行 `bundleKey` 等于 `ufsTagKey(bundleId)` 或它加 `-<8 位小写十六进制>`，防止借这一段跳到别人的目录。
+- 服务端只放行 `bundleKey` 等于 `ufsTagKey(bundleId)` 或它加 `-<8 位小写十六进制>`（旧数据兼容），防止借这一段跳到别人的目录。
 
 ### 4.4 读取
 

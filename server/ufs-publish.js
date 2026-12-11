@@ -129,8 +129,9 @@ export async function publishFiles(body) {
       const destAbs = path.join(publicRoot, String(file.year), bundleKeyOf(file.destRel), ...relParts);
       const inside = path.relative(publicRoot, destAbs);
       if (inside.startsWith('..') || path.isAbsolute(inside)) throw new HttpError(400, '目标路径越界');
-      // 远端路径只写一次：已存在就不再写。
-      // 内容一样 → skipped（重复发布同一批不重复搬字节）；内容不同 → conflict（绝不覆盖）。
+      // 中转站路径 = 这份文件在中转站里的身份（年 + bundleId + rel 唯一决定）。
+      // 内容一样 → skipped，重复发布不重复搬字节；
+      // 内容变了 → 原地覆盖：同一个目录的副本就该在同一个位置，靠另开目录区分版本会把整包挪走。
       const expected = await expectedHash(source, file.hash);
       const hashText = expected ? `sha256:${expected}` : null;
       const destStat = await fs.stat(destAbs).catch(() => null);
@@ -138,12 +139,22 @@ export async function publishFiles(body) {
         const actual = expected ? await sha256File(destAbs).catch(() => null) : null;
         if (!expected || actual === expected) {
           results.push({ key, action: 'skipped', method: null, size: destStat.size, hash: hashText });
-        } else {
-          results.push({
-            key, action: 'conflict', method: null, size: destStat.size, hash: hashText,
-            reason: '目标路径已有不同内容的文件，拒绝覆盖',
-          });
+          continue;
         }
+        // 先写临时文件再改名：上传器不会读到半个文件。临时名以点开头，尽量避开目录扫描。
+        const tmp = path.join(path.dirname(destAbs), `.tmp-${process.pid}-${Date.now()}-${path.basename(destAbs)}`);
+        try {
+          await fs.copyFile(source, tmp);
+          await fs.rename(tmp, destAbs);
+        } catch (err) {
+          await fs.rm(tmp, { force: true }).catch(() => {});
+          throw err;
+        }
+        const after = await fs.stat(destAbs).catch(() => null);
+        results.push({
+          key, action: 'overwritten', method: 'copy', size: after?.size || 0, hash: hashText,
+          reason: '同一路径的内容已更新，覆盖旧副本',
+        });
         continue;
       }
       const method = await writeOne(source, destAbs, sameVolume(source, destAbs));

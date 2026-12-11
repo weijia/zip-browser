@@ -91,11 +91,20 @@ export function buildDraftConfig({ template, hostInfo, at = Date.now() } = {}) {
 export async function writeTierConfig(config, { fp, path = TIER_CONFIG_PATH } = {}) {
   const fs = fp || getDataGroupFs() || getConnectedFs()?.fp;
   if (!fs || typeof fs.writeFile !== 'function') throw new Error('数据同步组未就绪，写不了配置');
+  // 这个路径被别的登记表写进去过三次（旧配置回灌、drive-registry、device-registry），
+  // 每次都能把整页分层判成「没有分层配置」。写入前先看形状：带着 `devices`/`entries` 的
+  // 是登记表，不是配置——宁可在这里报错，也不让整份文档覆盖掉规则。
+  const looksRegistry = !Array.isArray(config?.tiers) && (Array.isArray(config?.devices) || Array.isArray(config?.entries));
+  if (looksRegistry) {
+    throw new Error('拒绝写入：这份文档是登记表（devices/entries），不是分层配置，不能存到配置路径');
+  }
   const dir = String(path).split('/').slice(0, -1).join('/');
   if (dir && typeof fs.mkdir === 'function') {
     try { await fs.mkdir(dir, { recursive: true }); }
     catch { try { await fs.mkdir(dir); } catch { /* 已存在或建不了，交给 writeFile 报错 */ } }
   }
+  // mtime 由后端自己维护：Gitee/RemoteStorage 适配层的 writeFile 会顺手写同名 `.mtime`
+  // 伴生文件（Gitee 存 `String(ms)`），syncAll 再按它比新旧。这里只管内容，不碰时间戳。
   await fs.writeFile(path, `${JSON.stringify(config, null, 2)}\n`);
   return path;
 }

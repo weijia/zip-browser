@@ -48,8 +48,23 @@ export function normalizeStorageMeta(raw) {
   return out;
 }
 
+/**
+ * 序列化：键排序、不写文档级 updatedAt。
+ *
+ * 这份文件进同步组，只要字节变了就是一次提交。旧版每次保存都写一个新的
+ * 顶层 updatedAt，等于「内容没改也产生新版本」，所以顶层时间戳拿掉；
+ * 真正说明「谁在什么时候改过」的是条目自己的 updatedAt。
+ */
 export function serializeStorageMeta(map) {
-  return JSON.stringify({ v: 1, updatedAt: new Date().toISOString(), items: normalizeStorageMeta(map) }, null, 2);
+  const items = normalizeStorageMeta(map);
+  const sorted = {};
+  for (const key of Object.keys(items).sort()) sorted[key] = items[key];
+  return JSON.stringify({ v: 1, items: sorted }, null, 2);
+}
+
+function sameEntry(a, b) {
+  if (!a || !b) return false;
+  return a.note === b.note && a.tags.join('\u0000') === b.tags.join('\u0000');
 }
 
 function readLocal() {
@@ -110,17 +125,27 @@ export async function loadStorageMeta() {
 export async function saveStorageMeta(key, { tags = [], note = '' } = {}) {
   const k = String(key || '').trim();
   if (!k) throw new Error('缺少存储 key');
-  const { map } = await readRemote();
+  const { map, error: readError } = await readRemote();
   const base = map || readLocal();
   const next = { ...base };
   const clean = { tags: sanitizeTags(tags), note: String(note || '').trim().slice(0, MAX_NOTE_LEN), updatedAt: new Date().toISOString() };
+  // 标签 / 笔记没动就不要刷新这行的时间戳，也不要因为「又保存了一次」重写整份文件。
+  const changed = !sameEntry(base[k], clean);
   if (!clean.tags.length && !clean.note) delete next[k];
-  else next[k] = clean;
+  else next[k] = changed ? clean : { ...base[k], tags: clean.tags, note: clean.note };
   writeLocal(next);
 
   const { getConnectedFs } = await import('./manifest-sync.js');
   const connected = getConnectedFs();
   if (!connected?.fp) return { map: next, saved: false, error: '同步组未连接：标签只存在本机' };
+  // 读不到组里那份（不是「没有」，是读失败）时**不覆盖**：此时 base 是本机残留副本，
+  // 拿它当底整份写回，会把别的设备打的标签全冲掉。
+  if (readError) {
+    return { map: next, saved: false, error: `读不到数据组里的标签（${readError}），这次只写本机，避免覆盖其他设备` };
+  }
+  if (!changed && serializeStorageMeta(next) === serializeStorageMeta(base)) {
+    return { map: next, saved: false, skipped: true, error: '' };
+  }
   try {
     const path = connected.pathFor(STORAGE_META_PATH);
     await ensureDir(connected.fp, path.slice(0, path.lastIndexOf('/')));

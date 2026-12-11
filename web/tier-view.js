@@ -717,7 +717,9 @@ function rebalanceHtml(view) {
  */
 function reconcileHtml(view) {
   const rows = Array.isArray(view.reconcile?.disks) ? view.reconcile.disks : [];
-  if (!rows.length) return '';
+  const shardRows = Array.isArray(view.shards?.superseded) ? view.shards.superseded : [];
+  const shardTotal = Array.isArray(view.shards?.shards) ? view.shards.shards.length : 0;
+  if (!rows.length && !shardRows.length) return '';
   const total = Number(view.reconcile.records || 0);
   const totalBytes = Number(view.reconcile.bytes || 0);
   const body = rows.map((row) => {
@@ -739,16 +741,31 @@ function reconcileHtml(view) {
       <td class="tier-action">${trigger}</td>
     </tr>`;
   }).join('');
+  const tableSection = rows.length
+    ? `<div class="tier-table-wrap"><table class="tier-table">
+      <thead><tr><th>盘</th><th class="num">账上记录</th><th class="num">文件数</th><th class="num">体积</th><th>怎么核</th><th class="tier-action-head">操作</th></tr></thead>
+      <tbody>${body}</tbody>
+    </table></div>`
+    : `<p class="tier-note">账上没有落在本机盘上的副本记录（网盘副本不在这一块核对）。</p>`;
+  const supersededLines = shardRows
+    .map((row) => `<li class="mono">${esc(row.target)}/${esc(row.name)} · ${row.records} 条 <span class="tier-hint-inline">被 ${esc(row.supersededBy.split('/').pop())} 取代</span></li>`)
+    .join('');
+  const supersededSection = shardRows.length
+    ? `<p class="tier-note">另有 <b>${shardRows.length}</b> 片账整片被后来的分片取代（共 ${shardTotal} 片）：同一 id 在更新的片里都有，
+      保留它们不会让份数变多，只会让「账上多少条」虚高、把陈年目录一直挂着。</p>
+    <ul class="tier-note mono">${supersededLines}</ul>
+    <p class="tier-note"><button type="button" class="tv-mini tier-run" data-action="tier-prune-shards"
+      data-count="${shardRows.length}" data-total="${shardTotal}"
+      title="普通文件删除：数据同步组自己会写墓碑并同步出去；这几片里每条记录都能在更新的分片里找到同 id 的那条，删掉不改变任何结论">清理这 ${shardRows.length} 片旧账</button></p>`
+    : '';
   return `<div class="tier-block" data-tier-block="reconcile">
-    <div class="tier-block-title">副本对账 <span class="tier-count">账上 ${total} 条 active · ${esc(formatBytes(totalBytes))} · ${rows.length} 块盘</span></div>
+    <div class="tier-block-title">副本对账 <span class="tier-count">账上 ${total} 条 active · ${esc(formatBytes(totalBytes))} · ${rows.length} 块盘 · ${shardTotal} 片账</span></div>
     <p class="tier-note">账本只认<b>盘上的事实</b>：文件被你在资源管理器里删掉、目录被整体移走之后，记录还会一直是 active，副本数就会虚高。
     对账只做一件事——<b>卷还是那块卷、父目录还在、文件确实不在</b>，才把这条记录标 deleted（只改账，不删文件、不复制）。
     盘没挂载、<span class="mono">\\${esc(TIER_ROOT_DIRNAME)}</span> 根不在，整盘跳过；父目录列不出来时还要从根往下逐级确认——
     <b>路径确实不存在</b>（某一级父目录里没这个名字）才算文件不在，只是读不进去（权限）的一条都不动：宁可漏判，也不能把「盘没插」当成「文件没了」。</p>
-    <div class="tier-table-wrap"><table class="tier-table">
-      <thead><tr><th>盘</th><th class="num">账上记录</th><th class="num">文件数</th><th class="num">体积</th><th>怎么核</th><th class="tier-action-head">操作</th></tr></thead>
-      <tbody>${body}</tbody>
-    </table></div>
+    ${tableSection}
+    ${supersededSection}
   </div>`;
 }
 
@@ -858,9 +875,12 @@ export function redundancyHtml(view) {
     </tr>`;
   }).join('');
 
-  const heldBy = { sourceOnly: [], stale: [], capped: [], other: [] };
+  const heldBy = { sourceOnly: [], stale: [], capped: [], ledger: [], other: [] };
   for (const row of held) {
-    const key = row.heldReason === 'source-only' ? 'sourceOnly' : row.heldReason === 'stale' ? 'stale' : row.heldReason === 'capped' ? 'capped' : 'other';
+    const key = row.heldReason === 'source-only' ? 'sourceOnly'
+      : row.heldReason === 'stale' ? 'stale'
+        : row.heldReason === 'capped' ? 'capped'
+          : row.heldReason === 'ledger' ? 'ledger' : 'other';
     heldBy[key].push(row);
   }
   const tiersOf = (list) => uniqueSorted(list.map((row) => row.tier)).map((tier) => esc(tier)).join('、');
@@ -873,6 +893,9 @@ export function redundancyHtml(view) {
   }
   if (heldBy.stale.length) {
     heldParts.push(`${heldBy.stale.length} 条账上有、盘上没核到（先去对账）`);
+  }
+  if (heldBy.ledger.length) {
+    heldParts.push(`${heldBy.ledger.length} 条多出来的那份在网盘上（账上有、核不到实物，只算份数，不提供删除）`);
   }
   if (heldBy.other.length) {
     heldParts.push(`${heldBy.other.length} 条别的原因撤不了`);
@@ -890,7 +913,7 @@ export function redundancyHtml(view) {
     ? `另有 <b>${mappedCopies} 份副本</b>（${esc(formatBytes(Number(plan.offTier?.mappedBytes) || 0))}）落在 ${offTierDisks.map((letter) => `${esc(letter)}:`).join('、')}——这几块盘<b>有盘符、但没登记进任何层</b>，所以算不进份数；把它们勾进对应层，这些副本立刻参与判定。`
     : '';
   const unmappedText = unmappedCopies
-    ? `另有 <b>${unmappedCopies} 份副本</b>（${esc(formatBytes(Number(plan.offTier?.unmappedBytes) || 0))}）写的是网盘目标，没有盘符，本来就不进份数判定——这里不用管它。`
+    ? `另有 <b>${unmappedCopies} 份副本</b>（${esc(formatBytes(Number(plan.offTier?.unmappedBytes) || 0))}）写的是网盘目标，而那块网盘<b>没登记进任何层</b>——把它们勾进对应层，这些副本就能算份数（网盘核不到实物，只算数、不给删除）。`
     : '';
   const offTierText = legacyCopies
     ? `另有 <b>${legacyCopies} 份副本</b>（${esc(formatBytes(Number(plan.offTier?.bytes) || 0))}）落在没有登记层的盘上，不参与份数判定。`
@@ -1085,8 +1108,23 @@ export function retireHtml(view) {
     if (!covered.has(String(row.absDir || '').toLowerCase())) body.push(fileRow(row, 0));
   }
 
+  // 批量退役：只吃「现在真能退」的那批，碰都不碰灰行。
+  // 目录行上的「整棵」要求子树里每个文件都能退，所以在「一部分能退、一部分不能」的树里
+  // 一个整棵按钮都没有——只能一行行点。这个按钮就是给这种情况用的：跨目录把所有
+  // retirable 的挑出来一起退，灰行原样留着。
+  const readyBytes = ready.reduce((sum, row) => sum + (Number(row.size) || 0), 0);
+  const blockedCount = rows.length - ready.length;
+  const bulkBar = ready.length >= 2
+    ? `<p class="tier-note tier-bulk">
+      <button type="button" class="tier-act" data-action="tier-retire-ready" data-count="${ready.length}" data-size="${readyBytes}"
+        title="把这 ${ready.length} 个可退役的原版逐个送进回收站（可还原）；某一个失败不影响其它，最后汇总报出来">退役全部可退役 · ${ready.length} 个 · ${esc(formatBytes(readyBytes))}</button>
+      <span class="tier-dir-sub">只含现在真能退的（有 hash、源盘上还在、核过）；${blockedCount ? `另外 ${blockedCount} 个点不了的不会被它碰` : '没有点不了的'}</span>
+    </p>`
+    : '';
+
   return `<div class="tier-block" data-tier-block="retire">
     <div class="tier-block-title">原版该退役 <span class="tier-count">${ready.length} 个可退役${rows.length > ready.length ? ` · ${rows.length - ready.length} 个还点不了` : ''} · ${esc(formatBytes(Number(plan.retireBytes) || 0))}</span></div>
+    ${bulkBar}
     <p class="tier-note">这些文件<b>标签要的是别的层</b>（例如 <code>Archive×2</code>），要求层已经<b>全部达标、且异地满足</b>——所以源盘上的原版是一份<b>错层</b>的实体：<b>删掉它，归档层的份数一份都不会少</b>。
     退役 = 把源文件送进<b>回收站</b>（可还原），不复制、不搬、不改副本记录；只有 bundle 里记了 hash、且与副本记录的 hash 对得上的才给按钮。
     <b>整棵</b>按钮只在这棵树里每个文件都能退时才出现，点完会把腾空的目录一并摘掉。</p>

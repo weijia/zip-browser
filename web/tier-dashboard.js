@@ -10,7 +10,7 @@ import { getDataGroupFs, getConnectedFs, waitForDataGroupFs } from './manifest-s
 import { listBundleYears, listBundles, readBundle } from './ufs-store.js';
 import { readUfsTags } from './tags-sharded.js';
 import { readNetDriveTags, readVolumeTags } from './tags-sharded.js';
-import { readCopyRecordsFromGroups, buildCopyIndex, TIER_ROOT_DIRNAME } from './copy-store.js';
+import { readCopyRecordsFromGroups, buildCopyIndex, deleteCopyShard, readCopyShardInventory, TIER_ROOT_DIRNAME } from './copy-store.js';
 import { readCopiesAll } from './copies-lookup.js';
 import { hostDisksCachedDoc, openHostDisksPanel } from './host-disks-panel.js';
 import { loadHostDisksDoc, volumeAliasesFor } from './host-disks-browser.js';
@@ -19,7 +19,7 @@ import { loadStorageMeta, saveStorageMeta, parseTags } from './storage-meta-stor
 import { loadVolumeDiskMap, saveVolumeDiskMap } from './volume-disk-map-store.js';
 import { hostDisksPageModel, renderHostDisksPageHtml, hostDisksPageSidebar, diskAssignEntryOf, HOST_DISKS_FOLD_KEY, readFoldState, serializeFoldState } from './host-disks-page.js';
 import { createDeviceRegistryStore } from './device-registry-store.js';
-import { composeTierView, resolveNodeTags, fileKeyForNode, matrixModel, subtreeGroups, layoutModel, volumeAbsolutePath } from './tier-model.js';
+import { composeTierView, resolveNodeTags, fileKeyForNode, matrixModel, subtreeGroups, layoutModel, volumeAbsolutePath, tierOfDisk } from './tier-model.js';
 import {
   runCopyAction,
   runCopyGroup,
@@ -490,6 +490,14 @@ export function initTierDashboard(options = {}) {
       });
       return;
     }
+    const retireReadyButton = event.target?.closest?.('[data-action="tier-retire-ready"]');
+    if (retireReadyButton) {
+      event.preventDefault();
+      runBulkRetireReady(retireReadyButton).catch((error) => {
+        if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
+      });
+      return;
+    }
     const dropDirButton = event.target?.closest?.('[data-action="tier-drop-dir"]');
     if (dropDirButton) {
       event.preventDefault();
@@ -518,6 +526,14 @@ export function initTierDashboard(options = {}) {
     if (reconcileButton) {
       event.preventDefault();
       runDiskReconcile(reconcileButton).catch((error) => {
+        if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
+      });
+      return;
+    }
+    const pruneButton = event.target?.closest?.('[data-action="tier-prune-shards"]');
+    if (pruneButton) {
+      event.preventDefault();
+      runPruneShards(pruneButton).catch((error) => {
         if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
       });
       return;
@@ -1000,6 +1016,53 @@ async function runDiskReconcile(button) {
   if (!result.ok && typeof hooks.status === 'function') hooks.status(result.message, true);
 }
 
+/**
+ * 清掉「整片都被后来的一片取代」的旧账。
+ *
+ * 为什么非得在页面里做：在 git / Gitee API 层删分片，页面的数据同步组会判成「远端丢了」，
+ * 把本地版本连同 `.mtime` sidecar 推回去（实测被复活过一次）。走它自己的 fs 删除，
+ * 它才按正常删除写墓碑、把删除同步出去。
+ */
+async function runPruneShards(button) {
+  if (button.dataset.running === '1') return;
+  const connected = getConnectedFs();
+  if (!connected?.fp) {
+    if (typeof hooks.status === 'function') hooks.status('数据同步组还没连上，现在删不了账分片', true);
+    return;
+  }
+  const superseded = Array.isArray(lastSnapshot?.shards?.superseded) ? lastSnapshot.shards.superseded : [];
+  if (!superseded.length) {
+    if (typeof hooks.status === 'function') hooks.status('没有整片被取代的旧账了，刷新一下再看', true);
+    return;
+  }
+  const list = superseded.map((row) => `  ${row.target}/${row.name}（${row.records} 条）`).join('\n');
+  const records = superseded.reduce((sum, row) => sum + (Number(row.records) || 0), 0);
+  if (!confirmDestructive(`删掉这 ${superseded.length} 片旧账（共 ${records} 条被取代的记录）？\n\n${list}\n\n`
+    + '这几片里每条记录在更新的分片里都有同一个 id：删掉不改变任何结论（份数、该搬该退役的判断都不动），'
+    + '只是把「账上多少条」和目录里的陈年文件清干净。\n\n'
+    + '就是普通删除文件：数据同步组自己会写墓碑并同步出去，不进回收站、没法从这里撤回。')) return;
+  button.dataset.running = '1';
+  button.disabled = true;
+  const done = [];
+  const failed = [];
+  for (const row of superseded) {
+    try {
+      await deleteCopyShard(connected, row.path);
+      done.push(row);
+    } catch (error) {
+      failed.push(`${row.name}：${error?.message || error}`);
+    }
+  }
+  const message = failed.length
+    ? `删了 ${done.length} 片旧账，${failed.length} 片没删成：${failed.join('；')}`
+    : `已删 ${done.length} 片旧账（${records} 条被取代的记录），账上不会再重复计数`;
+  const view = await refreshInPlace({ rereadFacts: true, message, bad: failed.length > 0 });
+  if (!view) {
+    cache = null;
+    await renderTierDashboard({ kind: 'tier', path: '/refresh' });
+  }
+}
+
 /** 计划表里单个目录「搬这个目录」：和盘级「搬这 N 个目录」同一套四步，只是只做一个目录。 */
 async function runSingleMigrate(button) {
   if (button.dataset.running === '1') return;
@@ -1099,6 +1162,73 @@ async function runSingleRetireDir(button) {
     button.textContent = label;
   }
   await refreshInPlace({ rereadFacts: true, message: result?.message || '', bad: result?.ok === false });
+}
+
+/**
+ * 批量退役：把「现在真能退」的原版一次退完，灰行一律跳过。
+ *
+ * 为什么需要它：目录行上的「退役整棵」要求子树里每个文件都能退，所以像
+ * `AllBackup` 这种「一部分能退、一部分缺 hash / 源盘已没有」的树，整棵按钮根本不出，
+ * 只能一行一行点。这里跨目录把所有 retirable 的行挑出来，逐个走同一套
+ * `runRetireSource`（进回收站、可还原、不动归档层），中途某个失败只记下来，
+ * 不打断后面的——顺序执行，串着来才不会把服务端打爆。
+ *
+ * 只提示一次确认；进度折成一行状态，不刷 242 条。
+ */
+async function runBulkRetireReady(button) {
+  if (button.dataset.running === '1') return;
+  const all = Array.isArray(cache?.redundancy?.retire) ? cache.redundancy.retire : [];
+  // 口径与 retireHtml 里的 ready / tier-actions 的 canRetireRow 一致：只退带按钮的那些。
+  const ready = all.filter((row) => row && row.path && row.letter
+    && (row.retirable === true || (row.retirable == null && row.hashOk === true)));
+  if (!ready.length) {
+    if (typeof hooks.status === 'function') hooks.status('现在没有可退役的原版（刷新一下再看）', true);
+    return;
+  }
+  const bytes = ready.reduce((sum, row) => sum + (Number(row.size) || 0), 0);
+  const letters = [...new Set(ready.map((row) => String(row.letter).replace(/:$/, '').toUpperCase()))].sort().join(' / ');
+  const skipped = all.length - ready.length;
+  if (!confirmDestructive(`退役全部可退役的原版：${ready.length} 个文件 · ${formatBytes(bytes)}，分布在 ${letters}:。\n\n逐个送进回收站（可还原），归档层的副本一份不动、份数不变；${skipped ? `另有 ${skipped} 个现在点不了的不会被碰；` : ''}某一个失败只记下来，不打断后面的，最后汇总报给你。`)) return;
+
+  button.dataset.running = '1';
+  button.disabled = true;
+  const label = button.textContent;
+  const failed = [];
+  let done = 0;
+  try {
+    for (const row of ready) {
+      const item = {
+        fileKey: row.fileKey || '',
+        path: String(row.path || ''),
+        letter: String(row.letter || '').replace(/:$/, '').toUpperCase(),
+        size: Number(row.size) || 0,
+        hash: row.hash || '',
+        name: row.name || '',
+      };
+      try {
+        const result = await runRetireSource({ item }, { api: hooks.api });
+        if (result?.ok !== true) failed.push({ name: item.name || item.path, message: result?.message || '失败' });
+      } catch (error) {
+        failed.push({ name: item.name || item.path, message: error?.message || String(error) });
+      }
+      done += 1;
+      if (typeof hooks.status === 'function' && (done % 5 === 0 || done === ready.length)) {
+        hooks.status(`退役中 ${done}/${ready.length} · 失败 ${failed.length}`);
+      }
+      button.textContent = `退役中 ${done}/${ready.length}…`;
+    }
+  } finally {
+    button.dataset.running = '';
+    button.disabled = false;
+    button.textContent = label;
+  }
+
+  const okCount = done - failed.length;
+  const message = failed.length
+    ? `已退役 ${okCount}/${ready.length} 个，${failed.length} 个失败（例：${failed[0].name} — ${failed[0].message}）`
+    : `已退役 ${ready.length} 个原版（${formatBytes(bytes)}），归档层副本没动`;
+  if (typeof hooks.status === 'function') hooks.status(message, failed.length > 0);
+  await refreshInPlace({ rereadFacts: true, message, bad: failed.length > 0 });
 }
 
 async function runSingleDropCopy(button) {
@@ -1633,7 +1763,14 @@ async function probeCopyExistence(records, hostInfo, { maxDirs = 300 } = {}) {
     const bare = String(record.targetId || '').replace(/^vol:/i, '').toLowerCase();
     const letter = letterByVolume.get(bare);
     if (!letter) {
-      existence.set(record.id, 'unknown');
+      // 网盘没有盘符，也 list 不到（蓝奏连直链都易变），永远核不出 `present`。
+      // 但它的副本是发布链路逐字节比对过 hash 才写账的，账记着 `active` 就是「发布时确认过」。
+      // 所以这里给一个比 `unknown` 强、比 `present` 弱的 `ledger`：算份数时算一份，
+      // 但**不进可撤集合**——撤了之后没法复核，那是不可逆的盲删。
+      const kind = String(record.targetKind || '');
+      const isNet = kind && !/^vol/i.test(kind);
+      if (isNet) existence.set(record.id, Number(record.verifiedAt) > 0 ? 'ledger' : 'unknown');
+      else existence.set(record.id, 'unknown');
       continue;
     }
     const abs = `${letter}:\\${TIER_ROOT_DIRNAME}\\${String(record.remotePath).replace(/\//g, '\\')}`;
@@ -1742,8 +1879,32 @@ async function probeSourceExistence(rows, { maxDirs = 300 } = {}) {
   return existence;
 }
 
+/**
+ * 等数据组真的能列目录，再开始算。
+ *
+ * 只等一次 4 秒是不够的：清过缓存、或另一台设备刚推上来时，组要几十秒才能列出
+ * `tier/config/tier-config.json` 与 ufs 快照。等不够就把「还在连」画成「缺配置」——
+ * 整份视图（含冗余/退役）都按空数据算出来，用户看到的就是「分层配置没了」，
+ * 而且第一次评估之后不会再自己重算。这里按 4/4/8/12/16 秒多等几轮，
+ * 一旦就绪立刻往下走；实在等不到才降级（届时的告警会说是「未就绪」而不是「没有配置」）。
+ */
+async function waitDataGroupReady({ totalMs = 44000 } = {}) {
+  const ready = () => Boolean(getConnectedFs()?.fp && getDataGroupFs());
+  if (ready()) return true;
+  const deadline = Date.now() + totalMs;
+  for (const wait of [4000, 4000, 8000, 12000, 16000]) {
+    await waitForDataGroupFs(wait);
+    if (ready()) return true;
+    if (Date.now() >= deadline) break;
+  }
+  return ready();
+}
+
 async function loadSnapshot({ configOverride = null } = {}) {
   const degraded = [];
+  // 与「分层配置」「主机磁盘」两页对齐：刚打开时数据组可能还在连，不等够就会
+  // 把「还没连上」画成「缺配置」，整份视图（含冗余/退役）都按空数据算出来。
+  await waitDataGroupReady();
   const connected = getConnectedFs();
   const fs = getDataGroupFs();
 
@@ -1751,6 +1912,9 @@ async function loadSnapshot({ configOverride = null } = {}) {
   if (!connected?.fp) {
     degraded.push('数据同步组未就绪，读不到配置与副本事实');
   } else if (!rawConfig) {
+    // 只读本机副本。同步交给 syncEngine 自己的 watch/poll：页面这边不主动 flush，
+    // 因为 flush() = syncAll 要几十秒，而 syncAll 又会回写 struct/host-disks，
+    // 触发下一次 zb:host-disks-change 重读——一读一同步互相喂，页面就永远在刷新。
     rawConfig = await readRawConfigBestEffort(degraded);
   }
 
@@ -1802,6 +1966,7 @@ async function loadSnapshot({ configOverride = null } = {}) {
   }
 
   let copyIndex = null;
+  let shards = null;
   // 完全没连上数据组时保持 null（视图会显示「副本事实缺失」），
   // 不要退化成「空账本」——那等于对外宣称「一个副本都没有」。
   if (connected?.fp) {
@@ -1818,6 +1983,12 @@ async function loadSnapshot({ configOverride = null } = {}) {
       }
     } catch (error) {
       degraded.push(`读副本记录失败：${error?.message || error}`);
+    }
+    // 分片清单：只用来指出「整片都被后来的一片取代」的旧账，不参与份数计算。
+    try {
+      shards = await readCopyShardInventory(connected);
+    } catch (error) {
+      degraded.push(`读账分片清单失败：${error?.message || error}（旧账清理这一块先不显示）`);
     }
   }
 
@@ -1893,13 +2064,13 @@ async function loadSnapshot({ configOverride = null } = {}) {
   // 全部 800+ 文件的父目录都 list 一遍又慢又会把服务压住，真需要判断的只有这一小撮。
   let sourceExistence = null;
   try {
-    const preview = buildView({ rawConfig, files, bundles, copyIndex, hostInfo, netDrives, identity, degraded, layoutByLetter: layouts.byLetter, redundancyExistence, sourceExistence: null });
+    const preview = buildView({ rawConfig, files, bundles, copyIndex, shards, hostInfo, netDrives, identity, degraded, layoutByLetter: layouts.byLetter, redundancyExistence, sourceExistence: null });
     const candidates = preview.redundancy?.retire || [];
     if (candidates.length) sourceExistence = await probeSourceExistence(candidates);
   } catch (error) {
     degraded.push(`核对原版是否还在源盘失败：${error?.message || error}（原版一律按未知处理，不给退役）`);
   }
-  return { rawConfig, files, bundles, copyIndex, hostInfo, netDrives, identity, degraded, layoutByLetter: layouts.byLetter, redundancyExistence, sourceExistence };
+  return { rawConfig, files, bundles, copyIndex, shards, hostInfo, netDrives, identity, degraded, layoutByLetter: layouts.byLetter, redundancyExistence, sourceExistence };
 }
 
 export async function renderTierDashboard(options = {}) {
@@ -1928,6 +2099,62 @@ export async function renderTierDashboard(options = {}) {
       });
   }
   paint(await loading);
+}
+
+/**
+ * 临时诊断：`?dbg=1` 时把「为什么退役候选是 0」需要看的几个中间量摊在页面底部。
+ * 只读、只在带参数时出现；查完就删。
+ */
+function debugDump(view) {
+  try {
+    if (!/[?&]dbg=1/.test(location.search)) return;
+    const stage = document.getElementById('stage');
+    if (!stage || !view) return;
+    const index = lastSnapshot?.copyIndex;
+    const hist = {};
+    if (index?.byId instanceof Map) {
+      for (const rec of index.byId.values()) {
+        const key = String(rec?.targetId || '');
+        hist[key] = (hist[key] || 0) + 1;
+      }
+    }
+    const cfg = view.config || lastRawConfig;
+    const probe = ['Lanzou-1', 'net:Lanzou-1', 'WebDav-2', 'net:WebDav-2', 'vol:A47A-8033', 'BEDE-7CA6', 'vol:BEDE-7CA6', 'A47A-8033'];
+    const tierOf = {};
+    for (const id of probe) tierOf[id] = tierOfDisk(id, cfg) || '(空)';
+    const r = view.redundancy || {};
+    const first = (r.retire || [])[0];
+    const dump = {
+      byIdSize: index?.byId?.size ?? -1,
+      records: Object.values(hist).reduce((a, b) => a + b, 0),
+      targets: hist,
+      tierOf,
+      redundancy: {
+        retire: (r.retire || []).length,
+        retireBytes: r.retireBytes ?? null,
+        rows: (r.rows || []).length,
+        held: (r.held || []).length,
+        actionableFiles: r.actionableFiles ?? null,
+        droppableCopies: r.droppableCopies ?? null,
+      },
+      firstRetire: first ? { name: first.name, retirable: first.retirable, reason: first.reason } : null,
+      degraded: (view.degraded || []).slice(0, 12),
+    };
+    const pre = document.createElement('pre');
+    pre.id = 'dbg-dump';
+    pre.style.cssText = 'white-space:pre-wrap;font-size:11px;padding:8px;background:#111;color:#9f9';
+    pre.textContent = 'DBG_DUMP ' + JSON.stringify(dump);
+    stage.appendChild(pre);
+  } catch (error) {
+    /* 诊断失败不影响页面 */
+    try {
+      const stage = document.getElementById('stage');
+      const pre = document.createElement('pre');
+      pre.id = 'dbg-dump';
+      pre.textContent = 'DBG_ERR ' + (error?.message || String(error));
+      stage?.appendChild(pre);
+    } catch { /* 连报告都失败就算了 */ }
+  }
 }
 
 /**
@@ -2215,8 +2442,8 @@ export async function renderConfigPage() {
       <div class="stage-scroll tier-scroll"><div class="tier-block"><p class="tier-note">读数据同步组里的 <span class="mono">${esc(TIER_CONFIG_PATH)}</span> 与本机卷信息。</p></div></div>`;
   }
   const degraded = [];
-  // 刚打开页面时组可能还在连：等一次，别把「还没连上」显示成「没有配置」。
-  if (!getConnectedFs()?.fp) await waitForDataGroupFs(4000);
+  // 刚打开页面时组可能还在连：等够，别把「还没连上」显示成「没有配置」。
+  await waitDataGroupReady();
   const connected = getConnectedFs();
   let rawConfig = null;
   if (connected?.fp) {
@@ -2361,8 +2588,8 @@ export async function renderHostDisksPage({ force = false } = {}) {
     stage.classList.add('list-mode');
   }
   const notes = [];
-  // 刚打开页面时组可能还在连：等一次，别把「还没连上」显示成「没有记录」。
-  if (!getConnectedFs()?.fp) await waitForDataGroupFs(4000);
+  // 刚打开页面时组可能还在连：等够，别把「还没连上」显示成「没有记录」。
+  await waitDataGroupReady();
   const disks = await readHostDisksForPage(notes, { force });
   // 标签 / 笔记另一本账：跟遥测、数据组文档都无关，读不到只影响这两样。
   try {
@@ -2445,6 +2672,8 @@ function buildView(snapshot) {
   view.editor = tierEditorModel({ rawConfig: snapshot.rawConfig, hostInfo: snapshot.hostInfo });
   // 规则矩阵模型：行/列取自 labels，格子取自 baseMatrix，缺格要显式标出来。
   view.matrix = snapshot.rawConfig ? matrixModel({ rawConfig: snapshot.rawConfig }) : null;
+  // 分片清单只给「清旧账」用，不参与份数计算。
+  view.shards = snapshot.shards || null;
   return view;
 }
 
@@ -2461,6 +2690,7 @@ function paint(view) {
   // 按目录搬的组树和逐文件明细树都要套一遍折叠状态。
   for (const table of stage.querySelectorAll('.tier-table')) syncDirRows(table);
   syncRuleCells(stage);
+  debugDump(view);
 }
 
 /** 就地换块（实现在 tier-dom.js）。换完只留侧栏刷新与提示，页面本身不重建。 */
@@ -2503,6 +2733,12 @@ async function refreshInPlace({ config = null, message = '', bad = false, reread
         // 刚写成功的记录优先：数据组对同一路径的读可能落后于写（缓存或换组），
         // 只信重读会让页面显示「搬完了但副本数没增加」。同一 id 以 publishedAt 新的为准。
         snapshot = { ...snapshot, copyIndex: buildCopyIndex([...fresh, ...copies.records]) };
+        // 删旧账之后分片清单也变了，不重读这块会一直挂着刚删掉的片。
+        try {
+          snapshot = { ...snapshot, shards: await readCopyShardInventory(connected) };
+        } catch {
+          // 清单读不到只影响「清旧账」这一块的显示，份数与判断都不受影响。
+        }
         const used = copies.sources.filter((source) => source.count > 0);
         if (used.length > 1) {
           const detail = used.map((source) => `${source.id || '当前组'} ${source.count} 条`).join('、');
@@ -2551,9 +2787,30 @@ export function resetTierCache() {
 
 // 数据组是晚于首屏就绪的：本地兜底 / 远端连接拿到 fs 后会派发这个事件。
 // 主机页首屏可能已经按「还没 fs」画完，所以这里等它到了再整页重读一次。
+// 分层页同理：它整页都读自数据组，不重读就会一直停在「缺配置 / 同步组还没连上」——
+// 而「缺配置」看起来像真的没有配置，实际只是这一页画在连上之前。
 if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
   window.addEventListener('zb:host-disks-change', () => {
-    if (pageMode !== 'host-disks') return;
-    void renderHostDisksPage({ force: true });
+    if (pageMode === 'host-disks') {
+      void renderHostDisksPage({ force: true });
+      return;
+    }
+    // 只在「上一份结论是断网时算的」才重读，避免每次磁盘事件都整页重算。
+    // 正在算的时候不再叠一次：syncAll 会回写 struct/host-disks，事件一串一串来。
+    if (loading) return;
+    const staleOffline = pageMode === 'tier' ? cache?.connected !== true
+      : pageMode === 'config' ? configPageView?.connected !== true
+      : pageMode === 'layout' ? true
+      : false;
+    if (!staleOffline) return;
+    if (pageMode === 'tier') {
+      cache = null;
+      void renderTierDashboard({ kind: 'tier', path: '/' }).catch(() => {});
+    } else if (pageMode === 'config') {
+      configPageView = null;
+      void renderConfigPage().catch(() => {});
+    } else if (pageMode === 'layout') {
+      void renderLayoutPage().catch(() => {});
+    }
   });
 }
