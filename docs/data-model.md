@@ -130,6 +130,7 @@ local:<hostId>:<abs>              # 不属于任何已登记卷的本机路径
 - **没有 `url`**：URL 由「网盘登记的 endpoint + remotePath」在显示时现拼（`remoteUrlFor()`），换域名不会让历史记录指向错地址。
 - `status`：`active` / `skipped` / `conflict` / `missing` / `deleted` / `failed`。
 - 没有内容 hash 的记录不允许写成 `active`。
+- **一条 `active` 记录就是一份副本**，发布写入的和层位复制写入的同权，记录里不区分来源，也没有 `channel` 字段。分层判定汇总时先折算存储再计数：同一 `targetId` 只算一份，同一物理盘上的多个卷也只算一份；`skipped`/`conflict`/`missing`/`deleted`/`failed` 不算。
 
 ### 4.3 远端路径与「只写一次」
 

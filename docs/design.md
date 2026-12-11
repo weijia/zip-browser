@@ -274,6 +274,17 @@ bundle 这一段**按原本的层级铺开**，不是压成一个 key：`vol:BED
 - 不要求异地的多份，若只能落在同一块物理盘，行上标「同盘」：写是照写，但页面不再假装它是两份冗余。
 - 同一块物理盘上挂着不同层的卷时给 `disk.same-physical` 告警；其中一层要求异地就是 error。
 
+**`normal.rare` 的唯一口径（2026-12-11 定）**
+
+`Archive ×2` 只有一句话：两份都在 Archive 层内，**落在两块不同物理盘上**。份数、异地、源三件事都从这句推出来：
+
+1. **份数按存储数，不按记录条数。** 同一 `targetId` 的多条 `active` 只算一份；同一物理盘上的两个卷（`J:`/`K:`）也只算一份。`diffSpec` 的 `have` 过去是 `placed.filter(p => p.tier === tier).length`，数的是记录，同一块盘两条记录会被算成两份。
+2. **发布件算副本，与层位副本同权。** `ufs-public-publisher` 和层位 `runCopy` 都往 `/copies` 写 `active`，判定时一视同仁，所以不需要给记录加 `channel: 'tier'|'publish'`（这个方案原本提过，按这条作废）。
+3. **物理盘认不出的盘各算一块。** `net:` 目标（`net:Lanzou-1`、`net:WebDav-2`）和不在本机的 `vol:` 在 `hostInfo.physicalDisks` 里都查不到，`physicalKeyOf` 拿不到 key。返回空串会让所有这类盘被当成同一块：第一份写下去后 `usedPhysical` 里多了个 `''`，其余同类盘全被从候选里排掉，最后报「可用的盘都和已有副本在同一块物理盘上」——这个理由是假的。识别不出时退化成 `diskId`。
+4. **`offsite` 不再表示地理异地。** `{count, offsite:true}` 就等价于「同层 `count` 份 + 不同物理盘」；`tier.offsite` 布尔字段只影响展示，不参与判定，也不该写成「写在异地层上就算异地」。
+
+**源只顶自己那一层**：`C:` 登记在 `Hot`，源就只算 Hot 的份额，顶不了 `Archive ×2`。推论是「层内只要 1 份、源就在那一层」时不往同一块盘再复制一份。
+
 **选盘看剩余空间，不看配置顺序**
 
 `tier.disks` 只是「这一层允许落在哪些盘」，不是落盘顺序。早先按 `pool[index % pool.length]` 轮转，
@@ -564,6 +575,8 @@ bundle 这一段**按原本的层级铺开**，不是压成一个 key：`vol:BED
 
 配额不足的按时段顺延，任务不丢。
 
+**成功写进 `/copies` 的 `active` 记录就是一份副本**，和层位 `runCopy` 写的同权计入分层判定（口径见 §2.11）。所以同一个文件发到 `Lanzou-1` 和 `WebDav-2`，在 `Archive ×2` 下就是两份已达标，不需要再走层位复制；反过来，少发一个目标就少一份，`diffSpec` 会把它列进待写队列。失败只进发布历史，不产生副本。
+
 ### 4.3 清单生成
 
 ```
@@ -582,6 +595,10 @@ bundle 这一段**按原本的层级铺开**，不是压成一个 key：`vol:BED
 → validate 检查（3-2-1-1-0）
 → diffSpec 与现状比 → write 队列 + violations + 容量预检
 ```
+
+**`validate` 与 `diffSpec` 分工，别混着读。** `validateSpec` 判的是**规则自洽**——规则里有没有写 `offsite` 条目、`copies` 加总与 `hardMinCopies` 是否矛盾；它**不判盘上实际有几份**。「3-2-1-1-0 通过」不等于现实达标，现实达标只看 `diffSpec` 的 `blocked` 与 write 队列。
+
+这个分工曾经被误读成「validate 已经确认合规」：模板 `configs/tier-config.template.json` 是 `Cold×1 + Archive×1`，线上配置是 `Archive×2 + 8 块盘`，两套规则 `validate` 都判通过，而盘上真实份数是另一回事。模板与线上长期不一致就是这么来的——模板只是新装机的起点，**当前口径以线上为准**：`normal.rare` = `Archive×2`，两块不同物理盘（§2.11）。
 
 ## 5. 关键算法与约定
 

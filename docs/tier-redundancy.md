@@ -11,8 +11,11 @@
 | 来源 | 回答什么 | 关键字段 | 不可信的时候 |
 |---|---|---|---|
 | `ufs/<年>/ufs-*.jsonl` | 原版本来就在哪、内容是什么 | `fileKey`、`size`、`hash`、`source.volumeId`、`rel` | `summary.partial`、`hashFailed > 0`、源卷不在本机 |
-| `copies/vol_<id>/<年>/copies-*.json` | 我们往哪块盘写过一份 | `fileKey`、`targetId`、`remotePath`、`contentHash`、`status`、`verifiedAt` | `status` 不是 `active`；落点盘不在任何 tier |
+| `copies/<targetKey>/<年>/copies-*.json` | 我们往哪块盘、哪块网盘写过一份 | `fileKey`、`targetId`、`remotePath`、`contentHash`、`status`、`verifiedAt` | `status` 不是 `active`；落点盘不在任何 tier |
 | `/api/hostinfo` | 盘现在在不在线、还剩多少 | `volumes`、`volumeUsage`、`physicalDisks` | 卷没挂载（盘符为空） |
+
+`targetKey = safeKey(targetId)`，而 `targetId` 是**裸目录名**（`Lanzou-1`、`WebDav-2`），配置里同一个目标写作
+`net:Lanzou-1`。两处名字不同是既定事实，账本按目录名分片，判定时靠 `diskToTier` 的裸名别名折回层。
 
 **原版不进 `copies/` 账本。** 它在内存里合成一条 `placed` 项：`{tier, diskId, source: true, record: null}`（`web/tier-model.js:605-609`），
 额外补三个只用于判定与展示的字段，不落盘：
@@ -26,6 +29,28 @@
 理由（已确认，不再重复论证）：账本记录的身份是「我往 target 写过」，原版不是写的；账本不会自愈，UFS 每次扫描会；
 `copyIdFor(fileKey, contentHash, targetId)`（`web/copy-store.js:187`）在「原版被复制到同一块盘」时会撞 id。
 
+### 1.1 份数口径（唯一，2026-12-11 定）
+
+`normal.rare` = `Archive ×2`，含义是**两份都在 Archive 层内、落在两块不同物理盘上**。
+份数、异地、源这三件事都从这一句推出来，不再各有各的解释。
+
+| 项 | 口径 | 落到哪里 |
+|---|---|---|
+| 计数单位 | **存储**，不是记录条数。同一 `targetId` 的多条 `active` 只算一份；同一物理盘上的多个卷（`J:`/`K:`）也只算一份 | `diffSpec` 的 `have` 按 `stores(p)` 去重 |
+| 参与计数的状态 | 只有 `active`。`skipped` / `missing` / `conflict` / `deleted` / `failed` 都不算 | 与 `diffSpec:610-612` 同一口径 |
+| 发布件 | **算副本，与层位副本同权**。两者都往 `/copies` 写 `active`，判定时一视同仁，没有 channel 之分 | 不需要 `channel` 字段 |
+| 源 | 算一份，但只顶它自己所在的层 | 见 §2「源盘上的原版算不算」 |
+| 物理盘认不出 | 按 `diskId` 各算一块，**不允许返回空串** | 见下 |
+| `offsite` | 不再表示地理异地，等价于「同层 + 不同物理盘」 | `tier.offsite` 布尔字段只影响展示 |
+
+两条曾经走过弯路，记在这里避免回潮：
+
+- **给副本记录加 `channel: 'tier' | 'publish'` 让 `diffSpec` 过滤**——因为「发布件算副本」而作废，不要加。
+- **`physicalKeyOf` 对未知盘返回空串**——`net:Lanzou-1`、`net:WebDav-2` 和不在本机的 `vol:` 在
+  `hostInfo.physicalDisks` 里都查不到，返回空串会让它们全被当成同一块物理盘：第一份写下去之后，
+  `usedPhysical.add('')` 把其余同类盘从 `fresh` 里全排掉，只剩一句误导性的
+  「可用的盘都和已有副本在同一块物理盘上」。识别不出时应退化成 `diskId`。
+
 ## 2. 判定式（只算，不动盘）
 
 对每个 `fileKey`：
@@ -33,7 +58,9 @@
 ```
 placed      = [source 项（如果有）+ status === 'active' 且能折算出 tier 的记录]
 want(tier)  = Σ spec.copies[tier].count
-have(tier)  = |{ p ∈ placed : p.tier === tier }|        // 含 source，但 source 只算在它自己那块盘所属的层
+stores(p)   = 一块存储：同一 targetId 算一块；同一物理盘上的多个卷算一块；
+              物理盘认不出时用 diskId 兜底（口径见 §1.1）
+have(tier)  = |{ stores(p) : p ∈ placed 且 p.tier === tier }|   // 数存储，不数记录；含 source，但 source 只算在它自己那块存储所属的层
 surplus(tier) = max(0, have(tier) − want(tier))
 needCopies  = Σ want(tier) − (原版所在层本身要份数 ? 1 : 0)   // want 记的是副本份数，原版不算副本
 haveCopies  = |{ p ∈ placed : p 不是原版 }|

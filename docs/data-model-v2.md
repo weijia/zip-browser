@@ -780,6 +780,8 @@ meta 首行：
 
 * `status`：`active` / `skipped` / `conflict` / `missing` / `deleted` / `failed`。`missing` 由 `verify` 探测得出，不由发布写。
 
+* **一条 `active` 记录就是一份副本**，不管它是发布写进来的还是层位复制写进来的，两份来源同权，没有 `channel` 字段。分层判定按 `fileKey` 汇总时先折算存储再计数：同一 `targetId` 只算一份，同一物理盘上的多个卷也只算一份；`skipped` / `conflict` / `missing` / `deleted` / `failed` 一律不算。
+
 * 副本必须有 `contentHash`；没有就先补算，补不了标 `hashPending:true` 且不允许作为 “可验证副本”。
 
 **为什么这里没有 `archivePath`、`.versions`、`moved`：** 它们都是为“允许覆盖同一路径”打的补丁。一旦确立“一个 `remotePath` 只写一次”（§5.2 问题 1），覆盖不再发生，旧内容不需要抢救，路径也不需要迁移，这三个概念同时失去存在理由。要保留历史就发新 bundle；不想保留就不要发。
