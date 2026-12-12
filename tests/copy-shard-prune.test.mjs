@@ -122,6 +122,33 @@ test('每个目标各读各的：蓝奏那一片不会因为 WebDAV 有更新的
   assert.ok(inv.shards.some((shard) => shard.path === lanzou));
 });
 
+test('换过目录代际的两片不算「被取代」：删了另一条路径就查不回来', () => {
+  // 同 id、同内容，只在远端路径上差一代（`…-fxcvr3/` 与 `…-fxcvr3-00f9cf52/`）。
+  // 按「同 id 留最新」看是同一份副本，但两条路径各自都是事实，整片删掉就是丢坐标。
+  const out = planSupersededShards([
+    {
+      path: 'copies/Lanzou-1/2026/old.json',
+      name: 'old.json',
+      target: 'Lanzou-1',
+      items: [{ id: 'cp_a', at: 10, remotePath: '2026/vol_x-fxcvr3/a.apk' }],
+    },
+    {
+      path: 'copies/Lanzou-1/2026/new.json',
+      name: 'new.json',
+      target: 'Lanzou-1',
+      items: [{ id: 'cp_a', at: 20, remotePath: '2026/vol_x-fxcvr3-00f9cf52/a.apk' }],
+    },
+  ]);
+  assert.deepEqual(out, []);
+
+  // 同一条路径被后写的片重复陈述一遍，才算真的多余。
+  const dup = planSupersededShards([
+    { path: 'copies/Lanzou-1/2026/a.json', name: 'a.json', target: 'Lanzou-1', items: [{ id: 'cp_a', at: 10, remotePath: '2026/k/a.apk' }] },
+    { path: 'copies/Lanzou-1/2026/b.json', name: 'b.json', target: 'Lanzou-1', items: [{ id: 'cp_a', at: 20, remotePath: '2026/k/a.apk' }] },
+  ]);
+  assert.deepEqual(dup.map((row) => row.name), ['a.json']);
+});
+
 test('只能删 copies/ 下的分片', async () => {
   const fp = memoryFs();
   const c = connected(fp);

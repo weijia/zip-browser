@@ -181,6 +181,9 @@ export function copyIdFor(fileKey, contentHash, targetId) {
 
 export const COPY_STATUS = new Set(['active', 'skipped', 'conflict', 'missing', 'deleted', 'failed']);
 
+/** 还算「这份副本在」的状态：active 是我们写上去的，skipped 是远端/中转站本来就有同一内容。 */
+export const COPY_LIVE_STATUS = new Set(['active', 'skipped']);
+
 /**
  * 定位方式：缺省 path（登记.url + remotePath 派生 URL，WebDAV 用）；
  * share 型（蓝奏云）存分享短链 + 提取码，URL 不参与拼接。
@@ -331,8 +334,17 @@ export async function readCopyRecordsFromGroups(groups = [], options = {}) {
 }
 
 /**
- * 索引：id 去重（后片覆盖前片）、fileKey 归集、remotePath 唯一。
- * byRemote 的 key 用 `targetId\0remotePath`，避免同名目录误判。
+ * 索引分三个维度建，各答各的问题，别互相借用。
+ *
+ * - `byId`（身份）：一份副本一行。同 id 取 `publishedAt` 新的为准；新记录缺 `share` 时沿用旧记录的
+ *   ——补记的路径行不带链接，而链接是这份副本的取用方式，比路径代际活得久。
+ * - `byFileKey`（文件）：fileKey → 这份文件的各份副本，长度就是**副本数**。
+ *   一份副本不管落过几代路径都只算一次；判断「文件还在不在」看这里，不看某一条记录还在不在。
+ * - `byRemote`（位置）：`targetId\0remotePath` → 这条路径上是什么，吃**全量**记录。
+ *   去重丢掉的那条恰好是另一个路径坐标，用去重幸存者建位置索引，就会出现
+ *   「路径上明明传过、账上说查不到」→ 下次发布判 `write` → 整包重传一遍
+ *   （2026-12-06 那 303 个文件的两代目录就是这么来的）。
+ *   同一条路径多条记录按 `publishedAt` 取新；`deleted` / `missing` 是这条路径的终点，不能被更早的 `active` 盖回来。
  *
  * `records` 既接受摊平后的数组，也接受 `readAllCopyRecords()` 返回的
  * `Map<targetId, records[]>`：直接 `for...of` 一个 Map 拿到的是 `[key, value]`，
@@ -344,20 +356,56 @@ export function buildCopyIndex(records = []) {
   const byId = new Map();
   const byFileKey = new Map();
   const byRemote = new Map();
+
+  // 第一趟：身份维度。同 id 只留一行，同刻按读入顺序后者为准。
   for (const record of list) {
     if (!record?.id) continue;
     const previous = byId.get(record.id);
-    // 同一事实多片：publishedAt 大的算新；同刻按读入顺序后者为准。
-    if (previous && Number(previous.publishedAt) > Number(record.publishedAt)) continue;
-    byId.set(record.id, record);
+    byId.set(record.id, previous ? pickCopyState(previous, record) : record);
   }
+  // 第二趟：文件维度。只认去重后的一行，副本数才不会因为换过目录翻倍。
   for (const record of byId.values()) {
     const list = byFileKey.get(record.fileKey) || [];
     list.push(record);
     byFileKey.set(record.fileKey, list);
-    byRemote.set(`${record.targetId}\u0000${record.remotePath}`, record);
+  }
+  // 第三趟：位置维度。吃全量：每条路径都要留下「这里是什么」。
+  for (const record of list) {
+    if (!record?.id || !record.remotePath) continue;
+    const key = `${record.targetId}\u0000${record.remotePath}`;
+    const previous = byRemote.get(key);
+    byRemote.set(key, previous ? pickPathState(previous, record) : record);
   }
   return { byId, byFileKey, byRemote };
+}
+
+/** 同一份副本（同 id）的两种记录：新的为准；新记录缺分享链接时，把旧的链接带过来。 */
+function pickCopyState(previous, record) {
+  const [newer, older] = Number(record.publishedAt) >= Number(previous.publishedAt)
+    ? [record, previous]
+    : [previous, record];
+  if (newer.locator === 'share' || older.locator !== 'share') return newer;
+  if (!older.share?.url) return newer;
+  return { ...newer, locator: 'share', share: { ...older.share } };
+}
+
+/** 同一条远端路径上的两种记录：后写的为准；同一时刻，删掉的结论优先。 */
+function pickPathState(previous, record) {
+  const before = Number(previous.publishedAt) || 0;
+  const now = Number(record.publishedAt) || 0;
+  if (before !== now) return now > before ? record : previous;
+  // 同一时刻：删掉/失效的结论优先，别让先读到的 active 把它盖回去。
+  return COPY_LIVE_STATUS.has(record.status) ? previous : record;
+}
+
+/** 这份文件的全部副本（一份副本一行）。 */
+export function copiesOfFile(index, fileKey) {
+  return (index?.byFileKey?.get?.(fileKey) || []).filter(Boolean);
+}
+
+/** 还活着的副本数：为 0 才说明这份文件连副本都没了（路径上查不到只说明那段路径没记录）。 */
+export function liveCopyCount(index, fileKey) {
+  return copiesOfFile(index, fileKey).filter((record) => COPY_LIVE_STATUS.has(record.status)).length;
 }
 
 /** 同一目标同一远端路径上，我们记录的既有事实。 */
@@ -437,10 +485,10 @@ export function hostPathForFileKey(fileKey, letters) {
 /**
  * 每片账的清单：属于哪个目标、几条记录、有没有被后来的一片整片取代。
  *
- * 为什么需要：`bundleKeyFor` 把清单摘要写进了目录名，清单一变就换目录，
- * 同一份内容会在两代目录里各记一条。记录的 id 只由 fileKey + contentHash + targetId 决定，
- * 两片里是同一个 id，`buildCopyIndex` 只留 publishedAt 新的那条——
- * 于是老片对结论零贡献，只剩体积和误导（页面上「账上 960 条 active」就是被它撑起来的）。
+ * 为什么需要：`bundleKeyFor` 曾经把清单摘要写进目录名，清单一变就换目录，
+ * 同一份内容会在两代目录里各记一条。那些按「同 id 留最新」看是同一份副本，
+ * 但两条记录的**远端路径不同**，各自都是「这条路径上有一份」的事实，不能整片删。
+ * 只有同目标、同 id、同路径上被后写的重复陈述才算可以清掉。
  */
 export async function readCopyShardInventory(connected) {
   if (!connected?.fp) return { shards: [], superseded: [] };
@@ -461,6 +509,7 @@ export async function readCopyShardInventory(connected) {
         items: records.map((record) => ({
           id: String(record?.id || ''),
           at: Number(record?.publishedAt) || shardAt,
+          remotePath: normalizeRel(record?.remotePath),
         })),
       });
     }
@@ -471,12 +520,13 @@ export async function readCopyShardInventory(connected) {
 /**
  * 纯函数：整片都被别的片取代的分片。
  *
- * 判据：这片里每条带 id 的记录，在**同一个目标**的别处都存在同 id、时间更晚的记录。
- * 一条对不上就不算——半片还有用，删了就是丢事实；跨目标也不算（同一个 id 落到两个目标
- * 就是两份真的副本，谁都不能替谁作证）。
+ * 判据：这片里每条带 id 的记录，在**同一个目标、同一条远端路径**的别处都存在同 id、
+ * 时间更晚的记录。一条对不上就不算——半片还有用，删了就是丢事实；
+ * 换过目录代际的那些更不算：它们记的是另一条路径上的副本，删了这段路径就查不回来了；
+ * 跨目标也不算（同一个 id 落到两个目标就是两份真的副本，谁都不能替谁作证）。
  */
 export function planSupersededShards(shards = []) {
-  const keyOf = (shard, item) => `${shard?.target || ''}\u0000${item.id}`;
+  const keyOf = (shard, item) => `${shard?.target || ''}\u0000${item.id}\u0000${normalizeRel(item.remotePath || '')}`;
   const newest = new Map();
   for (const shard of Array.isArray(shards) ? shards : []) {
     for (const item of Array.isArray(shard?.items) ? shard.items : []) {

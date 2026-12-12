@@ -5,7 +5,9 @@ import {
   buildCopyIndex,
   bundleKeyFor,
   copyIdFor,
+  copiesOfFile,
   hostPathForFileKey,
+  liveCopyCount,
   makeCopyRecord,
   normalizeRel,
   readAllCopyRecords,
@@ -272,4 +274,64 @@ test('remoteUrlFor 不重复拼 public 前缀', () => {
     'https://dav.example.com/dav/public/2026/k/a.jpg',
   );
   assert.equal(remoteUrlFor({}, '2026/k/a.jpg'), '');
+});
+
+test('同一份副本换过目录代际：两条路径都查得回，副本数仍是 1', () => {
+  // 真实踩过的坑：bundleKey 里拼过清单摘要，清单一变就换一代目录，
+  // 同一份内容在 `…-fxcvr3/` 与 `…-fxcvr3-00f9cf52/` 各记一条（同 id）。
+  // 旧实现只留 publishedAt 新的那条建位置索引 → 当前路径查不到 → 下次发布判 write，整包重传。
+  const fileKey = 'vol:BEDE-7CA6/codes/AllBackup/NewBackup/a.apk';
+  const hash = 'h1';
+  const older = makeCopyRecord({
+    fileKey, contentHash: hash, size: 10, targetId: 'Lanzou-1', targetKind: 'Lanzou',
+    remotePath: '2026/vol_BEDE-7CA6_codes_AllBackup-fxcvr3/NewBackup/a.apk',
+    status: 'active', publishedAt: 100, locator: 'share', share: { url: 'https://wwbch.lanzouw.com/iAAA', code: 'abcd' },
+  });
+  const newer = makeCopyRecord({
+    fileKey, contentHash: hash, size: 10, targetId: 'Lanzou-1', targetKind: 'Lanzou',
+    remotePath: '2026/vol_BEDE-7CA6_codes_AllBackup-fxcvr3-00f9cf52/NewBackup/a.apk',
+    status: 'active', publishedAt: 200,
+  });
+  assert.equal(older.id, newer.id, '同 id：身份只由 fileKey + hash + targetId 决定');
+
+  const index = buildCopyIndex([older, newer]);
+  for (const path of [older.remotePath, newer.remotePath]) {
+    assert.equal(
+      verdictAtRemote(index, { targetId: 'Lanzou-1', remotePath: path, contentHash: hash, fileKey }).verdict,
+      'same',
+      `路径 ${path} 上必须查得到，否则就会重传`,
+    );
+  }
+  assert.equal(index.byId.size, 1, '身份维度还是一条事实');
+  assert.equal(copiesOfFile(index, fileKey).length, 1, '两代路径是同一份副本，副本数不能翻倍');
+  assert.equal(liveCopyCount(index, fileKey), 1);
+  assert.equal(index.byId.get(older.id).share?.url, 'https://wwbch.lanzouw.com/iAAA', '新记录没带链接时沿用旧的');
+});
+
+test('判断「文件没了」看副本数，不看某条路径查不查得到', () => {
+  const fileKey = 'vol:v/a.apk';
+  const alive = makeCopyRecord({
+    fileKey, contentHash: 'h1', targetId: 'WebDav-2', remotePath: '2026/k/a.apk', status: 'active', publishedAt: 1,
+  });
+  const pathGone = makeCopyRecord({
+    fileKey, contentHash: 'h1', targetId: 'Lanzou-1', remotePath: '2026/k/l/a.apk', status: 'deleted', publishedAt: 2,
+  });
+  const index = buildCopyIndex([alive, pathGone]);
+  assert.equal(copiesOfFile(index, fileKey).length, 2, '两份副本各一行');
+  assert.equal(liveCopyCount(index, fileKey), 1, '删掉的路径不算活副本');
+  // 这条路径上删了：可以重写；但文件本身还有一份副本，不该被当成「文件已删」。
+  assert.equal(
+    verdictAtRemote(index, { targetId: 'Lanzou-1', remotePath: '2026/k/l/a.apk', contentHash: 'h1', fileKey }).verdict,
+    'write',
+  );
+  assert.equal(verdictAtRemote(index, { targetId: 'WebDav-2', remotePath: '2026/k/a.apk', contentHash: 'h1', fileKey }).verdict, 'same');
+});
+
+test('同一路径上的删除不能被更早的 active 盖回来', () => {
+  const base = { fileKey: 'vol:v/a.apk', contentHash: 'h1', targetId: 'T', remotePath: '2026/k/a.apk' };
+  const active = makeCopyRecord({ ...base, status: 'active', publishedAt: 5 });
+  const deleted = makeCopyRecord({ ...base, status: 'deleted', publishedAt: 5 });
+  const index = buildCopyIndex([active, deleted]);
+  assert.equal(index.byRemote.get('T\u00002026/k/a.apk').status, 'deleted');
+  assert.equal(verdictAtRemote(index, { targetId: 'T', remotePath: '2026/k/a.apk', contentHash: 'h1' }).verdict, 'write');
 });
