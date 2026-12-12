@@ -520,33 +520,40 @@ export function createDeviceRegistryStore({ storage, repoFactory, readFs, flush:
     catch { return null; }
   }
 
-  // 上次真正落盘的字节（按目标路径记）。内容一模一样就不再写：
+  // 上次真正落盘的内容指纹（按目标路径记）。内容一模一样就不再写：
   // 写一次就抬一次 mtime，同步层会把它当成「有新改动」重新比一遍内容，
   // 多台设备之间就变成每采一次就互相同步一轮。
+  //
+  // 指纹里剔掉 `updatedAt`：每次 upsert 都会把「这一刻」写进实体和整份文档，
+  // 拿它当内容变化的话，同一份映射点两下也会因为毫秒不同而重写一遍。
   const lastWritten = new Map();
+  function contentSignature(registry) {
+    return JSON.stringify(registry, (key, value) => (key === 'updatedAt' ? undefined : value));
+  }
   async function writeFileData(next) {
     const fp = readFs?.();
     if (!fp || typeof fp.writeFile !== 'function') return false;
     try {
       if (!sharded) {
-        const payload = `${JSON.stringify(next, null, 2)}\n`;
-        if (lastWritten.get(DATA_PATH) === payload) return false;
-        await fp.writeFile(DATA_PATH, payload);
-        lastWritten.set(DATA_PATH, payload);
+        const signature = contentSignature(next);
+        if (lastWritten.get(DATA_PATH) === signature) return false;
+        await fp.writeFile(DATA_PATH, `${JSON.stringify(next, null, 2)}\n`);
+        lastWritten.set(DATA_PATH, signature);
         if (typeof flushGroup === 'function') await flushGroup();
         return true;
       }
       const target = shardPath();
       if (!target) return false; // 还不知道自己是谁：宁可不写，也不乱落一片
-      const payload = `${JSON.stringify(partitionRegistry(next, ctx), null, 2)}\n`;
-      if (lastWritten.get(target) === payload) return false;
+      const part = partitionRegistry(next, ctx);
+      const signature = contentSignature(part);
+      if (lastWritten.get(target) === signature) return false;
       if (typeof fp.mkdir === 'function') {
         // 先试递归建（一次搞定），后端不认 recursive 时退回单层建
         try { await fp.mkdir(DATA_DIR, { recursive: true }); }
         catch { try { await fp.mkdir(DATA_DIR); } catch { /* 已存在或建不了，交给 writeFile 报错 */ } }
       }
-      await fp.writeFile(target, payload);
-      lastWritten.set(target, payload);
+      await fp.writeFile(target, `${JSON.stringify(part, null, 2)}\n`);
+      lastWritten.set(target, signature);
       if (typeof flushGroup === 'function') await flushGroup();
       return true;
     } catch (err) {

@@ -178,8 +178,11 @@ test('device-shard：内容没变就不重写分片——面板上重复点同�
   assert.ok(first, '分片按主机上下文命名');
 
   // 同样的输入再写一遍：内容一字不差，就不该再落盘，也不该再 flush 一次。
+  // 先等一会儿，确保 `updatedAt` 真的跳了毫秒——时间戳变了不算内容变化。
+  await new Promise((resolve) => setTimeout(resolve, 8));
   s.upsert({ volumeId: 'VOL-A', serial: 'SNA', hostname: 'PC-A', drive: 'C' });
   await s.flush();
+  await new Promise((resolve) => setTimeout(resolve, 8));
   s.upsert({ volumeId: 'VOL-A', serial: 'SNA', hostname: 'PC-A', drive: 'C' });
   await s.flush();
   assert.equal(writes.length, 1, '内容没变就跳过 writeFile');
