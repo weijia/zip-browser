@@ -25,7 +25,7 @@ const REF_KINDS = new Set(['url', 'path', 'other']);
 export function emptyDirSelection() {
   return {
     v: 1, updatedAt: 0, dirs: [],
-    options: { includeFiles: false, includeSize: true, includeMtime: true, recursive: true },
+    options: { includeFiles: false, includeSize: true, includeMtime: true, includeHash: true, recursive: true },
   };
 }
 
@@ -118,9 +118,28 @@ export function sanitizeDirSelection(raw) {
       includeFiles: Boolean(raw.options?.includeFiles),
       includeSize: raw.options?.includeSize !== false,
       includeMtime: raw.options?.includeMtime !== false,
+      includeHash: raw.options?.includeHash !== false,
       recursive: raw.options?.recursive !== false,
     },
   };
+}
+
+/**
+ * 这次扫描要不要读文件内容算 hash。
+ *
+ * 默认算（缺省 `includeHash` 视为 true）；目录清单页上的「生成文件 hash」关掉后就一律不算，
+ * 只登记目录树与体积。文件列表本身允许没有 hash（写文档时按有无字段拼），
+ * 代价是分层「原版该退役」判不了、发布时会被标成待补 hash。
+ * zip 内文件不算 hash：它们靠 CRC-32，本来就拿不到文件内容。
+ */
+export function wantsHashFor(dirSel, fileSel) {
+  if (dirSel?.options?.includeHash === false) return false;
+  if ((fileSel?.dirs || []).length > 0) return true;
+  return (fileSel?.files || []).some((item) => {
+    const path = typeof item === 'string' ? item : item?.path;
+    if (!path) return false;
+    return !String(path).startsWith('zip:') && !item?.archive;
+  });
 }
 
 export function sanitizeFileSelection(raw) {

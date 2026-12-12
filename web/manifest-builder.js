@@ -10,6 +10,7 @@ import {
   addFileDirSelection, removeFileDirSelection, isFileSelected,
   addPickedFile, removePickedFile,
   addCopyRef, updateCopyRef, removeCopyRef, cleanCopyRef, copyRefsFor,
+  wantsHashFor,
 } from './manifest-selection.js';
 import { hostRelativePath } from './manifest-export.js';
 import { makeZip } from './zip-writer.js';
@@ -128,6 +129,7 @@ function selectionSignature(dirSel, fileSel) {
   return JSON.stringify({
     opts: {
       includeSize: dirSel?.options?.includeSize !== false,
+      includeHash: dirSel?.options?.includeHash !== false,
       recursive: dirSel?.options?.recursive !== false,
     },
     dirs: (dirSel?.dirs || [])
@@ -300,6 +302,8 @@ async function renderDirs() {
       <label><input type="checkbox" id="builderOptRecursive" ${sel.options.recursive ? 'checked' : ''}> 递归包含子目录（仅对未单独指定层数的目录生效）</label>
       <label><input type="checkbox" id="builderOptSize" ${sel.options.includeSize ? 'checked' : ''}> 计算目录体积</label>
       <label><input type="checkbox" id="builderOptMtime" ${sel.options.includeMtime ? 'checked' : ''}> 记录 mtime</label>
+      <label><input type="checkbox" id="builderOptHash" ${sel.options.includeHash !== false ? 'checked' : ''}> 生成文件 hash（sha256，去重 / 核对用）</label>
+      <span class="builder-hint">关掉它只登记目录树与体积，扫描快很多；代价是分层「原版该退役」判不了、发布会标成待补 hash。目录清单（struct）本身不读文件内容。</span>
       <label><input type="checkbox" id="builderOptFiles" ${sel.options.includeFiles ? 'checked' : ''}> 同时生成已选目录的文件列表（生成时临时并入，不改文件列表选择集）</label>
     </div>`;
   applyCoveredChecks(pane);
@@ -1004,11 +1008,7 @@ async function doScan(paths = null, fileSelection = null) {
   }
   const capturedSig = selectionSignature(dirSel, effectiveFileSel);
   const rootCount = entries.length;
-  const wantsHash = (effectiveFileSel?.dirs || []).length > 0
-    || (effectiveFileSel?.files || []).some((item) => {
-      const itemPath = typeof item === 'string' ? item : item?.path;
-      return Boolean(itemPath) && !String(itemPath).startsWith('zip:') && !item?.archive;
-    });
+  const wantsHash = wantsHashFor(dirSel, effectiveFileSel);
   clearTreeCacheFor(entries);
   setStatus(`正在扫描 ${rootCount} 个目录（每批最多 ${SCAN_BATCH_SIZE} 个，整棵子树体积单独计算）…`);
   try {
@@ -1035,7 +1035,7 @@ async function doScan(paths = null, fileSelection = null) {
     const stats = preview.stats;
     const stat = Object.values(scan.status || {});
     const partial = stat.some((item) => item?.partial);
-    setStatus(`已生成 ${preview.files.length} 个文件（扫描分片 ${stats.scanShardCount} / 文件列表 ${stats.fileListCount}）${partial ? ' · 部分目录超时/不可读' : ''}；点「上传到同步组」写入远端`, partial);
+    setStatus(`已生成 ${preview.files.length} 个文件（扫描分片 ${stats.scanShardCount} / 文件列表 ${stats.fileListCount}）${wantsHash ? '' : ' · 未生成 hash'}${partial ? ' · 部分目录超时/不可读' : ''}；点「上传到同步组」写入远端`, partial);
     return scan;
   } catch (err) {
     setStatus(`扫描失败：${err.message}`, true);
@@ -1393,7 +1393,8 @@ export function initManifestBuilder(options = {}) {
       if (element.checked) void queueSizes([element.dataset.path]);
     }
     if (element.id === 'builderOptRecursive' || element.id === 'builderOptSize'
-      || element.id === 'builderOptMtime' || element.id === 'builderOptFiles') {
+      || element.id === 'builderOptMtime' || element.id === 'builderOptFiles'
+      || element.id === 'builderOptHash') {
       const sel = store.get('dirs');
       const nextOptions = {
         ...sel.options,
@@ -1401,6 +1402,7 @@ export function initManifestBuilder(options = {}) {
         includeSize: $('builderOptSize')?.checked ?? true,
         includeMtime: $('builderOptMtime')?.checked ?? true,
         includeFiles: $('builderOptFiles')?.checked ?? false,
+        includeHash: $('builderOptHash')?.checked ?? true,
       };
       store.set('dirs', { ...sel, options: nextOptions });
       invalidateScan();
