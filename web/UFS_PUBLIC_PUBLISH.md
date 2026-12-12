@@ -155,7 +155,29 @@ zip-browser 能把本地目录/文件以 UFS bundle 形式登记到数据组 `/u
 - 标签字符串同样大小写敏感：`public` 与 `Public` 是不同标签。
 - 磁盘根本身用空串 `''`（与 UFS 根节点一致）。
 - 旧 host-relative 标签（`C:/Photos/2024`）读取时按上表折算成 `{volumeId, rel}` 再参与重放；卷未挂载无法折算的按 §4.8 记 pending，不丢弃。旧片不删不改。
-- 无 `.dir-struct-id` 的卷回退为 `主机::盘符`，此时 `volumeId` 本身含盘符、跨机器不稳定——这是既有约束，文档标注为"该卷不保证跨环境"，不强行修复。
+- `volumeId` 的查找顺序（`server/hostinfo.js readVolumeIdDetailed` → `server/volume-marker.js`）：`<盘根>/.dir-struct-id` → `<盘根>/codes/.dir-struct-id` → `<盘根>/archive/.dir-struct-id`（后两处仅在目录已存在时查）→ 卷序列号 → 无。命中位置记在 `via`（`marker:root|codes|archive` / `serial`），`/api/hostinfo` 另带 `volumeSources` 供页面对每个盘符显示「身份来源」。
+- 无 `.dir-struct-id` 的卷回退为 `主机::盘符`，此时 `volumeId` 本身含盘符、跨机器不稳定——这是既有约束，文档标注为"该卷不保证跨环境"，不强行修复。只读盘根写不进标记时，标记可放在该卷的 `codes`/`archive` 子目录（见 `my-data/docs/formats/dir-struct-manifest-format.md`「磁盘稳定身份」）；这两种目录被删掉，该盘就会退回本回退路径。
+- **只读的口径**：源文件内容只读——不读内容、不改文件、不创建目录（`codes`/`archive` 只为放标记而创建是不允许的）。元数据可写，但只走显式动作并留审计：`/api/volume-marker` 的 `create / restore / delete` 会写 `LOCALAPPDATA/zip-browser/volume-marker-log.jsonl`，缺 `confirm:true` 一律 409。`GET /api/hostinfo`、`/api/drives`、扫描任务这些读路径永不补写——顺手生成会把一块有历史的盘改到新身份上，旧标签全部失配。
+- **写完读回校验**：rclone / FUSE 挂载的网络盘（本机 `O:`=teracloud、`R:`=webdav-1 都是 `FUSE-rclone`）上 `write()` 会先落本地缓存直接返回成功，真实上传在后台失败，文件根本没到远端——只看返回值会把没写进去报成成功。写入后必须读回比对内容（约 3 次 × 120ms 重试），不一致记 `ESILENT`、降级下一个候选位置；`unlink` 同样要读回复查。三个位置都写不进时 409 的 `message` 里带上每个位置的失败原因（`路径 → 原因`），界面原样显示，不再只说「写入失败」。
+
+### 3.0b UFS 视图的两类来源：归档 bundle 与结构清单
+
+`/ufs` 下并列两类内容，**语义不同，不互相转换**：
+
+| 来源 | 位置 | 语义 | 可变性 |
+|---|---|---|---|
+| 归档 bundle | `/ufs/<加入年份>/…` | 用户点「+ufs」或归档时生成的一次性快照，带标签、参与发布与副本账（`vol:<volumeId>/…`） | 加入后不再生长，只追加新条目 |
+| 结构清单 | 数据组 `struct/`，界面入口 `/ufs/struct` | 每块盘每轮扫描生成的分片，同一 `volumeId` 多份分片合并成一棵目录树 | 一直更新，同一卷不断累积新分片 |
+
+不把 struct 分片转成 bundle 的原因：分片每次生成都新增，转成 bundle 会在年份目录里造出成百上千个「伪加入」条目，并让副本账与发布清单开始引用并不存在的「加入动作」。
+
+结构清单的读取口径：
+
+- 卷列表只读主机索引 `struct/<host>.json` 的 `mounts[]`（`volumeId`、`letter`、`files`），不逐份解析整棵树；未被任何索引引用的分片按 `<volumeKey>.<createdTime>.json` 前缀并入同名卷，归不上的只计数为 orphan（`web/volume-tree.js` `listStructVolumes` / `structVolumeIndex`）。
+- 进入某卷时才合并分片（`loadVolumeTree` → `mergeStructTrees`），合并规则以 `my-data/docs/formats/dir-struct-manifest-format.md` §分片合并规则为准，包括 5 分钟时间容差内按 `part.id` 兜底、统计值取「子树值」与「可见子项之和」的较大者。
+- 卷行标题只在索引的 `letter` 是单个盘符（`C` / `c:`）时写成「C: · <volumeId>」；网盘卷常把挂载标识写成 `/BAIDU-130:` 这类路径，不当盘符拼进标题，原值改放副标题的「挂载标识 …」。
+- 目录与文件行复用「磁盘管理 → 只读结构」（`/tree/<volumeId>/<rel>`）的渲染结果，只换成 UFS 面包屑；文件是占位，体积来自 `file-list`，清单里没有内容。
+- 缓存：卷列表 60 秒、卷树 5 分钟；「重新读取」调用 `invalidateVolumeTree()`。数据组未连接时明确报原因，不显示「0 块卷」。
 
 ### 3.1 UFS bundle
 

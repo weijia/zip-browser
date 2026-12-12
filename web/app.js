@@ -36,7 +36,11 @@ import { configureBackfillIO, runBackfill, showBackfillReport } from './copies-b
 import { copyBadgeHtml, copyBadgeSlotHtml, copyRefsHtml, ufsCopyBadgeSlotHtml, ufsCopyFactBadgeHtml, mergeCopyRefs } from './file-copy-ui.js';
 import { getConfigRepo, onConfigRepo } from './config-repo.js';
 import { COPY_REFS_KEY } from './manifest-selection.js';
-import { loadVolumeTree, findTreeNode } from './volume-tree.js';
+import { loadVolumeTree, findTreeNode, listStructVolumes, invalidateVolumeTree } from './volume-tree.js';
+import {
+  STRUCT_ROOT, parseStructPath, structPath, structVolumeLabel, structSummaryText, structVolumeRowsHtml, structDirRowHtml,
+  structPathFromTreePath,
+} from './ufs-struct-view.js';
 import {
   makeEntry as makeUfsEntry,
   readYear as readUfsYear,
@@ -1686,8 +1690,26 @@ function renderCrumbs(target) {
     parts.push({ label: '主机磁盘管理' });
   } else if (target.kind === 'ufs') {
     parts.push({ label: 'UFS 虚拟网盘', target: { kind: 'ufs', path: UFS_ROOT } });
-    const year = /^\/ufs\/(\d{4})/.exec(target.path || '')?.[1];
-    if (year) parts.push({ label: year });
+    const structTarget = parseStructPath(target.path || '');
+    if (structTarget.view === 'root') {
+      parts.push({ label: '结构清单' });
+    } else if (structTarget.view === 'dir') {
+      parts.push({ label: '结构清单', target: { kind: 'ufs', path: STRUCT_ROOT } });
+      const known = (ufsStructView?.volumes || []).find((item) => String(item.volumeId).toLowerCase() === String(structTarget.volumeId).toLowerCase());
+      parts.push({
+        label: known ? structVolumeLabel(known) : structTarget.volumeId,
+        target: { kind: 'ufs', path: structPath(structTarget.volumeId) },
+      });
+      for (let i = 0; i < structTarget.segments.length; i += 1) {
+        parts.push({
+          label: structTarget.segments[i],
+          target: { kind: 'ufs', path: structPath(structTarget.volumeId, structTarget.segments.slice(0, i + 1).join('/')) },
+        });
+      }
+    } else {
+      const year = /^\/ufs\/(\d{4})/.exec(target.path || '')?.[1];
+      if (year) parts.push({ label: year });
+    }
   } else if (target.kind === 'ufs-tree') {
     parts.push({ label: 'UFS 虚拟网盘', target: { kind: 'ufs', path: UFS_ROOT } });
     const year = /^\/ufs\/(\d{4})/.exec(target.path || '')?.[1];
@@ -2064,6 +2086,8 @@ function describeKeyForTags(key) {
 }
 
 let ufsView = { path: UFS_ROOT, entries: [], bundles: [] };
+// 结构清单（/ufs/struct）最近一次的卷列表：面包屑要拿它把 volumeId 显示成「D: · <id>」。
+let ufsStructView = null;
 let publicTargets = new Set();
 // 网盘标签缓存：dir -> string[]。publicTargets 是它的派生视图，给发布流程和快捷按钮用。
 const netDriveTagsCache = new Map();
@@ -2284,6 +2308,11 @@ async function waitUfsFs() {
 async function renderUfs(target) {
   const path = target.path || UFS_ROOT;
   stage.classList.remove('list-mode');
+  // /ufs 下有两类来源：年份里的归档 bundle，以及数据组 struct/ 的目录清单。
+  // 后者的路径是 /ufs/struct…，先分流，免得被当成「无效的 /ufs/ 路径」。
+  const structTarget = parseStructPath(path);
+  if (structTarget.view === 'root') { await renderStructList(); return; }
+  if (structTarget.view === 'dir') { await renderStructDir(structTarget); return; }
   stage.innerHTML = `<h2 class="stage-title">UFS · 虚拟网盘</h2><p class="stage-hint">正在连接数据同步组…</p>`;
   const fs = await waitUfsFs();
   if (!fs) {
@@ -2295,16 +2324,24 @@ async function renderUfs(target) {
   }
   if (path === UFS_ROOT || path === '/ufs/') {
     const years = await listUfsBundleYears(fs);
+    const structData = await listStructVolumes().catch(() => null);
+    ufsStructView = structData;
     ufsView = { path: UFS_ROOT, entries: [], bundles: [] };
+    const structRow = `<div class="ufs-year ufs-struct-entry" data-action="ufs-struct-open" data-path="${STRUCT_ROOT}" style="display:flex;align-items:center;gap:8px;padding:10px 4px;border-bottom:1px solid var(--border);cursor:pointer">
+      <span class="icon icon-dir"></span>
+      <span style="font-size:13px">结构清单</span>
+      <span style="font-size:10px;color:var(--text-3)">${esc(structSummaryText(structData))}</span>
+    </div>`;
     const rows = years.map((row) => `<div class="ufs-year" data-action="ufs-year" data-path="${esc(ufsYearPath(row.year))}" style="display:flex;align-items:center;gap:8px;padding:10px 4px;border-bottom:1px solid var(--border);cursor:pointer">
       <span class="icon icon-dir"></span>
       <span style="font-size:13px">${esc(row.year)}</span>
       <span style="font-size:10px;color:var(--text-3)">${row.bundles} 个 bundle${row.legacy ? ` · ${row.legacy} 份旧分片` : ''}</span>
     </div>`);
     stage.innerHTML = `<h2 class="stage-title">UFS · 虚拟网盘</h2>
-      <p class="stage-hint">每次加入生成一个自包含 bundle，放在加入年份目录下；不再按文件修改年拆分。进入目录后可直接查看完整目录树。</p>
+      <p class="stage-hint">「结构清单」是数据组 <code>struct/</code> 里各盘的目录清单（只读、可一直更新，不含文件内容）；年份目录里是每次加入生成的归档 bundle（一次性快照）。进入目录后可直接查看完整目录树。</p>
       ${ufsPublishControlsHtml()}
-      ${rows.length ? rows.join('') : '<p class="stage-hint">还没有任何条目。在目录/文件行上点「+ufs」加入。</p>'}`;
+      ${structRow}
+      ${rows.length ? rows.join('') : '<p class="stage-hint">还没有任何归档 bundle。在目录/文件行上点「+ufs」加入。</p>'}`;
     renderPublishHistoryPanel();
     return;
   }
@@ -2335,6 +2372,75 @@ async function renderUfs(target) {
     ${total ? `${bundles.map((bundle) => ufsBundleRowHtml(bundle, bundle.localState, bundleTags?.get(bundle.id) || [])).join('')}${legacy.entries.map((entry) => ufsRowHtml(entry)).join('')}` : '<p class="stage-hint">这一年还没有条目。</p>'}`;
   renderPublishQueuePanel();
   renderPublishHistoryPanel();
+}
+
+/**
+ * UFS · 结构清单：数据组 struct/ 的卷列表。
+ * 只读主机索引，不解析整棵树（进入某卷时才由 loadVolumeTree 合并分片）。
+ */
+async function renderStructList() {
+  stage.classList.remove('list-mode');
+  stage.innerHTML = `<h2 class="stage-title">UFS · 结构清单</h2><p class="stage-hint">正在读取数据组 struct/…</p>`;
+  const data = await listStructVolumes().catch((err) => ({
+    ok: false, volumes: [], orphans: 0, error: err?.message || String(err),
+  }));
+  ufsStructView = data;
+  const info = await localHostInfoFor().catch(() => null);
+  const mounted = new Map();
+  for (const [letter, volumeId] of Object.entries(info?.volumes || {})) {
+    if (volumeId) mounted.set(String(volumeId).toLowerCase(), String(letter).replace(/:$/, '').toUpperCase());
+  }
+  // bundle 引用数：bundle id 形如 `vol:<volumeId>/<base>/<rel>`，按量级即可。
+  const bundleCount = new Map();
+  const fs = await waitUfsFs().catch(() => null);
+  if (fs) {
+    const index = await loadUfsBundleIndex(fs).catch(() => null);
+    for (const id of (index ? index.keys() : [])) {
+      const match = /^vol:([^/]+)\//.exec(String(id));
+      if (!match) continue;
+      const key = match[1].toLowerCase();
+      bundleCount.set(key, (bundleCount.get(key) || 0) + 1);
+    }
+  }
+  const rows = structVolumeRowsHtml(data.volumes, { mounted, bundleCount });
+  const body = data.ok
+    ? (rows || '<p class="stage-hint">数据组里还没有目录清单。在目录树生成器里上传一次，或先确认「同步收藏」连的是同一个数据组。</p>')
+    : `<p class="stage-hint">读不到结构清单：${esc(data.error || '未知原因')}</p>`;
+  stage.innerHTML = `<h2 class="stage-title">UFS · 结构清单</h2>
+    <p class="stage-hint">数据组 <code>struct/</code> 里各盘的目录清单，同一卷的多份分片已按规则合并。只读：文件行只是占位（体积来自 file-list），内容仍在原盘上。</p>
+    ${body}
+    ${data.ok && data.orphans ? `<p class="stage-hint">另有 ${data.orphans} 份分片没挂在任何主机索引上（索引可能被删过）：按文件名前缀仍能并入对应卷，这里不单列。</p>` : ''}
+    ${data.ok ? '<p class="stage-hint"><button type="button" data-action="ufs-struct-refresh">重新读取</button></p>' : ''}`;
+  status('就绪 · 只读结构清单');
+}
+
+/** UFS · 结构清单的某一层目录：复用 describeTreePath 的合并结果与措辞，只换外壳。 */
+async function renderStructDir(target) {
+  const volumeId = target.volumeId;
+  const rel = target.rel || '';
+  stage.classList.remove('list-mode');
+  stage.innerHTML = `<h2 class="stage-title">UFS · 结构清单</h2><p class="stage-hint">正在合并 ${esc(volumeId)} 的分片…</p>`;
+  const loaded = await loadHostDisksDoc().catch(() => ({ doc: null }));
+  const tree = treePath(volumeId, rel);
+  const view = await describeTreePath(loaded?.doc || {}, tree).catch((err) => ({
+    title: rel.split('/').filter(Boolean).pop() || volumeId,
+    sections: [], notes: [], crumbs: [], empty: `读不到目录树：${err?.message || String(err)}`,
+  }));
+  const rowsOf = (pattern) => ((view.sections || []).find((section) => pattern.test(String(section.title || '')))?.rows || []);
+  const folders = rowsOf(/^目录/).map((row) => structDirRowHtml({ name: row.label, meta: row.meta, path: structPathFromTreePath(row.path), kind: 'folder' }));
+  const files = rowsOf(/^文件/).map((row) => structDirRowHtml({ name: row.label, meta: row.meta, kind: 'file' }));
+  const body = [...folders, ...files].join('');
+  const notes = (view.notes || []).map(String).filter(Boolean);
+  const heading = rel.split('/').filter(Boolean).pop() || volumeId;
+  stage.innerHTML = `<h2 class="stage-title">结构清单 · ${esc(heading)}</h2>
+    <p class="stage-hint">只读目录清单：目录来自 struct 分片合并，文件行是占位——体积来自 file-list，没导出就只显示名字，点不开内容。</p>
+    ${body || `<p class="stage-hint">${esc(view.empty || '这个目录下没有清单子项。')}</p>`}
+    ${notes.length ? `<p class="stage-hint">${notes.map((note) => esc(note)).join('；')}</p>` : ''}
+    <p class="stage-hint">
+      <button type="button" data-action="ufs-struct-refresh">重新读取</button>
+      <button type="button" data-action="ufs-struct-tree" data-path="${esc(tree)}">在磁盘管理里看</button>
+    </p>`;
+  status('就绪 · 只读结构清单');
 }
 
 function publishHistoryHtml() {
@@ -5451,6 +5557,23 @@ document.addEventListener('click', async (event) => {
   }
   if (action === 'ufs-year') {
     navigate({ kind: 'ufs', path: element.dataset.path || UFS_ROOT });
+    return;
+  }
+  if (action === 'ufs-struct-open') {
+    event.preventDefault();
+    navigate({ kind: 'ufs', path: element.dataset.path || STRUCT_ROOT });
+    return;
+  }
+  if (action === 'ufs-struct-refresh') {
+    event.preventDefault();
+    // 结构清单/卷树都是缓存读的；用户点「重新读取」就是要绕开缓存。
+    invalidateVolumeTree();
+    render(current()).catch(showError);
+    return;
+  }
+  if (action === 'ufs-struct-tree') {
+    event.preventDefault();
+    navigate({ kind: 'hd', path: element.dataset.path || '' });
     return;
   }
   if (action === 'ufs-entry') {

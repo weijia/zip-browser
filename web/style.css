@@ -1043,6 +1043,16 @@ button.sel-pill:hover { filter: brightness(.92); }
 /* UFS 发布入口（首页 / 年份页 / 目录树页共用） */
 .ufs-publish-controls { margin: 4px 0 10px; }
 
+/* UFS · 结构清单：数据组 struct/ 的卷列表与卷内目录（只读） */
+.ufs-struct-row { display: flex; align-items: center; gap: 8px; padding: 7px 4px; border-bottom: 1px solid var(--border); font-size: 12px; }
+.ufs-struct-row:not(.ufs-struct-file):hover { background: var(--bg-hover); }
+.ufs-struct-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+.ufs-struct-meta { flex: 1 1 auto; min-width: 0; font-size: 10px; color: var(--text-3); text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ufs-struct-file { color: var(--text-2, var(--text-1)); }
+@media (max-width: 640px) {
+  .ufs-struct-meta { display: none; }
+}
+
 /* UFS 发布历史面板 */
 .publish-history { margin: 8px 0 14px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-soft); }
 .publish-history-bar { display: flex; align-items: center; gap: 6px; }
@@ -1384,6 +1394,24 @@ button.sel-pill:hover { filter: brightness(.92); }
 .hd-row-meta { grid-area: meta; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); font-size: 11px; }
 .hd-row-drive { margin-left: 5px; font-size: 10px; color: var(--text-3); border: 1px solid var(--border); border-radius: 4px; padding: 0 3px; }
 .hd-row-local { margin-left: 5px; font-size: 10px; color: var(--accent); }
+/* 身份来源徽标：盘根 / codes / archive / 卷序列号。来自子目录的标记会随目录消失，所以 hover 提示一句。 */
+.hd-row-id { margin-left: 5px; font-size: 10px; color: var(--text-3); border: 1px solid var(--line); border-radius: 8px; padding: 0 5px; cursor: help; }
+.hd-row-id::before { content: '◈ '; color: var(--accent); }
+.hd-id-btn { margin-left: 4px; border: none; background: none; color: var(--text-3); font-size: 10px; padding: 0 2px; cursor: pointer; text-decoration: underline dotted; }
+.hd-id-btn:hover { color: var(--accent); }
+/* 身份标记抽屉：候选表按「位置 / 归属 / 占用 / 操作」四列，行数不多就不做横向滚动。 */
+.vm-dialog { max-width: min(760px, 94vw); }
+.vm-facts { list-style: none; margin: 0 0 8px; padding: 0; font-size: 12px; color: var(--text-2); display: grid; gap: 3px; }
+.vm-facts code { font-size: 11px; }
+.vm-table { width: 100%; border-collapse: collapse; font-size: 11px; margin: 6px 0 10px; }
+.vm-table th, .vm-table td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.vm-table th { color: var(--text-3); font-weight: 500; }
+.vm-table td code { font-size: 10px; word-break: break-all; }
+.vm-warn { color: var(--danger); font-size: 11px; }
+.vm-note { font-size: 11px; color: var(--text-3); margin: 6px 0; }
+.vm-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+.vm-actions .danger { border-color: var(--danger); color: var(--danger); }
+.vm-busy { opacity: .6; pointer-events: none; }
 .hd-row-empty { font-size: 11px; color: var(--text-3); padding: 2px 0 4px; }
 /* 剩余可用分四档：够用绿、吃紧橙、快满红、不知道灰。左边色带先说话，百分比同色跟上。 */
 .hd-band-ok { border-left-color: #1a7f4b; }

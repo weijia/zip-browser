@@ -53,6 +53,8 @@
 | FR-12.7 | 主机磁盘管理（只读概览 + 完整面板入口） | 此电脑 → 分层配置 → 层位设置 → 主机磁盘管理 | `web/host-disks-page.js`（`hostDisksPageModel`/`renderHostDisksPageHtml`）、`tier-dashboard.js`（`renderHostDisksPage`）、`host-disks-panel.js`（`openHostDisksPanel`）、`web/app.js`（kind `host-disks`） | 已实现（只读，写操作仍在完整面板） |
 | FR-13 | 非本机卷只读浏览 | 侧栏卷树 | `web/volume-tree.js`、`data-group-fs.js` | 已实现 |
 | FR-14 | 杂项工具 | 更多菜单 | `server/thumb.js`、`image-viewer.js`、`markdown.js`、`trash-service.js`、`explorer-service.js`、`version.js`、`web/update-checker.js` | 已实现 |
+| FR-15 | 卷身份标记（读三级 / 显式写入 / 冲突保护） | 主机磁盘管理 → 所有存储 → 身份标记… | `server/volume-marker.js`、`volume-marker-api.js`、`web/volume-marker-view.js`、`host-disks-page.js` | 已实现（见 §3 FR-15 的已知差距） |
+| FR-16 | UFS 下的结构清单入口 | UFS 虚拟网盘 → 结构清单 | `web/ufs-struct-view.js`、`volume-tree.js`、`app.js` | 已实现 |
 
 ## 3. 功能需求
 
@@ -390,6 +392,37 @@ UFS 页要能在发布前先看清「还剩哪些没传、为什么没传」，�
 - 回收站删除（系统目录整棵子树禁删，用户目录只禁删目录本身，里面的文件可删）；磁盘没有回收站（U 盘/网络盘/光驱/exFAT）时先拦下并说明原因，用户确认后才走永久删除。
 - 在资源管理器中打开（只调系统外壳，绝不拼 shell 命令行，路径必须已浏览过）。
 - 版本指纹与更新提示（`server/version.js` 只把参与文件算进指纹，避免自引用循环；`web/update-checker.js` 轮询）。
+
+### FR-15 卷身份标记（P1）
+
+- 读：卷身份按 `<盘根>/.dir-struct-id` → `<盘根>/codes/.dir-struct-id` → `<盘根>/archive/.dir-struct-id` 顺序找，命中第一个即用；后两处只在目录已存在时查。都没有才回退卷序列号，再回退 `主机::盘符`。`GET /api/hostinfo` 的 `volumes` 与 `volumeSources`（`marker:root|codes|archive|serial`）就是这个结果，读路径永不补写。
+- 写：`POST /api/volume-marker`，`action` 为 `create` / `restore` / `delete`，必须 `confirm:true`；`restore` 只按已知旧值回写，不生成新值。写入顺序与读取一致，盘根写不进才降级 `codes`、`archive`，三处都写不进就不写。每次动作追加审计 `LOCALAPPDATA/zip-browser/volume-marker-log.jsonl`。
+- 冲突保护：写入值已被本机另一块盘解析到时 409（两块盘同身份会让副本账、层位份数、退役判断一起算错）。
+- 界面：主机磁盘管理页「所有存储」里本机卷行显示「身份：盘根标记 / codes 子目录标记 / archive 子目录标记 / 卷序列号」，并提供「身份标记…」抽屉——列出候选位置、归属、**名下记录**（标签条数 / 清单分片数 / 副本账条数）与占用，让人选新建 / 用已有 ID / 沿用当前身份。
+- 名下记录由 `web/volume-marker-usage.js` 在抽屉打开后异步统计（数据同步组 `fp.readdir` / `fp.readFile`）：`file-tags/<volumeId>` replay 后按 rel 计数、`struct/<volumeId>.<epoch>.json` 计数、`copies/*` 里 `bundleId` 以 `vol:<volumeId>/` 开头的记录计数。三类各自 try，读不到的那类把原因写进单元格，不返回 0 冒充「没有」。
+- 规则文档：`my-data/docs/formats/dir-struct-manifest-format.md`「磁盘稳定身份」「标记位置」「什么时候写」「怎么让用户选」。
+
+#### FR-15 已知差距
+
+- 生成器侧（`FluentOS-On-Web/dir-struct-gen/serve.js`）仍是「列盘即写」，与本文「三查 + 显式确认」不一致；源码不在本机，需在那边改。
+
+### FR-16 UFS 下的结构清单入口（P1）
+
+`/ufs` 有两类来源，语义不同，并列而不合并：
+
+- **年份 bundle**：用户点「+ufs」或归档产生的一次性快照，带标签、参与发布与副本账（不可变）。
+- **结构清单**（`/ufs/struct`）：数据组 `struct/` 里每块盘的目录清单，同一卷的多份分片按规则合并，一直更新。
+
+实现：
+
+- `/ufs` 根页在年份目录之上多一行「结构清单」，副标题给「N 块卷 · 最近生成 … · 未挂索引的分片数」。
+- `/ufs/struct` 列出卷：`盘符 · volumeId`、分片数、来源主机、最近生成时间、是否本机挂载、被多少 bundle 引用。卷清单只读主机索引（`mounts[].files`），不逐份解析整棵树（`web/volume-tree.js` `listStructVolumes` / `structVolumeIndex`）。索引里的 `letter` 只有是单个盘符（`C`、`c:`）时才当盘符拼进标题；网盘卷常写成 `/BAIDU-130:` 这类挂载标识，原值放副标题的「挂载标识 …」，不冒充盘符。
+- `/ufs/struct/<volumeId>/<rel>` 复用 `describeTreePath`（`web/host-disks-browser.js`）的合并结果与措辞，只把外壳换成 UFS 面包屑；目录行继续在 `/ufs` 内下钻，另给「在磁盘管理里看」跳到 `/tree/...`。
+- 只读：文件行是占位（体积来自 `file-list`，没导出就只显示名字），点不开内容；不提供发布/下载动作。
+- 合并口径补齐到文档规则：5 分钟容差内按 `part.id` 兜底、统计值取「子树值」与「可见子项之和」较大者（`mergeStructTrees` / `finalizeCounts`）。
+- 列表与卷树缓存 60 秒 / 5 分钟，「重新读取」按钮走 `invalidateVolumeTree()` 绕开缓存。
+
+**验收**：数据组里有 struct 时 `/ufs` 根能看到「结构清单」，点进去能按卷浏览目录与文件占位；未连接数据组时给原因而不是 0 块卷；同一卷的多份分片在 UFS 与「磁盘管理 → 只读结构」两处显示一致。
 
 ## 4. 非功能需求
 

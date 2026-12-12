@@ -16,6 +16,11 @@ import { sanitizeKey } from './manifest-export.js';
 import { mirrorPathFor } from './file-list-export.js';
 
 const SHARD_NAME_RE = /\.\d{10,}\.json$/i;
+// 分片基名（去掉 .json 之后的 `<volumeKey>.<createdTime>`）里尾部的时间戳。
+const SHARD_BASE_RE = /\.\d{10,}$/;
+// 合并容差：多机时钟不同步，节点时间相差不超过这就是「同时」，改按 part.id 兜底。
+const MERGE_TOLERANCE_MS = 5 * 60 * 1000;
+const STRUCT_LIST_TTL_MS = 60 * 1000;
 const TREE_TTL_MS = 5 * 60 * 1000;
 const FILE_TTL_MS = 2 * 60 * 1000;
 const RESOLVE_TTL_MS = 2 * 60 * 1000;
@@ -23,6 +28,7 @@ const treeCache = new Map();
 const fileCache = new Map();
 const indexCache = new Map(); // struct/<索引名>.json → { at, doc }：同一主机索引被多卷共用
 const resolveCache = new Map(); // volumeId → { at, data }：分片基名/盘符解析结果
+let structListCache = null;     // /struct 的卷清单（60 秒）
 
 function text(value) {
   if (value === null || value === undefined) return '';
@@ -82,7 +88,9 @@ function mergeNode(into, node) {
     into.children = mergeChildren([into.children || [], Array.isArray(node.children) ? node.children : []]);
     return;
   }
-  const newer = epochOf(node) > epochOf(into);
+  // 时间相差 ≤5 分钟不算「更新」：多机时钟不同步，这种差距说明两边的 updatedAt 不可比，
+  // 谁赢由分片顺序（part.id 大者在前）决定，保证同一批分片永远合出同一棵树。
+  const newer = epochOf(node) - epochOf(into) > MERGE_TOLERANCE_MS;
   if (newer) {
     if (node.size !== undefined) into.size = node.size;
     if (node.sizeOnDisk !== undefined) into.sizeOnDisk = node.sizeOnDisk;
@@ -116,13 +124,76 @@ export function mergeChildren(lists) {
   return sortNodes([...map.values()]);
 }
 
+/** 分片的合并优先级：generatedAt 新的先合，同时刻 part.id 大的先合（字典序）。 */
+function rankOf(doc) {
+  return { at: epochOf(doc), id: text(doc?.part?.id ?? doc?.id ?? '') };
+}
+function compareRankDesc(a, b) {
+  const ra = rankOf(a);
+  const rb = rankOf(b);
+  if (ra.at !== rb.at) return rb.at - ra.at;
+  return rb.id.localeCompare(ra.id);
+}
+
+/**
+ * 规则 8：每个统计值取「分片给的整棵子树值」与「合并后可见子项之和」的较大者。
+ * 两个口径都要，单独取任一都会错：子树值包含没在清单里列出的子项；
+ * 而多机合并后可见子项之和可能超过某一台机统计到的值。
+ */
+function finalizeCounts(node) {
+  if (!node || node.type === 'file') return node;
+  const children = Array.isArray(node.children) ? node.children : [];
+  for (const child of children) finalizeCounts(child);
+  let files = 0;
+  let size = 0;
+  let onDisk = 0;
+  let anyFiles = false;
+  let anySize = false;
+  let anyOnDisk = false;
+  let partial = false;
+  for (const child of children) {
+    if (child.type === 'file') {
+      files += 1;
+      anyFiles = true;
+      if (Number.isFinite(Number(child.size)) && child.size !== undefined && child.size !== null) {
+        size += Number(child.size);
+        anySize = true;
+        onDisk += Number(child.sizeOnDisk ?? child.size);
+        anyOnDisk = true;
+      }
+    } else {
+      if (child.fileCount !== undefined && child.fileCount !== null) {
+        files += Number(child.fileCount) || 0;
+        anyFiles = true;
+      }
+      if (child.totalSize !== undefined && child.totalSize !== null) {
+        size += Number(child.totalSize) || 0;
+        anySize = true;
+      }
+      if (child.totalSizeOnDisk !== undefined && child.totalSizeOnDisk !== null) {
+        onDisk += Number(child.totalSizeOnDisk) || 0;
+        anyOnDisk = true;
+      }
+    }
+    if (child.sizePartial === true) partial = true;
+  }
+  if (anyFiles) node.fileCount = Math.max(Number(node.fileCount) || 0, files);
+  if (anySize) node.totalSize = Math.max(Number(node.totalSize) || 0, size);
+  if (anyOnDisk) node.totalSizeOnDisk = Math.max(Number(node.totalSizeOnDisk) || 0, onDisk);
+  if (partial && node.sizePartial !== true) node.sizePartial = true;
+  return node;
+}
+
 /** 纯函数：把同一 volumeId 的多份 struct 分片合并成一棵卷根节点（可能为 null）。 */
 export function mergeStructTrees(docs) {
   const roots = (Array.isArray(docs) ? docs : []).filter((doc) => doc && typeof doc === 'object'
     && Array.isArray(doc.children));
   if (!roots.length) return null;
-  const root = { name: '', type: 'folder', children: mergeChildren(roots.map((doc) => doc.children)) };
-  for (const doc of roots) {
+  // 先按优先级排序再合并：mergeChildren 里「同时」保留先出现的那份，
+  // 于是 part.id 大 / 生成时间新的分片自然成为取舍依据。
+  const ordered = roots.slice().sort(compareRankDesc);
+  const root = { name: '', type: 'folder', children: mergeChildren(ordered.map((doc) => doc.children)) };
+  for (const doc of ordered) {
     if (!root.name && text(doc.name)) root.name = text(doc.name);
     if (!root.volumeId && doc.volumeId) root.volumeId = text(doc.volumeId);
     root.fileCount = keepMax(root.fileCount, doc.fileCount);
@@ -133,7 +204,7 @@ export function mergeStructTrees(docs) {
     const at = epochOf(doc);
     if (at > epochOf(root)) root.updatedAt = doc.updatedAt;
   }
-  return root;
+  return finalizeCounts(root);
 }
 
 /** 纯函数：按路径段（从卷根往下）找目录节点；找不到返回 null。 */
@@ -357,10 +428,103 @@ export async function readDirFiles({ volumeId, drive, rel, force = false } = {})
   return data;
 }
 
+/**
+ * 纯函数：从 `struct/` 的文件名与主机索引内容算出卷清单。
+ * @param {string[]} names struct/ 下的全部文件名
+ * @param {(name: string) => object|null} readIndex 取某个主机索引（非分片文件）的解析结果
+ */
+export function structVolumeIndex(names, readIndex) {
+  const all = (Array.isArray(names) ? names : []).map((name) => text(name)).filter(Boolean);
+  const indexNames = all.filter((name) => !SHARD_NAME_RE.test(name));
+  const map = new Map();
+  const indexedBases = new Set();
+  for (const name of indexNames) {
+    const doc = readIndex(name);
+    if (!Array.isArray(doc?.mounts)) continue;
+    const source = text(doc.source);
+    const at = Number(doc.generatedAt) || 0;
+    for (const mount of doc.mounts) {
+      const volumeId = text(mount?.volumeId);
+      if (!volumeId) continue;
+      const key = lower(volumeId);
+      const entry = map.get(key) || {
+        volumeId, letter: '', bases: new Set(), sources: new Set(), indexes: new Set(), generatedAt: 0,
+      };
+      const files = Array.isArray(mount.files) ? mount.files : (mount.file ? [mount.file] : []);
+      for (const file of files) {
+        const base = baseName(typeof file === 'string' ? file : file?.file);
+        if (!base) continue;
+        entry.bases.add(base);
+        indexedBases.add(lower(base));
+      }
+      if (text(mount.letter)) entry.letter = text(mount.letter);
+      if (source) entry.sources.add(source);
+      if (at > entry.generatedAt) entry.generatedAt = at;
+      entry.indexes.add(name);
+      map.set(key, entry);
+    }
+  }
+  // 没被任何主机索引引用的分片：按 `<volumeKey>.` 前缀归到同名卷；归不上的只计数。
+  const byKey = new Map();
+  for (const entry of map.values()) byKey.set(lower(sanitizeKey(entry.volumeId)), entry);
+  let orphans = 0;
+  for (const name of all.filter((item) => SHARD_NAME_RE.test(item))) {
+    const base = baseName(name);
+    if (indexedBases.has(lower(base))) continue;
+    const volumeKey = base.replace(SHARD_BASE_RE, '');
+    const entry = byKey.get(lower(volumeKey));
+    if (entry) entry.bases.add(base);
+    else orphans += 1;
+  }
+  const volumes = [...map.values()].map((entry) => ({
+    volumeId: entry.volumeId,
+    letter: entry.letter,
+    drive: entry.letter ? `${String(entry.letter).replace(/:$/, '').toUpperCase()}:` : '',
+    shards: entry.bases.size,
+    sources: [...entry.sources].sort(),
+    indexes: [...entry.indexes].sort(),
+    generatedAt: entry.generatedAt,
+  })).sort((a, b) => {
+    // 有盘符的在前，按盘符字母序（不能用 localeCompare：它会把 '~' 排到 'C:' 前面）。
+    if (!a.drive !== !b.drive) return a.drive ? -1 : 1;
+    if (a.drive !== b.drive) return a.drive < b.drive ? -1 : 1;
+    return a.volumeId.localeCompare(b.volumeId);
+  });
+  return { volumes, orphans, files: all.length };
+}
+
+/**
+ * 读数据组 `struct/` 的卷清单：只看主机索引（`mounts[].files`），不逐份解析整棵树。
+ * 返回 { ok, volumes:[{volumeId, letter, drive, shards, sources, indexes, generatedAt}], orphans, error }。
+ * orphans 是「文件名按前缀归不到任何已索引卷」的分片数——通常是主机索引被删了，卷树仍能靠前缀读到。
+ */
+export async function listStructVolumes({ force = false } = {}) {
+  if (!force && structListCache && Date.now() - structListCache.at < STRUCT_LIST_TTL_MS) return structListCache.data;
+  const connected = getConnectedFs();
+  if (!connected) {
+    return { ok: false, volumes: [], orphans: 0, error: '同步组未连接：请先在「同步收藏」面板连接数据组' };
+  }
+  let names = [];
+  try {
+    names = await listStructNames(connected);
+  } catch (err) {
+    return { ok: false, volumes: [], orphans: 0, error: err?.message || String(err) };
+  }
+  const docs = new Map();
+  for (const name of names) {
+    if (SHARD_NAME_RE.test(name)) continue;
+    docs.set(name, await readIndexDoc(connected, name));
+  }
+  const data = { ok: true, ...structVolumeIndex(names, (name) => docs.get(name) || null) };
+  structListCache = { at: Date.now(), data };
+  return data;
+}
+
 /** 清空缓存（数据组切换 / 重新写回后调用）。 */
 export function invalidateVolumeTree() {
   treeCache.clear();
   fileCache.clear();
   indexCache.clear();
   resolveCache.clear();
+  structListCache = null;
 }
