@@ -36,6 +36,14 @@ const BASE = String(ZB_HOST.basePath || '').replace(/\/+$/, '');
 const AUTH_MODE = ZB_HOST.auth === 'bearer';
 const PUBLIC_TAG = PUBLIC_TAG_NAME;
 const TARGET_TAG = PUBLIC_TARGET_TAG;
+
+/** 服务端约定的凭据类错误码：这些原因要直接呈现「怎么去修」，不要归到远端故障。 */
+const VaultIssueCodes = new Set([
+  'VAULT_ENTRY_MISSING',
+  'VAULT_ENTRY_EMPTY',
+  'VAULT_ENTRY_ERROR',
+  'VAULT_PASSWORD_REJECTED',
+]);
 // 服务端对授权和发布都有 500 条/次的限制；按批切分，避免大批次被 413/400 拒绝。
 const BATCH_CHUNK = 500;
 
@@ -108,7 +116,13 @@ async function api(url, options = {}) {
     credentials: 'same-origin',
   });
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data?.error || `请求失败 ${response.status}`);
+  if (!response.ok) {
+    const error = new Error(data?.error || `请求失败 ${response.status}`);
+    // 带上状态码与错误码：凭据类失败（409/VAULT_*）要和远端失败分开处理。
+    error.status = response.status;
+    if (data?.code) error.code = String(data.code);
+    throw error;
+  }
   return data;
 }
 
@@ -295,6 +309,16 @@ function buildDestRel(file) {
   return `${file.year}/${file.bundleKey}/${file.rel.split('/').filter(Boolean).join('/')}`;
 }
 
+/**
+ * 探测失败该显示什么。
+ * 凭据类（密码库缺条目、密码被拒）的错误原文已经写明去哪儿修，原样给用户；
+ * 其它原因才是「远端探测失败」，别把两件事混成一句。
+ */
+export function probeFailureReason(err) {
+  const message = String(err?.message || err || '未知原因');
+  return VaultIssueCodes.has(String(err?.code || '')) ? message : `远端探测失败：${message}`;
+}
+
 /** 预检失败也写一片状态，让发布历史能看到失败尝试与原因。 */
 async function appendPreflightFailure(connected, reason, summary) {
   const now = Date.now();
@@ -401,8 +425,11 @@ export async function executePublish(plan, options = {}) {
     const upload = [];
     const overwrite = new Set();
     let probe = new Map();
+    // 只发选中的「文件 × 目标」：待发布清单按组/单文件发布时传进来，其余不探测也不上传。
+    const onlyPairs = options.onlyPairs instanceof Set ? options.onlyPairs : null;
+    const scope = onlyPairs ? prepared.filter((file) => onlyPairs.has(keyOf(file))) : prepared;
     if (isWebDav(target)) {
-      for (const group of chunkBy(prepared, 100)) {
+      for (const group of chunkBy(scope, 100)) {
         const data = await api('/api/drive/webdav/probe', {
           method: 'POST',
           body: JSON.stringify({
@@ -414,13 +441,18 @@ export async function executePublish(plan, options = {}) {
             vaultSessionId,
           }),
         }).catch((err) => ({
-          results: group.map((file) => ({ key: keyOf(file), exists: null, reason: String(err?.message || err) })),
+          results: group.map((file) => ({
+            key: keyOf(file),
+            exists: null,
+            reason: probeFailureReason(err),
+            code: String(err?.code || ''),
+          })),
         }));
         for (const item of data.results || []) probe.set(item.key, item);
       }
     }
 
-    for (const file of prepared) {
+    for (const file of scope) {
       if (file.error) { emit(file, { action: 'failed', reason: file.error }); continue; }
       if (!file.fileKey) { emit(file, { action: 'failed', reason: '解析不出文件身份（fileKey）' }); continue; }
       if (!file.hash) { emit(file, { action: 'failed', reason: '缺少内容哈希，无法判定是否可写' }); continue; }
@@ -604,11 +636,94 @@ export async function executePublish(plan, options = {}) {
   };
 }
 
+/**
+ * 只把选中的那部分交给执行：`only.files` 是 `bundleId|rel`，`only.targets` 是目标目录名。
+ * 传空集合等于什么都没选，调用方要自己判（UI 会禁用按钮）。
+ */
+export function narrowPlan(plan, only) {
+  if (!only || (!only.files && !only.targets)) return plan;
+  const targets = only.targets
+    ? plan.targets.filter((target) => only.targets.has(target.dir))
+    : plan.targets;
+  const files = only.files
+    ? plan.files.filter((file) => only.files.has(`${file.bundleId}|${file.rel}`))
+    : plan.files;
+  return { ...plan, targets, files };
+}
+
+/**
+ * 「待发布」清单：把预检结果按目标逐条判一遍，给 UI 摆成树。
+ *
+ * 判定只用本地副本账，不发请求：账上同一路径、同一内容 → known（发布时仍会探测远端，
+ * 远端丢了就照常上传）；账上是另一份内容 → conflict；没有记录 → write。
+ * 单文件 bundle 的 destRel 会缺文件名，服务端必然拒绝，这里直接标 blocked，别让它进执行。
+ */
+export async function readPublishQueue() {
+  const plan = await preparePublish();
+  const rows = [];
+  for (const target of plan.targets) {
+    const index = buildCopyIndex(await readCopyRecords(plan.connected, target.dir).catch(() => []));
+    for (const file of plan.files) {
+      const destRel = buildDestRel(file);
+      let status = 'write';
+      let reason = '';
+      if (!file.fileKey) {
+        status = 'blocked';
+        reason = '解析不出文件身份（fileKey）';
+      } else if (!String(file.rel || '').trim()) {
+        status = 'blocked';
+        reason = '单文件 bundle 的目标路径缺文件名，服务端会拒绝';
+      } else if (!file.hash) {
+        status = 'pending-hash';
+        reason = '发布时补算内容哈希';
+      } else {
+        const { verdict, record } = verdictAtRemote(index, {
+          targetId: target.dir, remotePath: destRel, contentHash: file.hash, fileKey: file.fileKey,
+        });
+        if (verdict === 'same') {
+          status = 'known';
+          reason = '账上已是同一内容（发布时仍会探测远端）';
+        } else if (verdict === 'update') {
+          status = 'update';
+          reason = '同一路径的内容已变，发布时覆盖旧副本';
+        } else if (verdict === 'conflict') {
+          status = 'conflict';
+          reason = `同一路径已有另一份内容 ${String(record?.contentHash || '').slice(0, 12)}`;
+        }
+      }
+      rows.push({
+        bundleId: String(file.bundleId || ''),
+        bundleName: String(file.bundleId || ''),
+        // 单文件 bundle 的 rel 是空串，文件名只能从源路径尾巴取，否则树上只剩 bundleId。
+        name: String(file.localPath || '').split(/[\\/]/).pop() || '',
+        rel: String(file.rel || ''),
+        size: Number(file.size) || 0,
+        hash: file.hash || null,
+        localPath: file.localPath || '',
+        destRel,
+        targetId: target.dir,
+        targetName: target.name,
+        status,
+        reason,
+      });
+    }
+  }
+  return {
+    ok: plan.targets.length > 0,
+    targets: plan.targets.map((target) => ({ dir: target.dir, name: target.name, backend: target.backend })),
+    rows,
+    skipped: plan.skipped,
+    volumeInfo: plan.volumeInfo,
+    missingVolumes: plan.missingVolumes || [],
+    errors: plan.errors || [],
+  };
+}
+
 /** 命令入口：预检 → 确认 → 执行。UI 按钮也走这里，保证逻辑同源。 */
 export async function runPublicPublish(options = {}) {
   const progress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
   progress('正在准备发布（扫描 UFS 与网盘登记）…');
-  const plan = await preparePublish();
+  const plan = narrowPlan(await preparePublish(), options.only);
   const summary = {
     targets: plan.targets,
     files: plan.files.length,
@@ -713,6 +828,29 @@ export async function runPublicPublish(options = {}) {
       const reason = String(err?.message || err);
       progress(`发布未执行：${reason}`, true);
       return { ok: false, reason, summary };
+    }
+  }
+  // 凭据预检：条目缺了/密码空了/账号密码被远端拒绝，都在这一步停住并说清去哪儿修。
+  // 不先查的话，每个文件都会各自失败一次，报的还是「远端探测失败」，最容易看错。
+  if (webdavTargets.length) {
+    const sessionId = String(executeOptions.vaultSessionId || '');
+    for (const target of webdavTargets) {
+      try {
+        await api('/api/drive/webdav/credential', {
+          method: 'POST',
+          body: JSON.stringify({ target: target.dir, entry: target.config || null, vaultSessionId: sessionId }),
+        });
+      } catch (err) {
+        const message = String(err?.message || err);
+        progress(`发布未执行：${message}`, true);
+        return {
+          ok: false,
+          reason: 'credential',
+          message,
+          credentialTarget: { targetId: target.dir, targetName: target.name || target.dir, code: String(err?.code || '') },
+          summary,
+        };
+      }
     }
   }
   progress(`正在发布 ${plan.files.length} 个文件到 ${plan.targets.length} 个网盘…`);

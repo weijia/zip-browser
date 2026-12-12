@@ -39,7 +39,7 @@ import { streamUfsScan, hashLocalFile } from './ufs-scan.js';
 import { publishFiles } from './ufs-publish.js';
 import { copyInto, copyMany } from './tier-copy.js';
 import { readTierLayout } from './tier-layout.js';
-import { checkWebdavQuota, probeWebdav, uploadWebdav } from './webdav-upload.js';
+import { checkWebdavQuota, checkWebdavCredential, probeWebdav, uploadWebdav } from './webdav-upload.js';
 import {
   createVault,
   unlockVault,
@@ -345,6 +345,11 @@ async function handleApi(req, res, url) {
   if (req.method === 'POST' && pathname === '/api/drive/webdav/quota') {
     const body = await readJson(req);
     return json(res, 200, await checkWebdavQuota(body));
+  }
+  // 只校验凭据（条目存在、密码非空、服务端认证通过），不上传；发布前预检用它。
+  if (req.method === 'POST' && pathname === '/api/drive/webdav/credential') {
+    const body = await readJson(req);
+    return json(res, 200, await checkWebdavCredential(body));
   }
   if (req.method === 'POST' && pathname === '/api/drive/webdav/probe') {
     const body = await readJson(req, BATCH_JSON_LIMIT);

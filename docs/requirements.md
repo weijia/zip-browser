@@ -38,6 +38,9 @@
 | FR-07 | 目录结构清单 v2 | 顶部「同步收藏」「清单生成」 | `web/manifest-sync.js`、`manifest-builder.js`、`manifest-payload.js`、`server/manifest-scan.js` | 已实现 |
 | FR-08 | UFS 虚拟网盘（元数据纳入） | UFS 视图 | `web/ufs-store.js`、`ufs-nodes-reader.js`、`server/ufs-scan.js` | 已实现 |
 | FR-09 | 副本发布与定位 | 勾选文件 → 发布 | `web/ufs-public-publisher.js`、`copy-store.js`、`copy-view.js`、`server/ufs-publish.js`、`webdav-upload.js` | 已实现（差一步，见 §6） |
+| FR-09.1 | 待发布清单（树形 / 组级与单文件级发布） | UFS 页 → 待发布清单 | `web/ufs-publish-queue.js`、`ufs-public-publisher.js`（`readPublishQueue`/`narrowPlan`/`onlyPairs`）、`web/app.js` | 已实现 |
+| FR-09.2 | 发布落点看板 | 待发布清单 → 发布按钮上方 | `web/ufs-publish-queue.js`（`destDirOf`/`buildQueueDestinations`）、`web/app.js`（`publishDestBoardHtml`）、`web/style.css` | 已实现 |
+| FR-09.3 | 副本账本一致性与恢复 | `/copies` 账本 + 同步组 | `web/copy-store.js`、`zen-fs-config`（墓碑 / `.mtime` 侧车） | 已实现（恢复流程按此口径） |
 | FR-10 | 密码库 | 顶部「密码库」「缺省密码」 | `web/vault.js`、`vault-sync.js`、`server/vault-service.js` | 已实现 |
 | FR-11 | 对外访问与鉴权 | 启动参数 | `server/config.js`、`server/access.js`、`server/index.js` | 已实现 |
 | FR-12 | 分层存储 | 顶部「分层」 | `web/tier-model.js`、`tier-view.js`、`tier-dashboard.js`、`scripts/tier-plan.mjs` | 只读评估（阶段 0/1） |
@@ -154,8 +157,42 @@ zip 走 `@zip.js/zip.js`，其余（7z / rar / tar.gz 等）走本机 7z 二进�
 - 同一远端路径只写一次：内容变了发到新 bundle，旧记录保留、URL 不变。
 - hash 与目录链互查：hash → 副本位置扫 `/copies`，hash → 本机目录链扫 `/ufs`；两处 hash 格式不同（UFS 带 `sha256:` 前缀），比较前统一 `normalizeHash()`。
 - 显示层与 oneNAV 读同一套字段：文件行副本徽标（目标数 / 状态），点开看远端目录树 + 每条 remotePath / 状态 / 发布时刻 / 现拼 URL；oneNAV 只读，`/copies` 缺失只少徽标不报错。
+- 凭据预检：发布前对每个 WebDAV 目标校验「密码库条目存在 + 密码非空 + 账号密码能过服务端认证」（`POST /api/drive/webdav/credential`）；不过就整体停在发布前，返回 `reason:'credential'` + 错误码（`VAULT_ENTRY_MISSING` / `VAULT_ENTRY_EMPTY` / `VAULT_PASSWORD_REJECTED` / `REMOTE_UNREACHABLE`），不进入逐文件循环；界面在清单顶部给出「去设置凭据」入口。
 
 **验收**：一次发布 N 个目标可分别看结果；重新发布相同内容不重复上传；旧 bundle 副本记录与 URL 不变；oneNAV 与 zip-browser 显示一致。
+
+### FR-09.1 待发布清单（P0）
+
+UFS 页要能在发布前先看清「还剩哪些没传、为什么没传」，而不是点一次发布扫全盘。
+
+- 清单完全由本地账本判定，不发远端请求（`web/ufs-public-publisher.js readPublishQueue()`），每行是「一个文件的某个目标」（键 `bundleId|rel|targetId`，`web/ufs-publish-queue.js queueRowKey()`）。
+- 行状态五种：`write`（要新写）、`update`（同路径内容变了要覆盖）、`pending-hash`（发布时补算哈希）三种**可发布**；`known`（账上已是同一内容）不进树，只在统计行报「另有 N 条已记账」；`conflict`（同路径已有另一份内容）与 `blocked` 显示但不可发布，并给出理由。
+- 树形三级：bundle → 按 `rel` 的真实目录层级逐段展开 → 文件；目录与 bundle 节点带「文件数 · 体积 · 可发布数」。
+- 两级发布入口：目录/组节点的「发布这组」一次收该子树下所有可发布行；文件行的「发布」只发这一条。执行侧用 `narrowPlan(plan, only)` 收窄计划、`executePublish` 的 `onlyPairs` 逐对过滤，探测与主循环都只在收窄后的范围里跑。
+- 多目标时提供「全部目标 / 各目标」筛选切片，切片同时作用于树与落点看板。
+- 只有打了 `public` 标签、且源文件本机可用的文件才进候选；zip 源、旧分片、源不可用分别计入「已跳过」的三个计数。
+
+**验收**：清单里的「可发布 N」与实际执行条数一致；组级发布只动该组；点完发布后该批行从清单消失、变成 `known` 计数。
+
+### FR-09.2 发布落点看板（P1）
+
+- 发布按钮上方显示一块「会写到哪个远端目录」的看板，按目标网盘分组，逐个列出落点目录 `public/<年>/<bundleKey>/`，每个目录带条数与体积（`web/ufs-publish-queue.js buildQueueDestinations()`）。
+- 只统计可发布行；`known`/`conflict`/`blocked` 不计入，避免把不会落盘的量算进预期。
+- 落点目录只取 `destRel` 的「年 / bundleKey」两段（`destDirOf()`），单文件 bundle 的 `rel` 为空也成立；服务端实际路径前面还要再套一层 `public/`，看板按最终路径显示。
+- 每个目标最多列 6 个目录，其余折叠为「还有 N 个目录未列出」。
+
+**验收**：改一次目标筛选，看板随之只剩该目标的目录与条数；看板里的条数之和等于「可发布 N」。
+
+### FR-09.3 副本账本的一致性与恢复（P1）
+
+账本是「这条路径上有一份副本」的事实源，恢复与删除都必须留下能让其它设备认同的证据。
+
+- **目录代际只有一种标准**：`bundleKey = ufsTagKey(bundleId)`（`web/copy-store.js bundleKeyFor()`）。历史那一代 `<base>-<8位内容指纹>` 只为读兼容（`server/ufs-publish.js matchesBundleKey()` 仍认两种形状），**不再新建**，也不整片删除——换过代际的分片记的是另一条远端路径上的副本，删了就查不回来。
+- **mtime 侧车**：Gitee 后端把文件 mtime 存在 `<file>.mtime`（`zen-fs-config/src/adapters.ts` 的 `writeFileWithMtime`）。恢复一个分片必须连侧车一起恢复，且值要晚于该路径墓碑的 `deletedAt`——`config-repo.ts isPathRecreatedAfterTombstone()` 用 `mtime > deletedAt + 3000ms` 判「删除后重建」，判不出来那一轮就会再删一次。
+- **删除要经运行时**：墓碑由 zen-fs 的删除/写入路径产生与撤销（`clearTombstonesForWrite()`）；在 git 工作区直接删文件不会生成墓碑，持有该文件索引的设备会把它重新创建回来。
+- 恢复后核对口径：目标目录分片、记录条数、是否为当前代路径、是否全 `active`，四项对上才算恢复成功。
+
+**验收**：恢复的分片在下一轮同步后仍在，且对应墓碑被撤销；不出现同一条路径在两代目录里各记一份新记录。
 
 ### FR-10 密码库（P1）
 
@@ -375,6 +412,9 @@ zip 走 `@zip.js/zip.js`，其余（7z / rar / tar.gz 等）走本机 7z 二进�
 | 需求 | 差距 |
 |---|---|
 | FR-09 | 上传成功后删除本地中转副本 **未实现**，同一份文件长期占两份空间 |
+| FR-09 | 单文件 bundle 的 `destRel` 只拼到目录（`2026/<bundleKey>/`）缺文件名，服务端 `validateDestRel` 判 `parts.length<3` 直接 400；目前只能靠清单标 `blocked` 挡住，`buildDestRel()` 补文件名未做（实例：`D:\apps\微信输入法_3.2.0.apk`，29 个 apk / 约 1505 MB 卡在这条） |
+| FR-09 | 归档不幂等：`archiveOne()` 无条件 `writeUfsBundle()`、`listBundles()` 不按 id 去重，重复归档会多出同 id 的 bundle（现实例：40 个 bundle 只有 34 个唯一 id） |
+| FR-09.3 | WebDav 远端旧代目录 `public/2026/vol_BEDE-7CA6_codes_AllBackup-…-00f9cf52/` 里 12-06 那批 100 个文件（451 MB）与当前代 100/100 同大小重合，属纯重复，远端目录尚未清（清理不能靠删账本） |
 | FR-09 | FR-04 的「目录链 hash」（目录本身算 hash）未定义、未实现；hash 反查只有读时现算，无落盘索引与专用界面 |
 | FR-12 | 写入器只做到「单文件复制 + 记账」：无批量、无删源、无加密执行、无事件与定时；跨机搬运也要等目标机在线再点 |
 | FR-12 | 「两份必须在不同物理磁盘」判定不了：`sameVolume()` 只比盘符根，tier 身份只有 volumeId，物理盘信息有采集但没进注册表也没被 tier 读 |

@@ -91,11 +91,80 @@ async function getTarget(target, options = {}, body = {}) {
 }
 
 function basicAuth(sessionId, entry, options = {}) {
-  const hit = typeof options.getPassword === 'function'
-    ? options.getPassword(entry.keepassId)
-    : getPassword(sessionId, entry.keepassId);
+  return `Basic ${Buffer.from(`${entry.username}:${resolvePassword(entry, sessionId, options)}`).toString('base64')}`;
+}
+
+/**
+ * 从密码库现取目标网盘的密码。
+ *
+ * 这里失败必须说清「是凭据的问题、去改哪个网盘」，不能让它冒成一句
+ * 「条目不存在」——那会被上层包成「远端探测失败」，看起来像文件或远端出错。
+ */
+function resolvePassword(entry, sessionId, options = {}) {
+  let hit;
+  try {
+    hit = typeof options.getPassword === 'function'
+      ? options.getPassword(entry.keepassId)
+      : getPassword(sessionId, entry.keepassId);
+  } catch (err) {
+    const raw = String(err?.message || err);
+    const missing = raw === '条目不存在' || /not found/i.test(raw);
+    const dir = entry.dir || '该网盘';
+    if (missing) {
+      throw new HttpError(
+        409,
+        `凭据失效：密码库里找不到 ${dir} 引用的条目（keepassId ${entry.keepassId || '(空)'}）。`
+        + `请打开「网盘信息 → ${dir} → 编辑」，重新选择密码库条目后保存。`,
+        'VAULT_ENTRY_MISSING',
+      );
+    }
+    throw new HttpError(409, `凭据读取失败（${dir}）：${raw}`, 'VAULT_ENTRY_ERROR');
+  }
   const password = typeof hit === 'string' ? hit : String(hit?.password || '');
-  return `Basic ${Buffer.from(`${entry.username}:${password}`).toString('base64')}`;
+  if (!password) {
+    throw new HttpError(
+      409,
+      `凭据不完整：${entry.dir || '该网盘'} 引用的密码库条目 ${entry.keepassId || '(空)'} 没有密码。`
+      + `请打开「网盘信息 → ${entry.dir || '该网盘'} → 编辑」补上密码后保存。`,
+      'VAULT_ENTRY_EMPTY',
+    );
+  }
+  return password;
+}
+
+/**
+ * 只校验凭据，不上传：确认「条目存在 + 密码非空 + URL/账号/密码能过服务端认证」。
+ * 发布前的预检走它，凭据没配好就在这一步停住，不要把每个文件都标成失败。
+ */
+export async function checkWebdavCredential(body, options = {}) {
+  const target = String(body?.target || '').trim();
+  const sessionId = String(body?.vaultSessionId || '');
+  if (!sessionId) throw new HttpError(401, '请先解锁密码库再检查网盘凭据');
+  const { entry } = await getTarget(target, options, body);
+  const auth = basicAuth(sessionId, entry, options);
+  if (!String(entry.url || '').trim()) {
+    throw new HttpError(400, `${entry.dir || target} 没填 WebDAV 地址，请在「网盘信息 → ${entry.dir || target} → 编辑」补上`, 'DRIVE_URL_MISSING');
+  }
+  const response = await dav(String(entry.url || '').replace(/\/+$/, '') + '/', 'PROPFIND', {
+    Authorization: auth,
+    Depth: '0',
+  }, () => '<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>', [0]);
+  if (!response || !response.status) {
+    throw new HttpError(502, `连不上 ${entry.dir || target}（${entry.url || '地址为空'}），请检查网络或地址`, 'REMOTE_UNREACHABLE');
+  }
+  if (response.status === 401 || response.status === 403) {
+    throw new HttpError(
+      401,
+      `${entry.dir || target} 拒绝了这个账号密码（HTTP ${response.status}）：密码库条目里的密码可能已过期。`
+      + `请打开「网盘信息 → ${entry.dir || target} → 编辑」更新后保存。`,
+      'VAULT_PASSWORD_REJECTED',
+    );
+  }
+  if (response.status >= 500) {
+    throw new HttpError(502, `${entry.dir || target} 暂时不可用（HTTP ${response.status}），稍后重试`, 'REMOTE_UNAVAILABLE');
+  }
+  // 404/405 只说明这个地址不支持 PROPFIND，认证本身已经过了，不当作失败。
+  return { ok: true, target: entry.dir || target, status: response.status };
 }
 
 // 坚果云对短时间内的连续建目录/上传会限流返回 503。写请求用较长的指数退避给它恢复窗口；

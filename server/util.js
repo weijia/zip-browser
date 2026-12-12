@@ -1,9 +1,11 @@
 import { TOKEN } from './config.js';
 
 export class HttpError extends Error {
-  constructor(status, message) {
+  /** code 用于让前端区分「同一状态码下的不同原因」（如凭据缺失 vs 远端拒绝）。 */
+  constructor(status, message, code = '') {
     super(message);
     this.status = status;
+    if (code) this.code = code;
   }
 }
 
@@ -22,8 +24,9 @@ export function json(res, status, data, headers = {}) {
 export function fail(res, err) {
   const status = err instanceof HttpError ? err.status : 500;
   const message = err && err.message ? err.message : 'internal error';
+  const code = typeof err?.code === 'string' && err.code ? err.code : '';
   if (status >= 500) console.error('[error]', err);
-  json(res, status, { error: message });
+  json(res, status, code ? { error: message, code } : { error: message });
 }
 
 export async function readJson(req, limit = 64 * 1024) {

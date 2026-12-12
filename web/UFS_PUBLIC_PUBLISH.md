@@ -334,15 +334,47 @@ ufs-public-state/<runId>/<年>/publish-<ts>-<rand>.json
 ### 4.5 触发方式
 
 - UI：UFS 页面顶部按钮“发布 public 文件”。
+- UI：同一行的“待发布清单”（§4.5a）可以只发布某一组或某一个文件。
 - 命令：同一函数暴露为 `window.zb.runPublicPublish()`，返回摘要对象；可选自定义事件 `zb:publish-public`。
 - 任何实现里都不得出现 `setInterval` / `setTimeout` 自触发循环；唯一入口是用户点击或显式命令调用。
+
+### 4.5a 待发布清单（`web/ufs-publish-queue.js` + `readPublishQueue`）
+
+发布前先看得见“到底哪些文件没传”，并能按组或按单文件发布：
+
+- **数据**：`readPublishQueue()` = 预检候选 × 每个目标，逐条给一个状态，不发请求：
+  `write`（账上没有）/ `update`（同路径内容变了，发布会覆盖）/ `pending-hash`（发布时补算 hash）/
+  `known`（账上同一路径同一内容，发布时仍会探测远端，远端丢了照常上传）/
+  `conflict`（同路径已有另一份内容）/ `blocked`（解析不出 fileKey，或单文件 bundle 的 destRel 缺文件名）。
+- **摆法**：`buildQueueTree()` 按 `bundle → 子目录 → 文件` 摆成树，目录行带该子树的文件数与体积；
+  缺省折叠，可“全展开”。
+- **粒度**：bundle 行和目录行有“发布这组”，文件行有“发布”，顶部有“发布全部可发布”。
+  选择集是 `bundleId|rel|targetId`（文件 × 目标），由 `filesFilterOfKeys` / `targetsFilterOfKeys`
+  拆成 `plan` 级过滤，执行时再用 `onlyPairs` 逐对过滤——**不会顺带把同一文件发到没选中的目标**。
+- **不可发布的不会进执行**：单文件 bundle 在这里就被标 `blocked`，不会等到服务端 400 才发现。
+- 只发布子集时，状态片与副本记录只写这次真正处理的那几条，和整批发布同一套幂等口径。
+
+### 4.5b 凭据预检与「去设置凭据」（2026-12-12 追加）
+
+发布失败最常见的一类不是远端问题，而是**密码库里的条目对不上**，之前会被包成一句「远端探测失败：条目不存在」，看不出该改哪儿。
+
+- **预检端点**：`POST /api/drive/webdav/credential`，只做三件事——条目在不在、密码空不空、用这组账号密码对 `<url>/` 发一次 `PROPFIND` 能否通过。不上传、不建目录。
+- **错误码**（响应体同时带 `error` 与 `code`，前端按 `code` 分类）：
+  `VAULT_ENTRY_MISSING`（库里没有该 keepassId）、`VAULT_ENTRY_EMPTY`（条目没密码）、
+  `VAULT_PASSWORD_REJECTED`（远端 401/403）、`REMOTE_UNREACHABLE` / `REMOTE_UNAVAILABLE`（网络或对端不可用）、`DRIVE_URL_MISSING`。
+- **执行前的闸门**：`runPublicPublish()` 在真正发布前对每个 WebDAV 目标跑一次预检；任一目标不过就整体返回
+  `{ ok:false, reason:'credential', message, credentialTarget }`，**不进入逐文件循环**，避免同一个原因重复报 N 遍。
+- **界面**：待发布清单顶部出现提示条（`.pq-cred`），原文写明是哪个网盘、哪个 keepassId、该去哪儿改，
+  并带「去设置凭据」（`data-action="net-drive-edit"`）与「知道了」两个按钮。
+- **探测阶段兜底**：即使预检被绕过，`probeWebdav` 抛出的凭据类错误也会经 `probeFailureReason()` 原样呈现，不再加「远端探测失败：」前缀（其它错误照旧加）。
 
 ### 4.6 建议新增/修改的代码落点（本轮未改）
 
 | 文件 | 作用 |
 |---|---|
 | `web/tags-sharded.js`（新） | 通用「列目录 → 排序 → 重放事件片」读取器 + 追加片写入器；`ufsTagKey()` 从 onenav 逐字对齐搬过来 |
-| `web/ufs-public-publisher.js`（新） | 候选收集、目标选择、预检、调用复制 API、写状态片、结果摘要 |
+| `web/ufs-public-publisher.js`（新） | 候选收集、目标选择、预检、调用复制 API、写状态片、结果摘要（含 `readPublishQueue` / `narrowPlan` / `onlyPairs`） |
+| `web/ufs-publish-queue.js`（新） | 待发布清单的纯函数：摆树、收键、汇总、键拆过滤器 |
 | `web/drive-cache-store.js` / `web/drive-cache.js` | 网盘标签读写与面板编辑入口（改为追加片） |
 | `web/annotations-store.js` | `fs:`/`zip:` 旧标签的只读迁移源；迁移到 `file-tags/<volumeId>/...` 为追加片 |
 | `web/app.js` / `web/index.html` | UFS 页按钮、网盘卡片标签徽章、结果展示、命令入口 |

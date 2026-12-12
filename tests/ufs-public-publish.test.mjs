@@ -20,7 +20,7 @@ import { allowPaths, isPathAllowed } from '../server/fs-service.js';
 import { readJson } from '../server/util.js';
 import fs from 'node:fs/promises';
 import os from 'node:os';
-import { readPublishHistory, chunked } from '../web/ufs-public-publisher.js';
+import { readPublishHistory, chunked, probeFailureReason } from '../web/ufs-public-publisher.js';
 
 function memoryFs(seed = {}) {
   const files = new Map(Object.entries(seed));
@@ -298,4 +298,22 @@ test('readPublishHistory 忽略损坏片，缺 results 的记录计数全零', a
   assert.equal(rows.length, 1);
   assert.deepEqual(rows[0].counts, { total: 0, linked: 0, copied: 0, uploaded: 0, overwritten: 0, updated: 0, skipped: 0, conflict: 0, failed: 0 });
   assert.deepEqual(rows[0].results, {});
+});
+
+test('凭据类探测失败保留原文指引，不套「远端探测失败」', () => {
+  const missing = Object.assign(new Error('凭据失效：密码库里找不到 WebDav-2 引用的条目（keepassId abc）。请打开「网盘信息 → WebDav-2 → 编辑」重新选择密码库条目后保存。'), { code: 'VAULT_ENTRY_MISSING', status: 409 });
+  const text = probeFailureReason(missing);
+  assert.match(text, /凭据失效/);
+  assert.match(text, /网盘信息 → WebDav-2/);
+  assert.doesNotMatch(text, /远端探测失败/);
+
+  const rejected = Object.assign(new Error('WebDav-2 拒绝了这个账号密码（HTTP 401）'), { code: 'VAULT_PASSWORD_REJECTED', status: 401 });
+  assert.equal(probeFailureReason(rejected), 'WebDav-2 拒绝了这个账号密码（HTTP 401）');
+});
+
+test('非凭据类的探测失败仍然标明是远端问题，并带上原始原因', () => {
+  const boom = Object.assign(new Error('HTTP 503'), { status: 503 });
+  assert.equal(probeFailureReason(boom), '远端探测失败：HTTP 503');
+  assert.equal(probeFailureReason(new Error('socket hang up')), '远端探测失败：socket hang up');
+  assert.equal(probeFailureReason(undefined), '远端探测失败：未知原因');
 });

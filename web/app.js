@@ -14,7 +14,8 @@ import { initManifestSync, scheduleSync, fetchLocalHostInfo, getDataGroupFs, get
 import { readUfsTags, setUfsNodeTags, setUfsNodesTags, readNetDriveTags, setNetDriveTag, setNetDriveTags, readVolumeTags, setVolumeTags } from './tags-sharded.js';
 import { PUBLIC_TAG, PUBLIC_TARGET_TAG } from './tags/constants.js';
 import { loadStorageMeta } from './storage-meta-store.js';
-import { installPublisherCommand, runPublicPublish, readPublishHistory, setPublicTarget, resolveSource as ufsResolveSource, volumeLetters as ufsVolumeLetters } from './ufs-public-publisher.js';
+import { installPublisherCommand, runPublicPublish, readPublishHistory, readPublishQueue, setPublicTarget, resolveSource as ufsResolveSource, volumeLetters as ufsVolumeLetters } from './ufs-public-publisher.js';
+import { buildQueueTree, buildQueueDestinations, isPublishable, queueRowKey, summarizeQueue, filesFilterOfKeys, targetsFilterOfKeys } from './ufs-publish-queue.js';
 import { initDriveCache } from './drive-cache.js';
 import { initTierDashboard, renderTierDashboard, renderLayoutPage, renderConfigPage, renderHostDisksPage } from './tier-dashboard.js';
 import { initManifestVolumeImport } from './manifest-volume-import.js';
@@ -2092,6 +2093,8 @@ function syncPublicTargets() {
 let ufsTreeView = null;
 // UFS 页「发布历史」面板状态；面板挂在 #ufsPublishHistory，重绘 UFS 页不会丢失展开项。
 let publishHistoryState = { open: false, loaded: false, loading: false, error: '', rows: [], expanded: new Set() };
+// UFS 页「待发布」清单状态：行来自 readPublishQueue，树在渲染时现摆。
+let publishQueueState = { open: false, loaded: false, loading: false, error: '', rows: [], skipped: {}, expanded: new Set(), targetFilter: '', credential: null };
 let ufsFilterQuery = '';
 /** setUfsRootTags 上次失败的原因，用来把「标签没写进去」说清楚而不是静默。 */
 let ufsTagError = '';
@@ -2330,6 +2333,7 @@ async function renderUfs(target) {
     <p class="stage-hint">${bundles.length} 个 bundle${legacy.entries.length ? ` · ${legacy.entries.length} 条旧分片条目` : ''}${bundleInfo.broken ? ` · ${bundleInfo.broken} 份 bundle 读取失败` : ''}${tagHint}。bundle 点开是只读快照树；本机来源可用时可从树页打开实时位置。</p>
     ${ufsPublishControlsHtml()}${backfill}
     ${total ? `${bundles.map((bundle) => ufsBundleRowHtml(bundle, bundle.localState, bundleTags?.get(bundle.id) || [])).join('')}${legacy.entries.map((entry) => ufsRowHtml(entry)).join('')}` : '<p class="stage-hint">这一年还没有条目。</p>'}`;
+  renderPublishQueuePanel();
   renderPublishHistoryPanel();
 }
 
@@ -2391,8 +2395,207 @@ function renderPublishHistoryPanel() {
 function ufsPublishControlsHtml() {
   return `<div class="ufs-publish-controls">
     <button type="button" data-action="ufs-publish">发布 public 文件…</button>
+    <button type="button" data-action="ufs-publish-queue">待发布清单</button>
+    <div id="ufsPublishQueue"></div>
     <div id="ufsPublishHistory"></div>
   </div>`;
+}
+
+/** 待发布清单：bundle → 子目录 → 文件，组级别和单文件级别都能单独发布。 */
+function publishQueueHtml() {
+  const state = publishQueueState;
+  if (!state.open) return '';
+  let body = '';
+  if (state.loading) body = '<p class="stage-hint">正在扫描待发布文件…</p>';
+  else if (state.error) body = `<p class="stage-hint">读取失败：${esc(state.error)}</p>`;
+  else {
+    // 已记账的不进树：它们是「已经传过」的，铺出来只会把真正要看的几条埋掉。
+    const targetMap = new Map();
+    for (const row of state.rows) {
+      if (!targetMap.has(row.targetId)) targetMap.set(row.targetId, row.targetName || row.targetId);
+    }
+    const active = state.targetFilter;
+    const rows = state.rows.filter((row) => row.status !== 'known'
+      && (!active || row.targetId === active));
+    const knownCount = state.rows.filter((row) => row.status === 'known'
+      && (!active || row.targetId === active)).length;
+    const tree = buildQueueTree(rows);
+    const sum = summarizeQueue(tree);
+    const chips = targetMap.size > 1
+      ? `<div class="pq-bar">${[['', '全部目标'], ...targetMap].map(([id, name]) => `<button type="button"
+          class="pq-mini${(id || '') === active ? ' pq-active' : ''}"
+          data-action="ufs-publish-queue-target" data-pq-target="${esc(id || '')}">${esc(name)}</button>`).join('')}</div>`
+      : '';
+    const skippedZip = Number(state.skipped?.zip || 0);
+    const skippedLegacy = Number(state.skipped?.legacy || 0);
+    const skippedNoSource = Number(state.skipped?.noSource || 0);
+    const skipText = [
+      skippedZip ? `zip 源 ${skippedZip} 个` : '',
+      skippedLegacy ? `旧分片 ${skippedLegacy} 个` : '',
+      skippedNoSource ? `源不可用 ${skippedNoSource} 个` : '',
+    ].filter(Boolean).join('、');
+    body = `<div class="pq-sum">${sum.bundles} 个 bundle · ${sum.files} 条文件×目标 · ${formatSize(sum.bytes)} · <b>可发布 ${sum.publishable}</b>${knownCount ? ` · 另有 ${knownCount} 条已记账（不显示）` : ''}${skipText ? ` · 已跳过 ${skipText}` : ''}</div>`
+      + publishCredentialBannerHtml()
+      + chips
+      + publishDestBoardHtml(buildQueueDestinations(rows))
+      + (sum.publishable
+        ? `<div class="pq-bar"><button type="button" data-action="ufs-publish-queue-all">发布全部可发布（${sum.publishable}）</button><button type="button" data-action="ufs-publish-queue-expand">全展开</button></div>`
+        : '')
+      + (sum.files
+        ? tree.map((node) => queueNodeHtml(node, 0)).join('')
+        : '<p class="stage-hint">没有待发布文件：public 标签的文件都已记账，或者还没给节点打 public 标签。</p>');
+  }
+  return `<div class="publish-queue">
+    <div class="pq-bar">
+      <button type="button" data-action="ufs-publish-queue-refresh">刷新清单</button>
+      <button type="button" data-action="ufs-publish-queue">收起</button>
+    </div>${body}</div>`;
+}
+
+/**
+ * 凭据问题提示条：把「密码库里找不到条目 / 密码被网盘拒绝」摆到发布按钮上方，
+ * 并直接给一个能跳去改登记的按钮——比一条失败记录更能让人知道下一步做什么。
+ */
+function publishCredentialBannerHtml() {
+  const issue = publishQueueState.credential;
+  if (!issue) return '';
+  const name = issue.targetName || issue.targetId || '目标网盘';
+  return `<div class="pq-cred">
+    <div class="pq-cred-text"><b>${esc(name)} 的凭据需要处理</b><br>${esc(issue.message || '')}</div>
+    <button type="button" class="pq-mini" data-action="net-drive-edit" data-dir="${esc(issue.targetId || '')}">去设置凭据</button>
+    <button type="button" class="pq-mini" data-action="ufs-publish-queue-credential-clear">知道了</button>
+  </div>`;
+}
+
+/**
+ * 「发布落点」看板：发布按钮上方先说清「这些文件会写到哪个远端目录」。
+ * 服务端会在 destRel 前再套一层 `public/`，所以这里展示的路径以 public/ 开头。
+ */
+function publishDestBoardHtml(dests = []) {
+  if (!dests.length) return '';
+  const maxDirs = 6;
+  const blocks = dests.map((target) => {
+    const shown = target.dirs.slice(0, maxDirs);
+    const rest = target.dirs.length - shown.length;
+    const lines = shown.map((dir) => `<div class="pq-board-dir">
+        <code title="${esc(`public/${dir.dir}`)}">${esc(`public/${dir.dir}`)}</code>
+        <span class="pq-meta">${dir.files} 条 · ${esc(formatSize(dir.bytes))}</span>
+      </div>`).join('');
+    return `<div class="pq-board-target">
+      <div class="pq-board-line"><b>${esc(target.targetName)}</b>
+        <span class="pq-meta">${target.files} 条 · ${esc(formatSize(target.bytes))} · ${target.dirs.length} 个目录</span>
+      </div>${lines}${rest > 0 ? `<div class="pq-reason">还有 ${rest} 个目录未列出</div>` : ''}
+    </div>`;
+  }).join('');
+  return `<div class="pq-board">
+    <div class="pq-board-head">发布落点（远端 public 目录）</div>${blocks}
+  </div>`;
+}
+
+function queueNodeHtml(node, depth) {
+  const pad = 10 + depth * 12;
+  if (node.kind === 'file') {
+    const row = node.row;
+    const ok = isPublishable(row);
+    const chip = row.status === 'known' ? '已记账'
+      : row.status === 'conflict' ? '冲突'
+        : row.status === 'blocked' ? '不可发布' : '待发布';
+    const kind = ok ? 'ok' : row.status === 'known' ? 'skip' : 'bad';
+    const button = ok
+      ? `<button type="button" class="pq-mini" data-action="ufs-publish-queue-file" data-pq-key="${esc(queueRowKey(row))}"
+          title="只发布这一个文件到 ${esc(row.targetName || row.targetId || '')}">发布</button>` : '';
+    return `<div class="pq-row" style="padding-left:${pad}px">
+      <span class="ph-act ph-act-${kind}">${esc(chip)}</span>
+      <span class="pq-name" title="${esc(row.destRel || row.rel)}">${esc(node.name)}</span>
+      <span class="pq-meta">${esc(formatSize(Number(row.size) || 0))} · ${esc(row.targetName || row.targetId || '')}</span>
+      ${button}
+    </div>${row.reason ? `<div class="pq-reason" style="padding-left:${pad + 6}px">${esc(row.reason)}</div>` : ''}`;
+  }
+  const id = node.kind === 'bundle' ? `b:${node.id}` : `d:${node.bundleId}:${node.path}`;
+  const open = publishQueueState.expanded.has(id);
+  const inner = open
+    ? `${(node.children || []).map((child) => queueNodeHtml(child, depth + 1)).join('')}`
+      + `${(node.files || []).map((file) => queueNodeHtml(file, depth + 1)).join('')}`
+    : '';
+  const button = node.publishable > 0
+    ? `<button type="button" class="pq-mini" data-action="ufs-publish-queue-group"
+        data-pq-bundle="${esc(node.kind === 'bundle' ? node.id : node.bundleId)}"
+        data-pq-path="${esc(node.kind === 'bundle' ? '' : node.path)}"
+        title="发布这${node.kind === 'bundle' ? '个 bundle' : '个目录'}下所有可发布的文件（${node.publishable} 个）">发布这组</button>`
+    : '';
+  return `<div class="pq-row pq-group" style="padding-left:${pad}px">
+    <span class="ph-arrow" data-action="ufs-publish-queue-toggle" data-pq-id="${esc(id)}">${open ? '▾' : '▸'}</span>
+    <span class="pq-name" data-action="ufs-publish-queue-toggle" data-pq-id="${esc(id)}" style="cursor:pointer">${esc(node.name)}${node.kind === 'bundle' ? '' : '/'}</span>
+    <span class="pq-meta">${node.count} 个 · ${esc(formatSize(node.bytes))} · 可发布 ${node.publishable}</span>
+    ${button}
+  </div>${inner}`;
+}
+
+function renderPublishQueuePanel() {
+  const host = $('ufsPublishQueue');
+  if (host) host.innerHTML = publishQueueHtml();
+}
+
+async function loadPublishQueue() {
+  publishQueueState.loading = true;
+  publishQueueState.error = '';
+  renderPublishQueuePanel();
+  try {
+    const data = await readPublishQueue();
+    publishQueueState.rows = Array.isArray(data.rows) ? data.rows : [];
+    publishQueueState.skipped = data.skipped || {};
+    publishQueueState.loaded = true;
+    if (!data.ok) publishQueueState.error = '没有可发布的目标网盘：先给网盘登记打上 public_target 标签';
+  } catch (err) {
+    publishQueueState.error = String(err?.message || err);
+  } finally {
+    publishQueueState.loading = false;
+    renderPublishQueuePanel();
+  }
+}
+
+/** 按 bundle(+目录前缀) 收集可发布的行键。 */
+function queueKeysFor(bundleId, prefix) {
+  const keys = new Set();
+  for (const row of publishQueueState.rows) {
+    if (String(row.bundleId || '') !== String(bundleId || '')) continue;
+    const rel = String(row.rel || '');
+    if (prefix && !(rel === prefix || rel.startsWith(`${prefix}/`))) continue;
+    if (!isPublishable(row)) continue;
+    keys.add(queueRowKey(row));
+  }
+  return keys;
+}
+
+async function publishQueueKeys(keys) {
+  if (!keys || !keys.size) { status('这一组没有可发布的文件'); return; }
+  try {
+    const result = await runPublicPublish({
+      onProgress: status,
+      only: { files: filesFilterOfKeys(keys), targets: targetsFilterOfKeys(keys) },
+      onlyPairs: keys,
+    });
+    if (result && result.reason === 'cancelled') status('已取消发布');
+    // 凭据没配好：不进逐文件失败，直接在清单顶部给一条带「去设置凭据」的提示。
+    if (result && result.reason === 'credential') {
+      const target = result.credentialTarget || {};
+      publishQueueState.credential = {
+        targetId: target.targetId || '',
+        targetName: target.targetName || target.targetId || '',
+        code: target.code || '',
+        message: String(result.message || '网盘凭据需要处理'),
+      };
+      renderPublishQueuePanel();
+    } else if (result && (result.ok || result.runId)) {
+      publishQueueState.credential = null;
+    }
+    if (result && (result.ok || result.runId)) {
+      await loadPublishQueue();
+      if (publishHistoryState.open) await refreshPublishHistory();
+    }
+  } catch (err) {
+    showError(err);
+  }
 }
 
 async function refreshPublishHistory() {
@@ -5106,6 +5309,78 @@ document.addEventListener('click', async (event) => {
     if (publishHistoryState.expanded.has(key)) publishHistoryState.expanded.delete(key);
     else publishHistoryState.expanded.add(key);
     renderPublishHistoryPanel();
+    return;
+  }
+  if (action === 'ufs-publish-queue') {
+    event.preventDefault();
+    event.stopPropagation();
+    publishQueueState.open = !publishQueueState.open;
+    renderPublishQueuePanel();
+    if (publishQueueState.open && !publishQueueState.loaded) await loadPublishQueue();
+    return;
+  }
+  if (action === 'ufs-publish-queue-refresh') {
+    event.preventDefault();
+    event.stopPropagation();
+    await loadPublishQueue();
+    return;
+  }
+  if (action === 'ufs-publish-queue-credential-clear') {
+    event.preventDefault();
+    event.stopPropagation();
+    publishQueueState.credential = null;
+    renderPublishQueuePanel();
+    return;
+  }
+  if (action === 'ufs-publish-queue-toggle') {
+    event.preventDefault();
+    event.stopPropagation();
+    const id = element.dataset.pqId || '';
+    if (publishQueueState.expanded.has(id)) publishQueueState.expanded.delete(id);
+    else publishQueueState.expanded.add(id);
+    renderPublishQueuePanel();
+    return;
+  }
+  if (action === 'ufs-publish-queue-target') {
+    event.preventDefault();
+    event.stopPropagation();
+    publishQueueState.targetFilter = element.dataset.pqTarget || '';
+    renderPublishQueuePanel();
+    return;
+  }
+  if (action === 'ufs-publish-queue-expand') {
+    event.preventDefault();
+    event.stopPropagation();
+    const walk = (node) => {
+      if (node.kind === 'file') return;
+      publishQueueState.expanded.add(node.kind === 'bundle' ? `b:${node.id}` : `d:${node.bundleId}:${node.path}`);
+      for (const child of node.children || []) walk(child);
+    };
+    for (const node of buildQueueTree(publishQueueState.rows)) walk(node);
+    renderPublishQueuePanel();
+    return;
+  }
+  if (action === 'ufs-publish-queue-group') {
+    event.preventDefault();
+    event.stopPropagation();
+    const bundleId = element.dataset.pqBundle || '';
+    const prefix = element.dataset.pqPath || '';
+    await publishQueueKeys(queueKeysFor(bundleId, prefix));
+    return;
+  }
+  if (action === 'ufs-publish-queue-file') {
+    event.preventDefault();
+    event.stopPropagation();
+    const key = element.dataset.pqKey || '';
+    await publishQueueKeys(new Set(key ? [key] : []));
+    return;
+  }
+  if (action === 'ufs-publish-queue-all') {
+    event.preventDefault();
+    event.stopPropagation();
+    const keys = new Set();
+    for (const row of publishQueueState.rows) if (isPublishable(row)) keys.add(queueRowKey(row));
+    await publishQueueKeys(keys);
     return;
   }
   if (action === 'ufs-publish') {
