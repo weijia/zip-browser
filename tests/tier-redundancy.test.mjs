@@ -1015,6 +1015,13 @@ test('T36 目录级退役的渲染：目录行给整棵按钮，文件行挂在�
       retireBytes: 100,
     },
   });
-  assert.ok(!partial.includes('tier-retire-dir'), '有一个退不了就不给整棵按钮');
+  assert.ok(!partial.includes('data-action="tier-retire-dir"'), '有一个退不了就不给整棵按钮');
   assert.match(partial, /1\/2 可退役/);
+  // 部分可退也给一条路：只退这层能退的那 1 个，剩下的不碰、目录也不摘。
+  assert.match(partial, /data-action="tier-retire-scope"/, '部分可退时给「退役这层可退的 N 个」');
+  assert.match(partial, /data-files="1"/, '按钮上的数字跟 retirable 一致，不是 total');
+  assert.match(partial, /data-total="2"/, '带上这棵树的文件数，确认框里要说清剩几个不碰');
+  assert.match(partial, /data-scope-dir="c:\\users\\vivia\\docs"/, '范围键是规范化后的绝对路径');
+  assert.match(partial, /退役这层可退的 1 个/);
+  assert.doesNotMatch(partial, /tier-retire-scope[^>]*data-action="tier-retire-dir"/, '两个入口不会同时挂在同一行');
 });

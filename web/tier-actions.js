@@ -991,6 +991,41 @@ export async function runRetireSource({ item } = {}, { api, status } = {}) {
 
 const canRetireRow = (row) => row?.retirable === true || (row?.retirable == null && row?.hashOk === true);
 
+/** 文件所在目录（绝对路径），`absDir` 缺字段时的兜底。 */
+function dirOfPath(abs) {
+  const text = String(abs || '').replace(/\//g, '\\').replace(/\\+$/, '');
+  const cut = text.lastIndexOf('\\');
+  return cut > 2 ? text.slice(0, cut) : '';
+}
+
+/**
+ * 子树判定：`absDir` 等于 `root`，或者落在 `root` 下面。
+ *
+ * 必须按目录边界比，不能用 `startsWith(root)`：那样 `C:\apps` 会连 `C:\apps2` 一起吞进来。
+ * 大小写不敏感（Windows 路径），尾部反斜杠先去掉再比。
+ */
+export function dirInSubtree(absDir, root) {
+  const dir = String(absDir || '').replace(/\\+$/, '').toLowerCase();
+  const base = String(root || '').replace(/\\+$/, '').toLowerCase();
+  if (!dir || !base) return false;
+  return dir === base || dir.startsWith(`${base}\\`);
+}
+
+/**
+ * 从「原版该退役」的候选里挑出此刻真能退的那些（有源路径、有盘符、hash 对得上）。
+ *
+ * 给了 `root` 就只挑这棵子树里的——目录行上「退役这层可退的 N 个」用它，
+ * 计数口径与 `planRedundancy` 的 `retireDirs[].retirable`（子树口径）一致。
+ */
+export function pickRetirable(rows, root = '') {
+  const list = Array.isArray(rows) ? rows : [];
+  return list.filter((row) => {
+    if (!row?.path || !row?.letter || !canRetireRow(row)) return false;
+    if (!root) return true;
+    return dirInSubtree(row.absDir || dirOfPath(row.path), root);
+  });
+}
+
 /**
  * 退役整棵目录：把子树里每个可退役的文件送进回收站，再把腾空的目录自底向上摘掉。
  *

@@ -1076,7 +1076,11 @@ export function retireHtml(view) {
       : `${retirable}/${total} 可退役 · ${esc(formatBytes(bytes))}`;
     const action = whole
       ? `<button type="button" class="tier-act" data-action="tier-retire-dir" data-dir="${esc(String(dir.dir || ''))}" data-dir-key="${esc(key)}" data-letter="${esc(letter)}" data-files="${total}" data-size="${bytes}" title="把这棵树里 ${total} 个文件全部退役（分别送进回收站，任一失败就停），再把腾空的目录自底向上摘掉；归档层那几份不动">退役整棵 · ${total} 个文件</button>`
-      : `<span class="tier-blocked" title="这棵树里有 ${total - retirable} 个文件现在退不了（缺 hash / 源盘已没有 / 还没核过），整棵删会把它们留在原地变成碎片——展开逐行点">${retirable}/${total} 可退役</span>`;
+      : retirable > 0
+        // 只退子树里能退的那几个：剩下的（缺 hash / 源盘已没有 / 没核过）原地留着，
+        // 所以不摘目录——摘了就把它们变成父目录没了的碎片。
+        ? `<button type="button" class="tier-act" data-action="tier-retire-scope" data-scope-dir="${esc(key)}" data-dir="${esc(String(dir.dir || ''))}" data-letter="${esc(letter)}" data-files="${retirable}" data-total="${total}" data-size="${bytes}" title="把这棵树里现在 ${retirable} 个能退的原版逐个送进回收站（可还原）；另有 ${total - retirable} 个缺 hash / 源盘已没有 / 没核过的不会被碰，所以腾出来的目录不摘；归档层那几份不动">退役这层可退的 ${retirable} 个</button>`
+        : `<span class="tier-blocked" title="这棵树里 ${total} 个文件现在都退不了（缺 hash / 源盘已没有 / 还没核过），展开逐行看看是哪种">${retirable}/${total} 可退役</span>`;
     return `<tr class="tier-dir-row${depth === 0 ? ' tier-dir-root' : ''}" data-dir-key="${esc(key)}">
       <td class="tier-file" title="${esc(String(dir.dir || ''))}" style="padding-left:${8 + depth * 18}px">
         <button type="button" class="tier-dir-toggle collapsed" data-action="tier-dir-toggle" data-dir-key="${esc(key)}"

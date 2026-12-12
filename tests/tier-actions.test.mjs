@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { runMigrateDir, runDropDir, runReconcileDisk } from '../web/tier-actions.js';
+import { runMigrateDir, runDropDir, runReconcileDisk, dirInSubtree, pickRetirable } from '../web/tier-actions.js';
 import { readCopyRecords } from '../web/copy-store.js';
 
 /** 一个够 appendShard 用的数据组假实现：真写进临时目录，后面能读回来核对。 */
@@ -286,3 +286,32 @@ test('runReconcileDisk：同名文件大小变了不标 deleted（内容已经�
   const written = await readCopyRecords(connected, 'vol:58D0-CCB4');
   assert.equal(written.length, 0);
 });
+test('子树判定按目录边界走：C:\apps 不吃 C:\apps2，大小写与尾斜杠都不敏感', () => {
+  assert.equal(dirInSubtree('C:\\apps', 'C:\\apps'), true, '自己这一层算在内');
+  assert.equal(dirInSubtree('C:\\apps\\微信', 'C:\\Apps'), true, '大小写不敏感');
+  assert.equal(dirInSubtree('C:\\apps\\', 'C:\\apps'), true, '尾部反斜杠不该影响');
+  assert.equal(dirInSubtree('C:\\apps2', 'C:\\apps'), false, '前缀相同但不是子目录，不能算');
+  assert.equal(dirInSubtree('D:\\apps', 'C:\\apps'), false, '换盘不算');
+  assert.equal(dirInSubtree('C:\\', 'C:\\apps'), false);
+  assert.equal(dirInSubtree('C:\\apps', ''), false, '没给范围就是不放行，别默默退全部');
+});
+
+test('pickRetirable：只挑能退的，给了范围就只挑这棵子树；缺 absDir 时从 path 兜底', () => {
+  const rows = [
+    { path: 'C:\\apps\\a.apk', letter: 'C', absDir: 'C:\\apps', retirable: true, size: 10 },
+    { path: 'C:\\apps\\sub\\b.apk', letter: 'C', retirable: true, size: 20 }, // 没 absDir，从 path 推
+    { path: 'C:\\apps\\c.apk', letter: 'C', absDir: 'C:\\apps', hashOk: false, retirable: false, size: 30 },
+    { path: 'C:\\apps2\\d.apk', letter: 'C', absDir: 'C:\\apps2', retirable: true, size: 40 },
+    { path: '', letter: 'C', absDir: 'C:\\apps', retirable: true, size: 50 },
+    { path: 'C:\\apps\\e.apk', absDir: 'C:\\apps', retirable: true }, // 没盘符，不能退
+  ];
+  const global = pickRetirable(rows);
+  assert.deepEqual(global.map((row) => row.size), [10, 20, 40], '全局：能退的三条，缺路径/缺盘符/灰行都不算');
+
+  const scoped = pickRetirable(rows, 'C:\\apps');
+  assert.deepEqual(scoped.map((row) => row.size), [10, 20], '限定 C:\apps：C:\apps2 那份不许被带进来');
+
+  assert.deepEqual(pickRetirable(rows, 'C:\\nowhere'), [], '范围里没有就返回空，由调用方提示');
+  assert.deepEqual(pickRetirable(null), [], '不是数组也不能炸');
+});
+
