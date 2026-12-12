@@ -559,7 +559,8 @@ async function reload({ force = false } = {}) {
     // 本机卷身份先读：/api/hostinfo 不依赖 RS，读不到（如兼容层没有该接口）只降级提示，不阻断归并。
     localHostError = '';
     try {
-      localHostInfo = await fetchLocalHostInfo();
+      // 面板刷新是显式动作：绕过前端缓存，读到当下的盘符映射；读不到就如实报错，不吃旧值。
+      localHostInfo = await fetchLocalHostInfo({ force, allowStale: false });
     } catch (err) {
       localHostInfo = null;
       localHostError = err?.message || String(err);
@@ -625,7 +626,7 @@ async function collectLocalSerials() {
   const btn = $('hdCollectSerial');
   if (btn) btn.disabled = true;
   try {
-    const info = await fetchLocalHostInfo();
+    const info = await fetchLocalHostInfo({ force: true, allowStale: false });
     const physical = info?.physicalDisks || {};
     const letters = Object.keys(info?.disks || {});
     if (!Object.keys(physical).length && !letters.length) {

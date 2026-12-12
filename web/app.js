@@ -3429,7 +3429,8 @@ async function renderUfsTree(target) {
   if (sourceVolume && bundle.meta?.source?.kind === 'volume' && !letters.has(sourceVolume)) {
     for (let attempt = 0; attempt < 5 && !letters.has(sourceVolume); attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, 250));
-      letters = await ufsVolumeLetters().catch(() => letters);
+      // 重试必须绕过缓存：缓存里的空映射会让重试白跑。
+      letters = await ufsVolumeLetters({ force: true }).catch(() => letters);
     }
   }
   ufsTreeView = {

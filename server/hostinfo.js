@@ -50,14 +50,25 @@ function volumeSerial(root) {
   } catch { return null; }
 }
 
-/** 只读：优先标记文件，其次卷序列号，都没有返回 null。 */
-export function readVolumeId(root) {
-  if (!root) return null;
+/**
+ * 只读：优先标记文件，其次卷序列号。
+ * 返回 { id, via, error }，让上层能区分「这个盘没有身份」和「这次没读出来」——
+ * 后者要沿用上次成功值，不能当成空。
+ */
+export function readVolumeIdDetailed(root) {
+  if (!root) return { id: null, via: null, error: '没有盘符' };
   try {
     const existing = fs.readFileSync(path.join(root, VOLUME_MARKER), 'utf8').trim();
-    if (ID_RE.test(existing)) return existing;
+    if (ID_RE.test(existing)) return { id: existing, via: 'marker', error: '' };
   } catch { /* 盘根没有标记文件 */ }
-  return volumeSerial(root);
+  const serial = volumeSerial(root);
+  if (serial) return { id: serial, via: 'serial', error: '' };
+  return { id: null, via: null, error: '卷序列号读不出（vol / fsutil 均失败或超时）' };
+}
+
+/** 只读：优先标记文件，其次卷序列号，都没有返回 null。 */
+export function readVolumeId(root) {
+  return readVolumeIdDetailed(root).id;
 }
 
 const ZERO_SERIAL_RE = /^0+$/;
@@ -302,8 +313,34 @@ export function getMachineId() {
   return machineIdCache;
 }
 
-/** 卷身份缓存：每盘一次 vol 调用，11 个盘串行要 10 秒上下，60 秒内复用。 */
-let volumesCache = { at: 0, value: null };
+/**
+ * 卷身份缓存：每盘一次 vol 调用，11 个盘串行要 10 秒上下，60 秒内复用。
+ *
+ * 失败不覆盖上次成功值：某个盘这次没读出来时沿用它的旧 ID 并在响应里标 stale。
+ * 否则一次抖动就会让「所有卷源文件都解析不出」——2026-12-06 那次 noSource 303 就是这个形状：
+ * 紧挨着的两次发布一次成功、一次全灭，说明不是配置错，而是单次读取失败被当成了「没有卷」。
+ */
+let volumesCache = { at: 0, value: null, errors: [], stale: false };
+const VOLUMES_TTL_MS = 60000;
+
+async function readVolumes() {
+  const at = Date.now();
+  const drives = await listDrives().catch(() => []);
+  const previous = volumesCache.value || {};
+  const volumes = {};
+  const errors = [];
+  let stale = false;
+  for (const drive of drives) {
+    const letter = String(drive?.letter || '').toUpperCase();
+    if (!/^[A-Z]$/.test(letter)) continue;
+    const detail = readVolumeIdDetailed(`${letter}:\\`);
+    if (detail.id) { volumes[letter] = detail.id; continue; }
+    errors.push({ letter, reason: detail.error || '读不到卷身份' });
+    // 盘还枚举得到、只是这次读不出身份：保留上次成功值，别把「不知道」当成「没有」。
+    if (previous[letter]) { volumes[letter] = previous[letter]; stale = true; }
+  }
+  return { at, value: volumes, errors, stale };
+}
 
 export async function getHostInfo() {
   let host = 'pc';
@@ -312,22 +349,22 @@ export async function getHostInfo() {
   // 由 listDrives() 直接挂在每个挂载项上，这里不再按字母索引。
   if (IS_POSIX) return { host, machineId: getMachineId(), pathStyle: 'posix', volumes: {} };
   const now = Date.now();
-  let volumes = volumesCache.value;
-  if (!volumes || now - volumesCache.at > 60000) {
-    const drives = await listDrives().catch(() => []);
-    volumes = {};
-    for (const drive of drives) {
-      const letter = String(drive?.letter || '').toUpperCase();
-      if (!/^[A-Z]$/.test(letter)) continue;
-      volumes[letter] = readVolumeId(`${letter}:\\`);
-    }
-    volumesCache = { at: now, value: volumes };
+  let snapshot = volumesCache;
+  if (!snapshot.value || now - snapshot.at > VOLUMES_TTL_MS) {
+    snapshot = await readVolumes();
+    volumesCache = snapshot;
   }
+  const volumes = snapshot.value || {};
   return {
     host,
     machineId: getMachineId(),
     pathStyle: 'windows',
     volumes,
+    // 卷身份是缓存值：卷 ID 几乎不变，变的是它挂在哪个盘符上。
+    // volumesAt 是这份映射的采样时刻；volumesStale 表示其中有盘沿用了上次的成功值。
+    volumesAt: snapshot.at,
+    volumesStale: snapshot.stale,
+    volumeErrors: snapshot.errors,
     disks: listDiskSerials(),
     // 盘级身份：一块盘一条，带 SN / PNPDeviceID / 所属盘符与卷，供注册表整盘落库。
     physicalDisks: listPhysicalDisks(volumes),

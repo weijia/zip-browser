@@ -8,6 +8,7 @@ import {
 } from './ufs-store.js';
 import { formatBytes } from './drive-quota.js';
 import { getConnectedFs, fetchLocalHostInfo } from './manifest-sync.js';
+import { letterMapFromVolumes, describeMissingVolumes } from './volume-letters.js';
 import {
   listShards,
   appendShard,
@@ -117,14 +118,31 @@ function winJoin(root, rel) {
   return `${String(root || '').replace(/[\\/]+$/, '')}\\${parts.join('\\')}`;
 }
 
-/** 建立 volumeId → 本机盘符的反向映射；只依赖运行时 hostInfo。 */
-export async function volumeLetters() {
-  const info = await fetchLocalHostInfo().catch(() => null);
-  const map = new Map();
-  for (const [letter, volumeId] of Object.entries(info?.volumes || {})) {
-    if (volumeId) map.set(String(volumeId), String(letter).replace(/:$/, '').toUpperCase());
+/**
+ * 卷映射 + 这次读取的状态。
+ * 与 volumeLetters() 的区别：失败不再吞成空 Map，而是把原因交给调用方记进预检结果。
+ */
+export async function volumeLettersInfo({ force = false } = {}) {
+  let info = null;
+  let error = '';
+  try {
+    info = await fetchLocalHostInfo({ force });
+  } catch (err) {
+    error = String(err?.message || err);
   }
-  return map;
+  return {
+    letters: letterMapFromVolumes(info?.volumes),
+    error,
+    // 这份映射的采样时刻与新鲜度：stale 表示后端沿用了上次的成功值。
+    at: Number(info?.volumesAt) || 0,
+    stale: info?.stale === true || info?.volumesStale === true,
+    volumeErrors: Array.isArray(info?.volumeErrors) ? info.volumeErrors : [],
+  };
+}
+
+/** 建立 volumeId → 本机盘符的反向映射；只依赖运行时 hostInfo。 */
+export async function volumeLetters(options = {}) {
+  return (await volumeLettersInfo(options)).letters;
 }
 
 /** UFS 节点 → 本机绝对路径；无法解析时返回 null（不猜盘符）。 */
@@ -163,12 +181,15 @@ export async function preparePublish() {
 
   const fs = connected.fp;
   const years = await listBundleYears(fs);
-  const letters = await volumeLetters();
+  // 卷身份要留痕：读不到时记进 errors，不能静默变成「这些文件没有源」。
+  let volumeInfo = await volumeLettersInfo();
   const hostId = String(ZB_HOST.host || 'pc');
 
   // 目标：所有打 public_target 的网盘登记（大小写敏感）。
   // 读取失败必须留痕，不能静默变成「没有目标网盘」。
   const errors = [];
+  if (volumeInfo.error) errors.push({ stage: 'hostinfo', message: volumeInfo.error });
+  else if (!volumeInfo.letters.size) errors.push({ stage: 'hostinfo', message: '本机卷身份为空：/api/hostinfo 没有返回任何盘符' });
   let driveData = { networkDrives: [] };
   try {
     driveData = await api('/api/drives');
@@ -189,7 +210,8 @@ export async function preparePublish() {
     });
   }
 
-  const files = [];
+  // 候选先收集、后落路径：这样「一次读不到卷映射」可以整批重试，而不是把文件判死。
+  const candidates = [];
   const skipped = { zip: 0, legacy: years.reduce((n, row) => n + Number(row.legacy || 0), 0), noSource: 0 };
   for (const row of years) {
     const { bundles } = await listBundles(fs, String(row.year));
@@ -207,15 +229,13 @@ export async function preparePublish() {
         if (node.type !== 'file') continue;
         if (String(bundle.source?.kind || '') === 'zip') { skipped.zip += 1; continue; }
         if (!isTagged(tagged, node.rel)) continue;
-        const localPath = resolveSource(bundle.source, node.rel, letters);
-        if (!localPath) { skipped.noSource += 1; continue; }
-        files.push({
+        candidates.push({
           bundleId,
           year: String(row.year),
           rel: node.rel,
           bundleKey,
           fileKey: volumeFileKey(bundle.source, node.rel, hostId),
-          localPath,
+          source: bundle.source,
           size: Number(node.size) || 0,
           mtime: Number(node.mtime) || 0,
           hash: node.hash || null,
@@ -224,7 +244,51 @@ export async function preparePublish() {
     }
   }
 
-  return { connected, targets, files, skipped, errors, years: years.length };
+  // 有解析不出的就强制重读一次卷映射（跳过前端缓存）。卷 ID 不变、变的是盘符，
+  // 一次失败很可能只是读盘身份抖了一下；重试成功就整批复用，不再要求用户重点一次。
+  const resolveAll = (map) => candidates.map((item) => resolveSource(item.source, item.rel, map));
+  let paths = resolveAll(volumeInfo.letters);
+  if (paths.some((item) => !item)) {
+    const retry = await volumeLettersInfo({ force: true });
+    if (retry.letters.size && !retry.error) {
+      volumeInfo = retry;
+      paths = resolveAll(volumeInfo.letters);
+    } else if (retry.error && !volumeInfo.error) {
+      errors.push({ stage: 'hostinfo', message: `重读本机盘信息失败：${retry.error}` });
+    }
+  }
+
+  const files = [];
+  const missingVolumes = new Set();
+  candidates.forEach((candidate, index) => {
+    const localPath = paths[index];
+    if (!localPath) {
+      skipped.noSource += 1;
+      const volumeId = String(candidate.source?.volumeId || '');
+      if (volumeId) missingVolumes.add(volumeId);
+      return;
+    }
+    const { source, ...rest } = candidate;
+    files.push({ ...rest, localPath });
+  });
+
+  return {
+    connected,
+    targets,
+    files,
+    skipped,
+    errors,
+    years: years.length,
+    // 预检的自证信息：这份映射什么时候采的、是不是沿用了上次的值、缺的是哪个卷。
+    volumeInfo: {
+      at: volumeInfo.at,
+      stale: volumeInfo.stale,
+      error: volumeInfo.error,
+      volumeErrors: volumeInfo.volumeErrors,
+      letters: [...volumeInfo.letters.entries()].map(([id, letter]) => ({ id, letter })),
+    },
+    missingVolumes: [...missingVolumes],
+  };
 }
 
 function buildDestRel(file) {
@@ -550,6 +614,9 @@ export async function runPublicPublish(options = {}) {
     files: plan.files.length,
     skipped: plan.skipped,
     years: plan.years,
+    // 把「卷映射从哪来、新不新、缺哪个卷」一并写进状态片，下次不用猜。
+    volumeInfo: plan.volumeInfo || null,
+    errors: plan.errors || [],
   };
   if (!plan.targets.length || !plan.files.length) {
     let reason;
@@ -562,7 +629,17 @@ export async function runPublicPublish(options = {}) {
       const parts = [];
       if (plan.skipped.zip) parts.push(`zip 源 ${plan.skipped.zip} 个暂不支持`);
       if (plan.skipped.legacy) parts.push(`旧分片 ${plan.skipped.legacy} 个`);
-      if (plan.skipped.noSource) parts.push(`源路径解析不出 ${plan.skipped.noSource} 个`);
+      if (plan.skipped.noSource) {
+        const info = plan.volumeInfo || {};
+        const letters = new Map((info.letters || []).map((item) => [item.id, item.letter]));
+        const detail = describeMissingVolumes({
+          volumeIds: plan.missingVolumes || [],
+          letters,
+          error: info.error || '',
+          volumeErrors: info.volumeErrors || [],
+        });
+        parts.push(`源路径解析不出 ${plan.skipped.noSource} 个${detail ? `：${detail}` : ''}`);
+      }
       reason = `没有可发布文件${parts.length ? `（${parts.join('、')}）` : '：请先给 UFS 节点打上 public 标签'}`;
     }
     let runId = null;

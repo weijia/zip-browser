@@ -19,6 +19,7 @@ import {
 } from './file-list-export.js';
 import { copyRefsByRel, copyRefTotals } from './manifest-selection.js';
 import { publishConfigRepo } from './config-repo.js';
+import { createHostInfoCache, HOSTINFO_TTL_MS } from './hostinfo-cache.js';
 
 // 与 dir-struct-gen 共用同步组命名空间，两个生成器写同一个远端数据组。
 const APP_ID = 'dir-struct-gen';
@@ -507,17 +508,40 @@ async function writeExport(fp, composed, host, now) {
   return { written, removed };
 }
 
-/**
- * 读本机卷身份：`/api/hostinfo` → { host, volumes: { C: '<.dir-struct-id 或卷序列号>' } }。
- * 与清单导出用的是同一份数据；「主机磁盘」面板也用它把本机卷 ID 并入归并结果。
- */
-export async function fetchLocalHostInfo() {
+// 本机卷身份的缓存：卷 ID 几乎不变，变的是它挂在哪个盘符上，所以短时间复用很安全。
+// 约定见 hostinfo-cache.js：只缓存成功值，失败回退上次成功值并标 stale，并发共用在飞请求。
+async function requestLocalHostInfo() {
   const response = await fetch(apiUrlOf('/api/hostinfo'), {
     headers: authHeaders(),
     credentials: typeof window !== 'undefined' && window.ZB_HOST?.auth === 'bearer' ? 'same-origin' : undefined,
   });
   if (!response.ok) throw new Error(`读取本机信息失败：HTTP ${response.status}`);
   return await response.json();
+}
+
+const hostInfoCache = createHostInfoCache({ load: requestLocalHostInfo, ttl: HOSTINFO_TTL_MS });
+
+/** 供调用方判断缓存新鲜度（面板上标「数据来自 X 分钟前」）。 */
+export function hostInfoCacheState() {
+  return hostInfoCache.state();
+}
+
+/** 测试与「强制刷新」用：清掉缓存，下次必然重新请求。 */
+export function resetHostInfoCache() {
+  hostInfoCache.reset();
+}
+
+/**
+ * 读本机卷身份：`/api/hostinfo` →
+ * { host, volumes: { C: '<.dir-struct-id 或卷序列号>' }, volumesAt, volumesStale, volumeErrors }。
+ * 与清单导出用的是同一份数据；「主机磁盘」面板也用它把本机卷 ID 并入归并结果。
+ *
+ * force：跳过缓存（发布前、面板点刷新、以及「解析失败的盘符」重试时用）。
+ * allowStale：请求失败时是否允许回退上次成功值。发布流程要 true（旧映射比空映射有用）；
+ * 需要如实报错的界面（磁盘面板）传 false，让失败照常抛出、由调用方提示。
+ */
+export async function fetchLocalHostInfo({ force = false, ttl = HOSTINFO_TTL_MS, allowStale = true } = {}) {
+  return hostInfoCache.get({ force, ttl, allowStale });
 }
 
 async function commonContext() {

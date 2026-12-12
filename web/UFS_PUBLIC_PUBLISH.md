@@ -265,6 +265,34 @@ ufs-public-state/<runId>/<年>/publish-<ts>-<rand>.json
 - `source.kind === 'zip'`：本期跳过并在结果里明确标注“zip 源暂不支持”。
 - **已知限制（不列入待确认）**：UFS bundle 可能来自别的主机，其 `volumeId` 或绝对路径在本机不存在/未挂载；这类节点逐条记为失败（原因 `volume-not-mounted` / `source-not-allowed`），不猜盘符、不跳过整批。这是"网盘不一定可达、源盘也不一定挂载"的正常情况。
 
+### 4.2a 卷身份解析与缓存（2026-12-12 追加）
+
+`source.kind === 'volume'` 能不能落到本机路径，**只取决于「卷 ID → 盘符」这份映射里有没有这个卷 ID**，与文件当前在不在盘上无关。映射唯一来源是 `GET /api/hostinfo` 的 `volumes`；卷 ID 是卷的身份（盘根 `.dir-struct-id`，没有则用卷序列号），换盘符、换机器都不变——同一块盘在旧机叫 `V:`、现在叫 `C:`，解析结果都成立，不能按盘符写死、也不能按机器归属猜。
+
+服务端：
+
+- `volumes` 短时缓存（60s），`volumesAt` 给出采样时刻；
+- 某个盘这次读不出卷身份（`vol` / `fsutil` 失败或超时）时，**保留上次成功值**并在 `volumeErrors` 里记 `{ letter, reason }`，同时置 `volumesStale: true`。「读不到」不等于「没有这个盘」，不能把前者的结果写成空。
+
+浏览器：
+
+- `fetchLocalHostInfo({ force, ttl, allowStale })` 缓存 5 分钟（`web/hostinfo-cache.js`，纯逻辑可单测），并发调用共用同一个在飞请求（single-flight）；
+- **只缓存成功结果**：请求失败时回退上次成功值并附 `stale: true` / `staleReason`，绝不用空结果覆盖已知映射；
+- `allowStale: false` 用于「必须如实报错」的界面（磁盘面板刷新 / 收集 SN）：读不到就抛出来由界面提示，不吃旧值；
+- 显式刷新（磁盘面板刷新、收集 SN、发布预检、解析失败重试）传 `force: true` 绕过缓存。
+
+预检 `preparePublish()`：
+
+1. 先收集候选（`public` 标签 ∩ 文件节点），再统一解析路径；
+2. 有解析不出的，**强制重读一次**卷映射再解析一遍，仍不出的才计入 `skipped.noSource`；
+3. `noSource` 的文案必须说清缺的是哪个卷、本机识别到哪些卷、以及读盘失败的原因，例如：
+   `源路径解析不出 303 个：卷 BEDE-7CA6 在本机没有对应盘符；本机已识别 C/BEDE-7CA6、D/4f7c29f5…`；
+4. `errors` 里补 `stage: 'hostinfo'` 的条目，预检状态片（`ufs-public-state/*`）的 `summary` 带上 `volumeInfo`（`at` / `stale` / `error` / `letters` / `volumeErrors`）与 `missingVolumes`。
+
+判据：同一份数据前后两次发布一次成功、一次 `files: 0` + `noSource: N`（2026-12-01、2026-12-06 各一次），说明是单次读取抖动被当成了「没有源」，不是配置错。修好之后这种抖动只会让那一次变 `stale`，不会再把整批判成无源。
+
+回归用例：`tests/volume-letters.test.mjs`（映射/缺卷描述、「同一块盘换盘符仍解析」）、`tests/hostinfo-cache.test.mjs`（缓存复用、`force` 绕过、失败回退 stale、无历史值必抛、`allowStale: false` 必抛、single-flight、`reset`）。
+
 ### 4.3 服务端受控写入 API（新增，link/copy）
 
 建议 `POST /api/ufs/publish`，单次提交一个目标的一批文件；多目标由浏览器循环调用 N 次（互不影响）：
