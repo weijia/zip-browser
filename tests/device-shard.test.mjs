@@ -160,3 +160,34 @@ test('device-shard：还不知道自己是谁时不落盘，坏分片不影响�
   assert.equal(anonymous.shardPath(), null);
   assert.equal(group.files.size, 2, '没有主机上下文时一个文件都不新增');
 });
+test('device-shard：内容没变就不重写分片——面板上重复点同一条不会抬 mtime', async () => {
+  const group = fakeGroup();
+  const writes = [];
+  const writeFile = group.fs.writeFile;
+  group.fs.writeFile = async (path, text) => { writes.push(path); return writeFile(path, text); };
+
+  const ctx = { hostname: 'PC-A', machineId: 'AAAABBBB-CCCC', volumeIds: ['VOL-A'] };
+  const s = store.createDeviceRegistryStore({ readFs: () => group.fs, hostContext: ctx });
+  await s.init();
+  assert.equal(writes.length, 0, '刚 init 完什么都不该写');
+
+  s.upsert({ volumeId: 'VOL-A', serial: 'SNA', hostname: 'PC-A', drive: 'C' });
+  await s.flush();
+  assert.equal(writes.length, 1, '第一次真的变了，要写');
+  const first = group.files.get('/device-registry/pc-a-aaaabbbb.json');
+  assert.ok(first, '分片按主机上下文命名');
+
+  // 同样的输入再写一遍：内容一字不差，就不该再落盘，也不该再 flush 一次。
+  s.upsert({ volumeId: 'VOL-A', serial: 'SNA', hostname: 'PC-A', drive: 'C' });
+  await s.flush();
+  s.upsert({ volumeId: 'VOL-A', serial: 'SNA', hostname: 'PC-A', drive: 'C' });
+  await s.flush();
+  assert.equal(writes.length, 1, '内容没变就跳过 writeFile');
+  assert.equal(group.files.get('/device-registry/pc-a-aaaabbbb.json'), first, '文件内容原地不动');
+
+  // 真变了还是要写。
+  s.upsert({ volumeId: 'VOL-A', serial: 'SNA', hostname: 'PC-A', drive: 'E' });
+  await s.flush();
+  assert.equal(writes.length, 2, '盘符改了就得落盘');
+  assert.notEqual(group.files.get('/device-registry/pc-a-aaaabbbb.json'), first);
+});
