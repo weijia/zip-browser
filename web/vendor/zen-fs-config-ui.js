@@ -34024,7 +34024,19 @@ var ZenFSConfigUI = (() => {
    * 互相覆盖，远端根的 instanceId 便会反复变化，且全程绕开 claim / 冲突判定。
    * 所以这里固定排除，刷新墓碑排除表时也不得清掉。
    */
-  __publicField(_a9, "PERMANENT_SYNC_EXCLUSIONS", [GROUP_DESCRIPTOR_FILE3, BACKEND_MANIFEST_FILE]), _a9);
+  __publicField(_a9, "PERMANENT_SYNC_EXCLUSIONS", [
+    GROUP_DESCRIPTOR_FILE3,
+    BACKEND_MANIFEST_FILE,
+    // 冲突归档默认不参与内容同步。`.meta/conflicts/` 只是「冲突时另一方内容」
+    // 的本地备份，供人在本机查看/取回；跨设备搬运既浪费流量，又会在对端制造
+    // 新的「本地多出文件」冲突。旧的 `.meta/.conflicts/` 同理。
+    // 注意：删除账本（`.meta/tombstones`）与版本库（`.meta/versions`）必须继续
+    // 同步，否则删除会在其他设备复活。
+    CONFLICTS_DIR,
+    `${CONFLICTS_DIR}/`,
+    LEGACY_CONFLICTS_DIR,
+    `${LEGACY_CONFLICTS_DIR}/`
+  ]), _a9);
   function accountFingerprint(type, options) {
     const fields = getAccountFields(type);
     const payload = fields.map((f) => {
@@ -34864,8 +34876,10 @@ var ZenFSConfigUI = (() => {
         // 它的文档是另一端的真子集、mtime 又更新 —— 按 source-wins 会把另一端
         // 独有的条目整批抹掉。开启后按键取并集，条目级删除走文档的 `deleted` 账本。
         mergeStaleSubsetDocs: true,
-        // `.meta/` is intentionally NOT excluded: tombstones, versions and
-        // conflicts must sync, otherwise deletions resurrect on other devices.
+        // `.meta/` is intentionally NOT excluded: tombstones and versions must
+        // sync, otherwise deletions resurrect on other devices. Conflict archives
+        // (`.meta/conflicts`) are the exception — they stay local by default
+        // (see PERMANENT_SYNC_EXCLUSIONS).
         // 但要排除"当前墓碑指向的路径"（与配置组同一张表，实时生效）。
         filter: this.syncFilter,
         preSyncHook: async () => {
@@ -35503,7 +35517,15 @@ var ZenFSConfigUI = (() => {
    * 除墓碑外还固定排除 `.meta/group.json`：它是本组的同步身份，只允许身份流程
    * 写入；让普通内容同步搬它，等于让"谁最后写谁赢"决定组身份。
    */
-  __publicField(_a10, "PERMANENT_SYNC_EXCLUSIONS", [...CONFIG_ONLY_PREFIXES, GROUP_DESCRIPTOR_FILE3]), _a10);
+  __publicField(_a10, "PERMANENT_SYNC_EXCLUSIONS", [
+    ...CONFIG_ONLY_PREFIXES,
+    GROUP_DESCRIPTOR_FILE3,
+    // 与配置组一致：冲突归档是本地备份，默认不跨设备同步。
+    CONFLICTS_DIR,
+    `${CONFLICTS_DIR}/`,
+    LEGACY_CONFLICTS_DIR,
+    `${LEGACY_CONFLICTS_DIR}/`
+  ]), _a10);
   function toUint8Array22(raw) {
     if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
     if (raw instanceof Uint8Array) return raw;

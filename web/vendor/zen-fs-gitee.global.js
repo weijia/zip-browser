@@ -18735,6 +18735,15 @@ var ZenFSGitee = (() => {
     get autoInitializedEmptyRepo() {
       return this.autoInitialized;
     }
+    /**
+     * Whether the most recent `getTree()` returned a *partial* tree.
+     *
+     * Gitee sets `truncated: true` when the recursive listing exceeds its limit.
+     * The flag is surfaced separately instead of dropping the entries, because a
+     * partial tree still answers "what exists" for the paths it does contain —
+     * what it must never be used for is concluding that a path is *gone*.
+     */
+    lastTreeTruncated = false;
     static httpStatus(err2) {
       const msg = err2 instanceof Error ? err2.message : String(err2);
       const match = /Gitee API (\d+)/.exec(msg);
@@ -18847,17 +18856,20 @@ var ZenFSGitee = (() => {
     // -----------------------------------------------------------------------
     async getTree(recursive = true) {
       const treePath = (branch) => `/repos/${this.owner}/${this.repo}/git/trees/${branch}?recursive=${recursive ? 1 : 0}`;
+      const read2 = async (branch) => {
+        const data = await this.request(treePath(branch));
+        this.lastTreeTruncated = Boolean(data?.truncated);
+        return data?.tree || [];
+      };
       try {
-        const data = await this.request(treePath(this.currentBranch));
-        return data.tree || [];
+        return await read2(this.currentBranch);
       } catch (err2) {
         if (_GiteeAPI.httpStatus(err2) !== 404) throw err2;
         const state = await this.readRepoState();
         if (state.branchCount === 0) {
           await this.initializeEmptyRepository(state.defaultBranch);
           try {
-            const data = await this.request(treePath(this.currentBranch));
-            return data.tree || [];
+            return await read2(this.currentBranch);
           } catch (retryErr) {
             if (_GiteeAPI.httpStatus(retryErr) === 404) {
               throw new Error(
@@ -18871,8 +18883,7 @@ var ZenFSGitee = (() => {
         if (defaultBranch && defaultBranch !== this.branch) {
           log2.log(`\u6307\u5B9A\u5206\u652F '${this.branch}' \u4E0D\u5B58\u5728\uFF0C\u5DF2\u56DE\u843D\u5230\u9ED8\u8BA4\u5206\u652F '${defaultBranch}'`);
           this.resolvedBranch = defaultBranch;
-          const data = await this.request(treePath(defaultBranch));
-          return data.tree || [];
+          return await read2(defaultBranch);
         }
         log2.log(
           `\u6307\u5B9A\u5206\u652F '${this.branch}' \u4E0D\u5B58\u5728\uFF0C\u4E14\u6CA1\u6709\u53EF\u7528\u7684\u9ED8\u8BA4\u5206\u652F\uFF08\u4ED3\u5E93\u672A\u8FD4\u56DE default_branch\uFF09\uFF0C\u4FDD\u7559\u539F\u59CB\u9519\u8BEF`
@@ -19171,6 +19182,8 @@ var ZenFSGitee = (() => {
     }
   }
   var NO_SIDECAR_TTL_MS = 10 * 60 * 1e3;
+  var DEFAULT_INDEX_TTL_MS = 5e3;
+  var DEFAULT_SNAPSHOT_TTL_MS = 6e4;
   var GiteeFS = class extends IndexFS {
     api;
     /**
@@ -19190,6 +19203,26 @@ var ZenFSGitee = (() => {
     pending = Promise.resolve();
     options;
     initialized = false;
+    /** Timestamp (ms) of the last freshness probe. See `_ensureFresh()`. */
+    lastFreshCheckAt = 0;
+    /** In-flight freshness probe, so concurrent readers share one round-trip. */
+    refreshPromise = null;
+    /**
+     * Timestamp (ms) of the last local mutation (write / remove).
+     *
+     * A tree fetched while a local write was in flight may predate that write, so
+     * using it to prune the index would drop a path that the remote does have.
+     * `_reconcileIndexFromTree()` skips pruning in that window and lets the next
+     * cycle catch up.
+     */
+    lastLocalMutationAt = 0;
+    /**
+     * 最近一次整棵树拉取的缓存：多个 sync pair / 多次快照在同一 head 下只付一次
+     * `recursive=1`。任何「头变了」或「本地写过」都会让它失效（见 `_fetchTree`）。
+     */
+    treeCache = null;
+    /** 最近一次发现远端 head 变化的时刻（用于让更早的树缓存失效）。 */
+    headChangedAt = 0;
     /** Last known commit SHA of the configured branch (baseline for shouldSync). */
     lastCommitSha = null;
     // --- IndexedDB persistence for internal caches ---
@@ -19277,7 +19310,7 @@ var ZenFSGitee = (() => {
           fromSidecar: entry.fromSidecar ?? false
         });
       }
-      this.lastCommitSha = savedCommitSha ?? null;
+      this.setHead(savedCommitSha ?? null);
       log3.log(`IDB restore: ${shaEntries.length} SHAs, ${contentEntries.length} contents, ${mtimeEntries.length} mtime entries, commitSha=${this.lastCommitSha?.slice(0, 7) ?? "none"}`);
     }
     /**
@@ -19294,7 +19327,7 @@ var ZenFSGitee = (() => {
     async init() {
       if (this.initialized) return;
       await this.loadFromIDB();
-      const tree = await this.api.getTree(true);
+      const tree = await this._fetchTree(true);
       if (this.api.fellBackToDefaultBranch) {
         log3.log(
           `configured branch '${this.options.branch}' was not found; using default branch '${this.api.currentBranch}'`
@@ -19383,7 +19416,7 @@ var ZenFSGitee = (() => {
       }
       if (!this.lastCommitSha) {
         try {
-          this.lastCommitSha = await this.api.getLatestCommitSha();
+          this.setHead(await this.api.getLatestCommitSha());
           if (this.lastCommitSha) {
             this.commitShaStore.set("lastCommitSha", this.lastCommitSha).catch(() => {
             });
@@ -19394,6 +19427,179 @@ var ZenFSGitee = (() => {
       void this.deleteMetadataSidecars("/", tree).catch(() => {
       });
       this.initialized = true;
+      this.lastFreshCheckAt = Date.now();
+    }
+    // -------------------------------------------------------------------------
+    // Index maintenance
+    //
+    // `Index` is the single source of truth for `readdir` / `stat` / `exists`
+    // (`IndexFS.readdir` is `Object.keys(this.index.directoryEntries(path))`).
+    // It is therefore *not* a read cache — a stale entry is indistinguishable
+    // from a fact, and every consumer downstream treats it as one. Keeping it in
+    // step with the remote is this section's entire job.
+    // -------------------------------------------------------------------------
+    /**
+     * Register (or refresh) an index entry for `path`.
+     *
+     * `Index` extends `Map`, so `set()` is side-effect free; the hazard is the
+     * opposite one: replacing a live `Inode` object would strand any `File`
+     * handle still pointing at the old one. `Inode.update()` deliberately skips
+     * `ino` / `data` (`@zenfs/core` internal/inode.js), i.e. it is the sanctioned
+     * way to change metadata without changing identity. So: update in place when
+     * the entry exists, allocate a fresh one only when it does not.
+     */
+    _ensureIndexEntry(path, opts = {}) {
+      const existing = this.index.get(path);
+      if (existing) {
+        existing.update({ size: opts.size, mtimeMs: opts.mtimeMs });
+        return existing;
+      }
+      const id = this.index._alloc();
+      const inode = new Inode({
+        ino: id,
+        data: id + 1,
+        mode: opts.isDir ? S_IFDIR | 493 : S_IFREG | 420,
+        size: opts.size || 0,
+        uid: 0,
+        gid: 0,
+        nlink: 1,
+        atimeMs: Date.now(),
+        mtimeMs: opts.mtimeMs || Date.now(),
+        ctimeMs: Date.now(),
+        birthtimeMs: Date.now()
+      });
+      this.index.set(path, inode);
+      return inode;
+    }
+    /**
+     * Make sure every ancestor of `path` exists in the index as a directory.
+     *
+     * `Index.directoryEntries()` throws ENOENT when the directory's own inode is
+     * missing — registering `/a/b.txt` alone would still make `readdir('/a')`
+     * fail. Gitee creates directories implicitly when a file is committed, so any
+     * ancestor of a real file legitimately exists.
+     */
+    _ensureParentDirs(path) {
+      const parts = path.split("/").filter(Boolean);
+      let current = "";
+      for (let i = 0; i < parts.length - 1; i++) {
+        current += "/" + parts[i];
+        if (!this.index.has(current)) this._ensureIndexEntry(current, { isDir: true });
+      }
+    }
+    /**
+     * Bring the index in line with a freshly fetched tree.
+     *
+     * `tree` is the authoritative description of the remote, so this pass is
+     * where "remote changed" becomes visible to `readdir` / `stat`. It runs in two
+     * directions:
+     *   · add / update — every entry in the tree is registered, and a changed blob
+     *     SHA invalidates the cached content and mtime (mirrors `init()`);
+     *   · prune — index entries with no counterpart in the tree are dropped, which
+     *     is what makes a remote deletion visible.
+     *
+     * Pruning is refused when it would be unsound:
+     *   · `truncated` — the API returned a partial tree, so absence proves nothing;
+     *   · a local mutation landed after `requestedAt` — the tree predates it.
+     * Both cases self-correct on the next cycle.
+     */
+    _reconcileIndexFromTree(tree, requestedAt, truncated) {
+      const present = /* @__PURE__ */ new Set(["/"]);
+      for (const item of tree) {
+        const path = "/" + item.path;
+        const isDir = item.type === "tree";
+        present.add(path);
+        if (!isDir && sidecarToDataPath(item.path)) {
+          this.shaCache.set(path, item.sha);
+          continue;
+        }
+        this._ensureParentDirs(path);
+        this._ensureIndexEntry(path, {
+          isDir,
+          size: isDir ? void 0 : item.size || 0
+        });
+        if (isDir) continue;
+        const oldSha = this.shaCache.get(path);
+        if (oldSha === item.sha) continue;
+        this.shaCache.set(path, item.sha);
+        if (oldSha) {
+          this.contentCache.delete(path);
+          this._deleteContent(path);
+          this.mtimeCache.delete(path);
+          this._deleteMtime(path);
+        }
+      }
+      if (truncated) return;
+      if (this.lastLocalMutationAt >= requestedAt) return;
+      for (const path of [...this.index.keys()]) {
+        if (present.has(path)) continue;
+        this.index.delete(path);
+      }
+      for (const path of [...this.shaCache.keys()]) {
+        if (present.has(path)) continue;
+        if (sidecarToDataPath(path)) continue;
+        this.shaCache.delete(path);
+        this.contentCache.delete(path);
+        this.mtimeCache.delete(path);
+        this._deleteSha(path);
+        this._deleteContent(path);
+        this._deleteMtime(path);
+      }
+    }
+    /**
+     * Coalesced freshness probe. Called by the read paths before they answer from
+     * the index.
+     *
+     * One `getLatestCommitSha()` per TTL window: if the branch head moved, the tree
+     * is re-fetched and reconciled; otherwise the existing index is still valid and
+     * nothing else happens. Concurrent callers share the in-flight probe, so a
+     * burst of `stat()`s costs one request.
+     */
+    async _ensureFresh() {
+      const ttl = this.options.indexTtlMs ?? DEFAULT_INDEX_TTL_MS;
+      if (Date.now() - this.lastFreshCheckAt < ttl) return;
+      if (this.refreshPromise) return this.refreshPromise;
+      this.lastFreshCheckAt = Date.now();
+      this.refreshPromise = (async () => {
+        try {
+          const head = await this.api.getLatestCommitSha();
+          if (!head) return;
+          if (head === this.lastCommitSha) return;
+          this.setHead(head);
+          const requestedAt = Date.now();
+          const tree = await this._fetchTree(true);
+          this._reconcileIndexFromTree(tree, requestedAt, this.api.lastTreeTruncated);
+          this.commitShaStore.set("lastCommitSha", head).catch(() => {
+          });
+        } catch {
+        } finally {
+          this.refreshPromise = null;
+        }
+      })();
+      return this.refreshPromise;
+    }
+    /** 记录 shouldSync 基线；头变了就让更早的树缓存失效。 */
+    setHead(next) {
+      if (next !== this.lastCommitSha) this.headChangedAt = Date.now();
+      this.lastCommitSha = next;
+    }
+    /**
+     * 取整棵树：TTL 内、且「头没变、本地没写过」时复用上一次的结果。
+     *
+     * 复用条件里那两个时间戳就是正确性边界：
+     *  - 头变了（别的设备提交）→ 旧树描述的不是当前远端，必须重拉；
+     *  - 本地写过 → 旧树里没有我们刚写的文件，重拉才能让快照包含它。
+     * 只要两条都不成立，同一份树在多个 sync pair / 多轮快照之间是等价的。
+     */
+    async _fetchTree(force = false) {
+      const ttl = this.options.snapshotTtlMs ?? DEFAULT_SNAPSHOT_TTL_MS;
+      const cached = this.treeCache;
+      if (!force && cached && Date.now() - cached.at < ttl && cached.at > this.headChangedAt && cached.at > this.lastLocalMutationAt) {
+        return cached.tree;
+      }
+      const tree = await this.api.getTree(true);
+      this.treeCache = { tree, at: Date.now() };
+      return tree;
     }
     /**
      * Preload all file contents into memory cache.
@@ -19452,6 +19658,7 @@ var ZenFSGitee = (() => {
     }
     // --- Remove ---
     async remove(path) {
+      this.lastLocalMutationAt = Date.now();
       const sidecarPath = mtimePathFor(path);
       const dataSha = this.shaCache.get(path);
       const sidecarSha = this.shaCache.get(sidecarPath);
@@ -19475,6 +19682,7 @@ var ZenFSGitee = (() => {
       await this.dropKeepIfDirBecameEmpty(path);
     }
     removeSync(path) {
+      this.lastLocalMutationAt = Date.now();
       const sidecarPath = mtimePathFor(path);
       const dataSha = this.shaCache.get(path);
       const sidecarSha = this.shaCache.get(sidecarPath);
@@ -19558,10 +19766,9 @@ var ZenFSGitee = (() => {
       merged.set(data, offset);
       const writeContent = merged.length === 0 ? new TextEncoder().encode("\n") : merged;
       const effectiveMtime = mtimeMs ?? Date.now();
-      const inode = this.index.get(path);
-      if (inode) {
-        inode.update({ mtimeMs: effectiveMtime, size: writeContent.length });
-      }
+      this.lastLocalMutationAt = Date.now();
+      this._ensureParentDirs(path);
+      this._ensureIndexEntry(path, { size: writeContent.length, mtimeMs: effectiveMtime });
       const baseName = path.slice(path.lastIndexOf("/") + 1);
       const isMetaPath = isMetadataSidecarToDelete(baseName);
       const sha = this.shaCache.get(path) ?? (isMetaPath ? await this.ensureSha(path) : void 0);
@@ -19596,10 +19803,9 @@ var ZenFSGitee = (() => {
       this.contentCache.set(path, writeContent);
       this._persistContent(path, writeContent);
       const effectiveMtime = mtimeMs ?? Date.now();
-      const inode = this.index.get(path);
-      if (inode) {
-        inode.update({ mtimeMs: effectiveMtime, size: writeContent.length });
-      }
+      this.lastLocalMutationAt = Date.now();
+      this._ensureParentDirs(path);
+      this._ensureIndexEntry(path, { size: writeContent.length, mtimeMs: effectiveMtime });
       const sha = this.shaCache.get(path);
       const baseName = path.slice(path.lastIndexOf("/") + 1);
       const isMetaPath = isMetadataSidecarToDelete(baseName);
@@ -19696,19 +19902,77 @@ var ZenFSGitee = (() => {
       return void 0;
     }
     /**
-     * Override base `writeFile` so an optional `{ mtime }` option is forwarded
-     * to `write()` and persisted in the `.mtime` sidecar. This is what makes
-     * cross-backend mtime preservation actually take effect when the sync
-     * engine writes through `writeFile({ mtime })` (e.g. via CachedFileSystem
-     * + adapter), not only through `writeFileWithMtime`.
+     * 整份替换：一次 Contents API 调用写入**完整**内容（契约 §3.1）。
+     *
+     * 不能退化成 `write(path, buf, 0)`：`write` 是 offset 语义，会用
+     * `Math.max(existing.length, offset + data.length)` 合并（见上方 `write()`），
+     * 内容变短时旧尾巴留在远端。同实例因为 `touch({size})` 把 inode 改小、
+     * `read` 又按 `stat.size` 截取，所以看不出来；冷启动 / 另一实例重新从远端
+     * 拉取时才暴露成"新内容 + 旧尾巴"。
+     *
+     * 远端不需要预先建目录（Git 没有目录对象，`mkdir()` 也不写 `.keep`，Contents
+     * API 会隐式创建前缀），但本地索引必须登记，否则 `readdir` / `stat` 看不到
+     * 刚写完的文件（该事故见上方 `write()` 里的注释）。
+     */
+    async replaceFile(path, data, mtimeMs) {
+      const source = typeof data === "string" ? new TextEncoder().encode(data) : data;
+      const content = new Uint8Array(source);
+      const effectiveMtime = mtimeMs ?? Date.now();
+      const remoteContent = content.length === 0 ? new TextEncoder().encode("\n") : content;
+      const existedInIndex = this.index.has(path);
+      const previous = this.contentCache.get(path);
+      this.lastLocalMutationAt = Date.now();
+      this._ensureParentDirs(path);
+      this._ensureIndexEntry(path, { size: content.length, mtimeMs: effectiveMtime });
+      const knownSha = this.shaCache.get(path) ?? (existedInIndex ? await this.ensureSha(path) : void 0);
+      if (!(knownSha && previous && bytesEqual(previous, remoteContent))) {
+        const newSha = knownSha ? await this.api.updateFile(path, remoteContent, knownSha, `Update ${path}`) : await this.api.createFile(path, remoteContent, `Create ${path}`);
+        this.shaCache.set(path, newSha);
+        this._persistSha(path, newSha);
+      }
+      this.contentCache.set(path, remoteContent);
+      this._persistContent(path, remoteContent);
+      if (!this.options.useCommitTimeAsMtime) {
+        await this.writeMtimeSidecar(path, effectiveMtime);
+      }
+      if (path !== ".keep" && !sidecarToDataPath(path)) {
+        await this.dropKeepPlaceholder(path);
+      }
+    }
+    /**
+     * Override base `writeFile`: 整份替换 + 可选 `{ mtime }` 持久化到 `.mtime`
+     * sidecar（跨后端同步靠它，而不是 Gitee 的提交时间）。
      */
     async writeFile(path, data, options) {
-      const buf = typeof data === "string" ? new TextEncoder().encode(data) : data;
-      await this.write(path, buf, 0, options?.mtime);
+      await this.replaceFile(path, data, options?.mtime);
     }
     writeFileSync(path, data, options) {
-      const buf = typeof data === "string" ? new TextEncoder().encode(data) : data;
-      this.writeSync(path, buf, 0, options?.mtime);
+      const source = typeof data === "string" ? new TextEncoder().encode(data) : data;
+      const content = new Uint8Array(source);
+      const effectiveMtime = options?.mtime ?? Date.now();
+      const remoteContent = content.length === 0 ? new TextEncoder().encode("\n") : content;
+      const previous = this.contentCache.get(path);
+      const sha = this.shaCache.get(path);
+      const baseName = path.slice(path.lastIndexOf("/") + 1);
+      const isMetaPath = isMetadataSidecarToDelete(baseName);
+      this.lastLocalMutationAt = Date.now();
+      this._ensureParentDirs(path);
+      this._ensureIndexEntry(path, { size: content.length, mtimeMs: effectiveMtime });
+      this.contentCache.set(path, remoteContent);
+      this._persistContent(path, remoteContent);
+      this._queue(
+        (async () => {
+          if (sha && previous && bytesEqual(previous, remoteContent)) return;
+          const effectiveSha = sha ?? (isMetaPath ? await this.ensureSha(path) : void 0);
+          const newSha = effectiveSha ? await this.api.updateFile(path, remoteContent, effectiveSha, `Update ${path}`) : await this.api.createFile(path, remoteContent, `Create ${path}`);
+          this.shaCache.set(path, newSha);
+          this._persistSha(path, newSha);
+        })().catch(() => {
+        })
+      );
+      if (!this.options.useCommitTimeAsMtime) {
+        this.writeMtimeSidecarSync(path, effectiveMtime);
+      }
     }
     // --- Sync ---
     async sync() {
@@ -19732,6 +19996,7 @@ var ZenFSGitee = (() => {
      * calls for unchanged files.
      */
     async stat(path) {
+      await this._ensureFresh();
       const inode = await super.stat(path);
       if ((inode.mode & S_IFREG) !== S_IFREG) return inode;
       const currentSha = this.shaCache.get(path);
@@ -19867,10 +20132,8 @@ var ZenFSGitee = (() => {
       } else {
         log3.warn(`writeFileWithMtime: refusing to write nested mtime sidecar for ${path} (already a .mtime sidecar)`);
       }
-      const inode = this.index.get(path);
-      if (inode) {
-        inode.update({ mtimeMs, size: content.length });
-      }
+      this._ensureParentDirs(path);
+      this._ensureIndexEntry(path, { size: content.length, mtimeMs });
       this.noSidecarCache.delete(path);
       const dataSha = this.shaCache.get(path);
       if (dataSha) {
@@ -19955,8 +20218,10 @@ var ZenFSGitee = (() => {
      */
     async createSnapshot(root, filter) {
       try {
-        const tree = await this.api.getTree(true);
+        const requestedAt = Date.now();
+        const tree = await this._fetchTree();
         const snapshot = /* @__PURE__ */ new Map();
+        this._reconcileIndexFromTree(tree, requestedAt, this.api.lastTreeTruncated);
         const sidecarByData = /* @__PURE__ */ new Map();
         for (const item of tree) {
           if (item.type === "tree") continue;
@@ -20075,6 +20340,7 @@ var ZenFSGitee = (() => {
     // calling mkdir on the target (not by syncing the placeholder).
     // ---------------------------------------------------------------------
     async readdir(path) {
+      await this._ensureFresh();
       const names = await super.readdir(path);
       return names.filter((n) => n !== ".keep" && !n.endsWith(".mtime"));
     }
@@ -20195,7 +20461,7 @@ var ZenFSGitee = (() => {
     */
     async pruneOrphanedMtimeSidecars(root = "/") {
       const normalizedRoot = root === "/" ? "" : root.replace(/^\/+|\/+$/g, "");
-      const tree = await this.api.getTree(true);
+      const tree = await this._fetchTree();
       const allDataPaths = /* @__PURE__ */ new Set();
       const sidecarItems = [];
       for (const item of tree) {
@@ -20254,7 +20520,7 @@ var ZenFSGitee = (() => {
     */
     async deleteMetadataSidecars(root = "/", preloadedTree) {
       const normalizedRoot = root === "/" ? "" : root.replace(/^\/+|\/+$/g, "");
-      const tree = preloadedTree ?? await this.api.getTree(true);
+      const tree = preloadedTree ?? await this._fetchTree();
       const allDataPaths = /* @__PURE__ */ new Set();
       for (const item of tree) {
         if (item.type === "tree") continue;
@@ -20328,7 +20594,7 @@ var ZenFSGitee = (() => {
         const remoteSha = await this.api.getLatestCommitSha();
         if (!remoteSha) return true;
         if (remoteSha === this.lastCommitSha) return false;
-        this.lastCommitSha = remoteSha;
+        this.setHead(remoteSha);
         this.commitShaStore.set("lastCommitSha", remoteSha).catch(() => {
         });
         return true;
@@ -20347,7 +20613,9 @@ var ZenFSGitee = (() => {
       repo: { type: "string", required: true },
       branch: { type: "string", required: false },
       baseUrl: { type: "string", required: false },
-      useCommitTimeAsMtime: { type: "boolean", required: false }
+      useCommitTimeAsMtime: { type: "boolean", required: false },
+      indexTtlMs: { type: "number", required: false },
+      snapshotTtlMs: { type: "number", required: false }
     },
     isAvailable() {
       return typeof globalThis.fetch === "function";
