@@ -5,12 +5,17 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { VOLUME_MARKER, readMarker } from './volume-marker.js';
 
 export const IS_POSIX = process.platform !== 'win32';
 export const PATH_STYLE = IS_POSIX ? 'posix' : 'windows';
 
-/** 卷身份标记文件名，与 dir-struct-gen 保持一致（只读，不写）。 */
-export const VOLUME_MARKER = '.dir-struct-id';
+/**
+ * 卷身份标记文件名。
+ * 具体位置解析（盘根 → codes → archive）与读写都在 volume-marker.js；
+ * 这里只做再导出，避免两处各写一份候选顺序。
+ */
+export { VOLUME_MARKER };
 const VOLUME_ID_RE = /^[0-9a-fA-F-]{8,}$/;
 
 // POSIX 侧默认可浏览的根。Android/Termux 下 /storage/emulated/0 需要先
@@ -41,15 +46,11 @@ export function withinRoots(abs, roots) {
   return roots.some((root) => target === root || target.startsWith(root === '/' ? '/' : `${root}/`));
 }
 
-/** 只读卷根的标记文件，取不到返回 null。 */
+/** 只读卷根的标记文件（盘根 → codes → archive），取不到返回 null。 */
 export function readVolumeMarker(root) {
   if (!root) return null;
-  try {
-    const value = String(fs.readFileSync(path.join(root, VOLUME_MARKER), 'utf8')).trim();
-    return VOLUME_ID_RE.test(value) ? value : null;
-  } catch {
-    return null;
-  }
+  const marker = readMarker(root);
+  return VOLUME_ID_RE.test(String(marker.id || '')) ? marker.id : null;
 }
 
 /** 路径错误：由调用方（fs-service）包成 HttpError，保持原有 400 语义。 */

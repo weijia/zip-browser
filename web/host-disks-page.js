@@ -579,6 +579,9 @@ export function hostDisksPageModel({
     error: '',
     notes: [...notes],
     sources: sources || null,
+    // 本机盘符 → 身份来源（marker:root / marker:codes / marker:archive / serial）。
+    // 空对象表示这份 hostInfo 没带来源（老接口），页面上就不显示来源徽标。
+    volumeSources: hostInfo?.volumeSources || {},
     stats,
     hosts: hostRows,
     disks: diskRows,
@@ -1056,6 +1059,31 @@ export function diskAssignEntryOf({ target = '', serial = '', model = '', hostna
   };
 }
 
+/** 身份来源 → 人话。服务端给的 via 是 marker:root / marker:codes / marker:archive / serial。 */
+export function identityViaLabel(via) {
+  const value = String(via || '').trim();
+  if (value === 'marker:root') return '盘根标记';
+  if (value === 'marker:codes') return 'codes 子目录标记';
+  if (value === 'marker:archive') return 'archive 子目录标记';
+  if (value === 'serial') return '卷序列号';
+  return '';
+}
+
+/**
+ * 「身份来源」只对本机卷行有意义：别的机器上的卷，本机既读不到标记也写不了。
+ * 老接口不带 volumeSources 时返回 show:false，页面上就不渲染这一块（不编一个来源）。
+ */
+export function identityOfRow(view, row) {
+  const empty = { show: false, letter: '', via: '', label: '' };
+  if (!row || row.kind !== 'volume') return empty;
+  const letter = String(row.drive || '').replace(/:$/, '').trim().toUpperCase();
+  if (!/^[A-Z]$/.test(letter)) return empty;
+  const via = String((view?.volumeSources || {})[letter] || '');
+  const label = identityViaLabel(via);
+  if (!label) return { ...empty, letter, via };
+  return { show: true, letter, via, label };
+}
+
 function storagesSpec(view) {
   const rows = Array.isArray(view.storages) ? view.storages : [];
   if (!rows.length) {
@@ -1117,11 +1145,17 @@ function storagesSpec(view) {
         </div>
       </div>`;
   };
-  const body = `${filterBar}<div class="hd-store-list">${rows.map((row) => `<div class="hd-store-wrap" data-hd-store data-hd-store-row data-hd-name="${esc([
-    row.label, row.drive, row.volumeId, row.hostname, row.disk?.serial, row.disk?.model, row.dir,
-  ].filter(Boolean).join(' '))}" data-hd-tags="${esc((row.tags || []).join(' '))}">
+  const body = `${filterBar}<div class="hd-store-list">${rows.map((row) => {
+    const ident = identityOfRow(view, row);
+    const identBadge = ident.show
+      ? `<span class="hd-row-id" title="卷身份读自${esc(ident.label)}；子目录标记随目录存在，删掉目录就失效">身份：${esc(ident.label)}</span>`
+        + `<button type="button" class="hd-id-btn" data-action="hd-volume-marker" data-letter="${esc(ident.letter)}">身份标记…</button>`
+      : '';
+    return `<div class="hd-store-wrap" data-hd-store data-hd-store-row data-hd-name="${esc([
+      row.label, row.drive, row.volumeId, row.hostname, row.disk?.serial, row.disk?.model, row.dir,
+    ].filter(Boolean).join(' '))}" data-hd-tags="${esc((row.tags || []).join(' '))}">
       <div class="hd-store hd-band-${row.band}" data-kind="${row.kind}"${row.dir ? ` data-dir="${esc(row.dir)}"` : ''}${row.volumeId ? ` data-volume="${esc(row.volumeId)}"` : ''}>
-        <div class="hd-store-name"><b>${esc(row.label)}</b><span class="hd-tag${row.kind === 'net' ? ' net' : ''}">${esc(row.tag)}</span>${row.local ? '<span class="hd-row-local">本机</span>' : ''}${row.kind === 'volume' && row.disk
+        <div class="hd-store-name"><b>${esc(row.label)}</b><span class="hd-tag${row.kind === 'net' ? ' net' : ''}">${esc(row.tag)}</span>${row.local ? '<span class="hd-row-local">本机</span>' : ''}${identBadge}${row.kind === 'volume' && row.disk
     ? `<span class="hd-row-disk" data-hd-row-disk="${esc(row.disk.serial || row.disk.model || row.disk.deviceId || '')}">盘 ${esc(row.disk.serial || row.disk.model || row.disk.deviceId || '未命名')}${row.disk.manual ? ' · 手建' : ''}</span>` : ''}</div>
         <div class="hd-store-meta">${esc([
           capacityText(row),
@@ -1135,7 +1169,8 @@ function storagesSpec(view) {
       ${storageMetaHtml(row)}
       ${assignBlock(row)}
       ${detailHtml(view, row, row.kind === 'net' ? [] : diskExtraFields(row))}
-    </div>`).join('')}</div>
+    </div>`;
+  }).join('')}</div>
     <p class="tier-note" data-hd-store-empty hidden>没有匹配的存储：换个名字，或者把标签调回「全部标签」。</p>
     <p class="tier-note">卷与网盘在同一张清单里：网盘没有盘符、容量靠手填，所以「剩多少」能算才算，算不出来写「?」。
     点任意一行展开详情：数据来源、上报时间与记录里的全部字段；改名入口在下面的块与完整面板。

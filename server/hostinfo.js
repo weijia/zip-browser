@@ -5,8 +5,10 @@
 // readVolumeId() 逻辑（标记文件优先，回退卷序列号），这里保持一致，否则本工具
 // 导出的 file-tags 会挂到另一把 key 上、读取侧命中不到。
 //
-// 与 dir-struct-gen 的差别：本程序是只读浏览器，**绝不写 .dir-struct-id**。
-// 盘根没有标记文件时回退卷序列号；两者都取不到时返回 null，由前端回退 <host>::<盘符>。
+// 与 dir-struct-gen 的差别：本程序的读接口（GET /api/hostinfo、/api/drives）绝不写标记，
+// 写入只发生在显式动作 POST /api/volume-marker 里（见 volume-marker.js）。
+// 标记位置为三级：盘根 → codes → archive，都没有才回退卷序列号；
+// 两者都取不到时返回 null，由前端回退 <host>::<盘符>。
 
 import os from 'node:os';
 import fs from 'node:fs';
@@ -14,10 +16,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { listDrives } from './fs-service.js';
-import { IS_POSIX } from './platform.js';
+import { IS_POSIX, VOLUME_MARKER } from './platform.js';
+import { readMarker } from './volume-marker.js';
 
-export const VOLUME_MARKER = '.dir-struct-id';
-const ID_RE = /^[0-9a-fA-F-]{8,}$/;
+export { VOLUME_MARKER };
 
 /** Windows 卷序列号（vol / fsutil），与 dir-struct-gen getVolumeSerial 同口径。 */
 function volumeSerial(root) {
@@ -51,16 +53,15 @@ function volumeSerial(root) {
 }
 
 /**
- * 只读：优先标记文件，其次卷序列号。
+ * 只读：优先标记文件（盘根 → codes → archive），其次卷序列号。
  * 返回 { id, via, error }，让上层能区分「这个盘没有身份」和「这次没读出来」——
  * 后者要沿用上次成功值，不能当成空。
+ * via = `marker:root|marker:codes|marker:archive|serial`，页面据此显示身份来源。
  */
 export function readVolumeIdDetailed(root) {
   if (!root) return { id: null, via: null, error: '没有盘符' };
-  try {
-    const existing = fs.readFileSync(path.join(root, VOLUME_MARKER), 'utf8').trim();
-    if (ID_RE.test(existing)) return { id: existing, via: 'marker', error: '' };
-  } catch { /* 盘根没有标记文件 */ }
+  const marker = readMarker(root);
+  if (marker.id) return { id: marker.id, via: marker.via, error: '', path: marker.path };
   const serial = volumeSerial(root);
   if (serial) return { id: serial, via: 'serial', error: '' };
   return { id: null, via: null, error: '卷序列号读不出（vol / fsutil 均失败或超时）' };
@@ -327,19 +328,31 @@ async function readVolumes() {
   const at = Date.now();
   const drives = await listDrives().catch(() => []);
   const previous = volumesCache.value || {};
+  const previousSources = volumesCache.sources || {};
   const volumes = {};
+  const sources = {};
   const errors = [];
   let stale = false;
   for (const drive of drives) {
     const letter = String(drive?.letter || '').toUpperCase();
     if (!/^[A-Z]$/.test(letter)) continue;
     const detail = readVolumeIdDetailed(`${letter}:\\`);
-    if (detail.id) { volumes[letter] = detail.id; continue; }
+    if (detail.id) {
+      volumes[letter] = detail.id;
+      // 身份从哪来：marker:root / marker:codes / marker:archive / serial。
+      // 页面上要能让用户看到「这块盘的 ID 是从子目录标记读到的」，所以单独带一份。
+      sources[letter] = detail.via || '';
+      continue;
+    }
     errors.push({ letter, reason: detail.error || '读不到卷身份' });
     // 盘还枚举得到、只是这次读不出身份：保留上次成功值，别把「不知道」当成「没有」。
-    if (previous[letter]) { volumes[letter] = previous[letter]; stale = true; }
+    if (previous[letter]) {
+      volumes[letter] = previous[letter];
+      sources[letter] = previousSources[letter] || '';
+      stale = true;
+    }
   }
-  return { at, value: volumes, errors, stale };
+  return { at, value: volumes, sources, errors, stale };
 }
 
 export async function getHostInfo() {
@@ -360,7 +373,8 @@ export async function getHostInfo() {
     machineId: getMachineId(),
     pathStyle: 'windows',
     volumes,
-    // 卷身份是缓存值：卷 ID 几乎不变，变的是它挂在哪个盘符上。
+    // 每个盘符的身份来源（marker:root / marker:codes / marker:archive / serial）。
+    volumeSources: snapshot.sources || {},
     // volumesAt 是这份映射的采样时刻；volumesStale 表示其中有盘沿用了上次的成功值。
     volumesAt: snapshot.at,
     volumesStale: snapshot.stale,

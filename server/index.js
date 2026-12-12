@@ -26,6 +26,7 @@ import { handleContent } from './content.js';
 import { handleThumb } from './thumb.js';
 import { getVersionInfo } from './version.js';
 import { getHostInfo } from './hostinfo.js';
+import { applyMarkerChange, markerPreflight } from './volume-marker-api.js';
 import { trashPaths, rmdirEmptyDirs } from './trash-service.js';
 import {
   readCache, saveEntry as saveDriveEntry, updateEntry as updateDriveEntry,
@@ -222,6 +223,28 @@ async function handleApi(req, res, url) {
   // v2 清单导出需要主机名与盘稳定身份（浏览器拿不到，且不允许写盘）。
   if (req.method === 'GET' && pathname === '/api/hostinfo') {
     return json(res, 200, await getHostInfo());
+  }
+
+  // 卷身份标记：preflight 只读（身份现状 + 候选标记 + 为什么某个位置写不进），
+  // 写走 POST，必须 confirm:true。读路径永不补写——标记属于「盘是谁」，
+  // 顺手生成会把一块有历史的盘改到一个新身份上，旧标签全部失配。
+  if (req.method === 'GET' && pathname === '/api/volume-marker/preflight') {
+    return json(res, 200, await markerPreflight({
+      letter: url.searchParams.get('letter'),
+      deep: url.searchParams.get('deep') !== '0',
+      maxDepth: Number(url.searchParams.get('maxDepth')) || undefined,
+      occupied: url.searchParams.get('occupied') === '1',
+    }));
+  }
+  if (req.method === 'POST' && pathname === '/api/volume-marker') {
+    const body = await readJson(req);
+    return json(res, 200, await applyMarkerChange({
+      letter: body.letter,
+      action: body.action,
+      value: body.value,
+      confirm: body.confirm === true,
+      note: typeof body.note === 'string' ? body.note.slice(0, 200) : '',
+    }));
   }
 
   if (req.method === 'GET' && pathname === '/api/list') {

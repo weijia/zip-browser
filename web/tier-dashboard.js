@@ -19,6 +19,8 @@ import { loadStorageMeta, saveStorageMeta, parseTags } from './storage-meta-stor
 import { loadVolumeDiskMap, saveVolumeDiskMap } from './volume-disk-map-store.js';
 import { hostDisksPageModel, renderHostDisksPageHtml, hostDisksPageSidebar, diskAssignEntryOf, HOST_DISKS_FOLD_KEY, readFoldState, serializeFoldState } from './host-disks-page.js';
 import { createDeviceRegistryStore } from './device-registry-store.js';
+import { openVolumeMarkerDialog } from './volume-marker-view.js';
+import { collectMarkerUsage } from './volume-marker-usage.js';
 import { composeTierView, resolveNodeTags, fileKeyForNode, matrixModel, subtreeGroups, layoutModel, volumeAbsolutePath, tierOfDisk } from './tier-model.js';
 import {
   runCopyAction,
@@ -245,6 +247,34 @@ export function initTierDashboard(options = {}) {
             ? `已保存「${label}」的标签 / 笔记（写回数据组）`
             : `「${label}」的标签只存在本机：${res.error}`, !res.saved);
         }
+      }).catch((error) => {
+        if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
+      });
+      return;
+    }
+    // 卷身份标记：只对本机卷行出现。打开抽屉读事实（preflight），写入由抽屉里逐个确认。
+    const markerEntry = event.target?.closest?.('[data-action="hd-volume-marker"]');
+    if (markerEntry) {
+      event.preventDefault();
+      const letter = markerEntry.getAttribute('data-letter') || '';
+      openVolumeMarkerDialog({
+        letter,
+        api: hooks.api,
+        status: hooks.status,
+        // 写完只更这一个盘符的来源徽标再重画，不重拉遥测：身份变了，别的行没变。
+        onChanged: ({ letter: changed, via }) => {
+          if (!hostDisksPageView || !changed) return;
+          hostDisksPageView = {
+            ...hostDisksPageView,
+            volumeSources: { ...(hostDisksPageView.volumeSources || {}), [changed]: via || '' },
+          };
+          paintHostDisksPage(hostDisksPageView);
+        },
+        // 名下记录在数据同步组里：抽屉出来后再数，读不到就由抽屉自己写原因。
+        loadUsage: (volumeIds) => {
+          const connected = getConnectedFs();
+          return collectMarkerUsage({ connected, volumeIds });
+        },
       }).catch((error) => {
         if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
       });
