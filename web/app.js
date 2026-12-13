@@ -29,7 +29,7 @@ import {
   addHiddenDirName, removeHiddenDirName, resetHiddenDirs,
 } from './hidden-dirs.js';
 import { copyViewState, initCopyView, refreshCopyView, setLegacyCopyRefs } from './copy-view.js';
-import { readAllCopyRecords, appendCopyRecords, makeDeclaredCopyRecord } from './copy-store.js';
+import { readAllCopyRecords, appendCopyRecords, makeBoundCopyRecord } from './copy-store.js';
 import { readCopiesAll } from './copies-lookup.js';
 import { sanitizeCopyRefs } from './manifest-selection.js';
 import { configureBackfillIO, runBackfill, showBackfillReport } from './copies-backfill.js';
@@ -1497,13 +1497,15 @@ async function openUfsDirCopies() {
 }
 
 /**
- * 把「UFS 快照里已有一份同名文件」写成声明型副本记录（status: linked，不算内容 hash）。
+ * 把「UFS 快照里已有一份同名文件」绑成本机文件的副本。
  *
- * 引用（selection.json / file-copy-refs）只说明「这个本机文件在某份 bundle 里有快照」；
- * 副本账要的是「哪份内容 → 落在哪个目标卷的哪个路径」。bundle 首行的 source 给了目标卷与基准目录，
- * 节点 rel 是相对 bundle 根，拼起来就是远端路径。算不出卷的（zip 源、盘符对不上卷）只留引用不写账。
+ * 绑定就是把远端那份认到本地这份头上，所以记录就是一条正常副本记录：fileKey 是本机文件、
+ * contentHash 是这份文件的 hash（远端的跟它一样，不用再去算远端）、status = skipped（远端已有）。
+ * 只额外留 `declared: true` + `source: 'ufs'` 两个标记，页面上写「绑定」。
+ *
+ * hash 先看快照节点（+UFS 时算过就有），没有就现算本地这份文件——只读本地，不碰远端。
  */
-async function writeDeclaredUfsCopies(rows, bundleMeta = null) {
+async function writeBoundUfsCopies(rows, bundleMeta = null) {
   const connected = getConnectedFs();
   if (!connected?.fp || !bundleMeta?.source) return { written: 0, targets: 0, reason: '没有可用的数据同步组或 bundle 信息' };
 
@@ -1524,37 +1526,40 @@ async function writeDeclaredUfsCopies(rows, bundleMeta = null) {
   }
   if (!base) return { written: 0, targets: 0, reason: `bundle 来源是 ${source.kind || '未知'}，对不上卷` };
 
-  const groups = new Map();
+  const list = Array.isArray(rows) ? rows : [];
+  const records = [];
   let skipped = 0;
-  for (const row of Array.isArray(rows) ? rows : []) {
+  for (let index = 0; index < list.length; index += 1) {
+    const row = list[index];
     const local = await localVolumeForPath(row.localPath).catch(() => null);
     if (!local) { skipped += 1; continue; }
-    const remotePath = [base.rel, row.rel].filter((part) => part !== '').join('/');
-    const record = makeDeclaredCopyRecord({
+    let hash = String(row.hash || row.node?.hash || '').trim();
+    if (!hash) {
+      if (list.length > 1) status(`正在算本地 hash ${index + 1}/${list.length}：${row.localName}`);
+      const stat = await hashUfsFile(row.localPath, { hash: true }).catch(() => null);
+      hash = String(stat?.hash || '').trim();
+    }
+    const record = makeBoundCopyRecord({
       fileKey: `vol:${local.volumeId}/${local.rel}`,
+      contentHash: hash,
       targetId: base.targetId,
       targetKind: base.targetKind,
-      remotePath,
+      remotePath: [base.rel, row.rel].filter((part) => part !== '').join('/'),
       size: row.node?.size ?? row.localSize,
       publishedAt: Date.now(),
       source: 'ufs',
-      snapshotHash: row.hash || row.node?.hash || '',
     });
     if (!record) { skipped += 1; continue; }
-    if (!groups.has(base.targetId)) groups.set(base.targetId, []);
-    groups.get(base.targetId).push(record);
+    records.push(record);
   }
 
-  let written = 0;
-  for (const [targetId, records] of groups) {
-    try {
-      await appendCopyRecords(connected, { targetId, records, host: 'pc' });
-      written += records.length;
-    } catch (err) {
-      return { written, targets: groups.size, skipped, error: err?.message || String(err) };
-    }
+  if (!records.length) return { written: 0, targets: 0, skipped };
+  try {
+    await appendCopyRecords(connected, { targetId: base.targetId, records, host: 'pc' });
+  } catch (err) {
+    return { written: 0, targets: 1, skipped, error: err?.message || String(err) };
   }
-  return { written, targets: groups.size, skipped };
+  return { written: records.length, targets: 1, skipped };
 }
 
 /** 把选中的 UFS 快照写成副本引用：本地状态一次写完，file-list 分片只 patch 一次。 */
@@ -1595,27 +1600,25 @@ async function saveUfsCopyRefs(rows, bundleLabel = '', bundleMeta = null) {
   }
   selectionStore.set('copies', state);
   refreshCopyBadges();
-  let declared = null;
+  let bound = null;
   try {
-    declared = await writeDeclaredUfsCopies(accepted, bundleMeta);
+    bound = await writeBoundUfsCopies(accepted, bundleMeta);
   } catch (err) {
-    declared = { written: 0, error: err?.message || String(err) };
+    bound = { written: 0, error: err?.message || String(err) };
   }
-  const declaredText = declared?.written
-    ? `，副本账登记 ${declared.written} 条声明副本（未核对 hash）`
-    : '';
+  const boundText = bound?.written ? `，副本账记为绑定 ${bound.written} 条` : '';
   try {
     const result = await patchCopyRefs(state);
-    status(`已加 ${added} 条 UFS 副本引用${declaredText}${skipped ? `，跳过 ${skipped} 条` : ''}`
+    status(`已加 ${added} 条 UFS 副本引用${boundText}${skipped ? `，跳过 ${skipped} 条` : ''}`
       + (result?.reason ? `；远端未更新（${result.reason}）` : ` · 回写 ${result?.patched || 0} 份文件列表片`));
   } catch (err) {
     status(`副本引用已保存在本机，但回写失败：${err.message}`, true);
   }
-  if (declared?.written) refreshCopyBadges();
+  if (bound?.written) refreshCopyBadges();
 }
 
 // 单文件走表单（manifest-builder 的「+ 副本」弹窗）：它存完引用后发一个事件，
-// 这里再看是不是刚挑过的 UFS 快照，是就补一条声明型副本记录。
+// 这里再看是不是刚挑过的 UFS 快照，是就补一条绑定副本记录。
 if (typeof window !== 'undefined' && typeof window.addEventListener === 'function' && !window.__zbUfsPickSaverBound) {
   window.__zbUfsPickSaverBound = true;
   window.addEventListener('zb:copyref-saved', (event) => {
@@ -1634,9 +1637,9 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
       sameSize: true,
       node: { size: pick.size, hash: pick.hash },
     };
-    void writeDeclaredUfsCopies([row], pick.bundleMeta).then((result) => {
+    void writeBoundUfsCopies([row], pick.bundleMeta).then((result) => {
       if (!result?.written) return;
-      status(`已登记 1 条声明副本（UFS 快照，未核对 hash）`);
+      status('已把远端这份文件绑定为本机文件的副本');
       refreshCopyBadges();
     }).catch(() => {});
   });
