@@ -8,6 +8,7 @@
 
 import { getDataGroupFs, getConnectedFs, waitForDataGroupFs } from './manifest-sync.js';
 import { listBundleYears, listBundles, readBundle } from './ufs-store.js';
+import { loadUfsVolumeStats } from './ufs-volume-stats.js';
 import { readUfsTags } from './tags-sharded.js';
 import { readNetDriveTags, readVolumeTags } from './tags-sharded.js';
 import { readCopyRecordsFromGroups, buildCopyIndex, deleteCopyShard, readCopyShardInventory, TIER_ROOT_DIRNAME } from './copy-store.js';
@@ -2727,6 +2728,15 @@ export async function renderHostDisksPage({ force = false } = {}) {
   }
   // 网盘 / 卷的 public_target 这类标签在另一份分片里：一起读进来显示，编辑仍走 storage-meta。
   const sharedTags = await loadHostDisksSharedTags(disks?.doc, netDrives);
+  // /ufs/ 快照按卷汇总（只读 bundle 头）：这一维是「副本覆盖了哪些卷」，读不到只影响显示。
+  let ufsStats = null;
+  try {
+    const fs = getDataGroupFs();
+    if (!fs) notes.push('/ufs/ 快照统计读不到：数据同步组未就绪（卷行不含 UFS 份数）');
+    else ufsStats = await loadUfsVolumeStats(fs, { force });
+  } catch (error) {
+    notes.push(`读 /ufs/ 快照统计失败：${error?.message || error}（卷行不含 UFS 份数）`);
+  }
   hostDisksModelInputs = {
     doc: disks?.doc || null,
     hostInfo,
@@ -2737,6 +2747,7 @@ export async function renderHostDisksPage({ force = false } = {}) {
     notes,
     sharedTags,
     sources: disks?.sources || null,
+    ufsStats,
   };
   const view = hostDisksPageModel({
     ...hostDisksModelInputs,
