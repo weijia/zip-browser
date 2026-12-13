@@ -5,10 +5,11 @@
 //   targetId  `vol:<id>`            → 副本「存在」这个卷上（网盘目标不是 vol:，归到 byNet）
 //   fileKey   `vol:<id>/<rel>`      → 这份副本来自哪个卷（源卷，含复制到网盘的那部分）
 //
-// 只把 active / skipped 算进「在」的副本与体积；deleted / failed 单独计数，
-// 免得页面把已经删掉的副本也算成占地方。
+// 只把 active / skipped / linked 算进「在」的副本与体积（linked 是 UFS 快照/指认的声明型副本，
+// 单列在 row.linked / totals.linkedCopies 里，方便页面标「含声明 N」）；
+// deleted / failed 单独计数，免得页面把已经删掉的副本也算成占地方。
 
-import { readAllCopyRecords, COPY_LIVE_STATUS } from './copy-store.js';
+import { readAllCopyRecords, COPY_COUNT_STATUS } from './copy-store.js';
 
 const lower = (value) => String(value ?? '').trim().toLowerCase();
 const bareVol = (value) => String(value ?? '').replace(/^vol:/, '').trim();
@@ -21,12 +22,17 @@ export function volumeOfRef(value) {
 }
 
 function emptyRow() {
-  return { copies: 0, sizeBytes: 0, latestAt: 0, volumeId: '' };
+  // `linked` 是「声明型副本」（UFS 快照 / 手工指认），计入份数但单独标出来，别冒充已核对。
+  return { copies: 0, sizeBytes: 0, latestAt: 0, volumeId: '', linked: 0, linkedBytes: 0 };
 }
 
-function bump(row, record) {
+function bump(row, record, linked = false) {
   row.copies += 1;
   row.sizeBytes += Number(record?.size) || 0;
+  if (linked) {
+    row.linked += 1;
+    row.linkedBytes += Number(record?.size) || 0;
+  }
   const at = Number(record?.publishedAt) || 0;
   if (at > row.latestAt) row.latestAt = at;
 }
@@ -40,7 +46,7 @@ function bumpMap(map, key, record, { volumeId = '' } = {}) {
   }
   // 保留第一次看到的原始大小写：卷 ID 是给用户看的，别在这里改成小写。
   if (!row.volumeId && volumeId) row.volumeId = String(volumeId);
-  bump(row, record);
+  bump(row, record, record?.status === 'linked');
 }
 
 /**
@@ -53,22 +59,28 @@ export function aggregateCopyRecords(byTarget) {
   const byTargetVolume = new Map();
   const bySourceVolume = new Map();
   const byNet = new Map();
-  const totals = { records: 0, copies: 0, sizeBytes: 0, volumeCopies: 0, netCopies: 0, deadCopies: 0, deadBytes: 0 };
+  const totals = { records: 0, copies: 0, sizeBytes: 0, volumeCopies: 0, netCopies: 0, deadCopies: 0, deadBytes: 0, linkedCopies: 0, linkedBytes: 0 };
   const dead = { copies: 0, sizeBytes: 0 };
 
   const entries = byTarget && typeof byTarget.entries === 'function' ? [...byTarget.entries()] : [];
   for (const [dirKey, records] of entries) {
     for (const record of Array.isArray(records) ? records : []) {
       totals.records += 1;
-      const live = COPY_LIVE_STATUS.has(String(record?.status || 'active'));
+      const status = String(record?.status || 'active');
+      const counted = COPY_COUNT_STATUS.has(status);
+      const linked = status === 'linked';
       const size = Number(record?.size) || 0;
-      if (!live) {
+      if (!counted) {
         dead.copies += 1;
         dead.sizeBytes += size;
         continue;
       }
       totals.copies += 1;
       totals.sizeBytes += size;
+      if (linked) {
+        totals.linkedCopies += 1;
+        totals.linkedBytes += size;
+      }
 
       // 目标：记录里的 targetId 最准；老记录缺字段时退回目录名。
       const targetRef = String(record?.targetId || dirKey || '');

@@ -29,7 +29,7 @@ import {
   addHiddenDirName, removeHiddenDirName, resetHiddenDirs,
 } from './hidden-dirs.js';
 import { copyViewState, initCopyView, refreshCopyView, setLegacyCopyRefs } from './copy-view.js';
-import { readAllCopyRecords, appendCopyRecords } from './copy-store.js';
+import { readAllCopyRecords, appendCopyRecords, makeDeclaredCopyRecord } from './copy-store.js';
 import { readCopiesAll } from './copies-lookup.js';
 import { sanitizeCopyRefs } from './manifest-selection.js';
 import { configureBackfillIO, runBackfill, showBackfillReport } from './copies-backfill.js';
@@ -1414,6 +1414,9 @@ function refreshCopyBadges() {
 // 一条 UFS 副本引用只是「这个本机文件在某个 bundle 里有份同名快照」的事实，
 // 不上传内容、不复制文件；value 形如 /ufs/2026/ufs-….jsonl/Photos/a.jpg。
 
+/** 「+ 副本」弹窗里选中的 UFS 快照：value → 节点信息，等表单真正保存时再写副本账。 */
+const ufsPickCache = new Map();
+
 /** 「+ 副本」弹窗里的「从 UFS 选同名文件」：填好路径后挑一份快照，回填 kind/value。 */
 async function openUfsCopyPickerForForm() {
   const path = String($('copyRefPath')?.value || '').trim();
@@ -1430,6 +1433,13 @@ async function openUfsCopyPickerForForm() {
     fileName: winBasename(path) || path,
     fileSize: size,
     onPick: (pick) => {
+      // 只在表单真正保存时才写副本账：用户取消弹窗不该留下一条没有引用的记录。
+      ufsPickCache.set(pick.value, {
+        rel: pick.rel,
+        hash: pick.hash || '',
+        size: Number(pick.node?.size) || 0,
+        bundleMeta: pick.bundleMeta || null,
+      });
       const kind = $('copyRefKind');
       if (kind) kind.value = 'ufs';
       const value = $('copyRefValue');
@@ -1480,14 +1490,75 @@ async function openUfsDirCopies() {
     localDir: dir,
     existingValues,
     onApply: (payload) => {
-      void saveUfsCopyRefs(payload.rows, payload.bundleLabel);
+      void saveUfsCopyRefs(payload.rows, payload.bundleLabel, payload.bundleMeta || null);
     },
   });
   if (!opened?.ok) status(`打开 UFS 选择器失败：${opened?.reason || '未知原因'}`, true);
 }
 
+/**
+ * 把「UFS 快照里已有一份同名文件」写成声明型副本记录（status: linked，不算内容 hash）。
+ *
+ * 引用（selection.json / file-copy-refs）只说明「这个本机文件在某份 bundle 里有快照」；
+ * 副本账要的是「哪份内容 → 落在哪个目标卷的哪个路径」。bundle 首行的 source 给了目标卷与基准目录，
+ * 节点 rel 是相对 bundle 根，拼起来就是远端路径。算不出卷的（zip 源、盘符对不上卷）只留引用不写账。
+ */
+async function writeDeclaredUfsCopies(rows, bundleMeta = null) {
+  const connected = getConnectedFs();
+  if (!connected?.fp || !bundleMeta?.source) return { written: 0, targets: 0, reason: '没有可用的数据同步组或 bundle 信息' };
+
+  let base = null;
+  const source = bundleMeta.source;
+  if (source.kind === 'volume' && source.volumeId) {
+    base = { targetId: `vol:${source.volumeId}`, targetKind: 'volume', rel: String(source.rel || '') };
+  } else if (source.kind === 'local' && source.path) {
+    const mapped = await localVolumeForPath(source.path).catch(() => null);
+    if (mapped) {
+      const prefix = String(source.rel || '').trim();
+      base = {
+        targetId: `vol:${mapped.volumeId}`,
+        targetKind: 'volume',
+        rel: prefix ? `${mapped.rel}/${prefix}` : mapped.rel,
+      };
+    }
+  }
+  if (!base) return { written: 0, targets: 0, reason: `bundle 来源是 ${source.kind || '未知'}，对不上卷` };
+
+  const groups = new Map();
+  let skipped = 0;
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const local = await localVolumeForPath(row.localPath).catch(() => null);
+    if (!local) { skipped += 1; continue; }
+    const remotePath = [base.rel, row.rel].filter((part) => part !== '').join('/');
+    const record = makeDeclaredCopyRecord({
+      fileKey: `vol:${local.volumeId}/${local.rel}`,
+      targetId: base.targetId,
+      targetKind: base.targetKind,
+      remotePath,
+      size: row.node?.size ?? row.localSize,
+      publishedAt: Date.now(),
+      source: 'ufs',
+      snapshotHash: row.hash || row.node?.hash || '',
+    });
+    if (!record) { skipped += 1; continue; }
+    if (!groups.has(base.targetId)) groups.set(base.targetId, []);
+    groups.get(base.targetId).push(record);
+  }
+
+  let written = 0;
+  for (const [targetId, records] of groups) {
+    try {
+      await appendCopyRecords(connected, { targetId, records, host: 'pc' });
+      written += records.length;
+    } catch (err) {
+      return { written, targets: groups.size, skipped, error: err?.message || String(err) };
+    }
+  }
+  return { written, targets: groups.size, skipped };
+}
+
 /** 把选中的 UFS 快照写成副本引用：本地状态一次写完，file-list 分片只 patch 一次。 */
-async function saveUfsCopyRefs(rows, bundleLabel = '') {
+async function saveUfsCopyRefs(rows, bundleLabel = '', bundleMeta = null) {
   const list = Array.isArray(rows) ? rows : [];
   if (!list.length) {
     status('没有可加入的项');
@@ -1496,6 +1567,7 @@ async function saveUfsCopyRefs(rows, bundleLabel = '') {
   let state = selectionStore.get('copies');
   let added = 0;
   let skipped = 0;
+  const accepted = [];
   for (const row of list) {
     const existing = copyRefsFor(state, row.localPath);
     if (existing.some((ref) => ref?.kind === 'ufs' && ref.value === row.value)) {
@@ -1514,6 +1586,7 @@ async function saveUfsCopyRefs(rows, bundleLabel = '') {
       continue;
     }
     state = addCopyRef(state, row.localPath, ref);
+    accepted.push(row);
     added += 1;
   }
   if (!added) {
@@ -1522,13 +1595,51 @@ async function saveUfsCopyRefs(rows, bundleLabel = '') {
   }
   selectionStore.set('copies', state);
   refreshCopyBadges();
+  let declared = null;
+  try {
+    declared = await writeDeclaredUfsCopies(accepted, bundleMeta);
+  } catch (err) {
+    declared = { written: 0, error: err?.message || String(err) };
+  }
+  const declaredText = declared?.written
+    ? `，副本账登记 ${declared.written} 条声明副本（未核对 hash）`
+    : '';
   try {
     const result = await patchCopyRefs(state);
-    status(`已加 ${added} 条 UFS 副本引用${skipped ? `，跳过 ${skipped} 条` : ''}`
+    status(`已加 ${added} 条 UFS 副本引用${declaredText}${skipped ? `，跳过 ${skipped} 条` : ''}`
       + (result?.reason ? `；远端未更新（${result.reason}）` : ` · 回写 ${result?.patched || 0} 份文件列表片`));
   } catch (err) {
     status(`副本引用已保存在本机，但回写失败：${err.message}`, true);
   }
+  if (declared?.written) refreshCopyBadges();
+}
+
+// 单文件走表单（manifest-builder 的「+ 副本」弹窗）：它存完引用后发一个事件，
+// 这里再看是不是刚挑过的 UFS 快照，是就补一条声明型副本记录。
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function' && !window.__zbUfsPickSaverBound) {
+  window.__zbUfsPickSaverBound = true;
+  window.addEventListener('zb:copyref-saved', (event) => {
+    const { path, ref } = event?.detail || {};
+    if (!path || ref?.kind !== 'ufs' || !ref.value) return;
+    const pick = ufsPickCache.get(ref.value);
+    if (!pick) return;
+    ufsPickCache.delete(ref.value);
+    const row = {
+      localPath: path,
+      localName: winBasename(path) || path,
+      localSize: pick.size,
+      rel: pick.rel,
+      value: ref.value,
+      hash: pick.hash,
+      sameSize: true,
+      node: { size: pick.size, hash: pick.hash },
+    };
+    void writeDeclaredUfsCopies([row], pick.bundleMeta).then((result) => {
+      if (!result?.written) return;
+      status(`已登记 1 条声明副本（UFS 快照，未核对 hash）`);
+      refreshCopyBadges();
+    }).catch(() => {});
+  });
 }
 
 // 每个目录/文件项都带一个「⋯」：低频操作（隐藏、目录清单、副本、+ufs、打开位置、

@@ -59,3 +59,15 @@
 - `readBundle()` 会把整份 bundle 读进内存：几千节点的 bundle 没问题，几万节点会有明显等待；以后可以只读前 N 行做名字过滤。
 - UFS 快照是历史事实，bundle 里记录的原文件可能早已不在原处；引用只说明「当时快照里有这份同名内容」。
 - 引用存在 selection（数据组 `/selection.json`），跨设备共享；写入后回写 file-list 分片，导出文档里带 `kind: ufs` 的副本项。
+## 副本账里的声明型记录（后加）
+
+引用只回答「这个本机文件在哪份 bundle 里有同名快照」；副本账（`/copies/`）要回答「哪份内容落在哪个目标卷的哪个路径」。
+UFS 同名副本的真实用途往往是「文件早就单独传到网盘了，不想重算 hash」，所以 `makeDeclaredCopyRecord()` 允许
+`contentHash` 为空、`status: 'linked'`，id 按 `(fileKey, targetId, remotePath)` 稳定生成：
+
+- 目录批量：`saveUfsCopyRefs()` 写完引用后调 `writeDeclaredUfsCopies()`，目标卷取 bundle 首行 `source`；
+  `zip` 源或盘符反查不到卷时只留引用、不写账。
+- 单文件：`+ 副本` 弹窗挑完快照先进 `ufsPickCache`，`manifest-builder` 保存引用后发 `zb:copyref-saved`，
+  `app.js` 再补写记录——取消弹窗不会留下孤儿记录。
+- 统计与展示见 `docs/copies-volume-stats.md`：计入份数但单列 `linked`，一律标注「未核对」；
+  上传去重 / 删除判定仍只看 `active` / `skipped`。

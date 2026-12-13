@@ -227,8 +227,9 @@ async function loadNodes() {
   showError('');
   // 换 bundle 后旧的选中 rel 已经没有意义，清掉免得按钮亮着却点不动。
   state.selectedRel = '';
-  const { nodes, broken } = await readBundle(fs, path);
+  const { nodes, meta, broken } = await readBundle(fs, path);
   state.nodes = nodes;
+  state.bundleMeta = meta || null;
   state.bundleName = path.split('/').pop() || '';
   if (broken) showError(`这个 bundle 有 ${broken} 行节点解析失败，已跳过`);
   renderNodes();
@@ -299,6 +300,7 @@ function pickSelectedFile() {
     hash: node.hash || '',
     node,
     bundlePath,
+    bundleMeta: state.bundleMeta || null,
     rel: node.rel,
     sameSize: same,
   });
@@ -312,6 +314,7 @@ function applyDirRows() {
   const parsed = parseUfsRef(ufsRefValue(bundlePath, rows[0].rel));
   state.onApply?.({
     bundlePath,
+    bundleMeta: state.bundleMeta || null,
     bundleLabel: ufsRefLabel(parsed),
     dirRel: state.dirRel,
     rows: rows.map((row) => ({

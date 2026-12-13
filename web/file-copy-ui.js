@@ -3,6 +3,7 @@
 // 不读写文件、不上传内容，事实源仍是数据组的 /file-copy-refs。
 
 import { copyRefsFor } from './manifest-selection.js';
+import { isCopyCounted } from './copy-store.js';
 import { fileKeyForNode } from './tier-model.js';
 import { parseUfsRef } from './ufs-copy-model.js';
 
@@ -135,7 +136,8 @@ export function ufsCopyFactBadgeHtml({ index = null, meta = null, node = null, l
   }
   const key = fileKeyForNode(meta, node.rel);
   const records = (key && index.byFileKey?.get?.(key)) || [];
-  const active = records.filter((record) => record?.status === 'active');
+  const active = records.filter((record) => isCopyCounted(record));
+  const linked = active.filter((record) => record?.status === 'linked').length;
   const lookup = letters instanceof Map ? letters : new Map();
   const where = active.map((record) => {
     const target = String(record.targetId || '');
@@ -145,10 +147,10 @@ export function ufsCopyFactBadgeHtml({ index = null, meta = null, node = null, l
     return letter ? `${letter}:` : (volume || target || '?');
   });
   const title = active.length
-    ? active.map((record) => `${record.targetId} → ${record.remotePath}`).join('\n')
-    : 'copies/ 里这个文件没有 active 副本';
+    ? active.map((record) => `${record.targetId} → ${record.remotePath}${record?.status === 'linked' ? '（声明，未核对）' : ''}`).join('\n')
+    : 'copies/ 里这个文件没有副本';
   const label = active.length
-    ? `副本 ${active.length}${where.length ? ` · ${where.join(' ')}` : ''}`
+    ? `副本 ${active.length}${where.length ? ` · ${where.join(' ')}` : ''}${linked ? `（声明 ${linked}）` : ''}`
     : '副本 0';
   return `<span class="ufs-copy-fact ${active.length ? 'ok' : 'none'}" title="${esc(title)}">${esc(label)}</span>`;
 }

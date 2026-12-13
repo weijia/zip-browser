@@ -354,7 +354,10 @@ function netCopiesOf(row, copyStats) {
 export function copySummaryText(copies) {
   if (!copies) return '';
   const bits = [];
-  if (copies.stored?.copies) bits.push(`本卷存副本 ${copies.stored.copies} 份 · ${formatBytes(Number(copies.stored.sizeBytes) || 0)}`);
+  if (copies.stored?.copies) {
+    const linked = Number(copies.stored.linked) || 0;
+    bits.push(`本卷存副本 ${copies.stored.copies} 份 · ${formatBytes(Number(copies.stored.sizeBytes) || 0)}${linked ? `（含声明 ${linked}）` : ''}`);
+  }
   if (copies.sent?.copies) bits.push(`本卷文件出去 ${copies.sent.copies} 份`);
   return bits.join(' · ');
 }
@@ -1318,6 +1321,9 @@ function diskExtraFields(row, host = null, disk = null) {
   if (row.kind !== 'net' && copies?.stored?.copies) {
     const stored = copies.stored;
     bits.push(['存在本卷的副本', `${stored.copies} 份 · ${formatBytes(Number(stored.sizeBytes) || 0)}${stored.latestAt ? ` · 最近 ${timeText(stored.latestAt)}` : ''}`]);
+    if (Number(stored.linked)) {
+      bits.push(['其中声明副本', `${stored.linked} 份（按 UFS 快照 / 指认登记，没核对内容 hash）`]);
+    }
   }
   if (row.kind !== 'net' && copies?.sent?.copies) {
     const sent = copies.sent;

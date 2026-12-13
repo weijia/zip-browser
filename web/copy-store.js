@@ -179,10 +179,62 @@ export function copyIdFor(fileKey, contentHash, targetId) {
   return `cp_${sha1Hex(`${fileKey}\u0000${normalizeHash(contentHash)}\u0000${targetId}`).slice(0, 20)}`;
 }
 
-export const COPY_STATUS = new Set(['active', 'skipped', 'conflict', 'missing', 'deleted', 'failed']);
+export const COPY_STATUS = new Set(['active', 'skipped', 'linked', 'conflict', 'missing', 'deleted', 'failed']);
 
 /** 还算「这份副本在」的状态：active 是我们写上去的，skipped 是远端/中转站本来就有同一内容。 */
 export const COPY_LIVE_STATUS = new Set(['active', 'skipped']);
+
+/**
+ * 统计口径：`linked` 是「声明型副本」——按 UFS 快照 / 用户指认，远端已有一份，但没算内容 hash，
+ * 因此不能和「已核对的落盘」混为一谈。统计要算它，判定/去重逻辑不认它。
+ */
+export const COPY_COUNT_STATUS = new Set(['active', 'skipped', 'linked']);
+
+/** 这条记录算不算「一份副本」（含未核对的声明型）。 */
+export function isCopyCounted(record) {
+  return COPY_COUNT_STATUS.has(record?.status);
+}
+
+/** 声明型副本 id：不用 hash，按 (fileKey, targetId, remotePath) 三元组稳定。 */
+export function declaredCopyId(fileKey, targetId, remotePath) {
+  return `cp_decl_${sha1Hex(`${fileKey}\u0000${targetId}\u0000${normalizeRel(remotePath)}`).slice(0, 20)}`;
+}
+
+/**
+ * 绑定一份「已经存在、但没法（或不愿）重算 hash」的远端副本：UFS 快照同名、手工指认的网盘文件。
+ *
+ * 和 makeCopyRecord 的区别只有一点：`contentHash` 可以为空，id 也不再是内容寻址。
+ * 代价是它只是声明（`status: 'linked'`），核对通过后应另写一条 active/skipped 记录并让它退场。
+ */
+export function makeDeclaredCopyRecord(input = {}) {
+  const fileKey = String(input.fileKey || '');
+  const targetId = String(input.targetId || '');
+  const remotePath = normalizeRel(input.remotePath);
+  if (!fileKey || !targetId || !remotePath) return null;
+  const record = {
+    v: 1,
+    kind: 'copy',
+    id: declaredCopyId(fileKey, targetId, remotePath),
+    fileKey,
+    contentHash: '',
+    declared: true,
+    // 来历：`ufs` = 按 UFS 快照同名绑定；`manual` = 用户手工指认远端文件。
+    source: String(input.source || 'manual'),
+    size: Number(input.size) || 0,
+    targetId,
+    targetKind: String(input.targetKind || ''),
+    remoteDir: remotePath.split('/').slice(0, -1).join('/'),
+    remoteName: remotePath.split('/').pop() || '',
+    remotePath,
+    runId: '',
+    publishedAt: Number(input.publishedAt) || Date.now(),
+    status: 'linked',
+    verifiedAt: 0,
+    // 快照当时记下的 hash（如果有）：将来能比对时用它升级成 skipped/active。
+    snapshotHash: normalizeHash(input.snapshotHash || ''),
+  };
+  return record;
+}
 
 /**
  * 定位方式：缺省 path（登记.url + remotePath 派生 URL，WebDAV 用）；

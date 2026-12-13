@@ -7,7 +7,7 @@
 import { mergeCopyRefLists } from './file-copy-ui.js';
 import { hostRelativePath } from './manifest-export.js';
 import { emptyCopyRefs, sanitizeCopyRefs } from './manifest-selection.js';
-import { buildCopyIndex, hostPathForFileKey, readAllCopyRecords, remoteUrlFor } from './copy-store.js';
+import { buildCopyIndex, hostPathForFileKey, isCopyCounted, readAllCopyRecords, remoteUrlFor } from './copy-store.js';
 import { getConnectedFs } from './manifest-sync.js';
 import { volumeLetters } from './ufs-public-publisher.js';
 
@@ -39,7 +39,7 @@ export function setLegacyCopyRefs(refs) {
 function buildDerived(records, letters, entries) {
   const out = {};
   for (const record of records) {
-    if (record.status !== 'active' && record.status !== 'skipped') continue;
+    if (!isCopyCounted(record)) continue;
     const hostPath = hostPathForFileKey(record.fileKey, letters);
     const rel = hostPath ? hostRelativePath(hostPath) : null;
     if (!rel) continue;
@@ -65,7 +65,7 @@ function buildDerived(records, letters, entries) {
       label: url
         ? `${record.targetKind || '副本'} · ${entry?.name || record.targetId}`
         : `卷 ${drive ? `${drive}:` : String(volumeId).slice(0, 8)}`,
-      note: `${record.status === 'active' ? '已上传' : '远端已存在'}${code} ${where}`,
+      note: `${record.status === 'active' ? '已上传' : record.status === 'linked' ? '声明（UFS 快照，未核对）' : '远端已存在'}${code} ${where}`,
       addedAt: Number(record.publishedAt) || 0,
     });
   }

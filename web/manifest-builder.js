@@ -756,6 +756,11 @@ function saveCopyRef() {
   }
   store.set('copies', next);
   closeCopyRefModal();
+  // 引用存好了，通知外面：如果这条是刚从 UFS 挑的快照，副本账那边要补一条声明型记录。
+  // 测试桩里的 window 只有一部分接口，按能力判断，别让事件把保存流程带崩。
+  if (typeof window?.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent('zb:copyref-saved', { detail: { path, ref } }));
+  }
   void afterCopyChange();
 }
 
