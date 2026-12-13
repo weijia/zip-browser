@@ -25815,6 +25815,13 @@ var ZenFSConfigUI = (() => {
        */
       __publicField(this, "hookInProgress", false);
       /**
+       * 暂停态：暂停期间不产生任何读写 —— `sync()` 直接返回 skipped，
+       * `watch()` 不挂定时器，变更回调/远程轮询也提前返回。
+       * 用途：让用户临时停掉某个后端（例如网络受限或不想消耗配额），
+       * 但保留 pair 实例、快照之外的一切状态，恢复后立刻做一次全量对账。
+       */
+      __publicField(this, "paused", false);
+      /**
        * 上一次「两端内容一致」时内容指纹（相对路径 → hash）。
        *
        * 三路判定的基线：两端内容不同时，只有基线存在、且两侧内容都偏离基线，
@@ -25852,6 +25859,21 @@ var ZenFSConfigUI = (() => {
     async sync() {
       if (this.state === "disposed") {
         throw new Error(`SyncPair ${this.pairId} has been disposed`);
+      }
+      if (this.paused) {
+        return {
+          pairId: this.pairId,
+          direction: this.options.direction,
+          timestamp: Date.now(),
+          filesCreated: 0,
+          filesUpdated: 0,
+          filesDeleted: 0,
+          filesSkipped: 0,
+          conflicts: [],
+          changes: [],
+          durationMs: 0,
+          skipped: true
+        };
       }
       if (this.state === "syncing") {
         return this.lastResult;
@@ -25897,7 +25919,7 @@ var ZenFSConfigUI = (() => {
           this.lastError = void 0;
         }
         this.totalSyncs++;
-        this.state = this.pollTimers.length > 0 ? "watching" : "idle";
+        this.settleState();
         const hasActivity = result.filesCreated > 0 || result.filesUpdated > 0 || result.filesDeleted > 0 || result.conflicts.length > 0;
         if (hasActivity) {
           log3(`[zen-fs-sync] sync pairId=${this.pairId} +${result.filesCreated}/~${result.filesUpdated}/-${result.filesDeleted} skip:${result.filesSkipped} conflicts:${result.conflicts.length} ${result.durationMs}ms`);
@@ -25910,7 +25932,7 @@ var ZenFSConfigUI = (() => {
         });
         return result;
       } catch (error2) {
-        this.state = this.pollTimers.length > 0 ? "watching" : "idle";
+        this.settleState();
         this.lastError = { message: error2 instanceof Error ? error2.message : String(error2), timestamp: Date.now() };
         log3(`[zen-fs-sync] sync ERROR pairId=${this.pairId}`, error2);
         this.emit({
@@ -25937,6 +25959,7 @@ var ZenFSConfigUI = (() => {
       if (this.state === "disposed") {
         throw new Error(`SyncPair ${this.pairId} has been disposed`);
       }
+      if (this.paused) return;
       if (this.state === "watching" || this.pollTimers.length > 0) return;
       this.state = "watching";
       log3(`watch:start ${this.pairId}`);
@@ -25944,6 +25967,7 @@ var ZenFSConfigUI = (() => {
       this.source.onChange?.(() => this.onLocalChange());
       this.target.onChange?.(() => this.onLocalChange());
       this.buildInitialSnapshots().then(() => {
+        if (this.paused || this.state !== "watching") return;
         const intervalMs = this.options.pollIntervalMs;
         const timers = [];
         if (this.source.shouldSync) {
@@ -25993,6 +26017,54 @@ var ZenFSConfigUI = (() => {
       }
     }
     // -----------------------------------------------------------------------
+    // 暂停 / 恢复
+    // -----------------------------------------------------------------------
+    /**
+     * 暂停这个同步对。
+     *
+     * 暂停后：`sync()` 返回 `skipped: true` 的空结果（连 preSyncHook 都不跑），
+     * `watch()` 不挂任何定时器，本地变更回调与远程轮询提前返回。
+     * 已经开始的同步会跑完，之后状态落到 `Paused`。
+     */
+    pause() {
+      if (this.state === "disposed") {
+        throw new Error(`SyncPair ${this.pairId} has been disposed`);
+      }
+      if (this.paused) return;
+      this.paused = true;
+      this.unwatch();
+      if (this.state !== "syncing") {
+        this.state = "paused";
+      }
+      log3(`paused ${this.pairId}`);
+    }
+    /**
+     * 恢复这个同步对。恢复本身不发请求，调用方应紧接着 `sync()` 做一次对账。
+     */
+    resume() {
+      if (this.state === "disposed") {
+        throw new Error(`SyncPair ${this.pairId} has been disposed`);
+      }
+      if (!this.paused) return;
+      this.paused = false;
+      if (this.state !== "syncing") {
+        this.state = "idle";
+      }
+      log3(`resumed ${this.pairId}`);
+    }
+    /** 是否处于暂停态。 */
+    isPaused() {
+      return this.paused;
+    }
+    /** 同步收尾时的状态落点：暂停优先于 watch。 */
+    settleState() {
+      if (this.paused) {
+        this.state = "paused";
+        return;
+      }
+      this.state = this.pollTimers.length > 0 ? "watching" : "idle";
+    }
+    // -----------------------------------------------------------------------
     // 状态查询
     // -----------------------------------------------------------------------
     getStatus() {
@@ -26006,6 +26078,7 @@ var ZenFSConfigUI = (() => {
         lastError: this.lastError,
         // 是否正在 watch：有轮询定时器或处于 Watching 状态
         watching: this.pollTimers.length > 0 || this.state === "watching",
+        paused: this.paused,
         totalSyncs: this.totalSyncs
       };
     }
@@ -26544,6 +26617,7 @@ var ZenFSConfigUI = (() => {
      * 仅做防抖调度，不直接同步。
      */
     onLocalChange() {
+      if (this.paused) return;
       if (this.hookInProgress) return;
       this.scheduleSync();
     }
@@ -26552,6 +26626,7 @@ var ZenFSConfigUI = (() => {
      * 只要任一端返回 true 就触发同步；shouldSync 调用失败则兜底触发同步。
      */
     async onRemotePoll() {
+      if (this.paused) return;
       if (this.state === "syncing") return;
       const checks = [];
       if (this.source.shouldSync) checks.push(this.source.shouldSync());
@@ -26579,6 +26654,7 @@ var ZenFSConfigUI = (() => {
       }, this.options.debounceMs);
     }
     async buildInitialSnapshots() {
+      if (this.paused) return;
       if (this.options.direction === "bi-directional") {
         const [srcSnap, tgtSnap] = await Promise.all([
           this.getSnapshot(this.source),
@@ -26667,6 +26743,25 @@ var ZenFSConfigUI = (() => {
         })
       );
       return results;
+    }
+    // -----------------------------------------------------------------------
+    // 暂停 / 恢复
+    // -----------------------------------------------------------------------
+    /**
+     * 暂停指定同步对：之后 `sync()` / `syncAll()` / `watch()` 全部不产生读写。
+     */
+    pausePair(pairId) {
+      this.getPair(pairId).pause();
+    }
+    /**
+     * 恢复指定同步对。恢复本身不发请求，调用方应随后 `sync(pairId)` 做一次对账。
+     */
+    resumePair(pairId) {
+      this.getPair(pairId).resume();
+    }
+    /** 指定同步对是否处于暂停态。 */
+    isPaused(pairId) {
+      return this.getPair(pairId).isPaused();
     }
     // -----------------------------------------------------------------------
     // Watch 操作
@@ -27827,6 +27922,8 @@ var ZenFSConfigUI = (() => {
   var LEGACY_CONFLICTS_DIR = `${META_DIR}/.conflicts`;
   var LEGACY_APP_DATA_GROUPS_DIR = `${META_DIR}/app-data-groups`;
   var CONFIG_DIR = "/.config";
+  var META_LOCAL_DIR = `${META_DIR}/local`;
+  var PAUSED_BACKENDS_FILE = `${META_LOCAL_DIR}/paused-backends.json`;
   function isDeletableLegacyMetaPath(path) {
     for (const dir of [LEGACY_TOMBSTONES_DIR, LEGACY_CONFLICTS_DIR, LEGACY_APP_DATA_GROUPS_DIR]) {
       if (path === dir || path.startsWith(`${dir}/`)) return true;
@@ -29968,6 +30065,19 @@ var ZenFSConfigUI = (() => {
       __publicField(this, "serializer");
       __publicField(this, "syncEngine");
       __publicField(this, "replicaBackends");
+      /**
+       * 被本机暂停的副本。
+       *
+       * 暂停时把副本从 {@link replicaBackends} **挪到这里**，而不是留在原表里加
+       * 判断：所有遍历 `replicaBackends` 的流程（墓碑预取/确认、清单推送、
+       * `syncMetaToReplicas`、`pushManifestTo`、`getBackendInstances`…）都会自动
+       * 跳过暂停项，不必逐个补过滤，也就不会漏。
+       */
+      __publicField(this, "pausedReplicas", /* @__PURE__ */ new Map());
+      /** 本机暂停的后端 id（`replicaBackends` + `pausedReplicas` 的子集）。 */
+      __publicField(this, "pausedBackendIds", /* @__PURE__ */ new Set());
+      /** 暂停清单是否已从 `.meta/local/paused-backends.json` 读进内存。 */
+      __publicField(this, "pausedStateLoaded", false);
       __publicField(this, "appDataGroups", /* @__PURE__ */ new Map());
       __publicField(this, "onConflictCallback");
       __publicField(this, "disposed", false);
@@ -31196,11 +31306,112 @@ var ZenFSConfigUI = (() => {
     /** Registered replica backend descriptors (excludes the implicit local primary). */
     listBackends() {
       this.assertNotDisposed();
-      return [...this.backendDescriptorCache];
+      return this.backendDescriptorCache.map(
+        (desc) => this.pausedBackendIds.has(desc.id) ? { ...desc, paused: true } : { ...desc }
+      );
     }
     /** 配置组的权威后端列表（`.meta/backends/`），与 `listBackends()` 相同。 */
     listDeclaredBackends() {
       return this.listBackends();
+    }
+    // -----------------------------------------------------------------------
+    // Pause / resume a backend on THIS device
+    // -----------------------------------------------------------------------
+    /**
+     * 读 `.meta/local/paused-backends.json`（幂等，只读一次）。
+     *
+     * 文件不存在或坏掉一律按「没有暂停」处理：暂停是省事的开关，不是数据正确性
+     * 的一部分，读不出来不该把整个连接卡死。
+     */
+    async loadPausedBackends() {
+      if (this.pausedStateLoaded) return;
+      this.pausedStateLoaded = true;
+      try {
+        const raw = await this.cachedFS.readFile(PAUSED_BACKENDS_FILE);
+        const text = new TextDecoder().decode(toUint8Array22(raw));
+        const parsed = JSON.parse(text);
+        if (Array.isArray(parsed?.ids)) {
+          for (const id of parsed.ids) {
+            if (typeof id === "string" && id) this.pausedBackendIds.add(id);
+          }
+        }
+        if (this.pausedBackendIds.size > 0) {
+          log6.log(`[ConfigRepo] paused backends on this device: ${[...this.pausedBackendIds].join(",")}`);
+        }
+      } catch (err3) {
+        if (!isNotFoundError2(err3)) {
+          log6.warn("[ConfigRepo] failed to read paused-backends.json, assuming none paused:", err3);
+        }
+      }
+    }
+    /** 落盘暂停清单（本地事实，`.meta/local/` 已在同步排除表里）。 */
+    async savePausedBackends() {
+      try {
+        await ensureParentDir2(this.cachedFS, PAUSED_BACKENDS_FILE);
+        const body = JSON.stringify(
+          { schemaVersion: 1, ids: [...this.pausedBackendIds].sort() },
+          null,
+          2
+        );
+        await writeFileOverwrite(this.cachedFS, PAUSED_BACKENDS_FILE, body);
+      } catch (err3) {
+        log6.warn("[ConfigRepo] failed to persist paused-backends.json:", err3);
+      }
+    }
+    /**
+     * 暂停 / 恢复某个后端在本机的同步。见 `SyncGroupHandle.setBackendPaused`。
+     *
+     * 暂停 = 把副本从 `replicaBackends` 挪到 `pausedReplicas` + `engine.pausePair`，
+     * 因此该后端既不会发请求，也不会被墓碑/清单/元数据那几套流程碰到。
+     * 恢复 = 挪回去 + `resumePair` + 立刻全量对账 + 重新 watch；
+     * 如果本机启动时就因为暂停而没建过 pair，走 `setupReplica()` 重新接上。
+     */
+    async setBackendPaused(id, paused) {
+      this.assertNotDisposed();
+      if (id === LOCAL_IDB_BACKEND_ID) {
+        throw new Error("Cannot pause the local primary backend");
+      }
+      await this.loadPausedBackends();
+      const known = this.backendDescriptorCache.some((b) => b.id === id) || this.replicaBackends.has(id) || this.pausedReplicas.has(id);
+      if (!known) {
+        throw new Error(`Backend "${id}" not found`);
+      }
+      if (paused) {
+        if (this.pausedBackendIds.has(id)) return;
+        this.pausedBackendIds.add(id);
+        await this.savePausedBackends();
+        const replica2 = this.replicaBackends.get(id);
+        if (replica2) {
+          this.syncEngine.pausePair(replica2.pairId);
+          this.replicaBackends.delete(id);
+          this.pausedReplicas.set(id, replica2);
+          this.backendStates.set(id, { backendId: id });
+        }
+        log6.log(`[ConfigRepo] backend "${id}" paused on this device`);
+        return;
+      }
+      if (!this.pausedBackendIds.has(id)) return;
+      this.pausedBackendIds.delete(id);
+      await this.savePausedBackends();
+      const replica = this.pausedReplicas.get(id);
+      if (replica) {
+        this.pausedReplicas.delete(id);
+        this.replicaBackends.set(id, replica);
+        this.syncEngine.resumePair(replica.pairId);
+        this.backendStates.set(id, { backendId: id, pairId: replica.pairId });
+        try {
+          await this.syncEngine.sync(replica.pairId);
+        } catch (err3) {
+          log6.warn(`[ConfigRepo] resume sync for "${id}" failed:`, err3);
+        }
+        this.syncEngine.watch(replica.pairId);
+        log6.log(`[ConfigRepo] backend "${id}" resumed, full reconcile done`);
+        return;
+      }
+      const desc = this.backendDescriptorCache.find((b) => b.id === id);
+      if (!desc) return;
+      await this.setupReplica(desc.id, desc.type, desc.options, desc.description);
+      log6.log(`[ConfigRepo] backend "${id}" resumed by reconnecting (no pair existed)`);
     }
     /** Update the config-sync group's display name only. */
     async rename(name) {
@@ -31327,6 +31538,14 @@ var ZenFSConfigUI = (() => {
         }
       }
       this.replicaBackends.clear();
+      for (const [_id, replica] of this.pausedReplicas) {
+        if (replica.shared) {
+          await replica.shared.release();
+        } else if (replica.instance?.dispose) {
+          await replica.instance.dispose();
+        }
+      }
+      this.pausedReplicas.clear();
       for (const [_id, group] of this.appDataGroups) {
         await group.dispose();
       }
@@ -31398,12 +31617,23 @@ var ZenFSConfigUI = (() => {
     }
     async setupSync(backends, primaryBackendId, pollIntervalMs, prefetchedRemote) {
       log6.log(`[ConfigRepo] setupSync: ${backends.length} backends, primary=${primaryBackendId} pollInterval=${pollIntervalMs ?? "default"}ms`);
+      await this.loadPausedBackends();
+      try {
+        await this.readAllBackendDescriptors();
+      } catch (err3) {
+        log6.warn("[ConfigRepo] setupSync: preloading backend descriptors failed:", err3);
+      }
       const wanted = [];
       const seenIds = /* @__PURE__ */ new Set();
       for (const desc of backends) {
         if (desc.id === primaryBackendId) continue;
         if (desc.enabled === false) {
           log6.log(`[ConfigRepo] Skipping disabled replica: ${desc.id}`);
+          continue;
+        }
+        if (this.pausedBackendIds.has(desc.id)) {
+          log6.log(`[ConfigRepo] Skipping paused replica (this device only): ${desc.id}`);
+          this.backendStates.set(desc.id, { backendId: desc.id });
           continue;
         }
         if (seenIds.has(desc.id)) {
@@ -32252,6 +32482,7 @@ var ZenFSConfigUI = (() => {
     // -----------------------------------------------------------------------
     async getBackends() {
       this.assertNotDisposed();
+      await this.loadPausedBackends();
       const descriptors = await this.readAllBackendDescriptors();
       const fullList = [
         {
@@ -32261,7 +32492,9 @@ var ZenFSConfigUI = (() => {
           // actual storeName / path is internal
           description: `Local ${this.localPrimaryTypeName} primary (implicit)`
         },
-        ...descriptors
+        ...descriptors.map(
+          (desc) => this.pausedBackendIds.has(desc.id) ? { ...desc, paused: true } : desc
+        )
       ];
       return { version: 1, backends: fullList };
     }
@@ -32352,6 +32585,10 @@ var ZenFSConfigUI = (() => {
           `Backend "${id}" has the same configuration as existing backend "${dup.id}" (type=${type}). Use removeBackend("${dup.id}") first, or connect with the existing backend's ID.`
         );
       }
+      await this.loadPausedBackends();
+      if (this.pausedBackendIds.delete(id)) {
+        await this.savePausedBackends();
+      }
       await this.setupReplica(id, type, options, description);
     }
     /**
@@ -32431,29 +32668,36 @@ var ZenFSConfigUI = (() => {
         throw new Error("Cannot remove the local IndexedDB primary backend");
       }
       const replica = this.replicaBackends.get(id);
+      const pausedReplica = this.pausedReplicas.get(id);
       const descPaths = [this.backendFilePath(id), this.legacyBackendFilePath(id)];
-      if (replica) {
+      if (replica || pausedReplica) {
+        const live = replica ?? pausedReplica;
         for (const descPath of descPaths) {
           try {
-            await replica.instance.unlink(descPath);
+            await live.instance.unlink(descPath);
           } catch {
           }
-          await this.unlinkVersionSidecar(replica.instance, descPath);
+          await this.unlinkVersionSidecar(live.instance, descPath);
         }
         await this.removeBackendDescriptor(id);
-        this.syncEngine.removePair(replica.pairId);
-        log6.log(`[ConfigRepo] removeBackend: sync pair ${replica.pairId} removed`);
+        this.syncEngine.removePair(live.pairId);
+        log6.log(`[ConfigRepo] removeBackend: sync pair ${live.pairId} removed`);
         this.replicaBackends.delete(id);
-        if (replica.shared) {
-          await replica.shared.release();
-        } else if (replica.instance?.dispose) {
-          await replica.instance.dispose();
+        this.pausedReplicas.delete(id);
+        if (live.shared) {
+          await live.shared.release();
+        } else if (live.instance?.dispose) {
+          await live.instance.dispose();
         }
       } else {
         log6.log(`[ConfigRepo] removeBackend: "${id}" not in replicaBackends, cleaning up descriptor only`);
         await this.removeBackendDescriptor(id);
       }
       this.backendStates.delete(id);
+      await this.loadPausedBackends();
+      if (this.pausedBackendIds.delete(id)) {
+        await this.savePausedBackends();
+      }
       this.schedulePostDeleteSync();
       log6.log(`[ConfigRepo] removeBackend: ${id} removed (manifest entry deleted, remote files cleaned)`);
     }
@@ -32489,10 +32733,13 @@ var ZenFSConfigUI = (() => {
           `\u65B0\u53C2\u6570\u4E0E\u5DF2\u6709\u540E\u7AEF\u300C${dup.id}\u300D\u6307\u5411\u540C\u4E00\u8FDC\u7AEF\uFF08\u7C7B\u578B\u4E0E\u53C2\u6570\u5B8C\u5168\u76F8\u540C\uFF09\uFF0C\u8BF7\u5148\u5220\u9664\u91CD\u590D\u540E\u7AEF\u300C${dup.id}\u300D\u6216\u6539\u7528\u4E0D\u540C\u53C2\u6570`
         );
       }
-      const oldReplica = this.replicaBackends.get(id);
+      await this.loadPausedBackends();
+      const wasPaused = this.pausedBackendIds.has(id);
+      const oldReplica = this.replicaBackends.get(id) ?? this.pausedReplicas.get(id);
       if (oldReplica) {
         this.syncEngine.removePair(oldReplica.pairId);
         this.replicaBackends.delete(id);
+        this.pausedReplicas.delete(id);
         if (oldReplica.shared) {
           try {
             await oldReplica.shared.release();
@@ -32506,12 +32753,15 @@ var ZenFSConfigUI = (() => {
         }
       }
       try {
+        if (wasPaused) this.pausedBackendIds.delete(id);
         await this.setupReplica(id, type, options, description ?? before.description);
+        if (wasPaused) await this.setBackendPaused(id, true);
       } catch (err3) {
         const reason = err3 instanceof Error ? err3.message : String(err3);
         log6.warn(`[ConfigRepo] replaceBackend: "${id}" failed, rolling back old options:`, err3);
         try {
           await this.setupReplica(id, before.type, before.options, before.description);
+          if (wasPaused) await this.setBackendPaused(id, true);
         } catch (rollbackErr) {
           log6.error(`[ConfigRepo] replaceBackend: rollback for "${id}" ALSO failed:`, rollbackErr);
         }
@@ -34035,7 +34285,11 @@ var ZenFSConfigUI = (() => {
     CONFLICTS_DIR,
     `${CONFLICTS_DIR}/`,
     LEGACY_CONFLICTS_DIR,
-    `${LEGACY_CONFLICTS_DIR}/`
+    `${LEGACY_CONFLICTS_DIR}/`,
+    // `.meta/local/` 只存「本机事实」（目前是暂停了哪些后端）。它一旦跟着同步
+    // 走到别的设备，一台机器暂停就等于全体暂停 —— 必须排除。
+    META_LOCAL_DIR,
+    `${META_LOCAL_DIR}/`
   ]), _a9);
   function accountFingerprint(type, options) {
     const fields = getAccountFields(type);
@@ -34072,6 +34326,14 @@ var ZenFSConfigUI = (() => {
        */
       __publicField(this, "remoteSetupPromise", null);
       __publicField(this, "dataBackends", /* @__PURE__ */ new Map());
+      /**
+       * 本机暂停的数据后端。与配置组同一手法：暂停的副本挪出 `dataBackends`，
+       * 所有遍历 `dataBackends` 的流程（墓碑目标、确认、状态上报）自动跳过。
+       */
+      __publicField(this, "pausedDataBackends", /* @__PURE__ */ new Map());
+      /** 本机暂停的后端 id（`dataBackends` + `pausedDataBackends` 的子集）。 */
+      __publicField(this, "pausedBackendIds", /* @__PURE__ */ new Set());
+      __publicField(this, "pausedStateLoaded", false);
       __publicField(this, "backendStates", /* @__PURE__ */ new Map());
       __publicField(this, "disposed", false);
       /** 同步对事件订阅者，见 `onSyncEvent()`。 */
@@ -34787,6 +35049,7 @@ var ZenFSConfigUI = (() => {
           log6.warn(`[AppDataGroup:${this.groupId}] failed to persist backend topology:`, err3);
         }
       }
+      await this.loadPausedBackends();
       this.remoteSetupPromise = this.runRemoteSetup().catch((err3) => {
         log6.error(`[AppDataGroup:${this.groupId}] background remote setup failed:`, err3);
       });
@@ -34897,6 +35160,11 @@ var ZenFSConfigUI = (() => {
       if (this.disposed || !localSyncable) return;
       const prepared = [];
       await Promise.all(this._backends.map(async (desc) => {
+        if (this.pausedBackendIds.has(desc.id)) {
+          this.backendStates.set(desc.id, { backendId: desc.id });
+          log6.log(`[AppDataGroup:${this.groupId}] skipping paused backend (this device only): ${desc.id}`);
+          return;
+        }
         let instance;
         try {
           const runtimeOptions = await this.parent.resolveAppDataBackendOptions(desc);
@@ -35364,6 +35632,10 @@ var ZenFSConfigUI = (() => {
       if (this.disposed) throw new Error("DataSyncGroup has been disposed");
       await this.whenBackendsReady();
       assertValidBackendId(id);
+      await this.loadPausedBackends();
+      if (this.pausedBackendIds.delete(id)) {
+        await this.savePausedBackends();
+      }
       if (this.dataBackends.has(id)) {
         throw new Error(`Backend "${id}" already exists in data group "${this.groupId}"`);
       }
@@ -35455,8 +35727,9 @@ var ZenFSConfigUI = (() => {
       if (this.disposed) throw new Error("DataSyncGroup has been disposed");
       await this.whenBackendsReady();
       const backend = this.dataBackends.get(id);
+      const pausedBackend = this.pausedDataBackends.get(id);
       const desc = this._backends.find((b) => b.id === id);
-      if (!backend && !desc) {
+      if (!backend && !pausedBackend && !desc) {
         throw new Error(`Backend "${id}" not found in data group "${this.groupId}"`);
       }
       await this.writeTombstoneFor(backendMetaFilePath(id));
@@ -35466,26 +35739,180 @@ var ZenFSConfigUI = (() => {
         this.syncEngine.removePair(backend.pairId);
         this.dataBackends.delete(id);
       }
+      if (pausedBackend) {
+        this.syncEngine.removePair(pausedBackend.pairId);
+        this.pausedDataBackends.delete(id);
+      }
+      await this.loadPausedBackends();
+      if (this.pausedBackendIds.delete(id)) {
+        await this.savePausedBackends();
+      }
       this.backendStates.delete(id);
       this._backends = this._backends.filter((b) => b.id !== id);
       await this.parent.updateAppDataGroupDescriptor(this.groupId, this._backends, {
         name: this.name,
         features: this._declaredFeatures
       });
-      if (backend?.instance?.dispose) {
-        await backend.instance.dispose();
+      const instance = backend?.instance ?? pausedBackend?.instance;
+      if (instance?.dispose) {
+        await instance.dispose();
       }
       log6.log(`[AppDataGroup:${this.groupId}] removeBackend: ${id} removed`);
     }
     listBackends() {
-      return Array.from(this.dataBackends.values()).map((b) => b.desc);
+      return Array.from(this.dataBackends.values()).map(
+        (b) => this.pausedBackendIds.has(b.desc.id) ? { ...b.desc, paused: true } : b.desc
+      );
     }
     /**
      * 声明式后端列表：以数据组自己的 `.meta/backends/` 为准，包含暂时连接失败的条目。
      * 这才是权威列表；`listBackends()` 只是「当前已连接」的视图。
      */
     listDeclaredBackends() {
-      return this._backends.map((desc) => ({ ...desc }));
+      return this._backends.map(
+        (desc) => this.pausedBackendIds.has(desc.id) ? { ...desc, paused: true } : { ...desc }
+      );
+    }
+    // -------------------------------------------------------------------------
+    // Pause / resume a backend on THIS device
+    // -------------------------------------------------------------------------
+    /** 读本组的 `.meta/local/paused-backends.json`（幂等）。 */
+    async loadPausedBackends() {
+      if (this.pausedStateLoaded) return;
+      this.pausedStateLoaded = true;
+      try {
+        const raw = await this.localFS.readFile(PAUSED_BACKENDS_FILE);
+        const text = new TextDecoder().decode(toUint8Array22(raw));
+        const parsed = JSON.parse(text);
+        if (Array.isArray(parsed?.ids)) {
+          for (const id of parsed.ids) {
+            if (typeof id === "string" && id) this.pausedBackendIds.add(id);
+          }
+        }
+        if (this.pausedBackendIds.size > 0) {
+          log6.log(`[AppDataGroup:${this.groupId}] paused backends on this device: ${[...this.pausedBackendIds].join(",")}`);
+        }
+      } catch (err3) {
+        if (!isNotFoundError2(err3)) {
+          log6.warn(`[AppDataGroup:${this.groupId}] failed to read paused-backends.json, assuming none paused:`, err3);
+        }
+      }
+    }
+    async savePausedBackends() {
+      try {
+        await ensureParentDir2(this.localFS, PAUSED_BACKENDS_FILE);
+        const body = JSON.stringify(
+          { schemaVersion: 1, ids: [...this.pausedBackendIds].sort() },
+          null,
+          2
+        );
+        await writeFileOverwrite(this.localFS, PAUSED_BACKENDS_FILE, body);
+      } catch (err3) {
+        log6.warn(`[AppDataGroup:${this.groupId}] failed to persist paused-backends.json:`, err3);
+      }
+    }
+    /**
+     * 暂停 / 恢复某个数据后端在本机的同步。见 `SyncGroupHandle.setBackendPaused`。
+     */
+    async setBackendPaused(id, paused) {
+      if (this.disposed) throw new Error("DataSyncGroup has been disposed");
+      await this.whenBackendsReady();
+      await this.loadPausedBackends();
+      const declared = this._backends.find((b) => b.id === id);
+      if (!declared && !this.dataBackends.has(id) && !this.pausedDataBackends.has(id)) {
+        throw new Error(`Backend "${id}" not found in data group "${this.groupId}"`);
+      }
+      if (paused) {
+        if (this.pausedBackendIds.has(id)) return;
+        this.pausedBackendIds.add(id);
+        await this.savePausedBackends();
+        const backend2 = this.dataBackends.get(id);
+        if (backend2) {
+          this.syncEngine.pausePair(backend2.pairId);
+          this.dataBackends.delete(id);
+          this.pausedDataBackends.set(id, backend2);
+          this.backendStates.set(id, { backendId: id });
+        }
+        log6.log(`[AppDataGroup:${this.groupId}] backend "${id}" paused on this device`);
+        return;
+      }
+      if (!this.pausedBackendIds.has(id)) return;
+      this.pausedBackendIds.delete(id);
+      await this.savePausedBackends();
+      const backend = this.pausedDataBackends.get(id);
+      if (backend) {
+        this.pausedDataBackends.delete(id);
+        this.dataBackends.set(id, backend);
+        this.syncEngine.resumePair(backend.pairId);
+        this.backendStates.set(id, { backendId: id, pairId: backend.pairId });
+        try {
+          await this.syncEngine.sync(backend.pairId);
+        } catch (err3) {
+          log6.warn(`[AppDataGroup:${this.groupId}] resume sync for "${id}" failed:`, err3);
+        }
+        this.syncEngine.watch(backend.pairId);
+        log6.log(`[AppDataGroup:${this.groupId}] backend "${id}" resumed, full reconcile done`);
+        return;
+      }
+      const desc = declared ?? this._backends.find((b) => b.id === id);
+      if (desc) await this.connectOneDataBackend(desc);
+    }
+    /**
+     * 只连一个数据后端（不含描述符落盘/回刷引导副本），
+     * 供「暂停恢复时本机还没有 pair」的场景使用。
+     */
+    async connectOneDataBackend(desc) {
+      let instance;
+      try {
+        const runtimeOptions = await this.parent.resolveAppDataBackendOptions(desc);
+        instance = await withTimeout(
+          createBackend({ type: desc.type, options: runtimeOptions }),
+          REPLICA_SETUP_TIMEOUT_MS,
+          `\u6570\u636E\u7EC4\u540E\u7AEF ${desc.id} \u521B\u5EFA\u5B9E\u4F8B`
+        );
+        const owned = await this.checkBackendOwnership(
+          instance,
+          desc.id,
+          void 0,
+          void 0,
+          desc.accessMode === "ro"
+        );
+        if (owned === "conflict") {
+          try {
+            await instance.dispose?.();
+          } catch {
+          }
+          return;
+        }
+        const localSyncable = this.localSyncable ?? backendToSyncableFS(this.localFS, `local(${this.groupId})`);
+        const syncable = backendToSyncableFS(instance, `${desc.type}(${desc.id})`);
+        const pair = this.addDataPair(desc, instance, localSyncable, syncable);
+        this.dataBackends.set(desc.id, { instance, syncable, pairId: pair.pairId, desc });
+        this.backendStates.set(desc.id, {
+          backendId: desc.id,
+          pairId: pair.pairId,
+          ...desc.credentialMode === "config" ? { credentialFingerprint: accountFingerprint(desc.type, runtimeOptions) } : {}
+        });
+        this.trackSyncErrors(desc.id, pair.pairId);
+        try {
+          await this.syncEngine.sync(pair.pairId);
+        } catch (err3) {
+          log6.warn(`[AppDataGroup:${this.groupId}] resume initial sync failed for ${desc.id}:`, err3);
+        }
+        this.syncEngine.watch(pair.pairId);
+        log6.log(`[AppDataGroup:${this.groupId}] backend ${desc.id} reconnected after resume, pair=${pair.pairId}`);
+      } catch (err3) {
+        try {
+          await instance?.dispose?.();
+        } catch {
+        }
+        const message = err3 instanceof Error ? err3.message : String(err3);
+        this.backendStates.set(desc.id, {
+          backendId: desc.id,
+          error: { message, timestamp: Date.now() }
+        });
+        log6.error(`[AppDataGroup:${this.groupId}] failed to reconnect ${desc.id} after resume:`, err3);
+      }
     }
     async dispose() {
       if (this.disposed) return;
@@ -35506,6 +35933,12 @@ var ZenFSConfigUI = (() => {
         }
       }
       this.dataBackends.clear();
+      for (const [_id, backend] of this.pausedDataBackends) {
+        if (backend.instance?.dispose) {
+          await backend.instance.dispose();
+        }
+      }
+      this.pausedDataBackends.clear();
     }
   }, /**
    * 墓碑路径的同步排除表（与配置组同一套机制）。
@@ -35524,7 +35957,10 @@ var ZenFSConfigUI = (() => {
     CONFLICTS_DIR,
     `${CONFLICTS_DIR}/`,
     LEGACY_CONFLICTS_DIR,
-    `${LEGACY_CONFLICTS_DIR}/`
+    `${LEGACY_CONFLICTS_DIR}/`,
+    // 与配置组一致：`.meta/local/` 只在本机成立，不参与内容同步。
+    META_LOCAL_DIR,
+    `${META_LOCAL_DIR}/`
   ]), _a10);
   function toUint8Array22(raw) {
     if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
@@ -36935,8 +37371,18 @@ var ZenFSConfigUI = (() => {
   async function removeConfigBackend(repo, id) {
     await repo.removeBackend(id);
   }
+  async function setConfigBackendPaused(repo, id, paused) {
+    const handle = repo;
+    if (typeof handle.setBackendPaused !== "function") {
+      throw new Error("\u5F53\u524D zen-fs-config \u7248\u672C\u4E0D\u652F\u6301\u6682\u505C\u540C\u6B65\uFF0C\u8BF7\u5347\u7EA7\u4F9D\u8D56\u540E\u518D\u8BD5");
+    }
+    await handle.setBackendPaused(id, paused);
+  }
   async function getDataGroups(repo) {
     return repo.listAppDataGroups();
+  }
+  async function getAppDataGroup(repo, id) {
+    return repo.getAppDataGroup(id);
   }
   async function removeAppDataGroup(repo, groupId) {
     await repo.removeAppDataGroup(groupId);
@@ -37029,6 +37475,13 @@ var ZenFSConfigUI = (() => {
   }
   async function removeDataBackend(dataGroup, id) {
     await dataGroup.removeBackend(id);
+  }
+  async function setDataBackendPaused(dataGroup, id, paused) {
+    const handle = dataGroup;
+    if (typeof handle.setBackendPaused !== "function") {
+      throw new Error("\u5F53\u524D zen-fs-config \u7248\u672C\u4E0D\u652F\u6301\u6682\u505C\u540C\u6B65\uFF0C\u8BF7\u5347\u7EA7\u4F9D\u8D56\u540E\u518D\u8BD5");
+    }
+    await handle.setBackendPaused(id, paused);
   }
   function listDataBackends(dataGroup) {
     const declared = typeof dataGroup.listDeclaredBackends === "function" ? dataGroup.listDeclaredBackends() : null;
@@ -37314,6 +37767,10 @@ var ZenFSConfigUI = (() => {
 }
 .zfui-badge-primary { background: #d1fae5; color: #065f46; }
 .zfui-badge-error { background: #fee2e2; color: #991b1b; margin-left: 8px; }
+.zfui-badge-paused { background: #fef3c7; color: #92400e; margin-left: 8px; }
+/* \u6682\u505C\uFF1A\u4E0D\u662F\u9519\u8BEF\uFF0C\u4F46\u4E5F\u4E0D\u5728\u540C\u6B65\uFF0C\u538B\u6697\u4E00\u6863\u8868\u793A\u300C\u505C\u7740\u300D\u3002 */
+.zfui-backend-item-paused { opacity: .72; border-left: 3px solid #f59e0b; background: #fffbeb; }
+.zfui-backend-item-paused:hover { opacity: 1; }
 
 .zfui-empty {
   text-align: center; color: #9ca3af; font-size: 13px;
@@ -38001,7 +38458,7 @@ var ZenFSConfigUI = (() => {
     }
     // ── Version logging ──────────────────────────────────────────────────
     logVersion() {
-      const uiVersion = true ? "0.6.6" : "dev";
+      const uiVersion = true ? "0.6.7" : "dev";
       console.log(
         `%c[zen-fs-config-ui] v${uiVersion}%c (appId=${this.props.appId})`,
         "color:#2563eb;font-weight:bold",
@@ -38663,6 +39120,46 @@ var ZenFSConfigUI = (() => {
         this.render();
       }
     }
+    /**
+     * 暂停 / 恢复某个后端在**本机**的同步。
+     *
+     * 暂停是本地事实（`.meta/local/paused-backends.json`），恢复时库层会立即做
+     * 一次全量对账，所以这里只需要刷新列表即可看到状态变化。
+     */
+    async handlePauseBackend(id, paused) {
+      try {
+        if (this.mode === "config-sync" && this.repo) {
+          await setConfigBackendPaused(this.repo, id, paused);
+          await this.loadConfigBackends();
+        } else if (this.mode === "data-sync" && this.dataGroup) {
+          await setDataBackendPaused(this.dataGroup, id, paused);
+          this.dataBackends = listDataBackends(this.dataGroup);
+        }
+        this.emit("backend-paused", { backendId: id, paused });
+        this.render();
+      } catch (err3) {
+        this.error = err3 instanceof Error ? err3.message : String(err3);
+        this.render();
+      }
+    }
+    /** Pause / resume a data-group backend from the config-sync overview. */
+    async handlePauseDataGroupBackend(groupId, backendId, paused) {
+      try {
+        if (!this.repo) return;
+        let live = this.groupInstances.get(groupId);
+        if (!live) {
+          live = await getAppDataGroup(this.repo, groupId);
+          this.groupInstances.set(groupId, live);
+        }
+        await setDataBackendPaused(live, backendId, paused);
+        await this.loadDataGroups();
+        this.render();
+      } catch (err3) {
+        console.error("[zenfs-config-ui] pause data-group backend FAILED:", err3);
+        this.error = err3 instanceof Error ? err3.message : String(err3);
+        this.render();
+      }
+    }
     /** Remove a backend from a data-sync group while in config-sync overview. */
     async handleRemoveDataGroupBackend(groupId, backendId) {
       try {
@@ -39039,6 +39536,9 @@ var ZenFSConfigUI = (() => {
           void this.handleRemoveBackend(id);
         },
         onEditBackend: (b) => this.openBackendParamEditor("config", null, b),
+        onPauseBackend: (id, paused) => {
+          void this.handlePauseBackend(id, paused);
+        },
         configExtras: () => this.buildLegacyAppDataNotice()
       }));
       for (const dg of this.dataGroups) {
@@ -39075,6 +39575,9 @@ var ZenFSConfigUI = (() => {
             void this.handleRemoveDataGroupBackend(dg.id, id);
           },
           onEditBackend: (b) => this.openBackendParamEditor("data", dg.id, b),
+          onPauseBackend: (id, paused) => {
+            void this.handlePauseDataGroupBackend(dg.id, id, paused);
+          },
           onRemoveGroup: () => {
             void this.handleRemoveDataGroup(dg.id);
           }
@@ -39119,7 +39622,10 @@ var ZenFSConfigUI = (() => {
         onRemoveBackend: (id) => {
           void this.handleRemoveBackend(id);
         },
-        onEditBackend: (b) => this.openBackendParamEditor("data", group?.groupId ?? "default", b)
+        onEditBackend: (b) => this.openBackendParamEditor("data", group?.groupId ?? "default", b),
+        onPauseBackend: (id, paused) => {
+          void this.handlePauseBackend(id, paused);
+        }
       }));
       section.appendChild(list2);
       section.appendChild(this.buildLocalResetBlock());
@@ -39192,7 +39698,9 @@ var ZenFSConfigUI = (() => {
             true,
             spec.onRemoveBackend ? () => spec.onRemoveBackend(b.id) : void 0,
             states?.get(b.id)?.error,
-            spec.onEditBackend ? () => spec.onEditBackend(b) : void 0
+            spec.onEditBackend ? () => spec.onEditBackend(b) : void 0,
+            b.paused === true,
+            spec.onPauseBackend ? (next) => spec.onPauseBackend(b.id, next) : void 0
           ));
         }
       }
@@ -39717,24 +40225,35 @@ ${result.failed.join("\n")}
       ]));
       return li;
     }
-    buildBackendItem(id, type, options, description, removable, onRemove, syncError, onEdit) {
+    buildBackendItem(id, type, options, description, removable, onRemove, syncError, onEdit, paused = false, onPause) {
       const meta = this.metadata.find((m) => m.type === type);
       const label = meta ? `${meta.icon} ${meta.label}` : type;
+      const showError = Boolean(syncError) && !paused;
       const li = el("li", {
-        className: syncError ? "zfui-backend-item zfui-backend-item-error" : "zfui-backend-item",
-        title: syncError ? `\u672A\u5EFA\u7ACB\u540C\u6B65\u5BF9\uFF1A${syncError.message}` : void 0
+        className: [
+          "zfui-backend-item",
+          showError ? "zfui-backend-item-error" : "",
+          paused ? "zfui-backend-item-paused" : ""
+        ].filter(Boolean).join(" "),
+        title: showError ? `\u672A\u5EFA\u7ACB\u540C\u6B65\u5BF9\uFF1A${syncError.message}` : void 0
       });
       const info2 = el("div", {}, [
         el("span", { className: "zfui-backend-name" }, id),
         el("span", { className: "zfui-backend-type" }, label)
       ]);
-      if (syncError) {
+      if (paused) {
+        info2.appendChild(el("span", {
+          className: "zfui-badge zfui-badge-paused",
+          title: "\u53EA\u5728\u672C\u673A\u6682\u505C\uFF1A\u4E0D\u5199\u63CF\u8FF0\u7B26\u3001\u4E0D\u968F\u540C\u6B65\u4F20\u5230\u5176\u5B83\u8BBE\u5907"
+        }, "\u23F8 \u5DF2\u6682\u505C\uFF08\u672C\u673A\uFF09"));
+      }
+      if (showError) {
         info2.appendChild(el("span", { className: "zfui-badge zfui-badge-error" }, "\u26A0 \u672A\u5EFA\u7ACB\u540C\u6B65\u5BF9"));
       }
       if (description) {
         info2.appendChild(el("div", { style: "font-size:11px;color:#9ca3af;margin-top:2px" }, description));
       }
-      if (syncError) {
+      if (showError) {
         info2.appendChild(el("div", {
           className: "zfui-backend-error-detail",
           title: syncError.message
@@ -39776,13 +40295,21 @@ ${result.failed.join("\n")}
         }
       });
       actions.appendChild(copyBtn);
-      if (onEdit) {
+      if (onEdit && !paused) {
         const editBtn = el("button", {
           className: "zfui-btn zfui-btn-sm zfui-btn-secondary",
           title: "\u7F16\u8F91\u540E\u7AEF\u53C2\u6570\uFF08\u66F4\u6362\u8FDC\u7AEF\u76EE\u6807\u5E76\u91CD\u5EFA\u540C\u6B65\u5BF9\uFF09"
         }, "\u7F16\u8F91\u53C2\u6570");
         on(editBtn, "click", onEdit);
         actions.appendChild(editBtn);
+      }
+      if (onPause) {
+        const pauseBtn = el("button", {
+          className: "zfui-btn zfui-btn-sm zfui-btn-secondary zfui-pause-btn",
+          title: paused ? "\u6062\u590D\u540C\u6B65\uFF1A\u7ACB\u5373\u505A\u4E00\u6B21\u5168\u91CF\u5BF9\u8D26\uFF0C\u628A\u6682\u505C\u671F\u95F4\u7684\u5DEE\u5F02\u8865\u9F50" : "\u6682\u505C\u8FD9\u4E2A\u540E\u7AEF\u5728\u672C\u673A\u7684\u540C\u6B65\uFF08\u4E0D\u5199\u63CF\u8FF0\u7B26\u3001\u4E0D\u5F71\u54CD\u5176\u5B83\u8BBE\u5907\uFF1B\u968F\u65F6\u53EF\u6062\u590D\uFF09"
+        }, paused ? "\u25B6 \u6062\u590D" : "\u23F8 \u6682\u505C");
+        on(pauseBtn, "click", () => onPause(!paused));
+        actions.appendChild(pauseBtn);
       }
       if (removable) {
         let confirming = false;
