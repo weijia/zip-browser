@@ -21,7 +21,7 @@ export function volumeOfRef(value) {
 }
 
 function emptyRow() {
-  return { copies: 0, sizeBytes: 0, latestAt: 0 };
+  return { copies: 0, sizeBytes: 0, latestAt: 0, volumeId: '' };
 }
 
 function bump(row, record) {
@@ -31,13 +31,15 @@ function bump(row, record) {
   if (at > row.latestAt) row.latestAt = at;
 }
 
-function bumpMap(map, key, record) {
+function bumpMap(map, key, record, { volumeId = '' } = {}) {
   if (!key) return;
   let row = map.get(key);
   if (!row) {
     row = emptyRow();
     map.set(key, row);
   }
+  // 保留第一次看到的原始大小写：卷 ID 是给用户看的，别在这里改成小写。
+  if (!row.volumeId && volumeId) row.volumeId = String(volumeId);
   bump(row, record);
 }
 
@@ -72,7 +74,7 @@ export function aggregateCopyRecords(byTarget) {
       const targetRef = String(record?.targetId || dirKey || '');
       const targetVolume = volumeOfRef(targetRef);
       if (targetVolume) {
-        bumpMap(byTargetVolume, lower(targetVolume), record);
+        bumpMap(byTargetVolume, lower(targetVolume), record, { volumeId: targetVolume });
         totals.volumeCopies += 1;
       } else {
         bumpMap(byNet, targetRef || '(未标明目标)', record);

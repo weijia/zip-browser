@@ -416,6 +416,44 @@ export function ufsOnlyStorageRows(ufsStats, knownIds = new Set(), labelOf = nul
   return out.sort((a, b) => a.label.localeCompare(b.label, 'zh-CN'));
 }
 
+/**
+ * 只在副本账里出现过的卷：副本确实写到了这块盘上，但 struct 清单与遥测都没记到它
+ * （盘拔了、换机器了、还没扫）。卷列表里必须把它列出来，否则「副本存在哪」根本无从看。
+ */
+export function copyOnlyStorageRows(copyStats, knownIds = new Set(), labelOf = null) {
+  const out = [];
+  if (!copyStats?.byTargetVolume?.size) return out;
+  for (const [id, stored] of copyStats.byTargetVolume) {
+    if (knownIds.has(id)) continue;
+    const volumeId = stored.volumeId || id;
+    const label = labelOf ? labelOf(volumeId) : '';
+    out.push({
+      kind: 'volume',
+      tag: '卷',
+      label: label || `卷 ${volumeId.slice(0, 10)}`,
+      volumeId,
+      deviceId: '',
+      dir: '',
+      hostname: '',
+      drive: '',
+      sizeBytes: 0,
+      freeBytes: 0,
+      percent: null,
+      band: 'unknown',
+      quota: '',
+      raw: null,
+      rawKind: 'volume',
+      updatedAt: '',
+      disk: null,
+      diskAssigned: false,
+      hostRaw: null,
+      copies: { stored, sent: null },
+      copiesOnly: true,
+    });
+  }
+  return out.sort((a, b) => a.label.localeCompare(b.label, 'zh-CN'));
+}
+
 /** host.disks[].volumes 里既有 'vol:xxx' 字符串，也有 { volumeId } 对象，两种都要接。 */
 function volumeIdOf(entry) {
   if (typeof entry === 'string') return bareVol(entry);
@@ -584,6 +622,13 @@ export function hostDisksPageModel({
   const ufsVolumesOnly = () => ufsOnlyStorageRows(ufsStats, new Set(Object.values(hostInfo?.volumes || {}).map(lower).filter(Boolean)));
   if (!doc) {
     const only = ufsStats ? ufsVolumesOnly() : [];
+    // 副本写到、但记录与清单都没有的卷，也在这一页列出来。
+    const copiesOnlyRows = copyStats
+      ? copyOnlyStorageRows(copyStats, new Set([
+        ...only.map((row) => lower(bareVol(row.volumeId))),
+        ...Object.values(hostInfo?.volumes || {}).map(lower).filter(Boolean),
+      ]))
+      : [];
     const view = {
       doc: null,
       path: HOST_DISKS_PAGE_PATH,
@@ -600,13 +645,16 @@ export function hostDisksPageModel({
           ...copyStats.totals,
           volumes: copyStats.byTargetVolume?.size || 0,
           nets: copyStats.byNet?.size || 0,
+          only: copiesOnlyRows.length,
           at: Number(copyStats.at) || 0,
         } : null,
       },
       hosts: [],
       orphans: [],
       netdrives: netRows,
-      storages: [...netRows.map(netStorageRow), ...only],
+      storages: [...netRows.map(netStorageRow), ...only, ...copiesOnlyRows],
+      ufsOnly: only,
+      copiesOnly: copiesOnlyRows,
       ufsOnly: only,
       ufsStats: ufsStats || null,
       copyStats: copyStats || null,
@@ -904,6 +952,15 @@ export function hostDisksPageModel({
     })
     : [];
   for (const row of ufsOnly) storageRows.push(row);
+  // 副本写到、但 struct 与遥测都没有的卷：卷列表里也要列出来，否则「副本存在哪块盘」无从看。
+  const knownAfterUfs = new Set([...knownVolumeIds, ...ufsOnly.map((row) => lower(bareVol(row.volumeId)))]);
+  const copiesOnly = copyStats
+    ? copyOnlyStorageRows(copyStats, knownAfterUfs, (id) => {
+      const alias = aliasFor(id);
+      return alias ? `${alias}（仅副本）` : '';
+    })
+    : [];
+  for (const row of copiesOnly) storageRows.push(row);
   // 同一块空间只出现一次：C: 常常既是遥测里的逻辑分区、又被登记成一个卷（还可能是兜底补录进来的）。
   // 分区已经代表这块空间了，同主机同盘符的卷让位；同一个 volumeId 也只留第一行。
   const partitionDrives = new Set();
@@ -1002,6 +1059,7 @@ export function hostDisksPageModel({
       ...copyStats.totals,
       volumes: copyStats.byTargetVolume?.size || 0,
       nets: copyStats.byNet?.size || 0,
+      only: copiesOnly.length,
       at: Number(copyStats.at) || 0,
     } : null,
   };
@@ -1031,6 +1089,7 @@ export function hostDisksPageModel({
     aliasRows,
     partitionRows,
     ufsOnly,
+    copiesOnly,
     ufsStats: ufsStats || null,
     copyStats: copyStats || null,
     pins: pinIndex.state,
@@ -1242,6 +1301,7 @@ function diskExtraFields(row, host = null, disk = null) {
     if (ufs.partial) bits.push(['UFS 读不全', '有：这份快照里有一部分目录 / 文件没读到']);
     if (Array.isArray(ufs.origins) && ufs.origins.length) bits.push(['UFS 记录时的路径', ufs.origins.slice(0, 3).join(' ｜ ')]);
     if (row.ufsOnly) bits.push(['这条卷的来历', '只在 /ufs/ 快照里记过：struct 清单与主机遥测都没有它（容量未知）']);
+    if (row.copiesOnly) bits.push(['这条卷的来历', '只在 /copies/ 副本账里记过：有副本写到这块盘，但 struct 清单与主机遥测都没有它（容量未知）']);
   }
   // 副本账：目标一侧（副本存在这里）与源一侧（这里的文件复制出去）分开写，别混成一个数。
   const copies = row.copies;
@@ -1267,6 +1327,7 @@ function storageRow(row, { tag = '', view = null, host = null, disk = null, extr
   if (row.volumeName && row.volumeName !== row.label) bits.push(row.volumeName);
   if (tag) bits.push(tag);
   if (row.ufsOnly) bits.push('仅 UFS 记录');
+  if (row.copiesOnly) bits.push('仅副本记录');
   const ufsText = ufsSummaryText(row.ufs);
   if (ufsText) bits.push(ufsText);
   const copiesText = copySummaryText(row.copies);
@@ -1323,7 +1384,7 @@ function statsSpec(view) {
     stats.ufs?.partial ? 'warn' : '')}
         ${card('副本落盘', stats.copies ? `${stats.copies.copies}` : '—',
     stats.copies
-      ? `${formatBytes(Number(stats.copies.sizeBytes) || 0)} · 存在 ${stats.copies.volumes} 个卷 / ${stats.copies.nets} 个网盘上${stats.copies.deadCopies ? ` · 另有 ${stats.copies.deadCopies} 份已删 / 失败` : ''}`
+      ? `${formatBytes(Number(stats.copies.sizeBytes) || 0)} · 存在 ${stats.copies.volumes} 个卷 / ${stats.copies.nets} 个网盘上${stats.copies.only ? ` · ${stats.copies.only} 个卷只有副本记录` : ''}${stats.copies.deadCopies ? ` · 另有 ${stats.copies.deadCopies} 份已删 / 失败` : ''}`
       : '没读到 /copies/ 的副本账（只有连上数据组后才统计）',
     stats.copies?.deadCopies ? 'warn' : '')}
       </div>
@@ -1691,7 +1752,7 @@ function storagesSpec(view) {
       row.label, row.drive, row.volumeId, row.hostname, row.disk?.serial, row.disk?.model, row.dir,
     ].filter(Boolean).join(' '))}" data-hd-tags="${esc((row.tags || []).join(' '))}">
       <div class="hd-store hd-band-${row.band}" data-kind="${row.kind}"${row.dir ? ` data-dir="${esc(row.dir)}"` : ''}${row.volumeId ? ` data-volume="${esc(row.volumeId)}"` : ''}>
-        <div class="hd-store-name">${pinButtonHtml(row, row.label)}<b>${esc(row.label)}</b><span class="hd-tag${row.kind === 'net' ? ' net' : ''}">${esc(row.tag)}</span>${row.ufsOnly ? '<span class="hd-tag off" title="只在 /ufs/ 快照里记过，struct 清单与主机遥测都没有这个卷">仅 UFS</span>' : ''}${row.local ? '<span class="hd-row-local">本机</span>' : ''}${identBadge}${row.kind === 'volume' && row.disk
+        <div class="hd-store-name">${pinButtonHtml(row, row.label)}<b>${esc(row.label)}</b><span class="hd-tag${row.kind === 'net' ? ' net' : ''}">${esc(row.tag)}</span>${row.ufsOnly ? '<span class="hd-tag off" title="只在 /ufs/ 快照里记过，struct 清单与主机遥测都没有这个卷">仅 UFS</span>' : ''}${row.copiesOnly ? '<span class="hd-tag off" title="只在 /copies/ 副本账里记过：副本写到了这块盘，但 struct 清单与主机遥测都没有它">仅副本</span>' : ''}${row.local ? '<span class="hd-row-local">本机</span>' : ''}${identBadge}${row.kind === 'volume' && row.disk
     ? `<span class="hd-row-disk" data-hd-row-disk="${esc(row.disk.serial || row.disk.model || row.disk.deviceId || '')}">盘 ${esc(row.disk.serial || row.disk.model || row.disk.deviceId || '未命名')}${row.disk.manual ? ' · 手建' : ''}</span>` : ''}</div>
         <div class="hd-store-meta">${esc([
     capacityText(row),
@@ -1716,7 +1777,10 @@ function storagesSpec(view) {
     指定写数据组的 <code>${esc(VOLUME_DISK_MAP_PATH)}</code>，不改遥测，重新归并也不会被冲掉。
     标签与笔记存在数据组的 <code>host-disks/storage-meta.json</code>。</p>
     ${view.ufsOnly?.length ? `<p class="tier-note">带「仅 UFS」的卷只在 <code>/ufs/</code> 的快照里出现过：struct 清单与主机遥测都没有它
-      （盘拔了、换机器了，或者还没扫描）。容量写「未知」是真的不知道，不是 0。</p>` : ''}`;
+      （盘拔了、换机器了，或者还没扫描）。容量写「未知」是真的不知道，不是 0。</p>` : ''}
+    ${view.copiesOnly?.length ? `<p class="tier-note">带「仅副本」的卷只在 <code>/copies/</code> 的副本账里出现过：
+      副本确实写到了这块盘，但 struct 清单与主机遥测都没有它（盘拔了、换机器了，或者还没扫描）。
+      这就是「副本存在哪块盘」的答案，容量同样未知。</p>` : ''}`;
   return { title: '所有存储', hint: bits.join(' · '), body };
 }
 

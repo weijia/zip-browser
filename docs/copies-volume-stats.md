@@ -32,12 +32,23 @@
 - **网盘行**：`存副本 N 份 · X`，详情里单列「存进这个网盘的副本」。
 - 没有副本的行不显示这一维。
 
+## 只在副本账里出现过的卷
+
+副本记录里 `targetId = vol:<id>` 说明「东西确实写到这块盘上了」，但 struct 清单与主机遥测可能都没有它
+（盘拔了、换机器了、还没扫描）。这种卷**不能只当成一个数字**——它必须作为一行出现在「所有存储」里：
+
+- 标签带「仅副本」，容量写「未知」（不是 0），可钉住、可「指定磁盘」；
+- 详情写清「这条卷的来历：有副本写到这块盘，但清单与遥测都没记到」；
+- 概览卡的「副本落盘」提示里带 `N 个卷只有副本记录`。
+
+已经在清单 / 遥测 / UFS 里出现过的卷不会重复列，只加这一种「只有副本记录」的。
+
 ## 代码落点
 
 | 文件 | 作用 |
 | --- | --- |
 | `web/copies-volume-stats.js` | `volumeOfRef`、`aggregateCopyRecords`（纯函数）、`collectVolumeCopyStats`（`readAllCopyRecords` + 归属） |
-| `web/host-disks-page.js` | `copiesOf` / `netCopiesOf` / `copySummaryText` / `copyAggText` / `sumCopies`；卷 / 分区 / 磁盘 / 主机 / 网盘行挂 `copies`；`stats.copies` |
+| `web/host-disks-page.js` | `copiesOf` / `netCopiesOf` / `copySummaryText` / `copyAggText` / `sumCopies` / `copyOnlyStorageRows`；卷 / 分区 / 磁盘 / 主机 / 网盘行挂 `copies`；`stats.copies`；`view.copiesOnly` |
 | `web/tier-dashboard.js` | `renderHostDisksPage` 里 `collectVolumeCopyStats(connected, { extraTargets })`，已知卷与网盘目标直接按路径读，不靠目录列举 |
 | `web/volume-marker-usage.js` | 修「副本账 N 条」恒为 0：归属改为先看 `fileKey`，再兼容 `bundleId`（`copyBelongsToVolume`） |
 

@@ -122,6 +122,34 @@ test('网盘行按目录名 / 名字的几种写法对上副本数', () => {
   assert.match(html, /存副本 1 份/);
 });
 
+test('只在副本账里出现的卷：作为「仅副本」卷列进存储列表，容量未知', () => {
+  const agg = aggregateCopyRecords(new Map([
+    ['vol_ZZZZ-9999', [record({ id: 'z1', targetId: 'vol:ZZZZ-9999', fileKey: 'vol:AAAA-1111/a.zip', size: 77 })]],
+  ]));
+  const view = hostDisksPageModel({ doc: docFixture(), copyStats: { ...agg } });
+  assert.equal(view.copiesOnly.length, 1);
+  const row = view.copiesOnly[0];
+  assert.equal(row.volumeId, 'ZZZZ-9999');
+  assert.equal(row.copiesOnly, true);
+  assert.equal(row.sizeBytes, 0);
+  assert.equal(row.hostname, '');
+  assert.equal(row.copies.stored.copies, 1);
+  assert.ok(view.storages.some((item) => item.volumeId === 'ZZZZ-9999' && item.copiesOnly), '「所有存储」里要看得到');
+  assert.equal(view.stats.copies.only, 1);
+  const html = renderHostDisksPageHtml(view);
+  assert.match(html, /仅副本/);
+  assert.match(html, /本卷存副本 1 份/);
+});
+
+test('没有 doc 时，仅副本卷照样列出来（容量未知）', () => {
+  const agg = aggregateCopyRecords(new Map([
+    ['vol_ZZZZ-9999', [record({ id: 'z1', targetId: 'vol:ZZZZ-9999', size: 5 })]],
+  ]));
+  const view = hostDisksPageModel({ doc: null, copyStats: { ...agg } });
+  assert.equal(view.copiesOnly.length, 1);
+  assert.equal(view.storages.filter((row) => row.kind === 'volume').length, 1);
+});
+
 test('没有 copyStats 时行上没有副本字段，不显示 0', () => {
   const view = hostDisksPageModel({ doc: docFixture() });
   assert.equal(volumeOf(view, 'AAAA-1111').copies, null);
