@@ -43,6 +43,10 @@ await fs.rm(OUT, { recursive: true, force: true });
 await fs.mkdir(STAGE, { recursive: true });
 await fs.cp(WEB, STAGE, { recursive: true });
 
+// 领域/存储层在 web 之外（仓库根 shared/），浏览器按 /shared/... 加载；
+// 发布产物要把它一起带上，否则页面会在 import 阶段 404。
+await fs.cp(path.join(ROOT, 'shared'), path.join(STAGE, 'shared'), { recursive: true });
+
 // zen-fs-config.js 在自带服务里是从 node_modules 按固定路由提供的；
 // 发布产物必须自带一份，否则 /zb 下拿不到 createConfigRepo。
 const zenConfig = path.join(ROOT, 'node_modules', 'zen-fs-config', 'dist', 'zen-fs-config.js');

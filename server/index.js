@@ -8,6 +8,7 @@ import { IS_POSIX, PATH_STYLE } from './platform.js';
 import { basicAuthAccepted, isLoopbackRequest, sendAccessChallenge } from './access.js';
 import { json, fail, readJson, requireToken, sendBuffer, HttpError } from './util.js';
 import { mimeOf } from './mime.js';
+import { assetOfPath } from './static-assets.js';
 import {
   listDrives,
   listDirectory,
@@ -149,29 +150,12 @@ async function serveIndex(res) {
 
 // 前端资源按扩展名直接放行：以前是手写白名单，新增模块忘了登记就会 404，
 // 整个 ESM 图崩掉、页面停在「正在连接…」且没有任何报错线索。
-// 允许 `web/` 根下与 `tags/*` 这类子目录资源；每段都必须是安全文件名，
-// 用 resolve 后再校验仍在 WEB_DIR 内，挡掉 ../、绝对路径和编码穿越。
-const WEB_ASSET_EXT = new Set(['.js', '.css', '.svg', '.webmanifest', '.png', '.ico']);
+// 允许 `web/` 根下与 `tags/*` 这类子目录资源，以及仓库根 `shared/`（/shared/...）；
+// 具体校验在 static-assets.js（每段必须是安全文件名，挡 ../、绝对路径与编码穿越）。
+const SHARED_DIR = path.join(ROOT_DIR, 'shared');
 
 function webAssetOf(pathname) {
-  if (typeof pathname !== 'string' || !pathname.startsWith('/')) return null;
-  let decoded;
-  try {
-    decoded = decodeURIComponent(pathname);
-  } catch {
-    return null;
-  }
-  if (decoded.includes('\\') || decoded.includes('\0')) return null;
-  const rel = decoded.replace(/^\//, '');
-  if (!rel) return null;
-  const segments = rel.split('/');
-  if (segments.some((segment) => !segment || segment === '.' || segment === '..')) return null;
-  const name = segments.pop();
-  if (!WEB_ASSET_EXT.has(path.extname(name).toLowerCase())) return null;
-  if (!segments.every((segment) => /^[A-Za-z0-9._-]+$/.test(segment))) return null;
-  const full = path.resolve(WEB_DIR, ...segments, name);
-  if (!full.startsWith(`${path.resolve(WEB_DIR)}${path.sep}`)) return null;
-  return { name, full };
+  return assetOfPath(pathname, { webDir: WEB_DIR, sharedDir: SHARED_DIR });
 }
 
 async function isWebAsset(pathname) {
