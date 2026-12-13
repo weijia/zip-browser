@@ -452,10 +452,26 @@ button.danger:hover:not(:disabled) { background: #a32d2d; }
 .cr-link, .cr-value { flex: 1 1 160px; min-width: 0; font-size: 11px; word-break: break-all; }
 .cr-link { color: #185fa5; text-decoration: none; }
 .cr-link:hover { text-decoration: underline; }
+/* UFS 快照引用是按钮（点了跳 bundle），沿用链接观感 */
+button.cr-link { background: none; border: 0; padding: 0; font: inherit; text-align: left; cursor: pointer; }
 .cr-value { font-family: ui-monospace, Consolas, monospace; color: var(--text-2); }
 #copyRefModal .modal-card { width: min(540px, 94vw); max-height: 88vh; overflow: auto; }
 .cr-field { display: block; font-size: 12px; color: var(--text-2); margin: 9px 0; }
 .cr-field input, .cr-field select { display: block; width: 100%; margin-top: 4px; font-size: 12px; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius); background: #fff; color: var(--text); box-sizing: border-box; }
+
+/* 从 UFS 挑副本：年份/bundle/目录三级 + 候选与预览列表 */
+#ufsCopyPickerModal .modal-card { width: min(680px, 94vw); max-height: 88vh; overflow: auto; }
+.ufs-pick-fields { display: grid; gap: 0 10px; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
+.ufs-pick-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--text-2); margin: 6px 0; }
+.ufs-pick-rows { display: flex; flex-direction: column; gap: 4px; max-height: 44vh; overflow: auto; }
+.ufs-pick-row { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; font-size: 12px; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-soft); cursor: pointer; }
+.ufs-pick-row:hover { border-color: #9dc4e6; }
+.ufs-pick-row.active { border-color: #185fa5; background: #e8f2fb; }
+.ufs-pick-row.is-existing { opacity: .62; }
+.ufs-pick-name { flex: 0 0 auto; font-weight: 500; }
+.ufs-pick-meta { flex: 1 1 auto; min-width: 0; color: var(--text-2); font-size: 11px; word-break: break-all; }
+.ufs-pick-warn { flex: 0 0 auto; font-size: 10px; color: #9a6b00; background: #fdf3d8; border-radius: 99px; padding: 1px 6px; }
+.ufs-pick-tag { flex: 0 0 auto; font-size: 10px; color: #534ab7; background: #eeedfe; border-radius: 99px; padding: 1px 6px; }
 
 /* 文件浏览页行内副本入口 + 文件详情页 */
 .copy-badge { margin-left: 6px; font-size: 11px; line-height: 1.4; padding: 1px 7px; color: #185fa5; background: #e8f2fb; border: 1px solid #c9dff2; border-radius: 99px; cursor: pointer; vertical-align: middle; }
@@ -1390,7 +1406,8 @@ button.sel-pill:hover { filter: brightness(.92); }
   align-items: center; gap: 2px 8px; margin: 2px 0; padding: 3px 8px;
   border-left: 3px solid var(--line); border-radius: 6px; font-size: 12px; min-width: 0;
 }
-.hd-row-name { grid-area: name; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hd-row-name { grid-area: name; min-width: 0; display: flex; align-items: center; gap: 5px; overflow: hidden; }
+.hd-row-name > b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hd-row-meta { grid-area: meta; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); font-size: 11px; }
 .hd-row-drive { margin-left: 5px; font-size: 10px; color: var(--text-3); border: 1px solid var(--border); border-radius: 4px; padding: 0 3px; }
 .hd-row-local { margin-left: 5px; font-size: 10px; color: var(--accent); }
@@ -1473,6 +1490,21 @@ button.sel-pill:hover { filter: brightness(.92); }
 
 /* 头一行压缩时，「网盘」标签不许被挤成竖排的「网 / 盘」。 */
 .hd-net-head .hd-tag { flex: 0 0 auto; white-space: nowrap; }
+
+/* 「定在最顶上」：显式钉住是实心蓝，随所属主机 / 磁盘上浮的是虚线（点了只给提示）。
+   这颗钮只改这一页的顺序，状态记在本机 localStorage，不进数据组。 */
+.hd-pin {
+  flex: 0 0 auto; min-width: 0; padding: 0 5px;
+  font: inherit; font-size: 10px; line-height: 16px;
+  color: var(--text-3); background: transparent;
+  border: 1px solid var(--line); border-radius: 999px;
+  cursor: pointer; opacity: .55;
+}
+.hd-pin:hover { opacity: 1; color: var(--accent); border-color: var(--accent); }
+.hd-pin.on { opacity: 1; color: #10506b; background: #e2f1f8; border-color: #b6d9e8; }
+.hd-pin.on:hover { color: #a32d2d; border-color: #a32d2d; background: #fff; }
+.hd-pin.derived { border-style: dashed; opacity: .85; cursor: help; }
+.hd-pin-note { margin: 0 0 6px; }
 
 /* 主机磁盘管理页：每一块都能折叠（details 自己管开合，状态由页面记住）。
    summary 上只留标题与计数，正文缩进在 .hd-fold-body 里。 */

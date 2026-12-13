@@ -100,14 +100,21 @@ export function removedDoc(rel, host, now = Date.now()) {
 /** 写入片内前做白名单投影：配置仓里的多余字段一律不带进导出文件。 */
 export function normalizeDocCopyRefs(list) {
   return (Array.isArray(list) ? list : [])
-    .map((ref) => ({
-      id: String(ref?.id || ''),
-      kind: ['url', 'path', 'other'].includes(ref?.kind) ? ref.kind : 'other',
-      value: String(ref?.value || ''),
-      label: String(ref?.label || ''),
-      note: String(ref?.note || ''),
-      addedAt: Number(ref?.addedAt) || 0,
-    }))
+    .map((ref) => {
+      const kind = ['url', 'path', 'other', 'ufs'].includes(ref?.kind) ? ref.kind : 'other';
+      const out = {
+        id: String(ref?.id || ''),
+        kind,
+        value: String(ref?.value || ''),
+        label: String(ref?.label || ''),
+        note: String(ref?.note || ''),
+        addedAt: Number(ref?.addedAt) || 0,
+      };
+      // UFS 快照引用带内容指纹，导出后仍能判断「同名是不是同一份内容」。
+      const hash = String(ref?.hash || '').toLowerCase();
+      if (kind === 'ufs' && /^sha256:[0-9a-f]{64}$/.test(hash)) out.hash = hash;
+      return out;
+    })
     .filter((ref) => ref.id && ref.value)
     .sort((a, b) => a.id.localeCompare(b.id));
 }
@@ -146,7 +153,7 @@ export function fileListSignature(doc) {
   const rows = (doc.files || [])
     .map((file) => {
       const copies = (file.copies || [])
-        .map((ref) => `${ref.id}\0${ref.kind}\0${ref.value}\0${ref.label ?? ''}\0${ref.note ?? ''}\0${ref.addedAt ?? ''}`)
+        .map((ref) => `${ref.id}\0${ref.kind}\0${ref.value}\0${ref.label ?? ''}\0${ref.note ?? ''}\0${ref.addedAt ?? ''}\0${ref.hash ?? ''}`)
         .join('\n');
       return `${file.path}\0${file.size ?? ''}\0${file.mtime ?? ''}\0${file.hash ?? ''}\0${file.crc32 ?? ''}\0${copies}`;
     })

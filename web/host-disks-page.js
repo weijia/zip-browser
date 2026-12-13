@@ -9,7 +9,7 @@ import { esc, formatBytes, when } from './tier-view.js';
 import { recordedVolumesFromDoc, freePercentOf, freeBand, parseQuotaSize } from './tier-storage.js';
 export { parseQuotaSize } from './tier-storage.js';
 import { normalizeStorageMeta } from './storage-meta-store.js';
-import { storageMetaKey } from './tags/bindings.js';
+import { storageMetaKey, bindDisk, bindPartition, bindVolume, bindNetDrive } from './tags/bindings.js';
 import { PUBLIC_TARGET_TAG } from './tags/constants.js';
 import { VOLUME_DISK_MAP_PATH, normalizeVolumeDiskMap } from './volume-disk-map-store.js';
 
@@ -52,6 +52,227 @@ export function readFoldState(raw) {
 export function serializeFoldState(state) {
   const clean = readFoldState(state || {});
   return JSON.stringify(clean);
+}
+
+/**
+ * 「定在最顶上」的存放处，跟折叠状态一样只存 localStorage（本机、按浏览器），不进数据组。
+ *
+ * 只记用户亲手钉的那一条；「因为所属磁盘被钉住所以也跟着上浮」是渲染时算出来的，
+ * 不写进这里——否则取消磁盘的钉住后，那些卷会一个个留在顶上、还得挨个取消。
+ */
+export const HOST_DISKS_PIN_KEY = 'zb:host-disks-pin';
+export const HOST_DISKS_PIN_KINDS = ['hosts', 'disks', 'volumes', 'partitions', 'nets'];
+const PIN_PREFIX = { hosts: 'host:', disks: 'disk:', volumes: 'vol:', partitions: 'part:', nets: 'net:' };
+
+/** 脏数据当没存过：只认字符串键，去空、去重、统一小写（身份比对不区分大小写）。 */
+export function readPinState(raw) {
+  const state = { hosts: [], disks: [], volumes: [], partitions: [], nets: [] };
+  let parsed = raw;
+  if (typeof raw === 'string') {
+    try { parsed = JSON.parse(raw); } catch { return state; }
+  }
+  if (!parsed || typeof parsed !== 'object') return state;
+  for (const kind of HOST_DISKS_PIN_KINDS) {
+    const list = Array.isArray(parsed[kind]) ? parsed[kind] : [];
+    const seen = new Set();
+    for (const item of list) {
+      if (typeof item !== 'string') continue;
+      const key = lower(item);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      state[kind].push(key);
+    }
+  }
+  return state;
+}
+
+export function serializePinState(state) {
+  return JSON.stringify({ v: 1, ...readPinState(state || {}) });
+}
+
+/** 点一下：有就取消，没有就加上。返回新状态与点完之后是不是钉住的。 */
+export function togglePin(state, key) {
+  const current = readPinState(state);
+  const id = lower(key);
+  if (!id) return { state: current, pinned: false };
+  const kind = HOST_DISKS_PIN_KINDS.find((name) => id.startsWith(PIN_PREFIX[name]));
+  if (!kind) return { state: current, pinned: false };
+  const has = current[kind].includes(id);
+  current[kind] = has ? current[kind].filter((item) => item !== id) : [...current[kind], id];
+  return { state: current, pinned: !has };
+}
+
+/** 主机没有标签绑定：用 hostId（没有就主机名）当身份。 */
+function hostPinKey(host) {
+  const id = String(host?.hostId || host?.hostname || '').trim();
+  return id ? `host:${lower(id)}` : '';
+}
+
+/** 磁盘身份跟标签共用 bindDisk（SN 优先，退回盘 ID / 设备 ID）。 */
+function diskPinKey(disk, hostname = '') {
+  if (!disk) return '';
+  const known = String(disk.metaKey || '').trim();
+  if (known.startsWith('disk:')) return lower(known);
+  if (!disk.serial && !disk.diskId && !disk.deviceId) return '';
+  return lower(bindDisk({
+    serial: disk.serial,
+    diskId: disk.diskId,
+    deviceId: disk.deviceId,
+    hostname: disk.hostname || hostname,
+  }).key);
+}
+
+function partitionPinKey(row, host = null) {
+  if (!row) return '';
+  return lower(bindPartition({ ...row, hostRaw: row.hostRaw || host }).key);
+}
+
+function netPinKey(row) {
+  return row?.dir ? lower(bindNetDrive(row.dir).key) : '';
+}
+
+function storagePinKey(row) {
+  if (!row) return '';
+  if (row.kind === 'net') return netPinKey(row);
+  if (row.kind === 'partition') return partitionPinKey(row);
+  const id = row.volumeId || row.id;
+  return id ? lower(bindVolume(id).key) : '';
+}
+
+/**
+ * 显式钉住 + 派生钉住。
+ *
+ * 规则：向下全给、向上只一层、派生不再扩散。
+ * - 主机 → 它的盘、卷、分区（在主机这一层往下走到底，符合「钉一台机器」的直觉）
+ * - 磁盘 → 盘上的卷 / 分区 + 所属主机
+ * - 卷 / 分区 → 所属磁盘 + 所属主机，不牵连同盘其它卷
+ * - 网盘 ↔ volumeId 相同的卷（以及那条卷的磁盘、主机）
+ *
+ * 派生出来的主机 / 磁盘**不再**向外扩散：否则钉一个卷就会顺着「卷 → 盘 → 主机 → 整台机器」
+ * 把同主机的其它盘和卷全钉住，跟用户想要的正好相反。
+ */
+export function resolveHostDisksPins(view = {}, pins = null) {
+  const state = readPinState(pins);
+  const explicit = new Set(HOST_DISKS_PIN_KINDS.flatMap((kind) => state[kind]).map((key) => lower(key)).filter(Boolean));
+  const derived = new Map();
+  const mark = (key, because) => {
+    const id = lower(key);
+    if (!id || explicit.has(id) || derived.has(id)) return;
+    derived.set(id, String(because || '').trim());
+  };
+  const hosts = Array.isArray(view.hosts) ? view.hosts : [];
+  const disks = Array.isArray(view.disks) ? view.disks : [];
+  const storages = Array.isArray(view.storages) ? view.storages : [];
+  const nets = Array.isArray(view.netdrives) ? view.netdrives : [];
+  const diskLabel = (disk) => disk?.serial || disk?.diskId || disk?.deviceId || disk?.model || '未命名';
+
+  // 1. 主机 → 整棵子树
+  for (const host of hosts) {
+    if (!explicit.has(hostPinKey(host))) continue;
+    const because = `主机 ${host.hostname}`;
+    for (const disk of host.disks || []) {
+      mark(diskPinKey({ ...disk, hostname: host.hostname }), because);
+      for (const part of disk.partitions || []) mark(partitionPinKey({ ...part, disk }, host), because);
+      for (const row of disk.volumes || []) mark(storagePinKey({ ...row, kind: 'volume' }), because);
+    }
+    for (const row of host.unassigned || []) mark(storagePinKey({ ...row, kind: 'volume' }), because);
+  }
+
+  // 2. 磁盘 → 盘上的卷 / 分区 + 所属主机
+  for (const host of hosts) {
+    for (const disk of host.disks || []) {
+      if (!explicit.has(diskPinKey({ ...disk, hostname: host.hostname }))) continue;
+      const because = `磁盘 ${diskLabel(disk)}`;
+      mark(hostPinKey(host), because);
+      for (const part of disk.partitions || []) mark(partitionPinKey({ ...part, disk }, host), because);
+      for (const row of disk.volumes || []) mark(storagePinKey({ ...row, kind: 'volume' }), because);
+    }
+  }
+  // 主机记录里没有的盘（手建盘 / 只出现在磁盘块里的盘）：盘 → 主机 + 盘上的卷
+  for (const disk of disks) {
+    if (!explicit.has(diskPinKey(disk))) continue;
+    const because = `磁盘 ${diskLabel(disk)}`;
+    if (disk.hostRaw) mark(hostPinKey(disk.hostRaw), because);
+  }
+  for (const row of storages) {
+    if (row.kind === 'net' || !row.disk) continue;
+    if (!explicit.has(diskPinKey(row.disk, row.hostname))) continue;
+    mark(storagePinKey(row), `磁盘 ${diskLabel(row.disk)}`);
+  }
+
+  // 3. 卷 / 分区 → 所属磁盘 + 所属主机（不牵连同盘其它卷）
+  for (const row of storages) {
+    if (row.kind === 'net') continue;
+    if (!explicit.has(storagePinKey(row))) continue;
+    const because = `${row.kind === 'partition' ? '分区' : '卷'} ${row.label}`;
+    if (row.disk) mark(diskPinKey(row.disk, row.hostname), because);
+    if (row.hostRaw) mark(hostPinKey(row.hostRaw), because);
+  }
+
+  // 4. 网盘 ↔ 同 volumeId 的卷
+  for (const net of nets) {
+    if (!explicit.has(netPinKey(net))) continue;
+    const vid = lower(bareVol(net.volumeId));
+    if (!vid) continue;
+    const because = `网盘 ${net.name || net.dir}`;
+    for (const row of storages) {
+      if (row.kind === 'net' || lower(bareVol(row.volumeId)) !== vid) continue;
+      mark(storagePinKey(row), because);
+      if (row.disk) mark(diskPinKey(row.disk, row.hostname), because);
+      if (row.hostRaw) mark(hostPinKey(row.hostRaw), because);
+    }
+  }
+  for (const row of storages) {
+    if (row.kind === 'net' || !row.volumeId) continue;
+    if (!explicit.has(storagePinKey(row))) continue;
+    const because = `${row.kind === 'partition' ? '分区' : '卷'} ${row.label}`;
+    for (const net of nets) {
+      if (lower(bareVol(net.volumeId)) !== lower(bareVol(row.volumeId))) continue;
+      mark(netPinKey(net), because);
+    }
+  }
+
+  const pinFor = (key) => {
+    const id = lower(key);
+    if (!id) return null;
+    if (explicit.has(id)) return { explicit: true, derived: false, because: '' };
+    if (derived.has(id)) return { explicit: false, derived: true, because: derived.get(id) };
+    return null;
+  };
+  return { pinFor, state, explicitCount: explicit.size, derivedCount: derived.size };
+}
+
+/** 把解析结果贴到每一行上：渲染层只认 row.pin / row.pinKey，不再自己推算关系。 */
+function attachPinMeta(view, pins) {
+  const index = resolveHostDisksPins(view, pins);
+  const attach = (row, key) => {
+    if (!row) return;
+    row.pinKey = key || '';
+    row.pin = key ? index.pinFor(key) : null;
+  };
+  for (const host of Array.isArray(view.hosts) ? view.hosts : []) {
+    attach(host, hostPinKey(host));
+    for (const disk of host.disks || []) {
+      attach(disk, diskPinKey({ ...disk, hostname: host.hostname }));
+      for (const part of disk.partitions || []) attach(part, partitionPinKey({ ...part, disk }, host));
+      for (const row of disk.volumes || []) attach(row, storagePinKey({ ...row, kind: 'volume' }));
+    }
+    for (const row of host.unassigned || []) attach(row, storagePinKey({ ...row, kind: 'volume' }));
+  }
+  for (const row of Array.isArray(view.disks) ? view.disks : []) attach(row, diskPinKey(row));
+  for (const row of Array.isArray(view.storages) ? view.storages : []) attach(row, storagePinKey(row));
+  for (const row of Array.isArray(view.orphans) ? view.orphans : []) attach(row, storagePinKey({ ...row, kind: 'volume' }));
+  for (const row of Array.isArray(view.netdrives) ? view.netdrives : []) attach(row, netPinKey(row));
+  return index;
+}
+
+/** 钉住的排前面，其余保持原顺序（稳定分段，不打乱原有排序）。 */
+export function sortPinnedRows(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  const pinned = [];
+  const rest = [];
+  for (const row of list) (row?.pin ? pinned : rest).push(row);
+  return [...pinned, ...rest];
 }
 
 /** 页面上的块顺序：概览 / 所有存储 / 磁盘 / 主机 / 网盘 / 别名 / 按树看 / 读到的文件 / 从哪来。 */
@@ -210,10 +431,12 @@ export function hostDisksPageModel({
   // 这里只合并进来显示，改标签仍然写 storage-meta，两边都不互相覆盖。
   sharedTags = null,
   sources = null,
+  // 钉住状态（localStorage 里那份原始值或已解析的对象）：只影响顺序与钉标，不影响数据。
+  pins = null,
 } = {}) {
   const netRows = netDriveRows(netDrives);
   if (!doc) {
-    return {
+    const view = {
       doc: null,
       path: HOST_DISKS_PAGE_PATH,
       from,
@@ -230,6 +453,9 @@ export function hostDisksPageModel({
       aliasRows: [],
       partitionRows: [],
     };
+    // 记录没读到时网盘照样能钉（它本来就是另一本账）。
+    view.pins = attachPinMeta(view, pins).state;
+    return view;
   }
 
   const aliases = doc.volumeAliases || {};
@@ -570,6 +796,10 @@ export function hostDisksPageModel({
     netdrives: netRows.length,
   };
 
+  // 钉住只影响顺序与徽标，不写任何数据；派生关系在这一步一次算清、贴到每一行上。
+  const orphanRows = orphanIds.map(volumeRow);
+  const pinIndex = attachPinMeta({ hosts: hostRows, disks: diskRows, storages, netdrives: netRows, orphans: orphanRows }, pins);
+
   return {
     doc,
     path: HOST_DISKS_PAGE_PATH,
@@ -585,11 +815,12 @@ export function hostDisksPageModel({
     stats,
     hosts: hostRows,
     disks: diskRows,
-    orphans: orphanIds.map(volumeRow),
+    orphans: orphanRows,
     netdrives: netRows,
     storages,
     aliasRows,
     partitionRows,
+    pins: pinIndex.state,
   };
 }
 
@@ -609,6 +840,34 @@ function pctHtml(percent, band) {
 function capacityText(row) {
   if (!row.sizeBytes) return '容量未知';
   return `剩 ${formatBytes(row.freeBytes)} / ${formatBytes(row.sizeBytes)}`;
+}
+
+/**
+ * 行首那颗「钉」：显式钉住是实心、随关联上浮是虚线（点了会提示先取消来源那条）。
+ * 没有稳定身份的行（例如没有 volumeId 的卷）不给按钮，免得钉了个下次认不出来的东西。
+ */
+function pinButtonHtml(row, label = '') {
+  const key = row?.pinKey || '';
+  if (!key) return '';
+  const explicit = row.pin?.explicit === true;
+  const derived = row.pin?.derived === true;
+  const pinned = explicit || derived;
+  const title = explicit
+    ? '取消「定在最顶上」'
+    : derived
+      ? `跟着「${row.pin?.because || '相关的盘'}」一起钉住；要取消，先取消来源那条`
+      : '定在最顶上（只记在这台机器的浏览器里，不进数据组）';
+  return `<button type="button" class="hd-pin${pinned ? ' on' : ''}${derived ? ' derived' : ''}" data-action="hd-pin-toggle" data-hd-pin-key="${esc(key)}" data-hd-pin-label="${esc(label)}" data-hd-pin-derived="${derived ? '1' : ''}" title="${esc(title)}" aria-pressed="${pinned ? 'true' : 'false'}">钉</button>`;
+}
+
+/** 每个块顶上那句话：钉了几项、其中几项是随关联上浮的。 */
+function pinNoteHtml(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  const pinned = list.filter((row) => row?.pin).length;
+  if (!pinned) return '';
+  const explicit = list.filter((row) => row?.pin?.explicit).length;
+  const derived = pinned - explicit;
+  return `<p class="tier-note hd-pin-note">钉住 ${pinned} 项${derived ? `，其中 ${derived} 项随所属主机 / 磁盘一起上浮` : ''}；钉住只记在这台机器上，不进数据组。</p>`;
 }
 
 /**
@@ -774,7 +1033,7 @@ function storageRow(row, { tag = '', view = null, host = null, disk = null, extr
   const local = row.local ? '<span class="hd-row-local">本机</span>' : '';
   return `<div class="hd-store-wrap hd-row-wrap" data-hd-store>
       <div class="hd-row hd-band-${row.band}" data-volume="${esc(row.volumeId)}">
-        <div class="hd-row-name"><b>${esc(row.label)}</b>${drive}${local}</div>
+        <div class="hd-row-name">${pinButtonHtml(row, row.label)}<b>${esc(row.label)}</b>${drive}${local}</div>
         <div class="hd-row-meta">${esc(bits.join(' · '))}</div>
         ${pctHtml(row.percent, row.band)}
       </div>
@@ -789,7 +1048,7 @@ function partitionRow(part, view = null, host = null, disk = null) {
   if (part.alias) bits.push(`「${part.alias}」`);
   return `<div class="hd-store-wrap hd-row-wrap" data-hd-store>
       <div class="hd-row hd-band-${part.band} hd-row-part">
-        <div class="hd-row-name">${esc(part.name)}</div>
+        <div class="hd-row-name">${pinButtonHtml(part, part.name)}${esc(part.name)}</div>
         <div class="hd-row-meta">${esc(bits.join(' · '))}</div>
         ${pctHtml(part.percent, part.band)}
       </div>
@@ -828,13 +1087,15 @@ function statsSpec(view) {
 
 function hostHtml(host, view) {
   const head = `<div class="hd-host-head">
+      ${pinButtonHtml(host, `主机 ${host.hostname}`)}
       <b>${esc(host.hostname)}</b>
       ${host.local ? '<span class="hd-tag local">本机</span>' : ''}
       ${host.online ? '' : '<span class="hd-tag off">离线</span>'}
       <span class="hd-host-sub">${esc(host.uuid ? `UUID ${host.uuid}` : '没有 UUID')}</span>
       <span class="hd-host-sub">${host.disks.length} 盘 · ${host.storageCount} 个存储</span>
     </div>`;
-  const disks = host.disks.map((disk) => {
+  // 钉住只改谁排前面：盘、盘内的卷 / 分区各自稳定分段，其余顺序不动。
+  const disks = sortPinnedRows(host.disks).map((disk) => {
     const bits = [];
     if (disk.model) bits.push(disk.model);
     if (disk.health) bits.push(`SMART ${disk.health}`);
@@ -844,18 +1105,18 @@ function hostHtml(host, view) {
       .filter(Boolean)
       .join(' · ');
     return `<div class="hd-disk">
-        <div class="hd-disk-head"><code class="hd-sn">${esc(disk.serial || '没有 SN')}</code>
+        <div class="hd-disk-head">${pinButtonHtml(disk, `磁盘 ${disk.serial || disk.diskId || disk.deviceId || disk.model || '未命名'}`)}<code class="hd-sn">${esc(disk.serial || '没有 SN')}</code>
           <span class="hd-disk-sub">${esc(bits.join(' · '))}</span>
           <span class="hd-disk-sub">${esc(counts)}</span>
         </div>
-        ${disk.partitions.map((part) => partitionRow(part, view, host, disk)).join('')}
-        ${disk.volumes.map((row) => storageRow(row, { view, host, disk })).join('')}
+        ${sortPinnedRows(disk.partitions).map((part) => partitionRow(part, view, host, disk)).join('')}
+        ${sortPinnedRows(disk.volumes).map((row) => storageRow(row, { view, host, disk })).join('')}
         ${disk.partitions.length || disk.volumes.length ? '' : '<div class="hd-row-empty">这块盘在记录里还没有分区或卷</div>'}
       </div>`;
   }).join('');
   const unassigned = host.unassigned.length
     ? `<div class="hd-unassigned"><div class="hd-unassigned-title">没归到具体磁盘的卷</div>
-        ${host.unassigned.map((row) => storageRow(row, { tag: '未归属', view, host })).join('')}</div>`
+        ${sortPinnedRows(host.unassigned).map((row) => storageRow(row, { tag: '未归属', view, host })).join('')}</div>`
     : '';
   return `<div class="hd-host" data-host="${esc(host.hostId)}">${head}${disks}${unassigned}</div>`;
 }
@@ -881,16 +1142,18 @@ function hostsSpec(view) {
         或者在本机插入一块盘后回到这里刷新。</p>`,
     };
   }
+  const orphanRows = sortPinnedRows(view.orphans);
   const orphans = view.orphans.length
     ? `<div class="hd-sub-block">
         <div class="tier-block-title">未归属的卷 <span class="tier-hint-inline">${view.orphans.length} 个——记录里的卷没有落到任何主机的磁盘上</span></div>
-        <div class="hd-orphans">${view.orphans.map((row) => storageRow(row, { tag: '未归属', view })).join('')}</div>
+        <div class="hd-orphans">${orphanRows.map((row) => storageRow(row, { tag: '未归属', view })).join('')}</div>
       </div>`
     : '';
+  const hosts = sortPinnedRows(view.hosts);
   return {
     title: '主机',
     hint: `${view.hosts.length} 台主机 · ${view.stats.disks} 块盘`,
-    body: `<div class="hd-hosts">${view.hosts.map((host) => hostHtml(host, view)).join('')}</div>${orphans}`,
+    body: `${pinNoteHtml([...hosts, ...orphanRows])}<div class="hd-hosts">${hosts.map((host) => hostHtml(host, view)).join('')}</div>${orphans}`,
   };
 }
 
@@ -908,6 +1171,7 @@ function netDriveHtml(row, view) {
   return `<div class="hd-store-wrap hd-net-wrap" data-hd-store>
       <div class="hd-net hd-band-${row.band}" data-dir="${esc(row.dir)}">
         <div class="hd-net-head">
+          ${pinButtonHtml(row, `网盘 ${row.name}`)}
           <b title="${esc(row.name)}">${esc(row.name)}</b>
           <span class="hd-tag net">网盘</span>
           <span class="hd-net-type">${esc(headBits)}</span>
@@ -936,10 +1200,11 @@ function netdrivesSpec(view) {
   }
   const quotaCount = rows.filter((row) => quotaTextOf(row)).length;
   const hint = `${rows.length} 个网盘 · 容量填多少显示多少，不是实时测的${quotaCount ? ` · ${quotaCount} 个填了上传/下载配额` : ''}`;
+  const ordered = sortPinnedRows(rows);
   return {
     title: '网盘',
     hint,
-    body: `<div class="hd-nets">${rows.map((row) => netDriveHtml(row, view)).join('')}</div>
+    body: `${pinNoteHtml(ordered)}<div class="hd-nets">${ordered.map((row) => netDriveHtml(row, view)).join('')}</div>
       <p class="tier-note">这里列的是「此电脑」里看得见的登记；在网盘信息里标了隐藏的仍然留在登记清单里，只是不摆在这儿。</p>`,
   };
 }
@@ -1001,12 +1266,13 @@ function diskSpec(view) {
     ['温度', row.temperature || '记录里没写'],
     ['这块盘的来历', row.manual ? `人工指定（${VOLUME_DISK_MAP_PATH}）` : '遥测 / 清单记录'],
   ];
-  const body = `<div class="hd-store-list hd-disks-list">${rows.map((row) => {
+  const ordered = sortPinnedRows(rows);
+  const body = `${pinNoteHtml(ordered)}<div class="hd-store-list hd-disks-list">${ordered.map((row) => {
     const bit = [row.model, row.hostname, capacityText(row), `${row.partitionsCount} 分区`, row.volumesCount ? `${row.volumesCount} 卷` : '', row.temperature ? `${row.temperature}` : '', row.health ? `SMART ${row.health}` : '']
       .filter(Boolean).join(' · ');
     return `<div class="hd-store-wrap" data-hd-store>
       <div class="hd-disk-card hd-band-${row.band}">
-        <div class="hd-disk-title"><b class="hd-sn">${esc(row.serial || row.label)}</b><span class="hd-tag">${row.manual ? '手建' : '磁盘'}</span>${row.local ? '<span class="hd-row-local">本机</span>' : ''}${pctHtml(row.percent, row.band)}</div>
+        <div class="hd-disk-title">${pinButtonHtml(row, `磁盘 ${row.serial || row.label || '未命名'}`)}<b class="hd-sn">${esc(row.serial || row.label)}</b><span class="hd-tag">${row.manual ? '手建' : '磁盘'}</span>${row.local ? '<span class="hd-row-local">本机</span>' : ''}${pctHtml(row.percent, row.band)}</div>
         <div class="hd-disk-meta">${esc(bit)}</div>
       </div>
       ${storageMetaHtml(row)}
@@ -1145,7 +1411,8 @@ function storagesSpec(view) {
         </div>
       </div>`;
   };
-  const body = `${filterBar}<div class="hd-store-list">${rows.map((row) => {
+  const ordered = sortPinnedRows(rows);
+  const body = `${filterBar}${pinNoteHtml(ordered)}<div class="hd-store-list">${ordered.map((row) => {
     const ident = identityOfRow(view, row);
     const identBadge = ident.show
       ? `<span class="hd-row-id" title="卷身份读自${esc(ident.label)}；子目录标记随目录存在，删掉目录就失效">身份：${esc(ident.label)}</span>`
@@ -1155,7 +1422,7 @@ function storagesSpec(view) {
       row.label, row.drive, row.volumeId, row.hostname, row.disk?.serial, row.disk?.model, row.dir,
     ].filter(Boolean).join(' '))}" data-hd-tags="${esc((row.tags || []).join(' '))}">
       <div class="hd-store hd-band-${row.band}" data-kind="${row.kind}"${row.dir ? ` data-dir="${esc(row.dir)}"` : ''}${row.volumeId ? ` data-volume="${esc(row.volumeId)}"` : ''}>
-        <div class="hd-store-name"><b>${esc(row.label)}</b><span class="hd-tag${row.kind === 'net' ? ' net' : ''}">${esc(row.tag)}</span>${row.local ? '<span class="hd-row-local">本机</span>' : ''}${identBadge}${row.kind === 'volume' && row.disk
+        <div class="hd-store-name">${pinButtonHtml(row, row.label)}<b>${esc(row.label)}</b><span class="hd-tag${row.kind === 'net' ? ' net' : ''}">${esc(row.tag)}</span>${row.local ? '<span class="hd-row-local">本机</span>' : ''}${identBadge}${row.kind === 'volume' && row.disk
     ? `<span class="hd-row-disk" data-hd-row-disk="${esc(row.disk.serial || row.disk.model || row.disk.deviceId || '')}">盘 ${esc(row.disk.serial || row.disk.model || row.disk.deviceId || '未命名')}${row.disk.manual ? ' · 手建' : ''}</span>` : ''}</div>
         <div class="hd-store-meta">${esc([
           capacityText(row),

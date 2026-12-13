@@ -17,7 +17,7 @@ import { loadHostDisksDoc, volumeAliasesFor } from './host-disks-browser.js';
 import { loadLiveHostDisks } from './host-disks-live.js';
 import { loadStorageMeta, saveStorageMeta, parseTags } from './storage-meta-store.js';
 import { loadVolumeDiskMap, saveVolumeDiskMap } from './volume-disk-map-store.js';
-import { hostDisksPageModel, renderHostDisksPageHtml, hostDisksPageSidebar, diskAssignEntryOf, HOST_DISKS_FOLD_KEY, readFoldState, serializeFoldState } from './host-disks-page.js';
+import { hostDisksPageModel, renderHostDisksPageHtml, hostDisksPageSidebar, diskAssignEntryOf, HOST_DISKS_FOLD_KEY, readFoldState, serializeFoldState, HOST_DISKS_PIN_KEY, readPinState, serializePinState, togglePin } from './host-disks-page.js';
 import { createDeviceRegistryStore } from './device-registry-store.js';
 import { openVolumeMarkerDialog } from './volume-marker-view.js';
 import { collectMarkerUsage } from './volume-marker-usage.js';
@@ -101,8 +101,25 @@ let hostDisksDiskMap = {};
 let hostDisksModelInputs = null;
 // 各块收没收起：用户点一次就记住，下次进来照上次（localStorage，只属于这台机器这个人）。
 let hostDisksFold = null;
+// 钉在最顶上的那些行（同样只存本机 localStorage）：只记用户亲手钉的，派生上浮渲染时现算。
+let hostDisksPin = null;
 // 「所有存储」的过滤：只影响看，留在模块里，切页回来还是刚才那个过滤。
 const hostDisksStoreFilter = { text: '', tag: '' };
+
+function hostDisksPinState() {
+  if (!hostDisksPin) {
+    let raw = '';
+    try { raw = localStorage.getItem(HOST_DISKS_PIN_KEY) || ''; } catch { raw = ''; }
+    hostDisksPin = readPinState(raw);
+  }
+  return hostDisksPin;
+}
+
+function rememberHostDisksPin(state) {
+  hostDisksPin = readPinState(state || {});
+  try { localStorage.setItem(HOST_DISKS_PIN_KEY, serializePinState(hostDisksPin)); } catch { /* 存不了就只记在本次会话 */ }
+  return hostDisksPin;
+}
 
 function hostDisksFoldState() {
   if (!hostDisksFold) {
@@ -250,6 +267,27 @@ export function initTierDashboard(options = {}) {
       }).catch((error) => {
         if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
       });
+      return;
+    }
+    // 「定在最顶上」：只改这一页的顺序，状态写 localStorage；随关联上浮的行点了只提示来源。
+    const pinToggle = event.target?.closest?.('[data-action="hd-pin-toggle"]');
+    if (pinToggle) {
+      event.preventDefault();
+      const key = pinToggle.dataset.hdPinKey || '';
+      const label = pinToggle.dataset.hdPinLabel || key;
+      if (pinToggle.dataset.hdPinDerived === '1') {
+        if (typeof hooks.status === 'function') {
+          hooks.status(`「${label}」是随所属主机 / 磁盘一起上浮的，先取消来源那条`, true);
+        }
+        return;
+      }
+      if (!key) return;
+      const next = togglePin(hostDisksPinState(), key);
+      rememberHostDisksPin(next.state);
+      rebuildHostDisksPage();
+      if (typeof hooks.status === 'function') {
+        hooks.status(next.pinned ? `已把「${label}」钉在最上面` : `已取消「${label}」的钉住`);
+      }
       return;
     }
     // 卷身份标记：只对本机卷行出现。打开抽屉读事实（preflight），写入由抽屉里逐个确认。
@@ -2576,6 +2614,7 @@ function rebuildHostDisksPage() {
     ...hostDisksModelInputs,
     storageMeta: hostDisksStorageMeta,
     diskMap: hostDisksDiskMap,
+    pins: hostDisksPinState(),
   });
   paintHostDisksPage(hostDisksPageView);
 }
@@ -2703,6 +2742,7 @@ export async function renderHostDisksPage({ force = false } = {}) {
     ...hostDisksModelInputs,
     storageMeta: hostDisksStorageMeta,
     diskMap: hostDisksDiskMap,
+    pins: hostDisksPinState(),
   });
   hostDisksPageView = view;
   paintHostDisksPage(view);

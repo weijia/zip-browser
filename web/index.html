@@ -376,15 +376,42 @@
         <option value="url">Web 链接</option>
         <option value="path">远端路径</option>
         <option value="other">其它</option>
+        <option value="ufs">UFS 快照</option>
       </select>
     </label>
     <label class="cr-field">链接 / 路径<input id="copyRefValue" type="text" placeholder="https://… 或 app_data/drive/…"></label>
+    <button id="copyRefUfsPick" type="button" class="bt-add" data-action="copy-ufs-pick"
+      title="从 /ufs/ 的 bundle 里挑一个同名文件，自动填成 UFS 快照引用">从 UFS 选同名文件</button>
+    <input id="copyRefHash" type="hidden" value="">
     <label class="cr-field">备注标签（可选）<input id="copyRefLabel" type="text" placeholder="图床 / WebDAV"></label>
     <label class="cr-field">说明（可选）<input id="copyRefNote" type="text" placeholder="待上传"></label>
     <div id="copyRefError" class="modal-error"></div>
     <div class="modal-actions">
       <button id="copyRefCancel" type="button">取消</button>
       <button id="copyRefSave" type="button" class="primary">保存引用</button>
+    </div>
+  </div>
+</div>
+
+<!-- 从 /ufs/ 的 bundle 里挑副本：文件模式（同名快照）/ 目录模式（本层同名批量挂）。 -->
+<div id="ufsCopyPickerModal" class="modal hidden">
+  <div class="modal-card ufs-pick-card">
+    <div class="modal-head">
+      <h2 id="ufsPickTitle">从 UFS 选择</h2>
+      <button type="button" class="modal-x" data-action="ufs-pick-close" title="关闭">×</button>
+    </div>
+    <p id="ufsPickNote" class="modal-note"></p>
+    <div class="ufs-pick-fields">
+      <label class="cr-field">年份<select id="ufsPickYear"></select></label>
+      <label class="cr-field">bundle<select id="ufsPickBundle"></select></label>
+      <label class="cr-field hidden" id="ufsPickDirRow">UFS 目录<select id="ufsPickDir"></select></label>
+    </div>
+    <div id="ufsPickList"></div>
+    <div id="ufsPickPreview"></div>
+    <div id="ufsPickError" class="modal-error"></div>
+    <div class="modal-actions">
+      <button type="button" data-action="ufs-pick-cancel">取消</button>
+      <button id="ufsPickConfirm" type="button" class="primary" data-action="ufs-pick-confirm" disabled>请选择一个文件</button>
     </div>
   </div>
 </div>

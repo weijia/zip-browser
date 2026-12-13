@@ -33,7 +33,7 @@ function isPosixHost() {
 }
 
 function trashHintText(batch) {
-  return `勾选后可打标签、archive、加入文件列表或目录清单；删除仅限本目录、移入回收站，每批最多 ${batch} 项`;
+  return `勾选后可打标签、加入 /ufs/、archive、加入文件列表或目录清单；删除仅限本目录、移入回收站，每批最多 ${batch} 项`;
 }
 
 export function initTrash(options) {
@@ -88,6 +88,8 @@ function updateToolbar() {
   const addFiles = $('selectionAddFilesBtn');
   const addDirs = $('selectionAddDirsBtn');
   const archiveBtn = $('selectionArchiveBtn');
+  const ufsBtn = $('selectionUfsBtn');
+  const ufsCount = $('selectionUfsCount');
   const tagBtn = $('selectionTagBtn');
   const clearBtn = $('selectionClearBtn');
   const all = $('trashAll');
@@ -97,10 +99,17 @@ function updateToolbar() {
   if (currentCount) currentCount.textContent = String(current.length);
   if (dirCount) dirCount.textContent = String(dirs);
   if (archiveCount) archiveCount.textContent = String(selected.size);
+  // zip 内的条目加不进 /ufs/，计数只算真正能加的；全员都是 zip 时按钮保持禁用。
+  const addable = Array.from(selected.values()).filter((item) => !String(item.path || '').startsWith('zip:')).length;
+  if (ufsCount) ufsCount.textContent = String(addable);
+  if (ufsBtn) ufsBtn.disabled = busy || addable === 0;
   if (btn) btn.disabled = busy || !canRemove() || current.length === 0;
   if (addFiles) addFiles.disabled = busy || selected.size === 0;
   if (addDirs) addDirs.disabled = busy || dirs === 0;
   if (archiveBtn) archiveBtn.disabled = busy || selected.size === 0;
+  // 目录级动作，不依赖勾选；没有当前目录（回收站页）时禁用。
+  const dirCopiesBtn = $('ufsDirCopiesBtn');
+  if (dirCopiesBtn) dirCopiesBtn.disabled = busy || !deps?.getDir?.();
   if (tagBtn) tagBtn.disabled = busy || selected.size === 0;
   if (clearBtn) clearBtn.disabled = busy || selected.size === 0;
   if (all) {
@@ -123,7 +132,9 @@ export function trashToolbarHtml() {
     <span class="trash-selected-count">已选 <span id="trashCount">0</span> 项</span>
     <button id="selectionAddFilesBtn" type="button" class="selection-add-btn" data-action="selection-add-files" title="把选中的目录按下一层子目录、选中的文件直接加入文件列表" disabled>+ 文件列表</button>
     <button id="selectionAddDirsBtn" type="button" class="selection-add-btn" data-action="selection-add-dirs" title="把选中的目录加入目录清单" disabled>+ 目录清单（<span id="selectionDirCount">0</span>）</button>
+    <button id="selectionUfsBtn" type="button" class="selection-add-btn" data-action="selection-ufs" title="把选中的文件/目录逐个加入 /ufs/：各自一个 bundle，年份取加入年，不打 archive 标签" disabled>+UFS（<span id="selectionUfsCount">0</span>）</button>
     <button id="selectionArchiveBtn" type="button" class="selection-add-btn" data-action="selection-archive" title="把选中的文件/目录逐个 archive 到 /ufs/：文件按创建时间、目录按加入年，各自一个 bundle 并打 archive 标签" disabled>archive（<span id="selectionArchiveCount">0</span>）</button>
+    <button id="ufsDirCopiesBtn" type="button" class="selection-add-btn" data-action="ufs-dir-copies" title="选一个 UFS 目录，把本目录里跟它同名的文件各挂一条 UFS 快照副本引用（只比本层，不上传不复制）">UFS 同名副本…</button>
     <input id="selectionTagInput" class="ufs-batch-tag-input" type="text" maxlength="128" placeholder="标签名，多个用逗号分隔" autocomplete="off" spellcheck="false">
     <button id="selectionTagBtn" type="button" class="selection-add-btn" data-action="selection-tag-add" title="给勾选的文件/目录批量加自定义标签（hide 可隐藏）" disabled>打标签</button>
     ${canRemove() ? '<button id="trashSelectedBtn" type="button" class="trash-selected-btn" data-action="trash-selected" disabled>删除（<span id="trashCurrentCount">0</span>）</button>' : ''}

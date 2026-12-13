@@ -37,6 +37,18 @@
 - 手动：文件行「⋯」→ archive → `/ufs/<创建年>/` 下出现一个 bundle，UFS 树里根节点带 `archive` 标签；
   目录行「⋯」→ archive → `/ufs/<加入年>/` 下一个 bundle，子文件不散到其它年份。
 
+## 「不算 hash」的 +ufs（2026-12-13）
+
+大文件算 SHA-256 要整份读一遍，只想先登记进 `/ufs/` 时会白等：
+
+- 文件行的「⋯」菜单在 `+ufs` 后面多一项 `+ufs（不算 hash）`（`action = ufs-add-nohash`，目录行不出现——目录本来就不算 hash）。
+- 链路完全复用 `addUfsOne()`，只是 `collectUfsPayload(input, { hash: false })`：`/api/ufs/hash` 收到 `{ hash: false }` 只 stat、不读内容，
+  返回里 `hash` 为 `null`；前端即使拿到 hash 也会丢弃。
+- 节点因此没有 `hash`，`normalizeBundleNode()` 自动标成 `hashPending`，bundle 摘要里计入 `hashPending`（与目录 bundle 的子文件同一口径），
+  发布预检/执行的 `hashIfNeeded()` 会在真正发布前补算，不是「算不出来」。
+- 状态栏提示 `未算 hash（发布时补算）`，避免误以为 bundle 里已经有指纹。
+- 服务端 `/api/ufs/hash` 的 `hash` 参数是新增的：**老进程不认这个参数，仍会算**（前端会丢弃结果），改动要重启 `node server\\index.js` 才省掉那次读盘。
+
 ## 打标签也是「放进 UFS」的入口
 
 归档和打标签是两件事，但都会把对象放进 UFS：archive 建 bundle 并打 `archive` 标签，打标签则先保证对象在 UFS 里有个 bundle，再把标签写到 bundle 根节点。

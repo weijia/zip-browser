@@ -698,6 +698,9 @@ function openCopyRefModal(draft = {}) {
   $('copyRefValue').value = draft.value || '';
   $('copyRefLabel').value = draft.label || '';
   $('copyRefNote').value = draft.note || '';
+  // hash 只在「从 UFS 选同名文件」时带进来；手改 value 时它自然失效（cleanCopyRef 只对 ufs 保留）。
+  const hash = $('copyRefHash');
+  if (hash) hash.value = draft.hash || '';
   $('copyRefError').textContent = '';
   $('copyRefModal')?.classList.remove('hidden');
   $('copyRefValue')?.focus?.();
@@ -716,6 +719,7 @@ function formCopyRef() {
     value: $('copyRefValue')?.value || '',
     label: $('copyRefLabel')?.value || '',
     note: $('copyRefNote')?.value || '',
+    hash: $('copyRefHash')?.value || '',
   });
 }
 

@@ -339,7 +339,7 @@ async function handleApi(req, res, url) {
   }
   if (req.method === 'POST' && pathname === '/api/ufs/hash') {
     const body = await readJson(req);
-    return json(res, 200, await hashLocalFile(body.path));
+    return json(res, 200, await hashLocalFile(body.path, { hash: body.hash !== false }));
   }
   // UFS public 发布：只写已登记网盘的缓存目录，逐文件返回结果。
   if (req.method === 'POST' && pathname === '/api/ufs/publish') {

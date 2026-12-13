@@ -20,7 +20,8 @@ const MAX_FILES = 2000;
 const MAX_COPY_FILES = 5000;
 export const MAX_REFS_PER_FILE = 20;
 export const MAX_REF_VALUE = 2048;
-const REF_KINDS = new Set(['url', 'path', 'other']);
+// url/path/other 是「内容在别处」；ufs 是「这份文件在 /ufs/ 某个 bundle 里有一份同名快照」。
+const REF_KINDS = new Set(['url', 'path', 'other', 'ufs']);
 
 export function emptyDirSelection() {
   return {
@@ -178,7 +179,10 @@ export function cleanCopyRef(raw) {
   if (/^(javascript|data|vbscript|file):/i.test(value)) return null;
   if (/^[A-Za-z]:[\\/]/i.test(value)) return null;
   const kind = REF_KINDS.has(raw?.kind) ? raw.kind : (/^https?:\/\//i.test(value) ? 'url' : 'path');
-  return {
+  // UFS 快照引用只认 `/ufs/<年>/<bundle>.jsonl[/rel]`：别的写法解析不出 bundle，存了也没用。
+  if (kind === 'ufs' && !/^\/?ufs\/.+\.jsonl(\/|$)/i.test(value)) return null;
+  const sha = String(raw?.hash ?? '').trim().replace(/^sha256:/i, '').toLowerCase();
+  const ref = {
     id: String(raw?.id || newRefId()).slice(0, 64),
     kind,
     value,
@@ -186,6 +190,9 @@ export function cleanCopyRef(raw) {
     note: String(raw?.note ?? '').trim().slice(0, 500),
     addedAt: Number(raw?.addedAt) || Date.now(),
   };
+  // UFS 节点当时算过 hash 才带；发布/核对时用来判断「同名是不是同一份内容」。
+  if (kind === 'ufs' && /^[0-9a-f]{64}$/.test(sha)) ref.hash = `sha256:${sha}`;
+  return ref;
 }
 
 export function sanitizeCopyRefs(raw) {

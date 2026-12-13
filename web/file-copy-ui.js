@@ -4,6 +4,7 @@
 
 import { copyRefsFor } from './manifest-selection.js';
 import { fileKeyForNode } from './tier-model.js';
+import { parseUfsRef } from './ufs-copy-model.js';
 
 function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, (char) => ({
@@ -161,10 +162,16 @@ export function copyRefsHtml(refs = []) {
   const rows = list.map((ref, index) => {
     const value = String(ref?.value ?? '');
     const isLink = ref?.kind === 'url' && /^https?:\/\//i.test(value);
+    // UFS 快照引用可以点：直接跳到那个 bundle 的节点树，看一眼快照里是什么。
+    const ufs = ref?.kind === 'ufs' ? parseUfsRef(value) : null;
     const title = refTitle(ref);
-    const link = isLink
-      ? `<a class="cr-link" href="${esc(value)}" target="_blank" rel="noopener noreferrer" title="${esc(value)}">${esc(title)}</a>`
-      : `<span class="cr-value" title="${esc(value)}">${esc(title)}</span>`;
+    const link = ufs
+      ? `<button type="button" class="cr-link cr-ufs-link" data-action="open-ufs-ref"
+          data-path="${esc(ufs.bundlePath)}" title="在 UFS 里打开 ${esc(value)}">${esc(title)}</button>`
+      : isLink
+        ? `<a class="cr-link" href="${esc(value)}" target="_blank" rel="noopener noreferrer" title="${esc(value)}">${esc(title)}</a>`
+        : `<span class="cr-value" title="${esc(value)}">${esc(title)}</span>`;
+    const hash = ref?.hash ? `<div class="fd-copy-note">${esc(String(ref.hash).slice(0, 20))}…（UFS 快照记录的内容 hash）</div>` : '';
     const note = ref?.note ? `<div class="fd-copy-note">${esc(ref.note)}</div>` : '';
     const at = Number(ref?.addedAt) || 0;
     const date = at ? new Date(at) : null;
@@ -173,7 +180,7 @@ export function copyRefsHtml(refs = []) {
     return `<div class="fd-copy-row">
       <span class="fd-copy-index">${index + 1}</span>
       <span class="cr-kind">${esc(ref?.kind || 'path')}</span>
-      <div class="fd-copy-main">${link}<div class="fd-copy-value">${esc(value)}</div>${note}</div>
+      <div class="fd-copy-main">${link}<div class="fd-copy-value">${esc(value)}</div>${hash}${note}</div>
       ${validDate ? `<time class="fd-copy-time" datetime="${date.toISOString()}">${esc(when)}</time>` : ''}
     </div>`;
   }).join('');

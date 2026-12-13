@@ -20,7 +20,11 @@ const FILE_BATCH = 128;
 const PROGRESS_INTERVAL_MS = 180;
 const SKIP_NAMES = new Set(['.dir-struct-id']);
 
-export async function hashLocalFile(input, { cacheDir = '' } = {}) {
+/**
+ * stat（可选）算单个文件的 SHA-256。
+ * hash=false 只做 stat：给「不生成 hash 就加入 /ufs/」用，节点落成待补算，发布时再补。
+ */
+export async function hashLocalFile(input, { cacheDir = '', hash: wantHash = true } = {}) {
   const abs = normalizeLocalPath(input);
   if (!isPathAllowed(abs)) throw new HttpError(403, '该文件未在本次会话中打开，拒绝计算 hash');
   let stat;
@@ -30,8 +34,9 @@ export async function hashLocalFile(input, { cacheDir = '' } = {}) {
     throw new HttpError(err?.code === 'ENOENT' ? 404 : 403, `cannot open file: ${err.message}`);
   }
   if (!stat.isFile()) throw new HttpError(400, '只接受文件');
-  const cached = await hashOf(abs, { priority: 'publish', cacheDir }).catch(() => null);
-  const hash = cached || await sha256File(abs);
+  const hash = wantHash
+    ? ((await hashOf(abs, { priority: 'publish', cacheDir }).catch(() => null)) || await sha256File(abs))
+    : null;
   return {
     path: abs,
     name: P.basename(abs) || abs,

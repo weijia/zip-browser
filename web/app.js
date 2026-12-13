@@ -10,7 +10,7 @@ import { initAnnotations, onRender, getAnnotationStore } from './annotations-ui.
 import { addTag, removeTag, rememberPath, listTags, keyForTarget } from './annotations-store.js';
 import { tagEntries, matchTagEntries, tagCounts, filterTagCounts, pickTagForQuery } from './tag-filter.js';
 import { initVault, openVault, openVaultForPassword, saveZipPassword, getVaultSessionId, getDefaultPassword, openDefaultPasswordModal } from './vault.js';
-import { initManifestSync, scheduleSync, fetchLocalHostInfo, getDataGroupFs, getConnectedFs, getActiveDataGroup, waitForDataGroupFs, syncState } from './manifest-sync.js';
+import { initManifestSync, scheduleSync, fetchLocalHostInfo, getDataGroupFs, getConnectedFs, getActiveDataGroup, waitForDataGroupFs, syncState, patchCopyRefs } from './manifest-sync.js';
 import { readUfsTags, setUfsNodeTags, setUfsNodesTags, readNetDriveTags, setNetDriveTag, setNetDriveTags, readVolumeTags, setVolumeTags } from './tags-sharded.js';
 import { PUBLIC_TAG, PUBLIC_TARGET_TAG } from './tags/constants.js';
 import { loadStorageMeta } from './storage-meta-store.js';
@@ -21,7 +21,7 @@ import { initTierDashboard, renderTierDashboard, renderLayoutPage, renderConfigP
 import { initManifestVolumeImport } from './manifest-volume-import.js';
 import { initHostDisksPanel, hostDisksCacheInfo, hostDisksCachedDoc, cacheHostDisksDoc, restoreHostDisksFromCache, writeHostDisksDoc, rememberManualSerial } from './host-disks-panel.js';
 import { loadHostDisksDoc, describeVirtual, describeTreePath, treePath, probeVolumeSources, readHideNoDisk, writeHideNoDisk, invalidateHostDisksDoc, volumeAliasesFor, setLocalVolumeAlias, applyManualDiskSerial, readPendingSerials, addPendingSerial, clearPendingSerial, applyDerivedSerials, attachVolumeAliases, partitionAliasesFor, setLocalPartitionAlias } from './host-disks-browser.js';
-import { createSelectionStore, isDirSelected, isFileSelected, addDirSelection, removeDirSelection, removeFileDirSelection, removePickedFile, selectionPathKey, copyRefsFor } from './manifest-selection.js';
+import { createSelectionStore, isDirSelected, isFileSelected, addDirSelection, removeDirSelection, removeFileDirSelection, removePickedFile, selectionPathKey, copyRefsFor, cleanCopyRef, addCopyRef } from './manifest-selection.js';
 import {
   hiddenDirPatterns, isHiddenDirName, hiddenDirKind, patternMatches,
   hiddenDirDoc, applyHiddenDirDoc, setHiddenDirsOnChange,
@@ -57,6 +57,7 @@ import {
   nodeId as ufsNodeId,
 } from './ufs-store.js';
 import { localBundleId } from './ufs-local-id.js';
+import { initUfsCopyPicker, openUfsPickFile, openUfsPickDir } from './ufs-copy-picker.js';
 import {
   initManifestBuilder, addPickedFromItem, addFileListDir, openCopyRefForItem,
   openDirListForItem, getCachedDirSummary,
@@ -246,11 +247,6 @@ function rowMenuItems(host) {
       data: { path, name, dir: data.dir || winDirname(path), size: data.size || '0', mtime: data.mtime || '0' },
     });
   }
-  options.push({
-    action: 'ufs-add',
-    label: '+ufs',
-    data: { path, name, dir: dirAttr, mtime: data.mtime || '', size: data.size ?? '' },
-  });
   // archive：单个文件按创建时间落年份目录，目录整棵子树留在同一个 bundle。
   options.push({
     action: 'archive-add',
@@ -262,6 +258,24 @@ function rowMenuItems(host) {
       path, name, dir: dirAttr, mtime: data.mtime || '', btime: data.btime || '', size: data.size ?? '',
     },
   });
+  // 两个 UFS 入口排在菜单后段；压缩包内条目加不进去，直接不给这一项，免得点了才报错。
+  if (!String(path).startsWith('zip:')) {
+    options.push({
+      action: 'ufs-add',
+      label: '+ufs',
+      title: isDir ? '把这个目录加入 /ufs/（不打 archive 标签）' : '把这个文件加入 /ufs/（不打 archive 标签）',
+      data: { path, name, dir: dirAttr, mtime: data.mtime || '', size: data.size ?? '' },
+    });
+    // 大文件算 SHA-256 要整份读完；只想先登记的话跳过，节点标成「待补算」，发布时再补。
+    if (!isDir) {
+      options.push({
+        action: 'ufs-add-nohash',
+        label: '+ufs（不算 hash）',
+        title: '只登记不读内容：跳过 SHA-256，秒加；hash 留到发布时补算',
+        data: { path, name, dir: dirAttr, mtime: data.mtime || '', size: data.size ?? '' },
+      });
+    }
+  }
   if (FEATURES.explorer) {
     options.push({ action: 'ex-open', label: '打开位置', data: { path, name, dir: dirAttr } });
   }
@@ -1394,6 +1408,127 @@ function refreshCopyBadges() {
     slot.innerHTML = copyBadgeHtml(item, copyRefsFor(copies, item.path));
   }
   if (current()?.kind === 'file-detail') render(current()).catch(() => {});
+}
+
+// ---- 从 UFS 挂副本 ----
+// 一条 UFS 副本引用只是「这个本机文件在某个 bundle 里有份同名快照」的事实，
+// 不上传内容、不复制文件；value 形如 /ufs/2026/ufs-….jsonl/Photos/a.jpg。
+
+/** 「+ 副本」弹窗里的「从 UFS 选同名文件」：填好路径后挑一份快照，回填 kind/value。 */
+async function openUfsCopyPickerForForm() {
+  const path = String($('copyRefPath')?.value || '').trim();
+  if (!path) {
+    status('先填要登记副本的文件路径', true);
+    return;
+  }
+  let size = null;
+  try {
+    const stat = await hashUfsFile(path, { hash: false });
+    size = Number(stat?.size) || null;
+  } catch { /* 文件不可读时不比大小，只按名字挑 */ }
+  const opened = await openUfsPickFile({
+    fileName: winBasename(path) || path,
+    fileSize: size,
+    onPick: (pick) => {
+      const kind = $('copyRefKind');
+      if (kind) kind.value = 'ufs';
+      const value = $('copyRefValue');
+      if (value) value.value = pick.value;
+      const hashInput = $('copyRefHash');
+      if (hashInput) hashInput.value = pick.hash || '';
+      const label = $('copyRefLabel');
+      if (label && !label.value.trim()) label.value = pick.label;
+      const note = $('copyRefNote');
+      if (note && !note.value.trim()) {
+        note.value = pick.sameSize
+          ? (pick.hash ? 'UFS 快照（已记录内容 hash）' : 'UFS 快照（该节点未算 hash）')
+          : 'UFS 快照记录的大小与本机不一致';
+      }
+      status(pick.sameSize
+        ? `已选 UFS 快照：${pick.value}`
+        : `已选 UFS 快照：${pick.value}（大小不一致，请自行确认）`);
+    },
+  });
+  if (!opened?.ok) status(`打开 UFS 选择器失败：${opened?.reason || '未知原因'}`, true);
+}
+
+/** 目录页工具栏的「UFS 同名副本…」：按本层同名批量挂快照引用。 */
+async function openUfsDirCopies() {
+  const target = current();
+  if (target?.kind !== 'dir' || !target.path) {
+    status('只有本地目录页能按名字批量挂 UFS 副本', true);
+    return;
+  }
+  const dir = target.path;
+  let items = [];
+  try {
+    const data = await api(`/api/list?path=${encodeURIComponent(dir)}`);
+    items = Array.isArray(data?.items) ? data.items : [];
+  } catch (err) {
+    status(`读取当前目录失败：${err.message}`, true);
+    return;
+  }
+  // 已经挂过的 value 在预览里标「已有」并默认不勾，重复点不会堆一堆同样的引用。
+  const existingValues = new Set();
+  for (const item of items) {
+    if (item?.dir || !item?.path) continue;
+    for (const ref of copyRefsFor(selectionStore.get('copies'), item.path)) {
+      if (ref?.kind === 'ufs' && ref.value) existingValues.add(ref.value);
+    }
+  }
+  const opened = await openUfsPickDir({
+    localDir: dir,
+    existingValues,
+    onApply: (payload) => {
+      void saveUfsCopyRefs(payload.rows, payload.bundleLabel);
+    },
+  });
+  if (!opened?.ok) status(`打开 UFS 选择器失败：${opened?.reason || '未知原因'}`, true);
+}
+
+/** 把选中的 UFS 快照写成副本引用：本地状态一次写完，file-list 分片只 patch 一次。 */
+async function saveUfsCopyRefs(rows, bundleLabel = '') {
+  const list = Array.isArray(rows) ? rows : [];
+  if (!list.length) {
+    status('没有可加入的项');
+    return;
+  }
+  let state = selectionStore.get('copies');
+  let added = 0;
+  let skipped = 0;
+  for (const row of list) {
+    const existing = copyRefsFor(state, row.localPath);
+    if (existing.some((ref) => ref?.kind === 'ufs' && ref.value === row.value)) {
+      skipped += 1;
+      continue;
+    }
+    const ref = cleanCopyRef({
+      kind: 'ufs',
+      value: row.value,
+      label: bundleLabel,
+      note: row.sameSize ? '' : 'UFS 快照记录的大小与本机不一致',
+      hash: row.hash,
+    });
+    if (!ref) {
+      skipped += 1;
+      continue;
+    }
+    state = addCopyRef(state, row.localPath, ref);
+    added += 1;
+  }
+  if (!added) {
+    status(`没有新增副本引用（${skipped} 条已存在或无效）`, true);
+    return;
+  }
+  selectionStore.set('copies', state);
+  refreshCopyBadges();
+  try {
+    const result = await patchCopyRefs(state);
+    status(`已加 ${added} 条 UFS 副本引用${skipped ? `，跳过 ${skipped} 条` : ''}`
+      + (result?.reason ? `；远端未更新（${result.reason}）` : ` · 回写 ${result?.patched || 0} 份文件列表片`));
+  } catch (err) {
+    status(`副本引用已保存在本机，但回写失败：${err.message}`, true);
+  }
 }
 
 // 每个目录/文件项都带一个「⋯」：低频操作（隐藏、目录清单、副本、+ufs、打开位置、
@@ -2796,10 +2931,10 @@ async function collectUfsTreeFromServer(root, onProgress, { hash = false } = {})
   return { nodes, summary };
 }
 
-async function hashUfsFile(path) {
+async function hashUfsFile(path, { hash = true } = {}) {
   return api('/api/ufs/hash', {
     method: 'POST',
-    body: JSON.stringify({ path }),
+    body: JSON.stringify({ path, hash }),
   });
 }
 
@@ -2950,8 +3085,11 @@ async function removeTagsFromUfs(path, tags) {
   return setUfsRootTags(bundleId, { remove: list });
 }
 
-/** 采集一个本地文件/目录的 UFS 节点：目录走流式扫描，文件只算 hash。 */
-async function collectUfsPayload({ path, name, dir, mtime, size }) {
+/**
+ * 采集一个本地文件/目录的 UFS 节点。
+ * 目录走流式扫描（不读内容）；文件默认算 hash，hash=false 只 stat、节点留成「待补算」。
+ */
+async function collectUfsPayload({ path, name, dir, mtime, size }, { hash = true } = {}) {
   if (dir) {
     status(`正在采集 ${name} 的目录树与体积（不读文件内容）…`);
     const collected = await collectUfsTreeFromServer(path, (event) => {
@@ -2964,8 +3102,8 @@ async function collectUfsPayload({ path, name, dir, mtime, size }) {
     }, { hash: false });
     return { nodes: collected.nodes, summary: collected.summary, birthtime: null };
   }
-  status(`正在计算 ${name} 的 SHA-256…`);
-  const hashed = await hashUfsFile(path);
+  status(hash ? `正在计算 ${name} 的 SHA-256…` : `正在读取 ${name} 的文件信息（不算 hash）…`);
+  const hashed = await hashUfsFile(path, { hash });
   return {
     nodes: [{
       type: 'file',
@@ -2973,7 +3111,8 @@ async function collectUfsPayload({ path, name, dir, mtime, size }) {
       name,
       size: Number(hashed.size) || (Number.isFinite(size) ? size : 0),
       mtime: Number(hashed.mtime) || mtime,
-      hash: hashed.hash,
+      // 明确要求不算 hash 时丢弃返回值里的 hash：旧版服务可能仍会算，前端不认它。
+      hash: hash ? (hashed.hash || null) : null,
     }],
     summary: {
       dirs: 0,
@@ -2987,7 +3126,29 @@ async function collectUfsPayload({ path, name, dir, mtime, size }) {
   };
 }
 
-async function addUfsFromElement(element) {
+/**
+ * 单个对象加入 /ufs/ 的核心：采集 → 写 bundle（年份取加入年，不打 archive 标签）。
+ * 行内菜单与批量按钮共用这一份逻辑；zip 内条目由调用方先挡掉。
+ * hash=false 表示只 stat 不读内容，节点落成 hashPending。
+ */
+async function addUfsOne(fs, { path, name, dir, mtime = null, size = null }, { hash = true } = {}) {
+  const global = await localVolumeForPath(path);
+  if (!global) throw new Error(`无法生成全局路径：${path} 所在磁盘没有卷 ID`);
+  const now = Date.now();
+  const entry = makeUfsEntry({
+    name,
+    type: dir ? 'dir' : 'file',
+    source: volumeSource(global.volumeId, global.rel),
+    addedAt: now,
+    mtime: dir ? null : mtime,
+    size: dir ? null : (Number.isFinite(size) ? size : null),
+  }, now);
+  const { nodes, summary } = await collectUfsPayload({ path, name, dir, mtime, size }, { hash });
+  const result = await writeUfsBundle(fs, entry, nodes, { now, summary });
+  return { entry, result, nodes, summary };
+}
+
+async function addUfsFromElement(element, { hash = true } = {}) {
   const fs = await ufsWriteFs();
   if (!fs) {
     status(ufsBlockedText('加入 /ufs/'), true);
@@ -2998,33 +3159,72 @@ async function addUfsFromElement(element) {
   const dir = element.dataset.dir === '1';
   const mtime = Number(element.dataset.mtime) || null;
   const size = element.dataset.size === '' ? null : Number(element.dataset.size);
-  const global = await localVolumeForPath(path);
-  if (!global) {
-    status(`无法生成全局路径：${path} 所在磁盘没有卷 ID`, true);
+  if (String(path).startsWith('zip:')) {
+    status('压缩包内的条目不能单独加入 /ufs/：请先解压，或把整份压缩包加入', true);
     return;
   }
-  const now = Date.now();
-  const entry = makeUfsEntry({
-    name,
-    type: dir ? 'dir' : 'file',
-    source: volumeSource(global.volumeId, global.rel),
-    addedAt: now,
-    mtime: dir ? null : mtime,
-    size: dir ? null : (Number.isFinite(size) ? size : null),
-  }, now);
-
-  const { nodes, summary } = await collectUfsPayload({ path, name, dir, mtime, size });
 
   status(dir
-    ? `正在写入 /ufs/：${summary.dirs} 个目录 / ${summary.files} 个文件 / ${formatSize(summary.size)}…`
-    : `正在写入 /ufs/：${String(nodes[0]?.hash || name)}…`);
-  const result = await writeUfsBundle(fs, entry, nodes, { now, summary });
+    ? `正在写入 /ufs/：${name}…`
+    : `正在写入 /ufs/：${String(name)}…`);
+  const { result, nodes, summary } = await addUfsOne(fs, { path, name, dir, mtime, size }, { hash });
   await flushUfs();
   const text = dir
     ? `已加入 /ufs/${result.year}/${name}：${summary.dirs} 个目录 / ${summary.files} 个文件 / ${formatSize(summary.size)}${summary.partial ? '（部分不可读）' : ''}`
-    : `已加入 /ufs/${result.year}/${name}：${String(nodes[0]?.hash || '')}`;
+    : `已加入 /ufs/${result.year}/${name}：${hash ? String(nodes[0]?.hash || '') : '未算 hash（发布时补算）'}`;
   status(text, Boolean(summary.partial));
   if (current().kind === 'ufs' || current().kind === 'ufs-tree') render(current()).catch(showError);
+}
+
+/** 批量加入 /ufs/：逐个写 bundle，单项失败不连累后面；zip 内条目跳过并计数。 */
+async function addSelectedToUfs(element) {
+  const items = selectedItems();
+  if (!items.length) {
+    status('没有选中项');
+    return;
+  }
+  const fs = await ufsWriteFs();
+  if (!fs) {
+    status(ufsBlockedText('加入 /ufs/'), true);
+    return;
+  }
+  if (element) element.disabled = true;
+  let done = 0;
+  let skipped = 0;
+  const failed = [];
+  try {
+    for (const item of items) {
+      if (String(item.path || '').startsWith('zip:')) {
+        skipped += 1;
+        continue;
+      }
+      status(`正在加入 /ufs/ ${done + failed.length + 1}/${items.length}：${item.name}…`);
+      try {
+        // eslint-disable-next-line no-await-in-loop -- 逐项写入，进度要能看见，失败也不连累后面
+        await addUfsOne(fs, {
+          path: item.path,
+          name: item.name,
+          dir: Boolean(item.dir),
+          mtime: Number(item.mtime) || null,
+          size: Number.isFinite(Number(item.size)) ? Number(item.size) : null,
+        });
+        done += 1;
+      } catch (err) {
+        failed.push(`${item.name}：${err?.message || err}`);
+      }
+    }
+  } finally {
+    resetTrashSelection();
+  }
+  await flushUfs().catch(() => {});
+  const notes = [];
+  if (skipped) notes.push(`压缩包内 ${skipped} 项跳过（zip 条目无法单独加入）`);
+  if (failed.length) notes.push(`${failed.length} 项失败：${failed[0]}`);
+  status(done
+    ? `已加入 /ufs/ ${done} 项（年份取加入年，未打 archive 标签）${notes.length ? `；${notes.join('；')}` : ''}`
+    : `加入 /ufs/ 失败：${notes[0] || '没有可处理的项'}`, failed.length > 0);
+  // 批量结束后整列重绘：UFS 里多了 bundle，行上也可能出现对应提示。
+  render(current()).catch(showError);
 }
 
 /**
@@ -5539,6 +5739,17 @@ document.addEventListener('click', async (event) => {
     }
     return;
   }
+  if (action === 'ufs-add-nohash') {
+    event.preventDefault();
+    event.stopPropagation();
+    try {
+      await addUfsFromElement(element, { hash: false });
+    } catch (err) {
+      showError(err);
+      status(`加入 /ufs/（不算 hash）失败：${err?.message || err}`, true);
+    }
+    return;
+  }
   if (action === 'layout') {
     navigate({ kind: 'layout' });
     return;
@@ -5801,6 +6012,29 @@ document.addEventListener('click', async (event) => {
   }
   if (action === 'selection-archive') {
     await archiveSelectedItems(element);
+    return;
+  }
+  if (action === 'selection-ufs') {
+    await addSelectedToUfs(element);
+    return;
+  }
+  if (action === 'copy-ufs-pick') {
+    event.preventDefault();
+    event.stopPropagation();
+    await openUfsCopyPickerForForm();
+    return;
+  }
+  if (action === 'ufs-dir-copies') {
+    event.preventDefault();
+    event.stopPropagation();
+    await openUfsDirCopies();
+    return;
+  }
+  if (action === 'open-ufs-ref') {
+    event.preventDefault();
+    event.stopPropagation();
+    const bundlePath = String(element.dataset.path || '');
+    if (bundlePath) navigate({ kind: 'ufs-tree', path: bundlePath });
     return;
   }
   if (action === 'ufs-backfill-archive') {
@@ -6071,6 +6305,9 @@ const selectionStore = createSelectionStore({
     if (group && typeof group.flush === 'function') await group.flush();
   },
   onChange: () => {
+    // selection 里的副本引用（含新加的 UFS 快照引用）是「只显示」的一侧，
+    // 但必须跟着变更重喂一次，否则徽标要等刷新页面才更新。
+    setLegacyCopyRefs(selectionStore.get('copies'));
     refreshManifestBadges();
     refreshCopyBadges();
   },
@@ -6165,6 +6402,14 @@ initCopyView({
   api,
   onChange: () => {
     refreshCopyBadges();
+  },
+});
+// 选择集里的副本引用一变就同步给副本视图：不然「+ 副本」保存后要刷新页面才看得到徽标。
+initUfsCopyPicker({
+  getFs: () => getDataGroupFs(),
+  readLocalFiles: async (dir) => {
+    const data = await api(`/api/list?path=${encodeURIComponent(dir)}`);
+    return (Array.isArray(data?.items) ? data.items : []).filter((item) => !item.dir && item.path);
   },
 });
 window.addEventListener('zb:copies-change', () => {
