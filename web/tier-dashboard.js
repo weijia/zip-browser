@@ -9,6 +9,7 @@
 import { getDataGroupFs, getConnectedFs, waitForDataGroupFs } from './manifest-sync.js';
 import { listBundleYears, listBundles, readBundle } from './ufs-store.js';
 import { loadUfsVolumeStats } from './ufs-volume-stats.js';
+import { collectVolumeCopyStats } from './copies-volume-stats.js';
 import { readUfsTags } from './tags-sharded.js';
 import { readNetDriveTags, readVolumeTags } from './tags-sharded.js';
 import { readCopyRecordsFromGroups, buildCopyIndex, deleteCopyShard, readCopyShardInventory, TIER_ROOT_DIRNAME } from './copy-store.js';
@@ -2737,6 +2738,22 @@ export async function renderHostDisksPage({ force = false } = {}) {
   } catch (error) {
     notes.push(`读 /ufs/ 快照统计失败：${error?.message || error}（卷行不含 UFS 份数）`);
   }
+  // 副本账：副本落在哪个卷 / 网盘，源卷出去多少份。读不到只影响显示，不当成 0 份。
+  let copyStats = null;
+  try {
+    const connected = getConnectedFs();
+    if (!connected?.fp) notes.push('/copies/ 副本账读不到：数据同步组未就绪（卷行不含副本数）');
+    else {
+      // 目录列表可能落后：已知的卷目标与网盘目标直接按路径读，不靠列举。
+      const extraTargets = [
+        ...(Array.isArray(netDrives) ? netDrives.map((row) => String(row?.dir || '').trim()).filter(Boolean) : []),
+        ...Object.values(hostInfo?.volumes || {}).map((id) => String(id || '').trim()).filter(Boolean).map((id) => `vol:${id}`),
+      ];
+      copyStats = await collectVolumeCopyStats(connected, { extraTargets });
+    }
+  } catch (error) {
+    notes.push(`读 /copies/ 副本账失败：${error?.message || error}（卷行不含副本数）`);
+  }
   hostDisksModelInputs = {
     doc: disks?.doc || null,
     hostInfo,
@@ -2748,6 +2765,7 @@ export async function renderHostDisksPage({ force = false } = {}) {
     sharedTags,
     sources: disks?.sources || null,
     ufsStats,
+    copyStats,
   };
   const view = hostDisksPageModel({
     ...hostDisksModelInputs,

@@ -2,7 +2,7 @@
 //
 //   文件标签   file-tags/<volumeId>/ 下的分片（replay 后按 rel 计数）
 //   清单分片   struct/<volumeId>.<createdTime>.json
-//   副本账     copies/*/ 里 bundleId 以 `vol:<volumeId>/` 开头的记录
+//   副本账     copies/*/ 里 fileKey（现行记录）或 bundleId（旧记录）以 `vol:<volumeId>/` 开头的记录
 //
 // 全部走数据同步组的 fs（zen-fs 的 readdir / readFile），不是本机磁盘；
 // 每类单独 try，失败的那类带 error 返回而不是抛——抽屉里要能写「这一类读不到」，
@@ -24,6 +24,15 @@ export function bundleBelongsVolume(bundleId, volumeId) {
   if (!id) return false;
   const text = String(bundleId || '');
   return text === `vol:${id}` || text.startsWith(`vol:${id}/`);
+}
+
+/**
+ * 一条副本记录算不算这个卷名下的：先看 `fileKey`（现行 makeCopyRecord 只写这个），
+ * 再看 `bundleId`（2026 年以前的旧记录里才有）。两边都没有 `vol:` 前缀的记录（例如老的本机绝对路径）
+ * 无法归卷，宁可不算，也不要猜。
+ */
+export function copyBelongsToVolume(record, volumeId) {
+  return bundleBelongsVolume(record?.fileKey, volumeId) || bundleBelongsVolume(record?.bundleId, volumeId);
 }
 
 /**
@@ -72,12 +81,12 @@ export async function collectMarkerUsage({ connected, volumeIds = [] } = {}) {
     }
   }
 
-  // 副本账：全量读一次再按 bundleId 归位，避免每个卷各扫一遍。
+  // 副本账：全量读一次再按 fileKey / bundleId 归位，避免每个卷各扫一遍。
   try {
     const byTarget = await readAllCopyRecords(connected);
     const records = [...(byTarget?.values?.() || [])].flat();
     for (const id of ids) {
-      usage[id].copies = records.filter((record) => bundleBelongsVolume(record?.bundleId, id)).length;
+      usage[id].copies = records.filter((record) => copyBelongsToVolume(record, id)).length;
     }
   } catch (error) {
     for (const id of ids) usage[id].errors.push(`读副本账失败：${error?.message || error}`);

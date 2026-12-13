@@ -84,6 +84,13 @@ test('collectMarkerUsage：数清单分片与文件标签，副本账按 bundleI
   assert.equal(got.usage[VOL_B].copies, 1);
 });
 
+test('copyBelongsToVolume：现行记录只有 fileKey，也要算到这个卷名下', () => {
+  assert.equal(usage.copyBelongsToVolume({ fileKey: `vol:${VOL_A}/codes/a.zip` }, VOL_A), true);
+  assert.equal(usage.copyBelongsToVolume({ fileKey: `vol:${VOL_B}/codes/a.zip` }, VOL_A), false);
+  assert.equal(usage.copyBelongsToVolume({ bundleId: `vol:${VOL_A}/2026/x.zip`, fileKey: 'codes/x.zip' }, VOL_A), true);
+  assert.equal(usage.copyBelongsToVolume({ fileKey: 'C:/x/y.zip' }, VOL_A), false, '老的本机路径无法归卷，不猜');
+});
+
 test('collectMarkerUsage：没连上数据组时三类都带原因，不返回 0 冒充「没有」', async () => {
   const got = await usage.collectMarkerUsage({ connected: null, volumeIds: [VOL_A] });
   assert.match(got.usage[VOL_A].errors.join(), /没有连上数据同步组/);

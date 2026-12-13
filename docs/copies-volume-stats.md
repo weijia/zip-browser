@@ -1,0 +1,60 @@
+# 主机磁盘页的「副本落盘」统计
+
+## 要解决的问题
+
+副本记录（`/copies/<targetId>/<年>/copies-*.json`）里有目标（副本存在哪）和源（来自哪个卷），
+但主机磁盘页以前完全不读 `/copies/`：卷行只有容量与清单统计，看不出「这块盘上存了多少副本」，
+网盘行也只有登记容量，看不出实际存了多少份。UFS 快照那一维只回答了「文件从哪来」，没回答「副本落在哪」。
+
+## 数据字段
+
+| 字段 | 归属 | 用途 |
+| --- | --- | --- |
+| `targetId` = `vol:<volumeId>` | 目标卷 | 「存在本卷的副本」份数 / 体积 / 最近写入 |
+| `targetId` = 其它（网盘登记目录名等） | 网盘 | 「存进这个网盘的副本」 |
+| `fileKey` = `vol:<volumeId>/<rel>` | 源卷 | 「本卷文件复制出去」的份数（含复制到网盘的） |
+| `status` | 两者 | `active` / `skipped` 算「在」；`deleted` / `failed` 单独计数、不计体积 |
+| `size` / `publishedAt` | 两者 | 体积合计与最近时间 |
+
+## 归属规则
+
+- 目标：先看记录里的 `targetId`；老记录缺这个字段时退回分片所在目录名（`safeKey(targetId)`）。
+- 网盘：目录名 / 去掉 `net:` 前缀 / 路径最后一段 / 网盘显示名，几种写法依次对，命中即算。
+- 源：`fileKey` 以 `vol:` 开头才归卷；本机绝对路径（`C:/...`）这类老记录不猜。
+- 一份文件复制到两块盘算两份（符合「副本数」的直觉）。
+
+## 页面上的呈现
+
+- **概览卡「副本落盘」**：总份数，提示体积、存在几个卷 / 几个网盘、另有几份已删 / 失败；读不到显示 `—`。
+- **卷行**：`本卷存副本 12 份 · 3.4 GB`；本卷有文件复制出去时再加 `本卷文件出去 5 份`。
+- **详情**：目标与源分开两行，带最近时间；已删 / 失败不进这里。
+- **磁盘行 / 主机卡**：盘上 / 机上各卷的「存在」副本合计。
+- **网盘行**：`存副本 N 份 · X`，详情里单列「存进这个网盘的副本」。
+- 没有副本的行不显示这一维。
+
+## 代码落点
+
+| 文件 | 作用 |
+| --- | --- |
+| `web/copies-volume-stats.js` | `volumeOfRef`、`aggregateCopyRecords`（纯函数）、`collectVolumeCopyStats`（`readAllCopyRecords` + 归属） |
+| `web/host-disks-page.js` | `copiesOf` / `netCopiesOf` / `copySummaryText` / `copyAggText` / `sumCopies`；卷 / 分区 / 磁盘 / 主机 / 网盘行挂 `copies`；`stats.copies` |
+| `web/tier-dashboard.js` | `renderHostDisksPage` 里 `collectVolumeCopyStats(connected, { extraTargets })`，已知卷与网盘目标直接按路径读，不靠目录列举 |
+| `web/volume-marker-usage.js` | 修「副本账 N 条」恒为 0：归属改为先看 `fileKey`，再兼容 `bundleId`（`copyBelongsToVolume`） |
+
+## 顺手修的 bug
+
+卷身份标记抽屉的「副本账」原按 `record.bundleId` 归卷，但 `makeCopyRecord()` 生成的记录只有
+`fileKey`（`vol:<id>/rel`），没有 `bundleId` → 真实数据上这个数基本恒为 0。现在两种都认；
+`bundleBelongsVolume` 保留（旧记录与测试直接用它）。
+
+## 明确不做
+
+- 不把副本数写回 `host-disks` 文档，也不进数据组：每次从 `/copies/` 现算。
+- 不校验副本在盘上是否真的还在（那是「此电脑」页的核对 / 校验入口做的事）。
+- 不把 `deleted` / `failed` 算进体积，只在概览卡给一个计数。
+
+## 测试
+
+`tests/copies-volume-stats.test.mjs`（6 项）：`vol:` 识别、目标 / 源 / 网盘三份汇总、`deleted` 不计体积、
+卷行与磁盘 / 主机合计、网盘行多种目录名对上、缺 `copyStats` 不显示 0、读 `/copies/` 分片。
+`tests/volume-marker-usage.test.mjs` 增 1 项：只有 `fileKey` 的记录也要归到卷名下。

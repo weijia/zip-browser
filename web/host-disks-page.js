@@ -323,6 +323,60 @@ function sumUfs(rows) {
   return out.bundles ? out : null;
 }
 
+/** 副本账里属于这个卷的两份数：`stored` 存在本卷，`sent` 本卷文件复制出去。 */
+function copiesOf(row, copyStats) {
+  if (!row || !copyStats) return null;
+  const id = lower(bareVol(row.volumeId));
+  if (!id) return null;
+  const stored = copyStats.byTargetVolume?.get(id) || null;
+  const sent = copyStats.bySourceVolume?.get(id) || null;
+  return stored || sent ? { stored, sent } : null;
+}
+
+/** 网盘行的目标名可能是 `net:<dir>`、注册目录名或桶名，按几种写法挨个对。 */
+function netCopiesOf(row, copyStats) {
+  if (!row || !copyStats?.byNet?.size) return null;
+  const dir = String(row.dir || '');
+  const candidates = [
+    dir,
+    dir.replace(/^\/?net\//i, ''),
+    dir.split('/').filter(Boolean).pop(),
+    row.name,
+  ].filter(Boolean);
+  for (const key of candidates) {
+    const hit = copyStats.byNet.get(key) || copyStats.byNet.get(lower(key));
+    if (hit) return { stored: hit, sent: null };
+  }
+  return null;
+}
+
+/** 一行副本摘要：本卷存了多少、本卷文件出去多少；没有副本返回空串。 */
+export function copySummaryText(copies) {
+  if (!copies) return '';
+  const bits = [];
+  if (copies.stored?.copies) bits.push(`本卷存副本 ${copies.stored.copies} 份 · ${formatBytes(Number(copies.stored.sizeBytes) || 0)}`);
+  if (copies.sent?.copies) bits.push(`本卷文件出去 ${copies.sent.copies} 份`);
+  return bits.join(' · ');
+}
+
+function sumCopies(rows) {
+  const out = { copies: 0, sizeBytes: 0, latestAt: 0 };
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const stored = row?.copies?.stored;
+    if (!stored) continue;
+    out.copies += Number(stored.copies) || 0;
+    out.sizeBytes += Number(stored.sizeBytes) || 0;
+    if (Number(stored.latestAt) > out.latestAt) out.latestAt = Number(stored.latestAt);
+  }
+  return out.copies ? out : null;
+}
+
+/** 磁盘 / 主机这一层的副本合计一句话；没有就空串。 */
+function copyAggText(copies) {
+  if (!copies?.copies) return '';
+  return `副本 ${copies.copies} 份 · ${formatBytes(Number(copies.sizeBytes) || 0)}`;
+}
+
 /**
  * 只在 /ufs/ 里出现过的卷：struct 清单与遥测都没记到它（盘拔了、换机器了、还没扫），
  * 但快照里确实有它的文件。单列成行，容量写未知——不能让它在页面上消失。
@@ -463,6 +517,7 @@ function netStorageRow(row) {
     raw: row.raw || null,
     rawKind: 'net',
     updatedAt: row.updatedAt || '',
+    copies: row.copies || null,
   };
 }
 
@@ -492,6 +547,8 @@ function diskStorageRow(row, host, kind) {
     // UFS 快照统计（按卷 ID 或本机盘符对上的那份）；没有就是 null，页面上不占位置。
     ufs: row.ufs || null,
     ufsOnly: Boolean(row.ufsOnly),
+    // 副本账：存在本卷 / 本卷文件出去多少；没有副本就是 null。
+    copies: row.copies || null,
   };
 }
 
@@ -519,8 +576,10 @@ export function hostDisksPageModel({
   pins = null,
   // /ufs/ 快照按卷的汇总（loadUfsVolumeStats 的结果）：只用于显示，缺了就不显示这一维。
   ufsStats = null,
+  // /copies/ 副本账按卷 / 网盘的汇总（collectVolumeCopyStats 的结果）：同样只用于显示。
+  copyStats = null,
 } = {}) {
-  const netRows = netDriveRows(netDrives);
+  const netRows = netDriveRows(netDrives).map((row) => ({ ...row, copies: netCopiesOf(row, copyStats) }));
   // 记录没读到时，UFS 快照里记过的卷照样要列出来——那份统计不依赖 host-disks 文档。
   const ufsVolumesOnly = () => ufsOnlyStorageRows(ufsStats, new Set(Object.values(hostInfo?.volumes || {}).map(lower).filter(Boolean)));
   if (!doc) {
@@ -537,6 +596,12 @@ export function hostDisksPageModel({
       stats: {
         hosts: 0, localHosts: 0, disks: 0, volumes: 0, orphans: 0, aliases: 0, netdrives: netRows.length,
         ufs: ufsStats ? { ...ufsStats.totals, volumes: only.length, unknown: ufsStats.unknown, errors: ufsStats.errors, at: ufsStats.at } : null,
+        copies: copyStats ? {
+          ...copyStats.totals,
+          volumes: copyStats.byTargetVolume?.size || 0,
+          nets: copyStats.byNet?.size || 0,
+          at: Number(copyStats.at) || 0,
+        } : null,
       },
       hosts: [],
       orphans: [],
@@ -544,6 +609,7 @@ export function hostDisksPageModel({
       storages: [...netRows.map(netStorageRow), ...only],
       ufsOnly: only,
       ufsStats: ufsStats || null,
+      copyStats: copyStats || null,
       aliasRows: [],
       partitionRows: [],
     };
@@ -587,6 +653,7 @@ export function hostDisksPageModel({
       rawKind: 'volume',
     };
     row.ufs = ufsBucketOf(row, ufsStats);
+    row.copies = copiesOf(row, copyStats);
     return row;
   };
 
@@ -617,6 +684,7 @@ export function hostDisksPageModel({
           driveKey: key,
           // 分区往往就是那个卷（C: 既是逻辑分区也登记成卷），UFS 统计按同样两条线去对。
           ufs: keyed?.ufs || ufsBucketOf({ volumeId: keyed ? keyed.volumeId : '', drive: part.deviceId }, ufsStats),
+          copies: keyed?.copies || null,
           raw: part,
           rawKind: 'partition',
           // 分区本身没有上报时间，时间只能挂在文档上；磁盘与主机信息一起带着，详情里才说得清「这块空间在哪」。
@@ -641,6 +709,7 @@ export function hostDisksPageModel({
         volumes: leftoverVolumes,
         // 这块盘上的 UFS 快照合计（分区与卷不重复算：被分区占掉的卷不在 volumes 里）。
         ufs: sumUfs([...partitions, ...leftoverVolumes]),
+        copies: sumCopies([...partitions, ...leftoverVolumes]),
       };
     });
     const unassignedRows = (Array.isArray(host.unassigned) ? host.unassigned : []).map(volumeIdOf).filter(Boolean).map(volumeRow);
@@ -713,6 +782,7 @@ export function hostDisksPageModel({
       + host.unassigned.length;
     // UFS 合计按「最终留下的分区 / 卷」重算一遍：人工归盘的卷挪过位置，别留着旧数。
     host.ufs = sumUfs([...host.disks.flatMap((disk) => [...disk.partitions, ...disk.volumes]), ...host.unassigned]);
+    host.copies = sumCopies([...host.disks.flatMap((disk) => [...disk.partitions, ...disk.volumes]), ...host.unassigned]);
   }
   const assignedIds = new Set([...diskByVolume.keys()]);
   const orphanIds = (Array.isArray(doc.orphans) ? doc.orphans : []).map(volumeIdOf).filter(Boolean)
@@ -761,6 +831,7 @@ export function hostDisksPageModel({
       raw: disk.raw || null,
       rawKind: 'disk',
       ufs: disk.ufs || sumUfs([...disk.partitions, ...disk.volumes]),
+      copies: disk.copies || sumCopies([...disk.partitions, ...disk.volumes]),
     };
   };
   const diskRows = hostRows.flatMap((host) => host.disks.map((disk) => diskRowOf(host, disk)));
@@ -926,6 +997,13 @@ export function hostDisksPageModel({
         at: Number(ufsStats.at) || 0,
       };
     })() : null,
+    // 副本账：只算还在的副本（active / skipped），已删 / 失败的另给一个数，不混进体积。
+    copies: copyStats ? {
+      ...copyStats.totals,
+      volumes: copyStats.byTargetVolume?.size || 0,
+      nets: copyStats.byNet?.size || 0,
+      at: Number(copyStats.at) || 0,
+    } : null,
   };
 
   // 钉住只影响顺序与徽标，不写任何数据；派生关系在这一步一次算清、贴到每一行上。
@@ -954,6 +1032,7 @@ export function hostDisksPageModel({
     partitionRows,
     ufsOnly,
     ufsStats: ufsStats || null,
+    copyStats: copyStats || null,
     pins: pinIndex.state,
   };
 }
@@ -1164,6 +1243,20 @@ function diskExtraFields(row, host = null, disk = null) {
     if (Array.isArray(ufs.origins) && ufs.origins.length) bits.push(['UFS 记录时的路径', ufs.origins.slice(0, 3).join(' ｜ ')]);
     if (row.ufsOnly) bits.push(['这条卷的来历', '只在 /ufs/ 快照里记过：struct 清单与主机遥测都没有它（容量未知）']);
   }
+  // 副本账：目标一侧（副本存在这里）与源一侧（这里的文件复制出去）分开写，别混成一个数。
+  const copies = row.copies;
+  if (row.kind !== 'net' && copies?.stored?.copies) {
+    const stored = copies.stored;
+    bits.push(['存在本卷的副本', `${stored.copies} 份 · ${formatBytes(Number(stored.sizeBytes) || 0)}${stored.latestAt ? ` · 最近 ${timeText(stored.latestAt)}` : ''}`]);
+  }
+  if (row.kind !== 'net' && copies?.sent?.copies) {
+    const sent = copies.sent;
+    bits.push(['本卷文件复制出去', `${sent.copies} 份 · ${formatBytes(Number(sent.sizeBytes) || 0)}（含网盘目标）`]);
+  }
+  if (row.kind === 'net' && copies?.stored?.copies) {
+    const stored = copies.stored;
+    bits.push(['存进这个网盘的副本', `${stored.copies} 份 · ${formatBytes(Number(stored.sizeBytes) || 0)}${stored.latestAt ? ` · 最近 ${timeText(stored.latestAt)}` : ''}`]);
+  }
   return bits;
 }
 
@@ -1176,6 +1269,8 @@ function storageRow(row, { tag = '', view = null, host = null, disk = null, extr
   if (row.ufsOnly) bits.push('仅 UFS 记录');
   const ufsText = ufsSummaryText(row.ufs);
   if (ufsText) bits.push(ufsText);
+  const copiesText = copySummaryText(row.copies);
+  if (copiesText) bits.push(copiesText);
   const drive = row.drive ? `<span class="hd-row-drive">${esc(row.drive)}</span>` : '';
   const local = row.local ? '<span class="hd-row-local">本机</span>' : '';
   return `<div class="hd-store-wrap hd-row-wrap" data-hd-store>
@@ -1226,6 +1321,11 @@ function statsSpec(view) {
       ? `覆盖 ${stats.ufs.volumes} 个卷 · ${Number(stats.ufs.files) || 0} 文件 · ${formatBytes(Number(stats.ufs.sizeBytes) || 0)}${stats.ufs.only ? ` · ${stats.ufs.only} 个卷仅 UFS 有记录` : ''}`
       : '没读到 /ufs/ 的 bundle（只有连上数据组后才统计）',
     stats.ufs?.partial ? 'warn' : '')}
+        ${card('副本落盘', stats.copies ? `${stats.copies.copies}` : '—',
+    stats.copies
+      ? `${formatBytes(Number(stats.copies.sizeBytes) || 0)} · 存在 ${stats.copies.volumes} 个卷 / ${stats.copies.nets} 个网盘上${stats.copies.deadCopies ? ` · 另有 ${stats.copies.deadCopies} 份已删 / 失败` : ''}`
+      : '没读到 /copies/ 的副本账（只有连上数据组后才统计）',
+    stats.copies?.deadCopies ? 'warn' : '')}
       </div>
       ${view.from === 'telemetry' ? `<p class="tier-note">这份数据是打开这一页时现读的：主机与盘来自 RemoteStorage 账户根下
         <code>ufs-nodes/</code> 的设备上报（<code>*.json</code>），卷清单来自数据组 <code>struct/*.json</code>，
@@ -1240,6 +1340,12 @@ function statsSpec(view) {
         ${stats.ufs.unknown?.bundles ? `${stats.ufs.unknown.bundles} 份 bundle 的来源既不是卷 ID 也不是本机盘符，没算进任何卷。` : ''}
         ${stats.ufs.errors.length ? `有 ${stats.ufs.errors.length} 处没读全：${esc(stats.ufs.errors.slice(0, 3).join('；'))}` : ''}</p>`
     : '<p class="tier-note">没有读到 <code>/ufs/</code> 的 bundle（数据组没连上或这一页还没读过），所以「UFS 快照」这一维是空的。</p>'}
+      ${stats.copies
+    ? `<p class="tier-note">「副本落盘」读的是 <code>/copies/&lt;目标&gt;/&lt;年&gt;/copies-*.json</code>：
+        <b>存在</b>按记录的 <code>targetId</code> 归到卷（<code>vol:</code>）或网盘，<b>出去</b>按 <code>fileKey</code> 归到源卷。
+        只算 active / skipped；deleted / failed 单独计数、不计体积${stats.copies.at ? `（读于 ${when(stats.copies.at)}）` : ''}。
+        ${stats.copies.errors?.length ? `有 ${stats.copies.errors.length} 处没读全：${esc(stats.copies.errors.slice(0, 3).join('；'))}` : ''}</p>`
+    : '<p class="tier-note">没有读到 <code>/copies/</code> 的副本账（数据组没连上或这一页还没读过），所以「副本落盘」是空的，不是 0 份。</p>'}
     `,
   };
 }
@@ -1253,6 +1359,7 @@ function hostHtml(host, view) {
       <span class="hd-host-sub">${esc(host.uuid ? `UUID ${host.uuid}` : '没有 UUID')}</span>
       <span class="hd-host-sub">${host.disks.length} 盘 · ${host.storageCount} 个存储</span>
       ${host.ufs ? `<span class="hd-host-sub">${esc(ufsSummaryText(host.ufs))}</span>` : ''}
+      ${host.copies ? `<span class="hd-host-sub">${esc(copyAggText(host.copies))}</span>` : ''}
     </div>`;
   // 钉住只改谁排前面：盘、盘内的卷 / 分区各自稳定分段，其余顺序不动。
   const disks = sortPinnedRows(host.disks).map((disk) => {
@@ -1261,7 +1368,7 @@ function hostHtml(host, view) {
     if (disk.health) bits.push(`SMART ${disk.health}`);
     if (disk.temperature) bits.push(disk.temperature);
     if (disk.deviceId) bits.push(disk.deviceId);
-    const counts = [disk.partitions.length ? `${disk.partitions.length} 分区` : '', disk.volumes.length ? `${disk.volumes.length} 卷` : '', ufsSummaryText(disk.ufs)]
+    const counts = [disk.partitions.length ? `${disk.partitions.length} 分区` : '', disk.volumes.length ? `${disk.volumes.length} 卷` : '', ufsSummaryText(disk.ufs), copyAggText(disk.copies)]
       .filter(Boolean)
       .join(' · ');
     return `<div class="hd-disk">
@@ -1327,6 +1434,7 @@ function netDriveHtml(row, view) {
   if (row.drive) extras.push(`记录时盘符 ${row.drive}`);
   if (row.hostname) extras.push(row.hostname);
   if (row.volumeId) extras.push(`卷 ${row.volumeId}`);
+  if (row.copies?.stored?.copies) extras.push(`存副本 ${row.copies.stored.copies} 份 · ${formatBytes(Number(row.copies.stored.sizeBytes) || 0)}`);
   if (row.hasInfo === false) extras.push('info.json 缺失或损坏');
   return `<div class="hd-store-wrap hd-net-wrap" data-hd-store>
       <div class="hd-net hd-band-${row.band}" data-dir="${esc(row.dir)}">
@@ -1429,7 +1537,7 @@ function diskSpec(view) {
   ];
   const ordered = sortPinnedRows(rows);
   const body = `${pinNoteHtml(ordered)}<div class="hd-store-list hd-disks-list">${ordered.map((row) => {
-    const bit = [row.model, row.hostname, capacityText(row), `${row.partitionsCount} 分区`, row.volumesCount ? `${row.volumesCount} 卷` : '', row.temperature ? `${row.temperature}` : '', row.health ? `SMART ${row.health}` : '', ufsSummaryText(row.ufs)]
+    const bit = [row.model, row.hostname, capacityText(row), `${row.partitionsCount} 分区`, row.volumesCount ? `${row.volumesCount} 卷` : '', row.temperature ? `${row.temperature}` : '', row.health ? `SMART ${row.health}` : '', ufsSummaryText(row.ufs), copyAggText(row.copies)]
       .filter(Boolean).join(' · ');
     return `<div class="hd-store-wrap" data-hd-store>
       <div class="hd-disk-card hd-band-${row.band}">
@@ -1592,6 +1700,7 @@ function storagesSpec(view) {
     row.quota,
     row.kind === 'net' ? row.dir : '',
     ufsSummaryText(row.ufs),
+    copySummaryText(row.copies),
   ].filter(Boolean).join(' · '))}</div>
         ${pctHtml(row.percent, row.band)}
       </div>
