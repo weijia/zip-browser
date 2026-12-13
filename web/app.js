@@ -2143,6 +2143,14 @@ function tvChildrenHtml(key, depth) {
   return `<div class="tv-children">${items.map((item) => tvChildRowHtml(item, depth, data)).join('')}</div>`;
 }
 
+/** 子行/压缩包行的两个定位按钮：所在目录 + 资源管理器。 */
+function tvRowActsHtml({ path = '', vkey = '', name = '', isDir = false }) {
+  return `<span class="tv-row-acts">
+    <button type="button" class="tv-act" data-action="tv-open-dir" data-path="${esc(path)}" data-vkey="${esc(vkey)}" title="在浏览器里打开「${esc(name)}」所在的目录">所在目录</button>
+    ${FEATURES.explorer ? `<button type="button" class="tv-act" data-action="tv-open-explorer" data-path="${esc(path)}" data-vkey="${esc(vkey)}" title="${isDir ? '在资源管理器中打开这个目录' : '在资源管理器中定位这个文件'}">资源管理器</button>` : ''}
+  </span>`;
+}
+
 function tvChildRowHtml(item, depth, data) {
   const expand = tagExpandState.get(item.key);
   const open = Boolean(expand?.open);
@@ -2152,13 +2160,14 @@ function tvChildRowHtml(item, depth, data) {
   const action = item.dir
     ? `data-action="tags-expand" data-key="${esc(item.key)}"`
     : '';
-  // 子行定位：「所在目录」一律跳到这一项所在的父目录；资源管理器对目录是打开、
-  // 对文件是 /select 定位。卷树行的 path 只是卷内相对路径，真正的本机路径点的时候才换。
+  // 子行定位：卷树行的 path 只是卷内相对路径，真正的本机路径点的时候才换。
   const isVol = String(item.key || '').startsWith('vol:');
-  const rowActs = `<span class="tv-row-acts">
-    <button type="button" class="tv-act" data-action="tv-open-dir" data-path="${esc(item.path || '')}" data-vkey="${esc(isVol ? item.key : '')}" title="在浏览器里打开「${esc(item.name)}」所在的目录">所在目录</button>
-    ${FEATURES.explorer ? `<button type="button" class="tv-act" data-action="tv-open-explorer" data-path="${esc(item.path || '')}" data-vkey="${esc(isVol ? item.key : '')}" title="${item.dir ? '在资源管理器中打开这个目录' : '在资源管理器中定位这个文件'}">资源管理器</button>` : ''}
-  </span>`;
+  const rowActs = tvRowActsHtml({
+    path: item.path || '',
+    vkey: isVol ? item.key : '',
+    name: item.name,
+    isDir: Boolean(item.dir),
+  });
   return `<div class="tv-node">
     <div class="tv-row tv-child${open ? ' open' : ''}" ${action} style="--tv-depth:${depth}">
       ${tvArrow(item.key, open, Boolean(item.dir))}
@@ -2176,12 +2185,20 @@ function tvEntryHtml(entry) {
   const expand = tagExpandState.get(entry.key);
   const open = Boolean(expand?.open);
   const canExpand = entry.kind === 'dir' || entry.kind === 'volume';
+  const isZipEntry = entry.kind === 'zip';
   const pos = entry.kind === 'volume'
     ? `卷 ${entry.volumeId} / ${entry.path}`
     : `${entry.path}${entry.entry ? ` / ${entry.entry}` : ''}`;
   const action = canExpand
     ? `data-action="tags-expand" data-key="${esc(entry.key)}"`
-    : `data-action="tags-open-zip" data-key="${esc(entry.sourceKey || entry.key)}"`;
+    : (isZipEntry
+      ? `data-action="tags-open-zip" data-key="${esc(entry.sourceKey || entry.key)}"`
+      : `data-action="tags-file" data-path="${esc(entry.path || '')}" data-name="${esc(entry.label || '')}"`);
+  // 带标签的压缩包 / 散文件本身也是本机文件：给它「所在目录 / 资源管理器」两个入口。
+  // path 用文件路径（entry.path），不是包内条目路径——包里没有「所在目录」。
+  const zipActs = canExpand
+    ? ''
+    : tvRowActsHtml({ path: entry.path || '', name: entry.label, isDir: false });
   return `<div class="tv-node">
     <div class="tv-row${open ? ' open' : ''}" ${action}>
       ${tvArrow(entry.key, open, canExpand)}
@@ -2189,6 +2206,7 @@ function tvEntryHtml(entry) {
       <span class="tv-name">${esc(entry.label)}</span>
       <span class="tv-path" title="${esc(pos)}">${esc(pos)}</span>
       <span class="tv-tags">${entry.tags.map((tag) => tvChipHtml(tag, entry.sourceKey || entry.key)).join('')}</span>
+      ${zipActs}
     </div>
     ${canExpand && open ? tvChildrenHtml(entry.key, 1) : ''}
   </div>`;
@@ -6218,7 +6236,17 @@ document.addEventListener('click', async (event) => {
   }
   if (action === 'tags-file') {
     const filePath = element.dataset.path || '';
-    await previewFile(filePath, element.dataset.name || winBasename(filePath), winDirname(filePath));
+    if (!filePath) {
+      status('这个标签条目缺少路径信息', true);
+      return;
+    }
+    const name = element.dataset.name || winBasename(filePath);
+    // 压缩包直接进包内浏览（与目录列表里点 .zip 一致），其它文件走预览/下载。
+    if (/\.(zip|7z)$/i.test(name) || /\.(zip|7z)$/i.test(filePath)) {
+      await openZipFile(filePath, name, winDirname(filePath));
+      return;
+    }
+    await previewFile(filePath, name, winDirname(filePath));
     return;
   }
   if (action === 'tags-open-zip') {

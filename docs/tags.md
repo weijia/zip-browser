@@ -417,3 +417,18 @@ rebuildTagIndex(connected, options?)
 - `ufs-tags` 的旧单片何时停止读取。
 - 系统标签是否加 `sys:` 前缀；当前仍是普通字符串。
 - `file-tags` 单条目 key 的 `zip:` 形式是否与 `fileKey` 完全一致。
+
+## 13. 标签视图的行操作（2026-12-13）
+
+标签视图（`navigate({kind:'tags'})`）里每一行都能直接定位到本机对象，不必先记住路径：
+
+- **展开后的子行（目录 / 文件）**：右侧两个按钮
+  - 所在目录：在浏览器里跳到父目录；本机行 → `{kind:'dir'}`，卷树行（`vol:<卷 ID>/<rel>`）→ `{kind:'hd', path:treePath(...)}` 的父层。
+  - 资源管理器：目录行打开该目录，文件行用 `/select,` 定位；卷树行先经 `localPathForVolume()` 换盘符，未挂载则提示「这块卷不在本机」。
+- **顶层条目**：
+  - 目录 / 卷：点行展开，不加按钮（和展开行为会打架）。
+  - 压缩包内的标签条目（`kind:'zip'`）：点行打开压缩包；同样有「所在目录 / 资源管理器」，指向**压缩包文件本身**的父目录。
+  - 散文件（`kind:'file'`，含旧数据里被记成 `dir` 的 `.zip`/`.7z`）：点行进压缩包浏览或文件预览；两个按钮同上。
+- 定位换算集中在 `web/tag-row-target.js`（纯函数）：`tagRowTarget()` 解释 `vol:` 键与本机路径，`parentRel()` / `parentDir()` 算父目录。
+- 边界：`zip:` 包内伪路径不给资源管理器；`FEATURES.explorer === false`（POSIX 宿主）只渲染「所在目录」。
+

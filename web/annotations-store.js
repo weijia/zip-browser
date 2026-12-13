@@ -156,7 +156,8 @@ export function rememberPath(data, key, descriptor) {
     paths: {
       ...(data.paths || {}),
       [key]: {
-        kind: descriptor.kind === 'zip' ? 'zip' : 'dir',
+        // zip：压缩包内的条目（带 zipPath/entry）；file：本机散文件；其余按目录。
+        kind: descriptor.kind === 'zip' ? 'zip' : (descriptor.kind === 'file' ? 'file' : 'dir'),
         path: descriptor.path,
         zipPath: descriptor.zipPath || '',
         entry: normalizeEntryDir(descriptor.entry),

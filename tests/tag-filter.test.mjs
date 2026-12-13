@@ -40,6 +40,20 @@ test('tagEntries：标签去重与空标签清理', () => {
   assert.deepEqual(entries[0].tags, ['前端']);
 });
 
+test('tagEntries：散文件与压缩包不再当成目录', () => {
+  const entries = tagEntries({
+    tags: { a: ['t'], b: ['t'], c: ['t'] },
+    paths: {
+      a: { kind: 'file', path: 'D:\\share\\a.jpg', label: 'a.jpg' },
+      // 旧版本把散文件记成 dir：带压缩包后缀的路径读时纠正成文件
+      b: { kind: 'dir', path: 'D:\\share\\b.zip', label: 'b.zip' },
+      c: { kind: 'dir', path: 'D:\\share\\c', label: 'c' },
+    },
+  });
+  const byLabel = Object.fromEntries(entries.map((entry) => [entry.label, entry.kind]));
+  assert.deepEqual(byLabel, { 'a.jpg': 'file', 'b.zip': 'file', c: 'dir' });
+});
+
 test('matchTagEntries：and 要全部命中，or 任一命中', () => {
   const entries = tagEntries(DATA);
   assert.deepEqual(matchTagEntries(entries, ['前端', '后端'], 'and').map((entry) => entry.label), ['web']);

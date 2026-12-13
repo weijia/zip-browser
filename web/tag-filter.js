@@ -1,6 +1,9 @@
 // 标签视图的纯数据层：只认手动标签（annotations 的 tags + paths 描述）。
 // 自动标签（server/tag-rules.js 按目录子项实时推断）不参与这里，避免每次筛选都去扫目录。
 
+/** 压缩包文件：旧数据里这类路径常被记成 dir，读时纠正成文件。 */
+const ARCHIVE_PATH = /\.(zip|7z)$/i;
+
 /** 把 annotations 的 {key: [tags]} 展开成可渲染的条目。
  *  - 有 paths 描述：按 fs / zip 处理；
  *  - 没有 paths 但 key 形如 /卷ID/相对路径（dir-struct-gen 的卷标签）：按 volume 处理，
@@ -12,10 +15,15 @@ export function tagEntries(data) {
     if (!tags.length) continue;
     const desc = data?.paths?.[key];
     if (desc && typeof desc.path === 'string' && desc.path) {
+      // 旧版本把散文件也记成 dir（rememberPath 只认 zip）；带压缩包后缀的路径按文件处理，
+      // 否则标签视图会把它当目录去展开，报「不是目录」。
+      const kind = desc.kind === 'zip'
+        ? 'zip'
+        : (desc.kind === 'file' || ARCHIVE_PATH.test(desc.path) ? 'file' : 'dir');
       entries.push({
         key,
         sourceKey: key,
-        kind: desc.kind === 'zip' ? 'zip' : 'dir',
+        kind,
         path: desc.path,
         zipPath: desc.zipPath || '',
         entry: desc.entry || '',

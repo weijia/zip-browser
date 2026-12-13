@@ -440,6 +440,21 @@ test('annotation CRUD keeps the original path for tag filtering', () => {
   assert.equal(ann.sanitizeData({ tags: { a: 'not-array' }, bookmarks: [{ nope: 1 }] }).bookmarks.length, 0);
 });
 
+test('rememberPath keeps file descriptors as files', () => {
+  const fileKey = ann.keyForDir('D:\\share\\a.zip');
+  const data = ann.rememberPath(ann.emptyData(), fileKey, {
+    kind: 'file', path: 'D:\\share\\a.zip', label: 'a.zip',
+  });
+  assert.equal(ann.describeKey(data, fileKey).kind, 'file');
+  const zipped = ann.rememberPath(ann.emptyData(), 'zip:x', {
+    kind: 'zip', path: 'D:\\share\\a.zip', zipPath: 'D:\\share\\a.zip', entry: 'src', label: 'a.zip/src',
+  });
+  assert.equal(ann.describeKey(zipped, 'zip:x').kind, 'zip');
+  assert.equal(ann.describeKey(ann.rememberPath(ann.emptyData(), 'd', {
+    kind: 'dir', path: 'D:\\share', label: 'share',
+  }), 'd').kind, 'dir');
+});
+
 function memoryStorage(seed = null) {
   const map = new Map(seed ? [[ann.STORAGE_KEY, seed]] : []);
   return {
