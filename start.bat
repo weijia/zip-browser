@@ -94,19 +94,24 @@ if exist "node_modules\@zip.js\zip.js\package.json" (
 )
 
 rem ===== Probe: is OUR server already listening on this port? =====
+rem Every probe must give up on its own: if something accepts the connection but
+rem never answers (a zombie listener, a paused process), http.get would wait
+rem forever and this launcher would sit on one line with no way out.
+set "PROBE_JS=const q=require('http').get('%PROBE%',r=>{let s='';r.on('data',d=>s+=d);r.on('end',()=>process.exit(r.statusCode===200&&s.includes('ok')?0:1))});q.on('error',()=>process.exit(1));setTimeout(()=>process.exit(1),2000)"
 set "READY=0"
-node -e "require('http').get('%PROBE%',r=>{let s='';r.on('data',d=>s+=d);r.on('end',()=>process.exit(r.statusCode===200&&s.includes('ok')?0:1))}).on('error',()=>process.exit(1))" >nul 2>nul
+node -e "%PROBE_JS%" >nul 2>nul
 if not errorlevel 1 set "READY=1"
 
 if "!READY!"=="1" (
   echo  [3/3] Server       : already running on port %PORT%
 ) else (
   echo  [3/3] Server       : starting in a minimized window ...
+  echo        waiting for it to answer, up to 30 seconds ...
   start "ZipBrowserServer" /min cmd /k node server\index.js
-  for /L %%i in (1,1,25) do (
+  for /L %%i in (1,1,15) do (
     if "!READY!"=="0" (
       ping -n 2 127.0.0.1 >nul
-      node -e "require('http').get('%PROBE%',r=>{let s='';r.on('data',d=>s+=d);r.on('end',()=>process.exit(r.statusCode===200&&s.includes('ok')?0:1))}).on('error',()=>process.exit(1))" >nul 2>nul
+      node -e "%PROBE_JS%" >nul 2>nul
       if not errorlevel 1 set "READY=1"
     )
   )
@@ -114,8 +119,9 @@ if "!READY!"=="1" (
 
 echo.
 if "!READY!"=="0" (
-  echo  [WARN] Server did not respond within 25 seconds.
+  echo  [WARN] Server did not respond within 30 seconds.
   echo         Check the minimized "ZipBrowserServer" window for errors.
+  echo         If port %PORT% is held by something else, change PORT at the top of this file.
 ) else (
   echo  [OK]   !URL!
   echo.
