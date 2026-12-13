@@ -9,9 +9,10 @@ import {
   addDirSelection, removeDirSelection, isDirSelected,
   addFileDirSelection, removeFileDirSelection, isFileSelected,
   addPickedFile, removePickedFile,
-  addCopyRef, updateCopyRef, removeCopyRef, cleanCopyRef, copyRefsFor,
+  cleanCopyRef, copyRefsFor,
   wantsHashFor,
 } from './manifest-selection.js';
+import { copyViewState } from './copy-view.js';
 import { hostRelativePath } from './manifest-export.js';
 import { makeZip } from './zip-writer.js';
 
@@ -25,6 +26,8 @@ let store = null;
 let getSnapshot = () => null;
 let getCurrentDir = () => '';
 let status = () => {};
+let saveCopyRefRecord = null;   // 由 app 注入：往 /copies/ 写一条副本记录
+let removeCopyRefRecord = null; // 由 app 注入：撤回一条副本记录
 let hostInfo = null;
 let lastScan = null;
 let lastScanSig = null;
@@ -331,7 +334,7 @@ function renderFiles() {
   const sel = store.get('files');
   const dirSel = store.get('dirs');
   const includeSize = dirSel.options.includeSize !== false;
-  const copies = store.get('copies');
+  const copies = copyViewState();
   const dirRows = (sel.dirs || []).map((item) => `<div class="bl-row">
     <span class="bl-path" title="${esc(item.path)}">${esc(item.path)}</span>
     <span class="dl-size" data-size-path="${esc(item.path)}" title="整棵物理子树口径">${esc(dirSizeText(item.path, { includeSize }))}</span>
@@ -723,19 +726,8 @@ function formCopyRef() {
   });
 }
 
-/** 引用变更后只 patch 受影响的文件列表片；同步组未连接时保留本地引用并如实提示。 */
-async function afterCopyChange() {
-  render();
-  try {
-    const result = await patchCopyRefs(store.get('copies'));
-    if (result.reason) setStatus(`引用已保存到本机；远端未更新（${result.reason}）`);
-    else setStatus(`引用已保存 · 回写 ${result.patched} 份文件列表片${result.skipped ? ` · 跳过 ${result.skipped} 份（尚未生成）` : ''}`);
-  } catch (err) {
-    setStatus(`引用已保存到本机，但回写失败：${err.message}`, true);
-  }
-}
-
-function saveCopyRef() {
+/** 登记一条副本：校验表单 → 交副本账写记录（/copies/ 是唯一入口）。 */
+async function saveCopyRef() {
   const path = String($('copyRefPath')?.value || '').trim();
   const ref = formCopyRef();
   if (!path || (!hostRelativePath(path) && !path.startsWith('zip:'))) {
@@ -746,22 +738,22 @@ function saveCopyRef() {
     $('copyRefError').textContent = '链接/路径不能为空，也不能是 javascript:/data:/file: 或本机盘符路径（C:\\…）';
     return;
   }
-  const state = store.get('copies');
-  let next = state;
-  if (copyDraft?.id) {
-    next = removeCopyRef(next, copyDraft.path, copyDraft.id);
-    next = addCopyRef(next, path, { ...ref, id: copyDraft.id, addedAt: copyDraft.addedAt || ref.addedAt });
-  } else {
-    next = addCopyRef(next, path, ref);
+  if (typeof saveCopyRefRecord !== 'function') {
+    $('copyRefError').textContent = '副本账不可用（数据同步组未连接），现在登记不了副本';
+    return;
   }
-  store.set('copies', next);
+  // 编辑一条既有引用 = 撤掉旧的、登记新的；副本账里的历史记录不会丢。
+  if (copyDraft?.id && typeof removeCopyRefRecord === 'function') {
+    await removeCopyRefRecord({ path: copyDraft.path || path, id: copyDraft.id }).catch(() => null);
+  }
+  const result = await saveCopyRefRecord({ path, ref }).catch((err) => ({ ok: false, reason: err?.message || err }));
+  if (!result?.ok) {
+    $('copyRefError').textContent = result?.reason || '登记副本失败';
+    return;
+  }
   closeCopyRefModal();
-  // 引用存好了，通知外面：如果这条是刚从 UFS 挑的快照，副本账那边要补一条声明型记录。
-  // 测试桩里的 window 只有一部分接口，按能力判断，别让事件把保存流程带崩。
-  if (typeof window?.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
-    window.dispatchEvent(new CustomEvent('zb:copyref-saved', { detail: { path, ref } }));
-  }
-  void afterCopyChange();
+  setStatus(`已登记副本${result.tail || ''}`);
+  render();
 }
 
 function renderPreview() {
@@ -1038,7 +1030,7 @@ async function doScan(paths = null, fileSelection = null) {
     const revision = syncDiagnostics().revision + 1;
     preview = composeExport({
       scan, hostInfo, snapshot: getSnapshot(), fileSelection: effectiveFileSel,
-      copyRefs: store.get('copies'), now: Date.now(), revision,
+      copyRefs: copyViewState(), now: Date.now(), revision,
     });
     render();
     const stats = preview.stats;
@@ -1222,14 +1214,19 @@ async function onAction(action, element) {
     case 'cr-new': openCopyRefModal({}); break;
     case 'cr-add': openCopyRefModal({ path, kind: 'url' }); break;
     case 'cr-edit': {
-      const ref = copyRefsFor(store.get('copies'), path).find((item) => item.id === element.dataset.id);
+      const ref = copyRefsFor(copyViewState(), path).find((item) => item.id === element.dataset.id);
       if (ref) openCopyRefModal({ ...ref, path });
       break;
     }
     case 'cr-remove': {
-      const next = removeCopyRef(store.get('copies'), path, element.dataset.id);
-      store.set('copies', next);
-      void afterCopyChange();
+      if (typeof removeCopyRefRecord !== 'function') {
+        setStatus('副本账不可用（数据同步组未连接），现在删不掉副本记录', true);
+        break;
+      }
+      const result = await removeCopyRefRecord({ path, id: element.dataset.id });
+      if (!result?.ok) setStatus(`撤销副本失败：${result?.reason || '未知原因'}`, true);
+      else setStatus('已撤销这条副本记录');
+      render();
       break;
     }
     case 'fl-recursive': {
@@ -1374,6 +1371,8 @@ export function initManifestBuilder(options = {}) {
   getSnapshot = options.getSnapshot || getSnapshot;
   getCurrentDir = options.getCurrentDir || getCurrentDir;
   status = options.status || status;
+  saveCopyRefRecord = options.saveCopyRefRecord || saveCopyRefRecord;
+  removeCopyRefRecord = options.removeCopyRefRecord || removeCopyRefRecord;
 
   $('builderBtn')?.addEventListener('click', openBuilder);
   $('builderClose')?.addEventListener('click', closeBuilder);
@@ -1448,3 +1447,4 @@ export function initManifestBuilder(options = {}) {
   });
   return { openBuilder, addPickedFromItem, addFileListDir, openDirListForItem };
 }
+

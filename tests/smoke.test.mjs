@@ -2015,7 +2015,7 @@ test('patchCopyRefs rewrites only generated file-list shards, zero-scan and idem
   }
 });
 
-test('copy-ref modal saves refs, rejects unsafe values and removes via panel delegation', async () => {
+test('copy-ref modal hands refs to the copy ledger, rejects unsafe values and removes via panel delegation', async () => {
   const makeEl = () => ({
     dataset: {}, value: '', textContent: '', innerHTML: '', title: '',
     handlers: {},
@@ -2049,6 +2049,8 @@ test('copy-ref modal saves refs, rejects unsafe values and removes via panel del
     set: (which, value) => { state[which] = clone(value); return clone(value); },
   };
   const statuses = [];
+  const writes = [];
+  const removals = [];
   const saved = { window: globalThis.window, document: globalThis.document };
   globalThis.window = { __LOCAL_TOKEN__: 'ui-token' };
   globalThis.document = {
@@ -2063,6 +2065,8 @@ test('copy-ref modal saves refs, rejects unsafe values and removes via panel del
       getSnapshot: () => null,
       getCurrentDir: () => 'C:\\Work',
       status: (text) => statuses.push(text),
+      saveCopyRefRecord: async ({ path, ref }) => { writes.push({ path, ref }); return { ok: true, tail: '' }; },
+      removeCopyRefRecord: async ({ path, id }) => { removals.push({ path, id }); return { ok: true }; },
     });
 
     ui.openCopyRefForItem({ path: 'C:\\Work\\a.txt', name: 'a.txt' });
@@ -2071,28 +2075,30 @@ test('copy-ref modal saves refs, rejects unsafe values and removes via panel del
     els.copyRefValue.value = 'https://example.com/a.txt';
     els.copyRefLabel.value = '图床';
     els.copyRefKind.value = 'url';
-    els.copyRefSave.handlers.click();
-    assert.equal(sel.copyRefTotals(store.get('copies')).refs, 1, 'saving persists one ref');
+    await els.copyRefSave.handlers.click();
+    assert.equal(writes.length, 1, 'saving hands one ref to the copy ledger');
+    assert.equal(writes[0].path, 'C:\\Work\\a.txt');
+    assert.equal(writes[0].ref.value, 'https://example.com/a.txt');
+    assert.equal(writes[0].ref.kind, 'url');
+    assert.deepEqual(state.copies.refs, {}, 'selection.json copies segment is no longer written');
     assert.equal(els.copyRefModal.classList.hidden, true, 'modal closes after save');
-    const ref = sel.copyRefsFor(store.get('copies'), 'C:\\Work\\a.txt')[0];
-    assert.equal(ref.value, 'https://example.com/a.txt');
 
     ui.openCopyRefForItem({ path: 'C:\\Work\\b.txt', name: 'b.txt' });
     els.copyRefValue.value = 'javascript:alert(1)';
-    els.copyRefSave.handlers.click();
+    await els.copyRefSave.handlers.click();
     assert.match(els.copyRefError.textContent, /javascript/);
-    assert.equal(sel.copyRefTotals(store.get('copies')).refs, 1, 'unsafe value is not saved');
+    assert.equal(writes.length, 1, 'unsafe value never reaches the copy ledger');
     els.copyRefCancel.handlers.click();
 
     const bodyClick = els.builderBody.handlers.click;
     assert.equal(typeof bodyClick, 'function', 'panel delegation is bound');
     const fakeEvent = {
-      target: { closest: () => ({ dataset: { bt: 'cr-remove', path: 'C:/Work/a.txt', id: ref.id }, tagName: 'BUTTON' }) },
+      target: { closest: () => ({ dataset: { bt: 'cr-remove', path: 'C:/Work/a.txt', id: 'cp_x' }, tagName: 'BUTTON' }) },
       preventDefault() {},
     };
     await bodyClick(fakeEvent);
-    assert.deepEqual(store.get('copies').refs, {}, 'remove action clears the ref');
-    assert.ok(statuses.some((text) => /引用已保存/.test(text)));
+    assert.deepEqual(removals, [{ path: 'C:/Work/a.txt', id: 'cp_x' }], 'remove action goes to the copy ledger');
+    assert.ok(statuses.some((text) => /已登记副本/.test(text)));
   } finally {
     Object.assign(globalThis, saved);
   }

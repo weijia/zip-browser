@@ -68,8 +68,28 @@ UFS 同名副本的真实用途往往是「文件早就单独传到网盘了」�
 只额外留 `declared: true` + `source: 'ufs'` 两个标记，页面上写「绑定」。
 
 - hash 先取快照节点（+UFS 时算过就有），没有就现算本地这份文件（`/api/ufs/hash`，只读本地），拿不到就不写记录。
-- 目录批量：`saveUfsCopyRefs()` 写完引用后调 `writeBoundUfsCopies()`，目标卷取 bundle 首行 `source`；
-  `zip` 源或盘符反查不到卷时只留引用、不写账。
-- 单文件：`+ 副本` 弹窗挑完快照先进 `ufsPickCache`，`manifest-builder` 保存引用后发 `zb:copyref-saved`，
-  `app.js` 再补写记录——取消弹窗不会留下孤儿记录。
-- 统计口径见 `docs/copies-volume-stats.md`：绑定副本和普通 `skipped` 一样计入，不分第二套账。
+- 目录批量：`saveUfsCopyRefs()` 批量写记录，目标卷取 bundle 首行 `source`；`zip` 源或盘符反查不到卷时直接拒绝并提示，不再「只留引用」。
+- 单文件：`+ 副本` 弹窗挑完快照后由 `manifest-builder` 调 `saveCopyRefRecord()` 直接写记录（同样在取消弹窗时不留孤儿）。
+
+## 2026-12-13：唯一入口改成 `/copies/`
+
+原来一次「挂副本」要写两处：`selection.json` 的 `copies` 段 + `/copies/` 的绑定记录。两处口径不同、只写一处就会「页面上有、统计里没有」，所以收敛成一处：
+
+- **写入**：只写 `/copies/`。
+  - 目录批量 `app.js: saveUfsCopyRefs()` → `appendCopyRecords()`。
+  - 单文件 `app.js: saveCopyRefRecord()`（由 `manifest-builder` 的表单保存调用）→ `appendCopyRecords()`。
+  - 撤销 `app.js: removeCopyRefRecord()` → 追加 `status: 'deleted'`。
+  - 同目标同路径已经有一条活的（`active`/`skipped`）副本时不重复写，计入「跳过」。
+- **读取**：`copyViewState()` 从 `/copies/` 派生 refs（`kind: 'url' | 'path'`，`note` 标「绑定（远端已有）」），旧 `selection.copies` 只作为 `setLegacyCopyRefs()` 的只读展示源。
+- **file-list 投影**：`files[].copies` 字段保留，来源换成 `patchCopyRefs(copyViewState())`。
+- **新引用怎么落到目标**：`web/copy-ref-convert.js: remoteTargetForRef(ref)`
+  - `path` + `vol:<卷 ID>/<rel>` → `{targetId:'vol:<卷 ID>', targetKind:'volume', remotePath:<rel>}`
+  - `url`（http/https）→ `{targetId:'net:<host>', targetKind:'url', remotePath:<解码后的 pathname 或 'link'>, locator:'share', share:{url, code?}}`，提取码从 note 的「提取码 xxxx」里取
+  - 其它（`ufs` 以外的 `other`、`ftp:`、坏 URL）→ `null`，表单直接报错「对不上已登记的卷 / 网盘，记不成副本」
+- **算不出 hash**：现算本机文件；还是拿不到就报「算不出这份文件的内容 hash，没法登记副本」，不静默降级。
+- **旧客户端**：`selection.json` 是数据组里整份覆盖写的文件，还停在旧版本的机器会继续把 `copies` 段写回来。本版本不再读它做事实（只展示），所以不会污染 `/copies/`；要彻底清掉旧段，等所有在用客户端都升级。
+
+## 已知边界（更新）
+
+- 引用形状（`kind: 'ufs'`、`/ufs/…jsonl/<rel>`）只保留在 `manifest-selection.js` 的校验与旧数据展示里；新写入不再产生这个形状，UFS 快照直接变成副本账里的一条绑定记录。
+- `readBundle()` 会把整份 bundle 读进内存：几千节点没问题，几万节点会有明显等待。

@@ -132,6 +132,26 @@ local:<hostId>:<abs>              # 不属于任何已登记卷的本机路径
 - 没有内容 hash 的记录不允许写成 `active`。
 - **一条 `active` 记录就是一份副本**，发布写入的和层位复制写入的同权，记录里不区分来源，也没有 `channel` 字段。分层判定汇总时先折算存储再计数：同一 `targetId` 只算一份，同一物理盘上的多个卷也只算一份；`skipped`/`conflict`/`missing`/`deleted`/`failed` 不算。
 
+绑定副本额外带三个字段（2026-12-13）：
+
+| 字段 | 含义 |
+|---|---|
+| `declared: true` | 这条副本是「认领」出来的，不是本次搬字节写出来的 |
+| `source` | 认领来源：`ufs`（UFS 快照里已有同名文件）/ `manual`（表单里填链接或卷路径） |
+| `boundAt` | 认领时间（毫秒） |
+
+绑定的 `status` 只能是 `skipped`：远端文件本来就在，我们既没写也没覆盖。`contentHash` 仍是本机这份文件的 hash——两边是同一份内容，所以远端那份的 hash 与它相同，只是没去远端核一遍。撤销绑定 = 追加同 `id`、`status: 'deleted'` 的记录。
+
+谁写什么状态：
+
+| 写入方 | 状态 | 场景 |
+|---|---|---|
+| 发布器 `ufs-public-publisher` | `active` / `skipped` / `conflict` / `failed` | 真正往网盘搬字节；远端已有同 hash 时记 `skipped` |
+| 层位复制（同卷内复制） | `active` | 卷内多一份 |
+| 「+ 副本」/「从 UFS 挂副本」 | `skipped` + `declared` | 绑一个已经存在的远端文件，不搬字节、不碰远端 |
+| 核对（`verify`） | `missing` / `active` 修正 | 远端文件没了/回来了 |
+| 撤销 | `deleted` | 用户撤掉这条副本；同路径终态，不被更早的 `active` 盖回 |
+
 ### 4.3 远端路径与「只写一次」
 
 ```
@@ -238,8 +258,9 @@ LWW 小文档，`{ v, updatedAt, targets[] }`。每个目标：`targetId`（不�
 `{ v, updatedAt, dirs:{...}, files:{...}, copies:{...} }`。
 
 - `dirs` / `files`：勾选草稿，LWW，**只在本机有意义**；不参与副本与发布的事实。
-- `copies`：历史包袱，只读兼容。新副本一律在 `copies/`；本字段不再写入，读到只用于展示旧引用。
-- 页面上的「副本」徽标来自 `copies/`，不是这个文件。
+- `copies`：历史包袱，只读兼容。2026-12-13 起**所有写入点已停**（「+ 副本」表单、UFS 同名副本、批量 +UFS 都不再写它），新副本一律在 `copies/`；读到的只用于展示旧引用（`setLegacyCopyRefs()`）。
+- 停写后这个文件仍会整份覆盖写 `dirs`/`files`，写入内容里 `copies` 段是**读进来什么样就原样写回去**，不新增、不修改、不删除条目——这样别的机器上的旧客户端还能看到同样的旧引用。
+- 页面上的「副本」徽标来自 `copies/`，不是这个文件。`file-list` 里的 `files[].copies` 仍是投影，但数据源已换成 `copies/`（`patchCopyRefs(copyViewState())`）。
 
 ***
 
