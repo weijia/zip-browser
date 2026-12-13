@@ -129,7 +129,7 @@ test('setUfsNodeTags 追加事件片并可被 readUfsTags 读回', async () => {
   const conn = connected(fp);
   const opts = { at: new Date(2026, 10, 27, 12, 0, 0).getTime(), random: 0, host: 'pc' };
   const p1 = await setUfsNodeTags(conn, bundleId, 'a.jpg', ['public', '精选'], opts);
-  assert.equal(p1, `${ufsTagsDir(bundleId)}/2026/tags-20261127-120000-000000.json`);
+  assert.equal(p1, `${ufsTagsDir(bundleId)}/2026/11/tags-20261127-120000-000000.json`);
   const doc = JSON.parse(fp.files.get(p1));
   assert.equal(doc.host, 'pc');
   assert.deepEqual(doc.events, [{ op: 'set', rel: 'a.jpg', tags: ['public', '精选'] }]);
@@ -162,7 +162,7 @@ test('setUfsNodesTags 一片写入多个节点，空标签写 remove', async () 
     { rel: 'a.jpg', tags: ['public', 'public', '精选'] },
     { rel: 'b.jpg', tags: [] },
   ], opts);
-  assert.match(written, /^ufs-tags\/[^/]+\/2026\/tags-20260102-120000-\w+\.json$/);
+  assert.match(written, /^ufs-tags\/[^/]+\/2026\/01\/tags-20260102-120000-\w+\.json$/);
   assert.equal(fp.files.size, 2, '多个节点只新增一片');
   const doc = JSON.parse(fp.files.get(written));
   assert.deepEqual(doc.events, [

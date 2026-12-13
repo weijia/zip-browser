@@ -43,6 +43,10 @@
 - 结论：`file-tags/<volumeId>.json` 这种「一卷一文件、整表覆盖写」**不符合**本原则；`volumeId` 作为身份**段**（目录名/文件名前缀）仍然合理，因为它是跨主机一致的稳定卷身份。改为 `file-tags/<volumeId>/<年>/tags-<ts>-<rand>.json`。
 - **时间桶何时从「年」升到「年-月」**：单个年目录预计超过 300 片或超过 2 MB 时加一层 `<YYYY-MM>/`（打标签这类高频小写入属于此类）；读写代码必须按「枚举所有年 / 年月目录」实现，不写死层级。**历史片不迁移**：已写入的仍留在年目录，只有新片进月目录，因此读侧排序必须按片名（片名含完整 `YYYYMMDD-HHMMSS`），不能按路径排序。哪些类别按月、哪些保持年、哪些根本不该进数据组，见 `my-data/docs/formats/data-group-inventory.md`。
 - **合并的语义是「整月封口」，不是「把旧片拼成一片再删掉」**：封口只新写一个 `merged` 片（带 `period: 'YYYY-MM'`），读侧看到就对该月桶二选一、跳过桶内普通片；旧片默认保留，删除是独立的 `reclaim` 动作。只封「当前月减 2」及更早的整月，判定用片名月份而非墙钟，两端结果才一致。老读取方把 `merged` 片当普通片重放仍然正确（幂等），只是变慢。
+  - 实现在 `web/tags-sharded.js`：`listShards`（年 + `年/月` 两级枚举、按片名排序）、`shardPeriod`（片属于哪个月）、`planShards`（桶级二选一裁剪，返回 `kept`/`skipped`/`sealedPeriods`/`anomalies`）、`isSealablePeriod`、`sealPeriod`（只写不删；`force` 可越过月份门槛）。
+  - 封口片里带 `sealed: [被收编的片名...]` 作为声明清单。读侧若发现同月有**没被声明**的普通片（有端离线很久才补写，片名可能早于封口时间，不能靠时间比较），该桶降级全读并记 `anomaly: late-shard`，同时丢弃封口片本身，避免事件重复重放。`force` 重封以旧封口片内容为底、只收编清单外的片，`sealed` 取并集（旧片被 reclaim 删掉也不丢内容）。
+  - 写入侧落到月层：`setFileTags`、`setUfsNodesTags`（`{ ...options, monthly: true }`）；`setVolumeTags`、`setNetDriveTag(s)`、`appendCopyRecords` 保持年层。
+  - `web/copy-store.js:readCopyRecords` 也走 `planShards`，副本批片将来封口时读侧自动跳过旧片；`readCopyShardInventory` / `planSupersededShards` 仍直读 `listShards`（要看到全部物理片）。
 
 ## 1. 背景与目标
 
@@ -510,10 +514,19 @@ ufs-public-state/<runId>/<年>/publish-<ts>-<rand>.json
 
 意义：至此 `public` 标签可在 zip-browser 与 onenav 任一端的 UFS 视图里打，两端写的是同一份 `ufs-tags/` 事件片，发布流程读到的结果一致；不再需要跳到 onenav 打标签。
 
+已实现（第四阶段：月层分片 + 整月封口合并，2026-12-13）：
+- `web/tags-sharded.js`：`listShards` 改成「年目录 + `年/月` 目录」两级枚举，结果按片名排序（旧平铺片与月片自然交错，历史不迁移）；`appendShard` 新增 `options.monthly`（写 `<年>/<月>/`）与 `options.dir`（封口片写回被封的那个月）；新增 `shardPeriod` / `planShards` / `isSealablePeriod` / `sealPeriod`。
+- 读取侧四个函数（`readVolumeTagState`、`readUfsTagState`、`readFileTagState`、`readNetDriveTagState`）改走 `planShards`，返回值多出 `sealedPeriods` / `anomalies`；`shards` 字段是**实际读过的片**（已裁剪），要看物理全量请直接用 `listShards`。
+- `web/copy-store.js`：`readCopyRecords` 接 `planShards`。
+- 写入侧：`setFileTags`、`setUfsNodesTags` 传 `monthly: true`（这两类是高频小写入）；卷标签、网盘标签、副本批片保持年层。
+- `sealPeriod` 是**工具函数，不挂 UI 入口**：目前在调试台/脚本里按需调用（`sealPeriod(connected, baseDir, 'YYYY-MM', { at, force })`），返回 `{ ok, path, shards, records|events }` 或 `{ ok: false, reason: 'empty' | 'already-sealed' | 'mixed-shards' }`。
+- 测试：`tests/shard-buckets.test.mjs`（新增 10 项）覆盖两级枚举、月目录落盘、封口裁剪、`late-shard` 降级、旧整表基线不被跳过、月份门槛与跨年、封口后旧片仍在、副本批片封口后仍能读全；`npm test` 951 项全过。
+
 未实现（按推荐排期）：
 - `annotations.json` 的 `fs:`/`zip:` 旧标签迁移。
 - 中转站到真实网盘的上传（§7-1）。
 - 显式 `linkMode: 'copy' | 'symlink'` 选项（§7-4/5）。
+- 封口片的 `reclaim`（删旧片）与定期自动封口的触发入口——目前只有 `sealPeriod` 这个手动动作。
 
 跨端互操作性说明：onenav 写的新事件片（`ufs-tags/<key>/<年>/tags-*.json`）zip-browser 的 `readUfsTags` 已能直接读取；zip-browser 写的发布状态片 onenav 不消费，互不干扰。两端的 `ufsTagKey`、`stamp`、`safeKey`、片名排序与事件结构均逐字一致，因此同一份标签在两端读出结果相同。
 

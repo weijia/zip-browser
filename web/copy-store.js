@@ -6,7 +6,7 @@
 //
 // 这里只放纯数据逻辑与自己算出来的派生值（url、本机可读路径），不碰 DOM。
 
-import { appendShard, listShards, safeKey, shortHash, stamp, ufsTagKey } from './tags-sharded.js';
+import { appendShard, listShards, planShards, safeKey, shortHash, stamp, ufsTagKey } from './tags-sharded.js';
 
 export const COPIES_ROOT = 'copies';
 
@@ -265,7 +265,8 @@ export async function listCopyTargets(connected) {
 
 export async function readCopyRecords(connected, targetId) {
   if (!connected?.fp) return [];
-  const shards = await listShards(connected, copiesDir(targetId));
+  // 桶级封口：某月有 merged 片时只读它，跳过该月普通片（planShards 负责安全降级）。
+  const shards = planShards(await listShards(connected, copiesDir(targetId))).kept;
   const out = [];
   for (const shard of shards) {
     for (const record of Array.isArray(shard.doc?.records) ? shard.doc.records : []) {

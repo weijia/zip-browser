@@ -54,7 +54,7 @@ test('文件标签：按卷追加片，旧整表作为基线，读回单条目',
 
   await setFileTag(fs, 'vid-1', 'Photos/a.jpg', ['旅行'], { at: T0, host: 'pc' });
   const [path] = [...fp.files.keys()];
-  assert.match(path, /^file-tags\/vid-1\/2026\/tags-20260101-\d{6}-[0-9a-f]{6}\.json$/);
+  assert.match(path, /^file-tags\/vid-1\/2026\/01\/tags-20260101-\d{6}-[0-9a-f]{6}\.json$/);
   assert.deepEqual(JSON.parse(fp.files.get(path)).events, [
     { op: 'set', key: 'Photos/a.jpg', tags: ['旅行'] },
   ]);
@@ -71,7 +71,7 @@ test('统一写入 API：bindFileTag 走追加片，readTagView 读到同一个�
   const binding = bindFileTag('vid-3', 'Docs/报告.pdf');
 
   const saved = await writeBindingTags(fs, binding, ['归档', '重要'], { at: T0, host: 'pc' });
-  assert.match(saved.path, /^file-tags\/vid-3\/2026\/tags-/);
+  assert.match(saved.path, /^file-tags\/vid-3\/2026\/01\/tags-/);
 
   const view = await readTagView(fs, binding);
   assert.deepEqual(view.tags, ['归档', '重要']);

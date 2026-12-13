@@ -35,6 +35,8 @@ export {
 };
 
 const YEAR_RE = /^\d{4}$/;
+const MONTH_RE = /^\d{2}$/;
+const PERIOD_RE = /^\d{4}-\d{2}$/;
 const JSON_RE = /\.json$/i;
 
 function pad(value, size = 2) {
@@ -60,13 +62,16 @@ function lastUpdatedAt(shards) {
  * `found=true` 包括最后一片是 remove 的情况，调用方不能把空数组当成「从没写过」。
  */
 export async function readVolumeTagState(connected, volumeId) {
-  const shards = await listShards(connected, volumeTagsDir(volumeId));
-  if (!shards.length) return { tags: [], found: false, updatedAt: '', shards };
+  const all = await listShards(connected, volumeTagsDir(volumeId));
+  const plan = planShards(all);
+  if (!plan.kept.length) return { tags: [], found: false, updatedAt: '', shards: plan.kept, sealedPeriods: plan.sealedPeriods, anomalies: plan.anomalies };
   return {
-    tags: replayUfsTags(shards).get('') || [],
+    tags: replayUfsTags(plan.kept).get('') || [],
     found: true,
-    updatedAt: lastUpdatedAt(shards),
-    shards,
+    updatedAt: lastUpdatedAt(plan.kept),
+    shards: plan.kept,
+    sealedPeriods: plan.sealedPeriods,
+    anomalies: plan.anomalies,
   };
 }
 
@@ -115,36 +120,205 @@ async function entries(connected, dir) {
   return names.map(String);
 }
 
-/** 跨年目录枚举所有片，按片名升序返回 {name, path, doc}。 */
+async function readShard(connected, path) {
+  try {
+    const doc = JSON.parse(await connected.fp.readFile(connected.pathFor(path), 'utf8'));
+    if (!doc || typeof doc !== 'object') return null;
+    return { name: path.slice(path.lastIndexOf('/') + 1), path, doc };
+  } catch {
+    return null;
+  }
+}
+
+const byShardName = (a, b) => a.name.localeCompare(b.name) || a.path.localeCompare(b.path);
+
+/**
+ * 跨年（以及年下的月）目录枚举所有片，按片名升序返回 {name, path, doc}。
+ *
+ * 月目录是可选的物理分桶：老片仍平铺在 `<baseDir>/<年>/` 下，新片可能落在
+ * `<baseDir>/<年>/<月>/`。两者必须一起收进来，否则新片写了也读不到（静默丢标签）。
+ * 排序只按片名——片名里带完整 `YYYYMMDD-HHMMSS`，所以平铺片与月片能自然交错；
+ * 按路径排会把 `2026/tags-a.json` 排到 `2026/12/tags-b.json` 之后。
+ */
 export async function listShards(connected, baseDir) {
   const years = (await entries(connected, baseDir)).filter((name) => YEAR_RE.test(name)).sort();
   const out = [];
   for (const year of years) {
-    const dir = `${baseDir}/${year}`;
-    const names = (await entries(connected, dir)).filter((name) => JSON_RE.test(name));
-    for (const name of names) {
-      let doc = null;
-      try {
-        doc = JSON.parse(await connected.fp.readFile(connected.pathFor(`${dir}/${name}`), 'utf8'));
-      } catch {
+    const yearDir = `${baseDir}/${year}`;
+    for (const name of await entries(connected, yearDir)) {
+      if (MONTH_RE.test(name)) {
+        const monthDir = `${yearDir}/${name}`;
+        for (const file of (await entries(connected, monthDir)).filter((n) => JSON_RE.test(n))) {
+          const shard = await readShard(connected, `${monthDir}/${file}`);
+          if (shard) out.push(shard);
+        }
         continue;
       }
-      if (doc && typeof doc === 'object') out.push({ name, path: `${dir}/${name}`, doc });
+      if (!JSON_RE.test(name)) continue;
+      const shard = await readShard(connected, `${yearDir}/${name}`);
+      if (shard) out.push(shard);
     }
   }
-  out.sort((a, b) => a.name.localeCompare(b.name) || a.path.localeCompare(b.path));
+  out.sort(byShardName);
   return out;
 }
 
-/** 追加一片；只新建，不修改已有片。 */
+/**
+ * 追加一片；只新建，不修改已有片。
+ *
+ * `options.monthly`：写进 `<年>/<月>/`（高频小写入用，控制单目录文件数）；
+ * `options.dir`：显式指定相对 baseDir 的目录（封口片要落回被封的那个月）。
+ */
 export async function appendShard(connected, baseDir, prefix, doc, options = {}) {
   const now = options.at ?? Date.now();
-  const dir = `${baseDir}/${new Date(now).getFullYear()}`;
+  const date = new Date(now);
+  const year = date.getFullYear();
+  let dir = `${baseDir}/${year}`;
+  if (options.dir) dir = `${baseDir}/${options.dir}`;
+  else if (options.monthly) dir = `${baseDir}/${year}/${pad(date.getMonth() + 1)}`;
   const path = `${dir}/${prefix}-${stamp(now, options.random)}.json`;
   const { fp, pathFor } = connected;
   await fp.mkdir(pathFor(dir), { recursive: true }).catch(() => {});
   await fp.writeFile(pathFor(path), `${JSON.stringify(doc, null, 2)}\n`);
   return path;
+}
+
+const PERIOD_IN_NAME = /(\d{4})(\d{2})\d{2}-\d{6}-/;
+const PERIOD_IN_PATH = /(?:^|\/)(\d{4})\/(\d{2})\//;
+
+/** 片属于哪个月（`YYYY-MM`）；封口片优先取片内 `period`。取不到返回空串（不参与封口）。 */
+export function shardPeriod(shard) {
+  const period = String(shard?.doc?.period || '');
+  if (PERIOD_RE.test(period)) return period;
+  const inName = PERIOD_IN_NAME.exec(String(shard?.name || ''));
+  if (inName) return `${inName[1]}-${inName[2]}`;
+  const inPath = PERIOD_IN_PATH.exec(String(shard?.path || ''));
+  if (inPath) return `${inPath[1]}-${inPath[2]}`;
+  return '';
+}
+
+/**
+ * 桶级封口裁剪：某个月存在 `merged` 片时，只读它，跳过该月其余普通片。
+ *
+ * 安全阀：封口片用 `sealed: [片名...]` 声明自己收了哪些片。若该月里出现**没被声明**
+ * 的普通片（有端离线很久才写旧数据，片名可能早于封口时间，不能靠时间比较），
+ * 这一桶**降级全读**并记 `anomaly`——宁可多读，不静默丢事件。
+ * 取不到月份的片（旧整表基线等）永不被跳过。
+ */
+export function planShards(shards = []) {
+  const list = (Array.isArray(shards) ? shards : []).filter(Boolean);
+  const sealedByPeriod = new Map();
+  for (const shard of list) {
+    if (shard?.doc?.merged !== true) continue;
+    const period = shardPeriod(shard);
+    if (!period) continue;
+    const previous = sealedByPeriod.get(period);
+    if (!previous || String(shard.name) > String(previous.name)) sealedByPeriod.set(period, shard);
+  }
+
+  const skipped = new Set();
+  const anomalies = [];
+  for (const [period, sealed] of sealedByPeriod) {
+    const samePeriod = list.filter((shard) => shardPeriod(shard) === period && shard !== sealed);
+    const declared = Array.isArray(sealed.doc?.sealed)
+      ? new Set(sealed.doc.sealed.map(String))
+      : null;
+    const extra = samePeriod.filter((shard) => shard.doc?.merged !== true
+      && declared
+      && !declared.has(String(shard.name)));
+    if (extra.length) {
+      anomalies.push({ period, reason: 'late-shard', sealed: sealed.path, shards: extra.map((shard) => shard.path) });
+      continue;
+    }
+    for (const shard of samePeriod) skipped.add(shard.path);
+  }
+
+  const anomalyPeriods = new Set(anomalies.map((item) => item.period));
+  const kept = list
+    .filter((shard) => !skipped.has(shard.path))
+    .filter((shard) => shard.doc?.merged !== true || !anomalyPeriods.has(shardPeriod(shard)))
+    .sort(byShardName);
+  return {
+    kept,
+    skipped: list.filter((shard) => skipped.has(shard.path)),
+    sealedPeriods: [...sealedByPeriod.keys()].filter((period) => !anomalyPeriods.has(period)).sort(),
+    anomalies,
+  };
+}
+
+/**
+ * 能不能封这个月：只封「当前月 - 2」及更早的整月。
+ * 判定用月份算术（不用墙钟差值），两端算出的边界才一致。
+ */
+export function isSealablePeriod(period, now = Date.now()) {
+  if (!PERIOD_RE.test(String(period || ''))) return false;
+  const [year, month] = String(period).split('-').map(Number);
+  const date = new Date(now);
+  const target = year * 12 + (month - 1);
+  const cutoff = date.getFullYear() * 12 + (date.getMonth() + 1 - 1) - 2;
+  return target <= cutoff;
+}
+
+/**
+ * 封口一个整月：把该月所有普通片合成一个 `merged` 片。
+ *
+ * **纯追加**：只写新片，不删任何旧片（读侧靠 `planShards` 跳过）。
+ * 旧片删除是另一个独立动作，不在这里做。
+ */
+export async function sealPeriod(connected, baseDir, period, options = {}) {
+  const now = options.at ?? Date.now();
+  if (!options.force && !isSealablePeriod(period, now)) {
+    throw new Error(`该月份尚未封口：${period}；只允许封当前月前两个月及更早的整月`);
+  }
+  const shards = await listShards(connected, baseDir);
+  const inPeriod = shards.filter((shard) => shardPeriod(shard) === period);
+  if (!inPeriod.length) return { ok: false, reason: 'empty', period, path: '' };
+  const existing = inPeriod.find((shard) => shard.doc?.merged === true);
+  if (existing && !options.force) return { ok: false, reason: 'already-sealed', period, path: existing.path };
+
+  const plain = inPeriod.filter((shard) => shard.doc?.merged !== true);
+  if (!plain.length && !existing) return { ok: false, reason: 'empty', period, path: '' };
+
+  // 重封（force）时：已封过的片可能已被 reclaim 删掉，所以以旧封口片内容为底，
+  // 只再收编「不在它 sealed 清单里」的普通片（清单外的就是封口后才补写的）。
+  const previousSealed = Array.isArray(existing?.doc?.sealed) ? existing.doc.sealed.map(String) : [];
+  const incoming = existing
+    ? plain.filter((shard) => !previousSealed.includes(String(shard.name)))
+    : plain;
+
+  const contentOf = (doc, kind) => {
+    if (kind === 'records') return Array.isArray(doc?.records) ? doc.records : null;
+    return Array.isArray(doc?.events) ? doc.events : null;
+  };
+  const useRecords = [...(existing ? [existing] : []), ...incoming]
+    .every((shard) => contentOf(shard.doc, 'records'));
+  const useEvents = !useRecords && [...(existing ? [existing] : []), ...incoming]
+    .every((shard) => contentOf(shard.doc, 'events'));
+  if (!useRecords && !useEvents) {
+    return { ok: false, reason: 'mixed-shards', period, path: '', shards: [...(existing ? [existing] : []), ...incoming].map((shard) => shard.path) };
+  }
+
+  const merged = {
+    v: 1,
+    merged: true,
+    period,
+    at: now,
+    host: options.host || 'zip-browser',
+    kind: options.kind || existing?.doc?.kind || incoming[0]?.doc?.kind || 'shard',
+  };
+  const ordered = [...(existing ? [existing] : []), ...incoming];
+  if (useRecords) merged.records = ordered.flatMap((shard) => shard.doc.records);
+  else merged.events = ordered.flatMap((shard) => (Array.isArray(shard.doc.events) ? shard.doc.events : []));
+  merged.sealed = [...new Set([...previousSealed, ...incoming.map((shard) => String(shard.name))])].sort();
+
+  const [year, month] = period.split('-');
+  const dir = ordered.some((shard) => shard.path.includes(`/${year}/${month}/`)) ? `${year}/${month}` : year;
+  const path = await appendShard(connected, baseDir, 'merged', merged, {
+    at: now,
+    dir,
+    random: options.random,
+  });
+  return { ok: true, period, path, shards: ordered.length, records: merged.records?.length || 0, events: merged.events?.length || 0 };
 }
 
 function asTags(value) {
@@ -202,12 +376,15 @@ export async function readUfsTagState(connected, bundleId) {
   } catch { /* 旧片不存在属正常 */ }
   shards.push(...await listShards(connected, ufsTagsDir(bundleId)));
   shards.sort((a, b) => a.name.localeCompare(b.name) || a.path.localeCompare(b.path));
-  if (!shards.length) return { tags: new Map(), found: false, updatedAt: '', shards };
+  const plan = planShards(shards);
+  if (!plan.kept.length) return { tags: new Map(), found: false, updatedAt: '', shards: plan.kept, sealedPeriods: plan.sealedPeriods, anomalies: plan.anomalies };
   return {
-    tags: replayUfsTags(shards),
+    tags: replayUfsTags(plan.kept),
     found: true,
-    updatedAt: lastUpdatedAt(shards),
-    shards,
+    updatedAt: lastUpdatedAt(plan.kept),
+    shards: plan.kept,
+    sealedPeriods: plan.sealedPeriods,
+    anomalies: plan.anomalies,
   };
 }
 
@@ -228,12 +405,15 @@ export async function readFileTagState(connected, volumeKey) {
   } catch { /* 旧整表不存在属正常 */ }
   shards.push(...await listShards(connected, fileTagsShardDir(volumeKey)));
   shards.sort((a, b) => a.name.localeCompare(b.name) || a.path.localeCompare(b.path));
-  if (!shards.length) return { tags: new Map(), found: false, updatedAt: '', shards };
+  const plan = planShards(shards);
+  if (!plan.kept.length) return { tags: new Map(), found: false, updatedAt: '', shards: plan.kept, sealedPeriods: plan.sealedPeriods, anomalies: plan.anomalies };
   return {
-    tags: replayUfsTags(shards),
+    tags: replayUfsTags(plan.kept),
     found: true,
-    updatedAt: lastUpdatedAt(shards),
-    shards,
+    updatedAt: lastUpdatedAt(plan.kept),
+    shards: plan.kept,
+    sealedPeriods: plan.sealedPeriods,
+    anomalies: plan.anomalies,
   };
 }
 
@@ -269,7 +449,7 @@ export async function setFileTags(connected, volumeKey, changes, options = {}) {
     host: options.host || 'zip-browser',
     volumeId: volumeKey,
     events,
-  }, options);
+  }, { ...options, monthly: true });
 }
 
 export async function setFileTag(connected, volumeKey, rel, tags, options = {}) {
@@ -313,18 +493,20 @@ export async function setUfsNodesTags(connected, bundleId, changes, options = {}
     host: options.host || 'zip-browser',
     bundleId,
     events,
-  }, options);
+  }, { ...options, monthly: true });
 }
 
 /** 网盘标签的完整状态。 */
 export async function readNetDriveTagState(connected, dir) {
-  const shards = await listShards(connected, netDriveTagsDir(dir));
-  if (!shards.length) return { tags: new Set(), found: false, updatedAt: '', shards };
+  const plan = planShards(await listShards(connected, netDriveTagsDir(dir)));
+  if (!plan.kept.length) return { tags: new Set(), found: false, updatedAt: '', shards: plan.kept, sealedPeriods: plan.sealedPeriods, anomalies: plan.anomalies };
   return {
-    tags: replayNetDriveTags(shards),
+    tags: replayNetDriveTags(plan.kept),
     found: true,
-    updatedAt: lastUpdatedAt(shards),
-    shards,
+    updatedAt: lastUpdatedAt(plan.kept),
+    shards: plan.kept,
+    sealedPeriods: plan.sealedPeriods,
+    anomalies: plan.anomalies,
   };
 }
 

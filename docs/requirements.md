@@ -84,6 +84,8 @@ zip 走 `@zip.js/zip.js`，其余（7z / rar / tar.gz 等）走本机 7z 二进�
 ### FR-03 标签与书签（P1）
 
 - 标签分命名空间：目录标签、卷标签、网络盘标签各自成片，不互相覆盖（`web/tags-sharded.js`、`tag-filter.js`）。
+- 分片形态：`<类别>/<身份>/<年>/[<月>/]tags-<YYYYMMDD-HHMMSS>-<6hex>.json`，每次变更只追加新片，不修改旧片。高频小写入（`file-tags`、`ufs-tags`）新片进 `<年>/<月>/`；`volume-tags`、`net-drive-tags`、`copies` 保持年层。历史片不迁移，读取侧 `listShards` 同时枚举年目录与月目录、结果按片名排序，所以新旧两种形态能自然交错（`web/tags-sharded.js:listShards`）。
+- 合并 = 整月封口：`sealPeriod(connected, baseDir, 'YYYY-MM')` 只新写一个 `merged` 片（`{merged:true, period, sealed:[被收编片名]}`），不删任何旧片；只允许封「当前月 - 2」及更早的整月（`isSealablePeriod`，`force` 可越过）。读取侧统一走 `planShards`：某月有封口片就只读它、跳过同月普通片；若同月出现 `sealed` 清单外的普通片（离线端补写），该桶降级全读并记 `anomaly: late-shard`。
 - 目录标签两来源：用户手动打的，和按「直接子项名」自动推断的（有 `.git` → git、有 `package.json` → node）。自动标签写 struct 节点，手动标签只写 file-tags（`server/tag-rules.js:1-3`）。
 - 书签按主机 + 卷分片存放，跟目录清单共用同一套分片命名。
 - 批量打标签：勾选若干文件/目录后，在勾选工具栏输入标签（逗号分隔）一次打给全部选中项；目录与文件共用 `fs:<path>` 键，`hide` 改完立即重列。
