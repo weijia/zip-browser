@@ -65,6 +65,7 @@
 | `web/tags/` | 标签机制库：路径 / 稳定键 / 作用域绑定 / 读写门面；命名空间仍分开。完整定义见 `docs/tags.md` |
 | `web/tags-sharded.js` | 标签分片读写引擎（目录 / 卷 / 网络盘各自命名空间）；路径函数委托 `web/tags/paths.js` |
 | `web/tag-filter.js` | 按标签筛选与计数 |
+| `web/tag-row-target.js` | 标签视图子行的定位信息（`vol:` 卷键 ↔ 本机路径、父目录计算），纯函数 |
 | `web/annotations-store.js` / `annotations-ui.js` | 书签与标注的存取与面板（`/annotations`） |
 | `server/tag-rules.js` | 目录自动标签规则表（移植 dir-struct-gen，同口径） |
 | `web/text-selection-guard.js` | 防止拖选文本触发误操作 |

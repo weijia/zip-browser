@@ -1025,6 +1025,11 @@ button.sel-pill:hover { filter: brightness(.92); }
 .tv-chip { display: inline-flex; align-items: center; gap: 2px; font-size: 10px; line-height: 1.6; padding: 0 4px 0 7px; border-radius: 99px; color: #0b5c46; background: #e1f5ee; border: 1px solid #b7e3d3; white-space: nowrap; }
 .tv-chip button { border: 0; background: transparent; color: inherit; font-size: 12px; line-height: 1; padding: 0 1px; cursor: pointer; opacity: .65; }
 .tv-chip button:hover { opacity: 1; }
+.tv-row-acts { display: inline-flex; gap: 4px; margin-left: 4px; flex: none; }
+.tv-act { font-size: 10px; line-height: 1.7; padding: 0 6px; border-radius: 4px; border: 1px solid var(--line, #dde3e9); background: #fff; color: var(--text-2, #445); cursor: pointer; white-space: nowrap; opacity: .55; }
+.tv-row:hover .tv-act, .tv-act:focus-visible { opacity: 1; }
+.tv-act:hover { border-color: #0b5c46; color: #0b5c46; }
+@media (max-width: 640px) { .tv-act { opacity: 1; } }
 .tv-children { background: #fcfdfe; }
 @media (max-width: 640px) {
   .tv-path { display: none; }

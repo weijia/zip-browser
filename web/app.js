@@ -6,6 +6,7 @@ import {
   winBasename,
   winDirname,
 } from './location.js';
+import { tagRowTarget, parentRel, parentDir } from './tag-row-target.js';
 import { initAnnotations, onRender, getAnnotationStore } from './annotations-ui.js';
 import { addTag, removeTag, rememberPath, listTags, keyForTarget } from './annotations-store.js';
 import { tagEntries, matchTagEntries, tagCounts, filterTagCounts, pickTagForQuery } from './tag-filter.js';
@@ -2151,6 +2152,13 @@ function tvChildRowHtml(item, depth, data) {
   const action = item.dir
     ? `data-action="tags-expand" data-key="${esc(item.key)}"`
     : '';
+  // 子行定位：「所在目录」一律跳到这一项所在的父目录；资源管理器对目录是打开、
+  // 对文件是 /select 定位。卷树行的 path 只是卷内相对路径，真正的本机路径点的时候才换。
+  const isVol = String(item.key || '').startsWith('vol:');
+  const rowActs = `<span class="tv-row-acts">
+    <button type="button" class="tv-act" data-action="tv-open-dir" data-path="${esc(item.path || '')}" data-vkey="${esc(isVol ? item.key : '')}" title="在浏览器里打开「${esc(item.name)}」所在的目录">所在目录</button>
+    ${FEATURES.explorer ? `<button type="button" class="tv-act" data-action="tv-open-explorer" data-path="${esc(item.path || '')}" data-vkey="${esc(isVol ? item.key : '')}" title="${item.dir ? '在资源管理器中打开这个目录' : '在资源管理器中定位这个文件'}">资源管理器</button>` : ''}
+  </span>`;
   return `<div class="tv-node">
     <div class="tv-row tv-child${open ? ' open' : ''}" ${action} style="--tv-depth:${depth}">
       ${tvArrow(item.key, open, Boolean(item.dir))}
@@ -2158,6 +2166,7 @@ function tvChildRowHtml(item, depth, data) {
       <span class="tv-name">${esc(item.name)}</span>
       ${item.dir ? '' : `<span class="tv-meta">${esc(formatSize(item.size))}</span>`}
       <span class="tv-tags">${tags.map((tag) => tvChipHtml(tag, item.key)).join('')}</span>
+      ${rowActs}
     </div>
     ${item.dir && open ? tvChildrenHtml(item.key, depth + 1) : ''}
   </div>`;
@@ -2326,6 +2335,37 @@ async function treePathForLocalPath(localPath) {
     }
   }
   return null;
+}
+
+/** 在浏览器里打开这一项所在的目录：本机行去父目录，卷树行去父层的只读结构。 */
+function openTagRowDir(target) {
+  if (target.volumeId) {
+    navigate({ kind: 'hd', path: treePath(target.volumeId, parentRel(target.rel)) });
+    return;
+  }
+  const parent = parentDir(target.localPath);
+  if (!parent) {
+    status(`算不出 ${target.localPath} 的所在目录`, true);
+    return;
+  }
+  navigate({ kind: 'dir', path: parent });
+}
+
+/** 放行 + 调起资源管理器；ex-open 和标签视图子行共用。 */
+async function openPathInExplorer(path) {
+  // UFS 快照里的路径是持久化的，但服务端「本次会话已打开」白名单是内存态：
+  // 服务重启 / 从快照直达详情页时该路径没被授权。点「打开位置」是用户显式
+  // 意图，先按发布同样的口径放行真实存在的路径，再调资源管理器。
+  const auth = await api('/api/fs/allow', {
+    method: 'POST',
+    body: JSON.stringify({ paths: [path] }),
+  });
+  const denied = (auth.results || []).find((item) => !item?.ok);
+  if (denied) throw new Error(`源路径不可访问：${denied.reason || '不存在'}`);
+  return api('/api/explorer/open', {
+    method: 'POST',
+    body: JSON.stringify({ path }),
+  });
 }
 
 async function toggleTagExpand(key) {
@@ -6141,6 +6181,37 @@ document.addEventListener('click', async (event) => {
     removeTagInView(element.dataset.key || '', element.dataset.tag || '');
     return;
   }
+  if (action === 'tv-open-dir') {
+    const target = tagRowTarget(element.dataset);
+    if (!target) {
+      status('这一行没有可定位的本机路径', true);
+      return;
+    }
+    openTagRowDir(target);
+    return;
+  }
+  if (action === 'tv-open-explorer') {
+    const target = tagRowTarget(element.dataset);
+    if (!target) {
+      status('这一行没有可定位的本机路径', true);
+      return;
+    }
+    const path = target.localPath
+      || await localPathForVolume(target.volumeId, target.rel).catch(() => null);
+    if (!path) {
+      status('这块卷不在本机（没有盘符），打不开资源管理器', true);
+      return;
+    }
+    try {
+      const result = await openPathInExplorer(path);
+      status(result.kind === 'dir'
+        ? `已在资源管理器打开 ${result.path}`
+        : `已在资源管理器中定位 ${result.path}`);
+    } catch (err) {
+      status(`打开资源管理器失败：${err.message}`, true);
+    }
+    return;
+  }
   if (action === 'tags-expand') {
     await toggleTagExpand(element.dataset.key || element.dataset.path || '');
     return;
@@ -6355,19 +6426,7 @@ document.addEventListener('click', async (event) => {
   if (action === 'ex-open') {
     const path = element.dataset.path;
     try {
-      // UFS 快照里的路径是持久化的，但服务端「本次会话已打开」白名单是内存态：
-      // 服务重启 / 从快照直达详情页时该路径没被授权。点「打开位置」是用户显式
-      // 意图，先按发布同样的口径放行真实存在的路径，再调资源管理器。
-      const auth = await api('/api/fs/allow', {
-        method: 'POST',
-        body: JSON.stringify({ paths: [path] }),
-      });
-      const denied = (auth.results || []).find((item) => !item?.ok);
-      if (denied) throw new Error(`源路径不可访问：${denied.reason || '不存在'}`);
-      const result = await api('/api/explorer/open', {
-        method: 'POST',
-        body: JSON.stringify({ path }),
-      });
+      const result = await openPathInExplorer(path);
       status(result.kind === 'dir'
         ? `已在资源管理器打开 ${result.path}`
         : `已在资源管理器中定位 ${result.path}`);
@@ -6808,3 +6867,4 @@ $('adminBtn')?.addEventListener('click', () => {
 });
 
 restore().catch(showError);
+
