@@ -80,7 +80,10 @@ const openCells = new Set();
 const BLOCK_ORDER = TIER_BLOCK_ORDER;
 // 当前挂的是哪一页：'tier' 看板 / 'config' 分层配置 / 'layout' 落点结构。
 // 配置的编辑动作在两页上共用同一个处理器，写完之后该刷哪一页由这个值决定。
-let pageMode = 'tier';
+// 初值必须是「没挂任何一页」：首屏还在加载时磁盘事件就会到，默认成 'tier' 会让
+// 已经离开的页面把分层看板重画到当前窗口上（看起来就是刷新后闪一下分层存储）。
+// 各 renderXxx 进来时自己赋值；离开时由 app 的 render() 调 clearTierPageMode()。
+let pageMode = '';
 // 最近一次配置保存的结果（写没写成 / 推没推上去），配置页顶部照它说话。
 let lastConfigSync = null;
 // 配置页的视图缓存：只依赖「配置 + 本机卷 + 数据组的卷记录」，不读 ufs 快照，重进页面不必再扫一遍。
@@ -2908,6 +2911,14 @@ async function refreshInPlace({ config = null, message = '', bad = false, reread
 export function resetTierCache() {
   cache = null;
   configPageView = null;
+}
+
+/**
+ * 离开分层相关页面时调用：把 pageMode 清成「没挂」。
+ * 不清的话，磁盘/数据组事件到达时该处理器仍以为分层页还在前面，会把整页重画一遍。
+ */
+export function clearTierPageMode() {
+  pageMode = '';
 }
 
 // 数据组是晚于首屏就绪的：本地兜底 / 远端连接拿到 fs 后会派发这个事件。

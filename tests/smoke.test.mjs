@@ -130,6 +130,20 @@ test('location hash round-trips the virtual host-disks mount', () => {
   assert.deepEqual(localTargetFromCompact(snap.t), target);
 });
 
+test('location hash round-trips a UFS snapshot file detail', () => {
+  const target = { kind: 'ufs-node', path: '/ufs/2026/2026-12-01T10-00-00.jsonl', rel: 'Photos/a b.jpg', name: 'a b.jpg' };
+  const hash = encodeLocation({ t: compactTarget(target), view: 'list' });
+  const snap = decodeLocation(hash);
+  assert.equal(snap.t.k, 'ufs-node');
+  assert.equal(snap.t.p, target.path);
+  assert.equal(snap.t.r, target.rel);
+  assert.deepEqual(localTargetFromCompact(snap.t), {
+    kind: 'ufs-node', path: target.path, rel: target.rel, name: 'a b.jpg',
+  });
+  // 缺 rel 的快照只算路径不完整，不能拼出一个没有文件的详情页。
+  assert.deepEqual(localTargetFromCompact({ k: 'ufs-node', p: '/ufs/2026/a.jsonl' }), { kind: 'drives' });
+});
+
 test('compact zip target keeps url small and rebuilds preview paths', () => {
   const zip = {
     kind: 'zip', id: 'abc123', zipName: 'a.zip', zipDir: 'C:\\samples',

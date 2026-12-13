@@ -4,11 +4,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  makeBoundCopyRecord, isBoundCopy, copyIdFor, COPY_LIVE_STATUS,
+  makeBoundCopyRecord, isBoundCopy, copyIdFor, COPY_LIVE_STATUS, buildCopyIndex,
 } from '../web/copy-store.js';
 import { aggregateCopyRecords } from '../web/copies-volume-stats.js';
 import { copySummaryText } from '../web/host-disks-page.js';
-import { ufsCopyFactBadgeHtml } from '../web/file-copy-ui.js';
+import { ufsCopyFactBadgeHtml, localCopyPaths } from '../web/file-copy-ui.js';
 import { fileKeyForNode } from '../web/tier-model.js';
 
 const HASH = 'a'.repeat(64);
@@ -69,4 +69,62 @@ test('文件徽标把小标记写上：副本 1 · C: · 绑定 1', () => {
   assert.match(html, /C:/);
   assert.match(html, /绑定 1/);
   assert.match(html, /（绑定）/);
+});
+
+test('绑定到别处的本地文件：UFS 里按远端坐标也能看到这条副本', () => {
+  const meta = { source: { kind: 'volume', volumeId: '380D-086E', rel: '' }, id: 'u2' };
+  // 「增加 UFS 副本」：本地文件在别处（fileKey 不同），远端是这份快照。
+  const record = makeBoundCopyRecord({ ...base, fileKey: 'vol:AAAA-BBBB/Archived/a.jpg', remotePath: 'Photos/a.jpg' });
+  const index = buildCopyIndex([record]);
+  const letters = new Map([['380D-086E', 'C']]);
+  const node = { type: 'file', rel: 'Photos/a.jpg' };
+  const html = ufsCopyFactBadgeHtml({
+    index, meta, node, letters,
+    remote: { targetId: 'vol:380D-086E', remotePath: 'Photos/a.jpg' },
+  });
+  assert.match(html, /副本 1/, '快照自己是远端，也要显示有人认领');
+  assert.match(html, /C:/);
+  assert.match(html, /绑定 1/);
+  assert.match(html, /vol:AAAA-BBBB\/Archived\/a\.jpg 的副本 ← 本快照/);
+
+  // 本地文件就是这份快照本身时，两条索引命中同一条记录，不能算成 2 份。
+  const sameKey = 'vol:380D-086E/Photos/a.jpg';
+  const same = makeBoundCopyRecord({ ...base, fileKey: sameKey, remotePath: 'Photos/a.jpg' });
+  const one = ufsCopyFactBadgeHtml({
+    index: buildCopyIndex([same]), meta, node, letters,
+    remote: { targetId: 'vol:380D-086E', remotePath: 'Photos/a.jpg' },
+  });
+  assert.match(one, /副本 1/);
+  assert.doesNotMatch(one, /副本 2/);
+});
+
+test('来源盘不在本机时，账里绑到这份快照的本机副本能还原成可打开路径', () => {
+  const record = makeBoundCopyRecord({ ...base, fileKey: 'vol:AAAA-BBBB/Archived/a.jpg', remotePath: 'Photos/a.jpg' });
+  const index = buildCopyIndex([record]);
+  const letters = new Map([['AAAA-BBBB', 'D']]);
+  const paths = localCopyPaths({ index, letters, targetId: 'vol:380D-086E', rel: 'Photos/a.jpg' });
+  assert.deepEqual(paths, ['D:\\Archived\\a.jpg']);
+
+  // 基准目录也参与拼远端路径：同一节点换种写法要能对上。
+  assert.deepEqual(
+    localCopyPaths({ index, letters, targetId: 'vol:380D-086E', baseRel: 'Photos', rel: 'a.jpg' }),
+    ['D:\\Archived\\a.jpg'],
+  );
+
+  // 副本那块盘也没插：不猜路径。
+  assert.deepEqual(localCopyPaths({ index, letters: new Map(), targetId: 'vol:380D-086E', rel: 'Photos/a.jpg' }), []);
+
+  // 已删 / 冲突的记录不算「盘上还有这份副本」。
+  const dead = { ...record, id: 'cp_dead', status: 'deleted' };
+  assert.deepEqual(
+    localCopyPaths({ index: buildCopyIndex([dead]), letters, targetId: 'vol:380D-086E', rel: 'Photos/a.jpg' }),
+    [],
+  );
+
+  // 同一路径多条记录只回一次。
+  const twin = { ...record, id: 'cp_twin' };
+  assert.deepEqual(
+    localCopyPaths({ index: buildCopyIndex([record, twin]), letters, targetId: 'vol:380D-086E', rel: 'Photos/a.jpg' }),
+    ['D:\\Archived\\a.jpg'],
+  );
 });
