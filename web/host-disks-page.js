@@ -869,6 +869,11 @@ export function hostDisksPageModel({
       band: freeBand(percent),
       partitionsCount: disk.partitions.length,
       volumesCount: disk.volumes.length,
+      // 这块盘上每个分区 / 卷的「盘符 → 卷 ID」：磁盘详情里一次列全，不用挨个展开子行才知道 ID。
+      volumeIds: [
+        ...disk.partitions.map((part) => ({ drive: part.deviceId || part.driveKey || '', volumeId: part.volumeId || '' })),
+        ...disk.volumes.map((row) => ({ drive: row.drive || '', volumeId: row.volumeId || '' })),
+      ].filter((item) => item.drive || item.volumeId),
       label: disk.serial || disk.model || disk.diskId || disk.deviceId || '未命名磁盘',
       volumeName: disk.model,
       manual: Boolean(disk.manual),
@@ -1291,6 +1296,11 @@ function diskExtraFields(row, host = null, disk = null) {
   if (diskRaw?.health) bits.push(['磁盘健康', `SMART ${diskRaw.health}`]);
   if (diskRaw?.temperature) bits.push(['磁盘温度', `${diskRaw.temperature}°C`]);
   if (row.kind === 'partition') bits.push(['类型', '逻辑分区']);
+  // 卷 ID 是这块空间的身份证（UFS / 副本账 / 卷标记都按它认）：分区与卷两种行都要写出来。
+  if (row.kind === 'partition') {
+    bits.push(['卷 ID', row.volumeId || (row.driveKey ? '按盘符没对上卷记录' : '记录里没写')]);
+  }
+  if (row.kind === 'volume') bits.push(['卷 ID', row.volumeId || '记录里没写']);
   if (row.kind === 'volume') bits.push(['类型', row.volumeId ? '卷' : '未命名卷']);
   // /ufs/ 快照：按卷 ID 或本机盘符对上的那一份，页面上和清单（struct）统计分开写，别混成一份账。
   const ufs = row.ufs;
@@ -1320,6 +1330,16 @@ function diskExtraFields(row, host = null, disk = null) {
   return bits;
 }
 
+/** 卷 ID 在行里露一段：太长（openlist-… 之类）就截断，完整值放 title 与详情。 */
+function volumeIdChip(id, label = '') {
+  const text = String(id || '').trim();
+  if (!text) return '';
+  // label 已经是「卷 <ID 前 10 位>」的（没有盘符、只有 ID 的卷）不重复贴。
+  if (label && label.includes(text.slice(0, 10))) return '';
+  const shown = text.length > 26 ? `${text.slice(0, 24)}…` : text;
+  return `<code class="hd-row-volid" title="卷 ID ${esc(text)}">${esc(shown)}</code>`;
+}
+
 /** 一行存储：左边名字（+盘符），中间容量与来历，右边百分比徽标；点整行展开详情。 */
 function storageRow(row, { tag = '', view = null, host = null, disk = null, extraFields = null } = {}) {
   const bits = [capacityText(row)];
@@ -1336,7 +1356,7 @@ function storageRow(row, { tag = '', view = null, host = null, disk = null, extr
   const local = row.local ? '<span class="hd-row-local">本机</span>' : '';
   return `<div class="hd-store-wrap hd-row-wrap" data-hd-store>
       <div class="hd-row hd-band-${row.band}" data-volume="${esc(row.volumeId)}">
-        <div class="hd-row-name">${pinButtonHtml(row, row.label)}<b>${esc(row.label)}</b>${drive}${local}</div>
+        <div class="hd-row-name">${pinButtonHtml(row, row.label)}<b>${esc(row.label)}</b>${drive}${volumeIdChip(row.volumeId, row.label)}${local}</div>
         <div class="hd-row-meta">${esc(bits.join(' · '))}</div>
         ${pctHtml(row.percent, row.band)}
       </div>
@@ -1351,7 +1371,7 @@ function partitionRow(part, view = null, host = null, disk = null) {
   if (part.alias) bits.push(`「${part.alias}」`);
   return `<div class="hd-store-wrap hd-row-wrap" data-hd-store>
       <div class="hd-row hd-band-${part.band} hd-row-part">
-        <div class="hd-row-name">${pinButtonHtml(part, part.name)}${esc(part.name)}</div>
+        <div class="hd-row-name">${pinButtonHtml(part, part.name)}${esc(part.name)}${volumeIdChip(part.volumeId)}</div>
         <div class="hd-row-meta">${esc(bits.join(' · '))}</div>
         ${pctHtml(part.percent, part.band)}
       </div>
@@ -1588,6 +1608,9 @@ function diskSpec(view) {
     ['剩余（分区合计）', row.sizeBytes ? formatBytes(row.freeBytes) : '记录里没写'],
     ['分区数', String(row.partitionsCount)],
     ['已登记卷数', String(row.volumesCount)],
+    ...(row.volumeIds?.length
+      ? [['这块盘上的卷', row.volumeIds.map((item) => `${item.drive || '（无盘符）'} → ${item.volumeId || '卷 ID 未知'}`).join(' ｜ ')]]
+      : []),
     ['盘容量（SMART 报）', row.capacity || '记录里没写'],
     ['接口', row.interfaceType || '记录里没写'],
     ['介质', row.mediaType || '记录里没写'],

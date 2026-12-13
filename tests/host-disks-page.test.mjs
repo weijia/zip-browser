@@ -139,6 +139,26 @@ test('renderHostDisksPageHtml：名字、SN、容量、百分比与两个入口�
   assert.match(html, /host-disks\/host-disks\.v2\.json/, '要说清楚记录存在哪');
 });
 
+test('有盘符的分区 / 卷也要露出卷 ID：行内一个 chip，详情与磁盘卡片都写全', () => {
+  const view = hostDisksPageModel({ doc: doc(), hostInfo: hostInfo(), from: 'group', at: 1700000000000 });
+  const html = renderHostDisksPageHtml(view);
+  // 分区行（C:）用盘符对上卷记录后，行内要显示卷 ID
+  assert.match(html, /class="hd-row-volid" title="卷 ID A401-6B8F">A401-6B8F/);
+  // 有别名、有盘符的卷（仓库盘 X:）同样要显示
+  assert.match(html, /class="hd-row-volid" title="卷 ID BBBB-2222">BBBB-2222/);
+  // 详情面板：卷 / 分区都有「卷 ID」这一项
+  assert.match(html, /<dt>卷 ID<\/dt><dd>A401-6B8F<\/dd>/);
+  assert.match(html, /<dt>卷 ID<\/dt><dd>BBBB-2222<\/dd>/);
+  // 磁盘详情一次列出「盘符 → 卷 ID」
+  assert.ok(html.includes('C: → A401-6B8F'));
+  assert.ok(html.includes('X: → BBBB-2222'));
+
+  // 没有盘符、label 已经是「卷 <ID 前 10 位>」的卷不重复贴 chip（ID 仍在详情里）
+  assert.equal(view.orphans[0].volumeId, 'ZZZZ-9999');
+  assert.ok(!html.includes('title="卷 ID ZZZZ-9999"'), 'label 已带 ID 的卷不再加行内 chip');
+  assert.match(html, /<dt>卷 ID<\/dt><dd>ZZZZ-9999<\/dd>/);
+});
+
 test('renderHostDisksPageHtml：读不到文档时给出原因和出路，不留白屏', () => {
   const view = hostDisksPageModel({
     doc: null,

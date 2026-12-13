@@ -1411,6 +1411,8 @@ button.sel-pill:hover { filter: brightness(.92); }
 .hd-row-name > b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hd-row-meta { grid-area: meta; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); font-size: 11px; }
 .hd-row-drive { margin-left: 5px; font-size: 10px; color: var(--text-3); border: 1px solid var(--border); border-radius: 4px; padding: 0 3px; }
+/* 行内的卷 ID：跟「完整面板」一样露出来，长 ID 截断、完整值在 title 与详情里。 */
+.hd-row-volid { margin-left: 5px; font-family: ui-monospace, Consolas, monospace; font-size: 10px; color: var(--text-3); background: transparent; border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: help; }
 .hd-row-local { margin-left: 5px; font-size: 10px; color: var(--accent); }
 /* 身份来源徽标：盘根 / codes / archive / 卷序列号。来自子目录的标记会随目录消失，所以 hover 提示一句。 */
 .hd-row-id { margin-left: 5px; font-size: 10px; color: var(--text-3); border: 1px solid var(--line); border-radius: 8px; padding: 0 5px; cursor: help; }
