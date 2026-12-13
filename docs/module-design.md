@@ -646,3 +646,18 @@ sequenceDiagram
 - 封口调度：留在 UI/脚本，不进领域层；
 - share 型副本：`addRecords` 透传 `locator/share`，领域层不解释；
 - 单文档覆盖写（`fileList`、`docs`）不做历史版本，重建能力来自副本账。
+
+## 17. 实施进度
+
+| 步骤 | 状态 | 落地内容 |
+|---|---|---|
+| 基线 | 完成 | tag `pre-refactor-20261213`（v0.1.3 + UFS 详情页/副本回退）；全量 1014 项通过 |
+| 1. result + schema + store 契约 | 完成 | `shared/result.js`、`shared/schema/{copy,ufs,filelist}.js`、`shared/store/index.js`、`tests/{result,schema,store-contract}.test.mjs`、`tests/helpers/temp-store.mjs`；`web/copy-store.js` 改为从 `shared/schema/copy.js` 转出，行为不变；全量 1042 项通过 |
+| 2. `store/zenfs.js` | 待做 | 用现有 `tags-sharded` / `ufs-store` 规则实现四类集合 |
+| 3. `volumes/*` | 待做 | 快照 + 纯查询，接进 `app.js` |
+| 4. `copies/actions` | 待做 | 写入收口 |
+| 5. `copies/derived` | 待做 | 清单回写与重建 |
+| 6. `ufs/facts` | 待做 | 三处共用 |
+| 7. `ufs/actions` | 待做 | 两个“加 UFS”入口合一 |
+| 8. 剪枝 | 待做 | 删除重复拼装 |
+| 9. 收尾 | 待做 | 依赖扫描进测试 |
