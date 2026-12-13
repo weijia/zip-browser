@@ -144,8 +144,9 @@ test('有盘符的分区 / 卷也要露出卷 ID：行内一个 chip，详情与
   const html = renderHostDisksPageHtml(view);
   // 分区行（C:）用盘符对上卷记录后，行内要显示卷 ID
   assert.match(html, /class="hd-row-volid" title="卷 ID A401-6B8F">A401-6B8F/);
-  // 有别名、有盘符的卷（仓库盘 X:）同样要显示
+  // 有别名、有盘符的卷（仓库盘 X:）同样要显示：主机区与「所有存储」两处都不展开就能看到
   assert.match(html, /class="hd-row-volid" title="卷 ID BBBB-2222">BBBB-2222/);
+  assert.ok((html.match(/title="卷 ID BBBB-2222"/g) || []).length >= 2, '主机区与「所有存储」两处都要露出卷 ID');
   // 详情面板：卷 / 分区都有「卷 ID」这一项
   assert.match(html, /<dt>卷 ID<\/dt><dd>A401-6B8F<\/dd>/);
   assert.match(html, /<dt>卷 ID<\/dt><dd>BBBB-2222<\/dd>/);

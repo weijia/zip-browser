@@ -1775,7 +1775,7 @@ function storagesSpec(view) {
       row.label, row.drive, row.volumeId, row.hostname, row.disk?.serial, row.disk?.model, row.dir,
     ].filter(Boolean).join(' '))}" data-hd-tags="${esc((row.tags || []).join(' '))}">
       <div class="hd-store hd-band-${row.band}" data-kind="${row.kind}"${row.dir ? ` data-dir="${esc(row.dir)}"` : ''}${row.volumeId ? ` data-volume="${esc(row.volumeId)}"` : ''}>
-        <div class="hd-store-name">${pinButtonHtml(row, row.label)}<b>${esc(row.label)}</b><span class="hd-tag${row.kind === 'net' ? ' net' : ''}">${esc(row.tag)}</span>${row.ufsOnly ? '<span class="hd-tag off" title="只在 /ufs/ 快照里记过，struct 清单与主机遥测都没有这个卷">仅 UFS</span>' : ''}${row.copiesOnly ? '<span class="hd-tag off" title="只在 /copies/ 副本账里记过：副本写到了这块盘，但 struct 清单与主机遥测都没有它">仅副本</span>' : ''}${row.local ? '<span class="hd-row-local">本机</span>' : ''}${identBadge}${row.kind === 'volume' && row.disk
+        <div class="hd-store-name">${pinButtonHtml(row, row.label)}<b>${esc(row.label)}</b>${volumeIdChip(row.volumeId, row.label)}<span class="hd-tag${row.kind === 'net' ? ' net' : ''}">${esc(row.tag)}</span>${row.ufsOnly ? '<span class="hd-tag off" title="只在 /ufs/ 快照里记过，struct 清单与主机遥测都没有这个卷">仅 UFS</span>' : ''}${row.copiesOnly ? '<span class="hd-tag off" title="只在 /copies/ 副本账里记过：副本写到了这块盘，但 struct 清单与主机遥测都没有它">仅副本</span>' : ''}${row.local ? '<span class="hd-row-local">本机</span>' : ''}${identBadge}${row.kind === 'volume' && row.disk
     ? `<span class="hd-row-disk" data-hd-row-disk="${esc(row.disk.serial || row.disk.model || row.disk.deviceId || '')}">盘 ${esc(row.disk.serial || row.disk.model || row.disk.deviceId || '未命名')}${row.disk.manual ? ' · 手建' : ''}</span>` : ''}</div>
         <div class="hd-store-meta">${esc([
     capacityText(row),
