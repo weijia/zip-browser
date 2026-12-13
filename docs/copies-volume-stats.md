@@ -69,3 +69,16 @@
 `tests/copies-volume-stats.test.mjs`（6 项）：`vol:` 识别、目标 / 源 / 网盘三份汇总、`deleted` 不计体积、
 卷行与磁盘 / 主机合计、网盘行多种目录名对上、缺 `copyStats` 不显示 0、读 `/copies/` 分片。
 `tests/volume-marker-usage.test.mjs` 增 1 项：只有 `fileKey` 的记录也要归到卷名下。
+
+## 文件详情里的「存在哪块盘」
+
+同一个口径也用在文件详情页的「网络副本」列表：
+
+- 以前 `copy-view.buildDerived` 只保留「能拼出 URL」的副本记录，卷目标（`targetId = vol:<id>`）
+  没有 URL，整条被丢掉 → 写到盘上的副本在详情里根本看不到。现在卷目标也会列出来，
+  值写 `vol:<id>/<remotePath>`（稳定标识，不编造 `D:\…`），标签写 `卷 D:`。
+- `file-copy-ui.copyPlaceOf(value, hostInfo)` 从引用值认出卷 / 盘符（`vol:<id>/…`、`/vol/<id>/…`、
+  `D:\…`、`/D/…`），再用 `/api/hostinfo` 的 `volumes`（盘符 → 卷 ID）与 `disks[盘符].serial`
+  补出磁盘 SN；`copyPlaceText()` 输出「存在 D: · 盘 SNxxx」，缺 SN 时退回「存在 G: · 卷 <id>」。
+- 详情页先按缓存渲染，`/api/hostinfo` 晚到时只补画一次（仍停在同一份文件才重画），不会打断用户。
+- UFS 快照引用不写位置行：它是清单快照，不占本机盘。

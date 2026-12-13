@@ -496,6 +496,7 @@ button.cr-link { background: none; border: 0; padding: 0; font: inherit; text-al
 .fd-copy-main { min-width: 0; font-size: 12px; }
 .fd-copy-value { font-family: ui-monospace, Consolas, monospace; font-size: 10px; color: var(--text-3); word-break: break-all; margin-top: 2px; }
 .fd-copy-note { font-size: 11px; color: var(--text-2); margin-top: 3px; }
+.fd-copy-place { font-size: 11px; color: #0f6e56; margin-top: 3px; font-weight: 600; }
 .fd-copy-time { font-size: 10px; color: var(--text-3); white-space: nowrap; }
 
 /* 目录清单（struct）快捷按钮与「在资源管理器打开」 */

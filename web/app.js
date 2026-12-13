@@ -5283,6 +5283,10 @@ function renderFileDetail(target) {
   const refs = copyRefsFor(copyViewState(), target.path);
   const name = target.name || winBasename(target.path) || target.path;
   const dir = /[:\\/]/.test(target.dir || '') ? target.dir : winDirname(target.path);
+  // 本机卷 / 磁盘信息可能还没到：先用缓存渲染，到了再补「存在哪块盘」，补一次就够。
+  const hostInfo = localHostCache.value;
+  const hostPending = hostInfo ? null : localHostInfoFor();
+  stage.dataset.fileDetailPath = target.path;
   stage.classList.remove('list-mode');
   stage.innerHTML = `<div class="file-detail">
     <h2 class="stage-title">${esc(name)} <span class="copy-badge-static">副本 ${refs.length}</span></h2>
@@ -5304,12 +5308,19 @@ function renderFileDetail(target) {
     <section class="fd-section">
       <h3>网络副本（${refs.length}）</h3>
       <p class="builder-hint">副本引用保存在数据组 <code>/file-copy-refs</code>；点击链接只打开外部网盘，不会读取本机文件。</p>
-      ${copyRefsHtml(refs)}
+      ${copyRefsHtml(refs, { hostInfo })}
     </section>
   </div>`;
   sidebar.innerHTML = `<div class="side-title">文件详情</div>
     <div class="side-item" data-action="dir" data-path="${esc(dir)}">↰ 返回目录</div>
     <div class="side-empty">${esc(name)}<br>网络副本 ${refs.length} 个</div>`;
+  // 卷 / 磁盘映射晚到时只补这一次：还停在同一份文件的详情页才重画，避免打断用户。
+  if (hostPending) {
+    hostPending.then((info) => {
+      if (!info || stage.dataset.fileDetailPath !== target.path) return;
+      if (stage.querySelector('.file-detail')) renderFileDetail(target);
+    }).catch(() => {});
+  }
 }
 
 // 渲染序号：首屏 restore() 的渲染可能比用户点击慢，先发起、后返回的那次会把

@@ -153,8 +153,54 @@ export function ufsCopyFactBadgeHtml({ index = null, meta = null, node = null, l
   return `<span class="ufs-copy-fact ${active.length ? 'ok' : 'none'}" title="${esc(title)}">${esc(label)}</span>`;
 }
 
+/**
+ * 一条副本「存在哪块盘」：从引用值里认出卷 / 盘符，再用本机 hostinfo 补磁盘 SN。
+ *
+ * 认三种写法：`vol:<id>/...`（副本账里的目标卷）、`/vol/<id>/...`（卷内路径）、
+ * `D:\...` 与 `/D/...`（本机盘符路径）。认不出来返回 null，不猜。
+ *
+ * @param {string} value 副本引用的值（路径 / 卷内路径）
+ * @param {{volumes?: object, disks?: object}|null} hostInfo /api/hostinfo 的结果
+ * @returns {{volumeId: string, letter: string, serial: string}|null}
+ */
+export function copyPlaceOf(value, hostInfo = null) {
+  const text = String(value ?? '').trim();
+  if (!text) return null;
+  let volumeId = '';
+  const volMatch = /^vol:([^/]+)/i.exec(text) || /^\/?vol\/([^/]+)/i.exec(text);
+  if (volMatch) volumeId = volMatch[1];
+  const driveMatch = /^\s*([A-Za-z]):[\\/]/.exec(text) || /^\/([A-Za-z])\//.exec(text);
+  let letter = driveMatch ? driveMatch[1].toUpperCase() : '';
+  const volumes = hostInfo?.volumes && typeof hostInfo.volumes === 'object' ? hostInfo.volumes : {};
+  if (!volumeId && letter && volumes[letter]) volumeId = String(volumes[letter]);
+  if (!letter && volumeId) {
+    const wanted = volumeId.toLowerCase();
+    for (const [key, id] of Object.entries(volumes)) {
+      if (String(id ?? '').trim().toLowerCase() === wanted) {
+        letter = String(key).trim().toUpperCase();
+        break;
+      }
+    }
+  }
+  const disk = letter ? (hostInfo?.disks?.[letter] || hostInfo?.disks?.[letter.toLowerCase()] || null) : null;
+  const serial = disk ? String(disk.serial || '') : '';
+  if (!letter && !volumeId) return null;
+  return { volumeId, letter, serial };
+}
+
+/** 一行位置文案：`存在 D: · 盘 SN001`；只有卷 ID 时写卷。 */
+export function copyPlaceText(place) {
+  if (!place) return '';
+  const bits = [];
+  if (place.letter) bits.push(`存在 ${place.letter}:`);
+  else if (place.volumeId) bits.push(`存在卷 ${String(place.volumeId).slice(0, 12)}`);
+  if (place.serial) bits.push(`盘 ${place.serial}`);
+  else if (place.letter && place.volumeId) bits.push(`卷 ${String(place.volumeId).slice(0, 12)}`);
+  return bits.join(' · ');
+}
+
 /** 详情页里的副本列表：URL 直接可点，非 URL 路径只展示文本。 */
-export function copyRefsHtml(refs = []) {
+export function copyRefsHtml(refs = [], { hostInfo = null } = {}) {
   const list = Array.isArray(refs) ? refs : [];
   if (!list.length) {
     return '<p class="stage-hint">还没有网络副本。点「+ 副本」登记一个链接或远端路径。</p>';
@@ -172,6 +218,10 @@ export function copyRefsHtml(refs = []) {
         ? `<a class="cr-link" href="${esc(value)}" target="_blank" rel="noopener noreferrer" title="${esc(value)}">${esc(title)}</a>`
         : `<span class="cr-value" title="${esc(value)}">${esc(title)}</span>`;
     const hash = ref?.hash ? `<div class="fd-copy-note">${esc(String(ref.hash).slice(0, 20))}…（UFS 快照记录的内容 hash）</div>` : '';
+    // UFS 引用是快照，不占本机盘；其余引用能认出卷 / 盘符就把「存在哪块盘」写出来。
+    const place = ufs ? null : copyPlaceOf(value, hostInfo);
+    const placeText = copyPlaceText(place);
+    const placeHtml = placeText ? `<div class="fd-copy-place">${esc(placeText)}</div>` : '';
     const note = ref?.note ? `<div class="fd-copy-note">${esc(ref.note)}</div>` : '';
     const at = Number(ref?.addedAt) || 0;
     const date = at ? new Date(at) : null;
@@ -180,7 +230,7 @@ export function copyRefsHtml(refs = []) {
     return `<div class="fd-copy-row">
       <span class="fd-copy-index">${index + 1}</span>
       <span class="cr-kind">${esc(ref?.kind || 'path')}</span>
-      <div class="fd-copy-main">${link}<div class="fd-copy-value">${esc(value)}</div>${hash}${note}</div>
+      <div class="fd-copy-main">${link}<div class="fd-copy-value">${esc(value)}</div>${placeHtml}${hash}${note}</div>
       ${validDate ? `<time class="fd-copy-time" datetime="${date.toISOString()}">${esc(when)}</time>` : ''}
     </div>`;
   }).join('');

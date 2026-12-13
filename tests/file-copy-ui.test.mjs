@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { copyBadgeHtml, copyBadgeSlotHtml, copyRefsHtml, ufsCopyBadgeSlotHtml, ufsCopyFactBadgeHtml, mergeCopyRefLists, mergeCopyRefs } from '../web/file-copy-ui.js';
+import { copyBadgeHtml, copyBadgeSlotHtml, copyRefsHtml, copyPlaceOf, copyPlaceText, ufsCopyBadgeSlotHtml, ufsCopyFactBadgeHtml, mergeCopyRefLists, mergeCopyRefs } from '../web/file-copy-ui.js';
 import { buildCopyIndex } from '../web/copy-store.js';
 import { resolveSource } from '../web/ufs-public-publisher.js';
 import { compactTarget, localTargetFromCompact, encodeLocation, decodeLocation } from '../web/location.js';
@@ -207,4 +207,48 @@ test('UFS 文件行：同 fileKey 不同卷不串账（fileKey 由 bundle 源决
   const index = buildCopyIndex([factRecord('vol:A47A-8033')]);
   const otherMeta = { source: { kind: 'volume', volumeId: 'B000-0000', rel: 'Users/vivia/Documents' } };
   assert.match(ufsCopyFactBadgeHtml({ index, meta: otherMeta, node: ufsNode, letters }), /副本 0/);
+});
+
+// —— 副本「存在哪块盘」——
+
+const hostInfo = {
+  volumes: { D: 'A47A-8033', G: '58D0-CCB4' },
+  disks: { D: { serial: 'S4EVNX0R123456' }, G: {} },
+};
+
+test('copyPlaceOf 认 vol:/盘符两种写法，并用 hostinfo 补盘符与磁盘 SN', () => {
+  assert.deepEqual(copyPlaceOf('vol:A47A-8033/Archive/a.jpg', hostInfo), {
+    volumeId: 'A47A-8033', letter: 'D', serial: 'S4EVNX0R123456',
+  });
+  // 只有卷 ID 也能反查盘符
+  assert.equal(copyPlaceOf('vol:58d0-ccb4/Archive/a.jpg', hostInfo).letter, 'G');
+  // 本机路径按盘符反查卷
+  assert.deepEqual(copyPlaceOf('D:\\Archive\\a.jpg', hostInfo), {
+    volumeId: 'A47A-8033', letter: 'D', serial: 'S4EVNX0R123456',
+  });
+  // 认不出来就不猜
+  assert.equal(copyPlaceOf('app_data/copy/a.jpg', hostInfo), null);
+  assert.equal(copyPlaceOf('vol:UNKNOWN/a.jpg', hostInfo).letter, '');
+});
+
+test('copyPlaceText 写盘符与 SN，缺 SN 时退回卷 ID', () => {
+  assert.equal(copyPlaceText(copyPlaceOf('vol:A47A-8033/x', hostInfo)), '存在 D: · 盘 S4EVNX0R123456');
+  assert.equal(copyPlaceText(copyPlaceOf('vol:58D0-CCB4/x', hostInfo)), '存在 G: · 卷 58D0-CCB4');
+  assert.equal(copyPlaceText(copyPlaceOf('vol:A47A-8033/x', null)), '存在卷 A47A-8033');
+  assert.equal(copyPlaceText(null), '');
+});
+
+test('文件详情：卷上的副本显示「存在 D: · 盘 SN」，UFS 快照不写盘', () => {
+  const refs = [
+    { id: 'cp_1', kind: 'path', value: 'vol:A47A-8033/Archive/2026/a.jpg', label: '卷 D:', note: '已上传 ...', addedAt: 0 },
+    { id: 'cp_2', kind: 'ufs', value: '/ufs/2026/ufs-1-a.jsonl/a.jpg', label: 'UFS 快照', note: '', addedAt: 0, hash: 'abc' },
+  ];
+  const html = copyRefsHtml(refs, { hostInfo });
+  assert.match(html, /class="fd-copy-place">存在 D: · 盘 S4EVNX0R123456/);
+  // 没有 hostinfo 时不写盘（不猜），仍然列出这条副本
+  const bare = copyRefsHtml([refs[0]]);
+  assert.match(bare, /vol:A47A-8033\/Archive\/2026\/a\.jpg/);
+  assert.match(bare, /存在卷 A47A-8033/);
+  // UFS 快照不占本机盘，不打位置行
+  assert.equal((html.match(/fd-copy-place/g) || []).length, 1);
 });

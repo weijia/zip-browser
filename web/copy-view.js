@@ -47,7 +47,12 @@ function buildDerived(records, letters, entries) {
     // share 型（蓝奏云）直接读分享短链 + 提取码，不靠登记.url + remotePath 拼。
     const isShare = record.locator === 'share' && /^https?:\/\//i.test(record.share?.url || '');
     const url = isShare ? record.share.url : (entry ? remoteUrlFor(entry, record.remotePath) : '');
-    if (!url) continue;
+    // 目标卷（vol:<id>）不在网盘登记里，没有 URL：仍然要列出来，值用卷内路径，
+    // 详情页再用 hostinfo 把卷换成盘符 / 磁盘 SN——否则「副本存在哪块盘」看不到。
+    const targetId = String(record.targetId || '');
+    const volumeId = /^vol:/i.test(targetId) ? targetId.replace(/^vol:/i, '') : '';
+    const drive = volumeId ? (letters.get(volumeId) || letters.get(targetId) || '') : '';
+    if (!url && !volumeId) continue;
     const key = Object.keys(out).find((item) => item.toLowerCase() === rel.toLowerCase()) || rel;
     const list = out[key] || (out[key] = []);
     if (list.some((ref) => ref.id === record.id)) continue;
@@ -55,9 +60,11 @@ function buildDerived(records, letters, entries) {
     const where = isShare ? (record.remotePath || '分享链接') : record.remotePath;
     list.push({
       id: record.id,
-      kind: 'url',
-      value: url,
-      label: `${record.targetKind || '副本'} · ${entry?.name || record.targetId}`,
+      kind: url ? 'url' : 'path',
+      value: url || `vol:${volumeId}/${record.remotePath}`,
+      label: url
+        ? `${record.targetKind || '副本'} · ${entry?.name || record.targetId}`
+        : `卷 ${drive ? `${drive}:` : String(volumeId).slice(0, 8)}`,
       note: `${record.status === 'active' ? '已上传' : '远端已存在'}${code} ${where}`,
       addedAt: Number(record.publishedAt) || 0,
     });
