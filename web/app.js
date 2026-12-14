@@ -60,6 +60,7 @@ import {
   nodeId as ufsNodeId,
 } from './ufs-store.js';
 import { localBundleId } from './ufs-local-id.js';
+import { rowUfsButtonsHtml } from './row-ufs-buttons.js';
 import { initUfsCopyPicker, openUfsPickFile, openUfsPickDir } from './ufs-copy-picker.js';
 import {
   initManifestBuilder, addPickedFromItem, addFileListDir, openCopyRefForItem,
@@ -261,24 +262,8 @@ function rowMenuItems(host) {
       path, name, dir: dirAttr, mtime: data.mtime || '', btime: data.btime || '', size: data.size ?? '',
     },
   });
-  // 两个 UFS 入口排在菜单后段；压缩包内条目加不进去，直接不给这一项，免得点了才报错。
-  if (!String(path).startsWith('zip:')) {
-    options.push({
-      action: 'ufs-add',
-      label: '+ufs',
-      title: isDir ? '把这个目录加入 /ufs/（不打 archive 标签）' : '把这个文件加入 /ufs/（不打 archive 标签）',
-      data: { path, name, dir: dirAttr, mtime: data.mtime || '', size: data.size ?? '' },
-    });
-    // 大文件算 SHA-256 要整份读完；只想先登记的话跳过，节点标成「待补算」，发布时再补。
-    if (!isDir) {
-      options.push({
-        action: 'ufs-add-nohash',
-        label: '+ufs（不算 hash）',
-        title: '只登记不读内容：跳过 SHA-256，秒加；hash 留到发布时补算',
-        data: { path, name, dir: dirAttr, mtime: data.mtime || '', size: data.size ?? '' },
-      });
-    }
-  }
+  // 「+ufs」与「+ufs（不算 hash）」两个入口已挪到行内「+标签」旁边（见 rowUfsButtonsHtml），
+  // 这里不再重复：菜单里只留低频项，行上的高频入口一眼可见。
   if (FEATURES.explorer) {
     options.push({ action: 'ex-open', label: '打开位置', data: { path, name, dir: dirAttr } });
   }
@@ -1068,6 +1053,7 @@ function ufsTagsSlotHtml(path) {
   return `<span class="ufs-tags-slot" data-ufs-tag-path="${esc(path)}">${ufsTagChipsHtml(ufsLocalTagsByPath.get(path))}</span>`;
 }
 
+// 行尾「+标签」后面接两个 UFS 入口（row-ufs-buttons.js）：标签区和 UFS 入口都是行内高频动作。
 function dirTagsHtml(item) {
   if (!item || !item.dir) return '';
   const auto = Array.isArray(item.tags) ? item.tags : (lastDirAutoTags.get(item.path) || []);
@@ -1076,14 +1062,14 @@ function dirTagsHtml(item) {
     ...auto.map((tag) => autoTagChip(tag)),
     ...manual.map((tag) => manualTagChip(tag, item.path)),
   ].join('');
-  return `<span class="row-tags" data-tag-path="${esc(item.path)}" data-tag-kind="dir">${chips}${ufsTagsSlotHtml(item.path)}<button type="button" class="tz-add" data-action="row-tag-add" data-path="${esc(item.path)}" title="给这个目录加自定义标签（hide 可隐藏）">+标签</button></span>`;
+  return `<span class="row-tags" data-tag-path="${esc(item.path)}" data-tag-kind="dir">${chips}${ufsTagsSlotHtml(item.path)}<button type="button" class="tz-add" data-action="row-tag-add" data-path="${esc(item.path)}" title="给这个目录加自定义标签（hide 可隐藏）">+标签</button>${rowUfsButtonsHtml(item)}</span>`;
 }
 
 // 文件行也支持手工标签；键与目录共用 fs:<path>，删除/新增都走同一套 annotations store。
 function fileTagsHtml(item) {
   if (!item || item.dir || !item.path) return '';
   const chips = manualTagsForDir(item.path).map((tag) => manualTagChip(tag, item.path)).join('');
-  return `<span class="row-tags" data-tag-path="${esc(item.path)}" data-tag-kind="file">${chips}${ufsTagsSlotHtml(item.path)}<button type="button" class="tz-add" data-action="row-tag-add" data-path="${esc(item.path)}" title="给这个文件加自定义标签（hide 可隐藏）">+标签</button></span>`;
+  return `<span class="row-tags" data-tag-path="${esc(item.path)}" data-tag-kind="file">${chips}${ufsTagsSlotHtml(item.path)}<button type="button" class="tz-add" data-action="row-tag-add" data-path="${esc(item.path)}" title="给这个文件加自定义标签（hide 可隐藏）">+标签</button>${rowUfsButtonsHtml(item)}</span>`;
 }
 
 function itemTagsHtml(item) {
@@ -3423,7 +3409,7 @@ async function addUfsFromElement(element, { hash = true } = {}) {
 }
 
 /** 批量加入 /ufs/：逐个写 bundle，单项失败不连累后面；zip 内条目跳过并计数。 */
-async function addSelectedToUfs(element) {
+async function addSelectedToUfs(element, { hash = true } = {}) {
   const items = selectedItems();
   if (!items.length) {
     status('没有选中项');
@@ -3444,7 +3430,7 @@ async function addSelectedToUfs(element) {
         skipped += 1;
         continue;
       }
-      status(`正在加入 /ufs/ ${done + failed.length + 1}/${items.length}：${item.name}…`);
+      status(`正在加入 /ufs/ ${done + failed.length + 1}/${items.length}：${item.name}${hash ? '…' : '（不算 hash）…'}`);
       try {
         // eslint-disable-next-line no-await-in-loop -- 逐项写入，进度要能看见，失败也不连累后面
         await addUfsOne(fs, {
@@ -3453,7 +3439,7 @@ async function addSelectedToUfs(element) {
           dir: Boolean(item.dir),
           mtime: Number(item.mtime) || null,
           size: Number.isFinite(Number(item.size)) ? Number(item.size) : null,
-        });
+        }, { hash });
         done += 1;
       } catch (err) {
         failed.push(`${item.name}：${err?.message || err}`);
@@ -3467,7 +3453,7 @@ async function addSelectedToUfs(element) {
   if (skipped) notes.push(`压缩包内 ${skipped} 项跳过（zip 条目无法单独加入）`);
   if (failed.length) notes.push(`${failed.length} 项失败：${failed[0]}`);
   status(done
-    ? `已加入 /ufs/ ${done} 项（年份取加入年，未打 archive 标签）${notes.length ? `；${notes.join('；')}` : ''}`
+    ? `已加入 /ufs/ ${done} 项（年份取加入年，未打 archive 标签${hash ? '' : '，未算 hash（发布时补算）'}）${notes.length ? `；${notes.join('；')}` : ''}`
     : `加入 /ufs/ 失败：${notes[0] || '没有可处理的项'}`, failed.length > 0);
   // 批量结束后整列重绘：UFS 里多了 bundle，行上也可能出现对应提示。
   render(current()).catch(showError);
@@ -5796,9 +5782,9 @@ document.addEventListener('click', async (event) => {
     ufsTogglePicked(pick.dataset.pick);
     return;
   }
-  // 行内标签区（含就地输入框）没有要导航的动作，避免 closest 落到行上触发目录导航。
+  // 行内标签区（含就地输入框、+ufs 两个入口）没有要导航的动作，避免 closest 落到行上触发目录导航。
   const tagHost = event.target.closest?.('.row-tags, .drive-tags');
-  if (tagHost && !event.target.closest?.('[data-action="row-tag-add"], [data-action="row-tag-remove"], [data-action="ufs-tag-add"], [data-action="ufs-tag-remove"], [data-action="vol-tag-add"], [data-action="vol-tag-remove"], [data-action="net-tag-add"], [data-action="net-tag-remove"]')) return;
+  if (tagHost && !event.target.closest?.('[data-action="row-tag-add"], [data-action="row-tag-remove"], [data-action="ufs-add"], [data-action="ufs-add-nohash"], [data-action="ufs-tag-add"], [data-action="ufs-tag-remove"], [data-action="vol-tag-add"], [data-action="vol-tag-remove"], [data-action="net-tag-add"], [data-action="net-tag-remove"]')) return;
   const element = event.target.closest('[data-action]');
   if (!element) return;
   const action = element.dataset.action;
@@ -6314,6 +6300,11 @@ document.addEventListener('click', async (event) => {
   }
   if (action === 'selection-ufs') {
     await addSelectedToUfs(element);
+    return;
+  }
+  // 批量「免 hash」：只 stat 不读内容，节点标待补算；目录本来就不算 hash，行为与 +UFS 相同。
+  if (action === 'selection-ufs-nohash') {
+    await addSelectedToUfs(element, { hash: false });
     return;
   }
   if (action === 'copy-ufs-pick') {

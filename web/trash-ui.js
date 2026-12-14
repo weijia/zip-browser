@@ -90,6 +90,8 @@ function updateToolbar() {
   const archiveBtn = $('selectionArchiveBtn');
   const ufsBtn = $('selectionUfsBtn');
   const ufsCount = $('selectionUfsCount');
+  const ufsNohashBtn = $('selectionUfsNohashBtn');
+  const ufsNohashCount = $('selectionUfsNohashCount');
   const tagBtn = $('selectionTagBtn');
   const clearBtn = $('selectionClearBtn');
   const all = $('trashAll');
@@ -103,6 +105,9 @@ function updateToolbar() {
   const addable = Array.from(selected.values()).filter((item) => !String(item.path || '').startsWith('zip:')).length;
   if (ufsCount) ufsCount.textContent = String(addable);
   if (ufsBtn) ufsBtn.disabled = busy || addable === 0;
+  // 免 hash 版与 +UFS 同一个可加集合：目录本来就不算 hash，所以目录只看能不能写 bundle。
+  if (ufsNohashCount) ufsNohashCount.textContent = String(addable);
+  if (ufsNohashBtn) ufsNohashBtn.disabled = busy || addable === 0;
   if (btn) btn.disabled = busy || !canRemove() || current.length === 0;
   if (addFiles) addFiles.disabled = busy || selected.size === 0;
   if (addDirs) addDirs.disabled = busy || dirs === 0;
@@ -133,6 +138,7 @@ export function trashToolbarHtml() {
     <button id="selectionAddFilesBtn" type="button" class="selection-add-btn" data-action="selection-add-files" title="把选中的目录按下一层子目录、选中的文件直接加入文件列表" disabled>+ 文件列表</button>
     <button id="selectionAddDirsBtn" type="button" class="selection-add-btn" data-action="selection-add-dirs" title="把选中的目录加入目录清单" disabled>+ 目录清单（<span id="selectionDirCount">0</span>）</button>
     <button id="selectionUfsBtn" type="button" class="selection-add-btn" data-action="selection-ufs" title="把选中的文件/目录逐个加入 /ufs/：各自一个 bundle，年份取加入年，不打 archive 标签" disabled>+UFS（<span id="selectionUfsCount">0</span>）</button>
+    <button id="selectionUfsNohashBtn" type="button" class="selection-add-btn" data-action="selection-ufs-nohash" title="把选中的文件/目录逐个加入 /ufs/，但文件不算 SHA-256：只 stat、节点标「待补算」，发布前再补 hash；年份取加入年，不打 archive 标签" disabled>+UFS 免hash（<span id="selectionUfsNohashCount">0</span>）</button>
     <button id="selectionArchiveBtn" type="button" class="selection-add-btn" data-action="selection-archive" title="把选中的文件/目录逐个 archive 到 /ufs/：文件按创建时间、目录按加入年，各自一个 bundle 并打 archive 标签" disabled>archive（<span id="selectionArchiveCount">0</span>）</button>
     <button id="ufsDirCopiesBtn" type="button" class="selection-add-btn" data-action="ufs-dir-copies" title="选一个 UFS 目录，把本目录里跟它同名的文件各挂一条 UFS 快照副本引用（只比本层，不上传不复制）">UFS 同名副本…</button>
     <input id="selectionTagInput" class="ufs-batch-tag-input" type="text" maxlength="128" placeholder="标签名，多个用逗号分隔" autocomplete="off" spellcheck="false">

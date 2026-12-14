@@ -151,7 +151,7 @@ input[type="password"] { width: 100%; padding: 8px 10px; }
 .file-table thead th { position: sticky; top: 0; z-index: 2; background: var(--bg); box-shadow: 0 1px 0 var(--border); }
 .file-table td { padding: 7px 10px; border-bottom: 1px solid #f2f3f5; font-size: 12px; }
 .file-table tr:hover td { background: var(--bg-hover); cursor: pointer; }
-.file-name { display: flex; align-items: center; gap: 8px; }
+.file-name { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .icon { width: 13px; height: 12px; border-radius: 2px; display: inline-block; flex: 0 0 auto; }
 .icon-dir { background: #f5d38b; position: relative; }
 .icon-dir::before { content: ""; position: absolute; top: -3px; left: 1px; width: 6px; height: 3px; background: #e0b75f; border-radius: 1px 1px 0 0; }
@@ -397,7 +397,7 @@ button.danger:hover:not(:disabled) { background: #a32d2d; }
 .trash-item code { font: 11px/1.5 ui-monospace, Consolas, monospace; word-break: break-all; color: var(--text); }
 
 /* 文件列表选择控件 */
-.fl-add { margin-left: 8px; font-size: 11px; line-height: 1.4; padding: 1px 7px; color: #185fa5; background: #eaf3fd; border: 1px solid #c8def5; border-radius: 99px; cursor: pointer; vertical-align: middle; }
+.fl-add { margin-left: 2px; font-size: 11px; line-height: 1.4; padding: 1px 7px; color: #185fa5; background: #eaf3fd; border: 1px solid #c8def5; border-radius: 99px; cursor: pointer; vertical-align: middle; }
 .fl-add:hover { background: #d6e9fb; }
 .thumb-card .fl-add, .folder-chip .fl-add { position: relative; z-index: 2; }
 
@@ -961,7 +961,8 @@ button.sel-pill:hover { filter: brightness(.92); }
 }
 
 /* 目录标签：自动标签（按直接子项名识别，口径同 dir-struct-gen）+ 自定义标签（可增删）。 */
-.row-tags { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 3px; margin-left: 6px; vertical-align: middle; }
+/* 标签区连同里面的 +标签 / +ufs 入口都不参与压缩：宁可让文件名换行，也不要把药丸挤成竖排。 */
+.row-tags { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px; margin-left: 5px; vertical-align: middle; flex: 0 0 auto; }
 /* 分层副本槽：份数 + 落在哪块盘。ok 有 active 副本；none 明确「0 份」；unknown 账没读到（不等于 0）。 */
 .ufs-copy-fact { font-size: 10px; line-height: 1.6; padding: 0 6px; border-radius: 99px; white-space: nowrap; border: 1px solid transparent; }
 .ufs-copy-fact.ok { color: #0b5c46; background: #e1f5ee; border-color: #b7e3d3; }
@@ -978,9 +979,13 @@ button.sel-pill:hover { filter: brightness(.92); }
 .tz-public { color: #8a4b00; background: #fff3d6; border-color: #e8c36a; font-weight: 600; }
 .tz-x { border: 0; background: transparent; color: inherit; font-size: 12px; line-height: 1; padding: 0 1px; cursor: pointer; opacity: .65; }
 .tz-x:hover { opacity: 1; }
-.tz-add { border: 1px dashed #c3cbd4; background: #fff; color: #5b6572; border-radius: 99px; font-size: 10px; line-height: 1.6; padding: 0 6px; cursor: pointer; }
+.tz-add { border: 1px dashed #c3cbd4; background: #fff; color: #5b6572; border-radius: 99px; font-size: 10px; line-height: 1.6; padding: 0 5px; cursor: pointer; white-space: nowrap; }
 .tz-add:hover { border-color: var(--accent); color: var(--accent); }
 .tz-add.hidden { display: none; }
+/* 行内「+标签」旁边的 +ufs 入口：蓝色实心，和标签类按钮区分开，但保持同一颗药丸尺寸。 */
+.tz-ufs-add { border-style: solid; border-color: #c8def5; background: #eaf3fd; color: #185fa5; padding: 0 5px; }
+.tz-ufs-add:hover { border-color: #185fa5; background: #d6e9fb; color: #134a80; }
+.tz-ufs-nohash { border-style: dashed; background: #fff; color: #185fa5; }
 .row-tag-input { width: 108px; font: inherit; font-size: 11px; padding: 1px 6px; border: 1px solid var(--border); border-radius: 6px; background: #fff; }
 .row-tag-input:focus { outline: none; border-color: var(--accent); }
 .auto-tag-strip { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }

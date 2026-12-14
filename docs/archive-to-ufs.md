@@ -2,8 +2,8 @@
 
 ## 需求（2026-12-07）
 
-- 文件列表里每个文件、每个目录都能 archive，与现有「+ufs」并列放在该行的「⋯」菜单里
-  （2026-12-07 上游把隐藏、目录清单、副本、+ufs、打开位置、详情统一收进菜单，行内不再堆按钮）。
+- 文件列表里每个文件、每个目录都能 archive，与现有「+ufs」并列（2026-12-07 曾一起收进该行的「⋯」菜单，
+  2026-12-14 起这两个 UFS 入口挪回行内「+标签」旁边，archive 仍留在菜单里）。
 - 勾选若干项后，工具栏里的「archive（N）」批量收进 UFS：每一项各自一个 bundle，串行执行、单项失败不连累后面的。
 - archive 的含义：把这一个文件或目录**单独**写进 `/ufs/`，一个对象一个 bundle。
 - 年份目录按**文件创建时间**决定；目录不拆，整棵子树留在同一个 bundle 里。
@@ -41,7 +41,10 @@
 
 大文件算 SHA-256 要整份读一遍，只想先登记进 `/ufs/` 时会白等：
 
-- 文件行的「⋯」菜单在 `+ufs` 后面多一项 `+ufs（不算 hash）`（`action = ufs-add-nohash`，目录行不出现——目录本来就不算 hash）。
+- 文件行多一项 `+ufs(免hash)`（`action = ufs-add-nohash`，目录行不出现——目录本来就不算 hash）。
+- 勾选工具栏也有一份批量版：`+UFS 免hash（N）`（`action = selection-ufs-nohash`，紧跟在 `+UFS（N）` 后面），
+  计数/禁用与 `+UFS（N）` 同一口径（只算能写进 `/ufs/` 的项，`zip:` 条目不计数）；`addSelectedToUfs(el, { hash: false })`
+  逐项把 `hash: false` 传给 `addUfsOne()`，状态栏报 `（不算 hash（发布时补算））`。
 - 链路完全复用 `addUfsOne()`，只是 `collectUfsPayload(input, { hash: false })`：`/api/ufs/hash` 收到 `{ hash: false }` 只 stat、不读内容，
   返回里 `hash` 为 `null`；前端即使拿到 hash 也会丢弃。
 - 节点因此没有 `hash`，`normalizeBundleNode()` 自动标成 `hashPending`，bundle 摘要里计入 `hashPending`（与目录 bundle 的子文件同一口径），
@@ -49,7 +52,24 @@
 - 状态栏提示 `未算 hash（发布时补算）`，避免误以为 bundle 里已经有指纹。
 - 服务端 `/api/ufs/hash` 的 `hash` 参数是新增的：**老进程不认这个参数，仍会算**（前端会丢弃结果），改动要重启 `node server\\index.js` 才省掉那次读盘。
 
-## 打标签也是「放进 UFS」的入口
+## 两个 +ufs 入口挪到行内「+标签」旁边（2026-12-14）
+
+- `web/row-ufs-buttons.js`：`rowUfsButtonsHtml(item)` 生成这两个按钮，追加在 `.row-tags` 里「+标签」之后
+  （列表行、缩略图卡片、目录 chip 共用同一份标签 HTML，位置一致）；压缩包内条目 `zip:` 和空路径不渲染。
+- `rowMenuItems()` 里原先的 `+ufs` / `+ufs（不算 hash）` 两个菜单项删掉，`archive` 仍在菜单里。
+- 按钮沿用 `.tz-add` 药丸尺寸，额外加 `.tz-ufs-add`（蓝色实心）与 `.tz-ufs-nohash`（蓝色虚线）区分；
+  文字用短标签 `+ufs` / `+ufs(免hash)`（完整说明在 title 里），否则窄列里会被挤成三行。
+- 移动端 CSS 只藏 `.file-name` 的直接子按钮，标签区里的这两个入口照常可见。
+- 为了不把药丸挤成竖排：`.row-tags` 加 `flex: 0 0 auto`（不参与压缩），`.file-name` 允许 `flex-wrap`（间距 8px→6px，
+  `+ 文件列表 / + 目录下文件` 的 `margin-left` 8px→2px），`.tz-add` 加 `white-space: nowrap`；
+  列窄时整颗药丸换行，而不是一个字一行。
+- 事件委托那一层（`document.click` 开头的 `.row-tags` 守卫）把 `ufs-add` / `ufs-add-nohash` 加进白名单，
+  否则点击会被当成「标签区点击」直接 return、落到行上触发目录导航。
+- 标签增删后 `refreshRowTags()` 整体换掉 `.row-tags`，两个按钮随标签 HTML 一起重绘，不会丢。
+- `tests/row-ufs-buttons.test.mjs` 锁住：文件两个按钮、目录一个、`zip:` 不渲染、属性转义、缺 name 用路径末段兜底；
+  `tests/trash-ui-ufs-nohash.test.mjs` 锁住批量版：按钮排在 `+UFS` 之后、计数与禁用跟 `+UFS` 同口径、`zip:` 不计入、清空后回到禁用。
+
+
 
 归档和打标签是两件事，但都会把对象放进 UFS：archive 建 bundle 并打 `archive` 标签，打标签则先保证对象在 UFS 里有个 bundle，再把标签写到 bundle 根节点。
 
