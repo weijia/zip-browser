@@ -157,3 +157,12 @@ test('缓存只在进程内存：不写盘、不影响其它导出', () => {
   assert.equal(snap.byLetter.size, 0);
   assert.equal(typeof mod.listDrives, 'function');
 });
+
+// 中文卷标（`资料`）走重定向 stdout 时默认按 OEM 代码页（cp936）输出，
+// Node 按 utf8 解码会变成 `????`/`����`，所以命令里必须先钉 UTF-8。
+test('WMI 查询命令先钉 UTF-8，中文卷标才不会解成乱码', () => {
+  const cmd = internals.psCommand();
+  assert.match(cmd, /\[Console\]::OutputEncoding\s*=\s*\[System\.Text\.Encoding\]::UTF8/);
+  assert.match(cmd, /\$OutputEncoding\s*=\s*\[System\.Text\.Encoding\]::UTF8/);
+  assert.ok(cmd.indexOf('OutputEncoding') < cmd.indexOf('Get-CimInstance'), '编码设置在查询之前');
+});

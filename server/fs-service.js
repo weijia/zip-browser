@@ -17,7 +17,10 @@ const ARCHIVE_PROBE_LIMIT = 200;
 const DIR_TAG_TIMEOUT_MS = 1500;
 const DIR_TAG_CONCURRENCY = 8;
 const DIR_TAG_MAX_DIRS = 400;
-const PS_COMMAND = 'Get-CimInstance Win32_LogicalDisk | Select-Object DeviceID,VolumeName,Size,FreeSpace,DriveType | ConvertTo-Json -Compress';
+// 重定向的 stdout 默认按 OEM 代码页（简体中文机器是 cp936）输出，Node 按 utf8 解码会把
+// 中文卷标解成乱码（`资料` → `����`）。先把输出编码钉成 UTF-8，调用处再按 utf8 读。
+const PS_COMMAND = '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; '
+  + 'Get-CimInstance Win32_LogicalDisk | Select-Object DeviceID,VolumeName,Size,FreeSpace,DriveType | ConvertTo-Json -Compress';
 
 const allowedPrefixes = new Set();
 
@@ -177,7 +180,7 @@ async function readDriveMetaFromWmi() {
   const { stdout } = await execFileAsync(
     'powershell.exe',
     ['-NoProfile', '-NonInteractive', '-Command', PS_COMMAND],
-    { timeout: 4000, windowsHide: true, maxBuffer: 1024 * 1024 },
+    { timeout: 4000, windowsHide: true, maxBuffer: 1024 * 1024, encoding: 'utf8' },
   );
   const cleaned = String(stdout).replace(/^\uFEFF/, '').trim();
   const byLetter = new Map();
@@ -272,6 +275,8 @@ export const __driveMetaInternals = {
   snapshot() {
     return { at: driveMeta.at, failedAt: driveMeta.failedAt, byLetter: new Map(driveMeta.byLetter) };
   },
+  // 供测试断言：卷标乱码是 PowerShell 输出编码造成的，命令里必须先钉 UTF-8。
+  psCommand() { return PS_COMMAND; },
 };
 
 

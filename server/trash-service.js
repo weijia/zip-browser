@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import { HttpError } from './util.js';
 import { normalizeLocalPath, isPathAllowed } from './fs-service.js';
 import { ROOT_DIR } from './config.js';
+import { PS_UTF8_PREFIX, decodeConsole } from './win-text.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -26,11 +27,14 @@ export const MAX_TRASH_BATCH = 10;
  * 这两道已经足够，不需要自己再定一个拍脑袋的上限。
  */
 const POWERSHELL_TIMEOUT_MS = 30_000;
-const DISK_QUERY = 'Get-CimInstance Win32_LogicalDisk | Select-Object DeviceID,DriveType,FileSystem | ConvertTo-Json -Compress';
+const DISK_QUERY = `${PS_UTF8_PREFIX}Get-CimInstance Win32_LogicalDisk | Select-Object DeviceID,DriveType,FileSystem | ConvertTo-Json -Compress`;
 
 function encodedCommand(script) {
   return Buffer.from(script, 'utf16le').toString('base64');
 }
+
+/** 测试钩子：断言磁盘查询脚本带着 UTF-8 输出前缀（否则中文卷标/文件系统名会乱码）。 */
+export const __trashInternals = { DISK_QUERY };
 
 /** Win32_LogicalDisk.DriveType：3 = 本地固定磁盘，其它都不可靠（可移动 2 / 网络 4 / 光驱 5 / RAM 6）。 */
 export const isRecyclableDriveType = (type) => Number(type) === 3;
@@ -63,7 +67,7 @@ async function getDisks() {
         ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedCommand(DISK_QUERY)],
         { timeout: 20000, windowsHide: true, maxBuffer: 256 * 1024 },
       );
-      const text = String(stdout).replace(/^\uFEFF/, '').trim();
+      const text = decodeConsole(stdout).replace(/^\uFEFF/, '').trim();
       const parsed = JSON.parse(text || '[]');
       const rows = Array.isArray(parsed) ? parsed : [parsed];
       const map = new Map(rows
@@ -348,11 +352,11 @@ async function runPowerShell(items) {  const script = buildTrashScript(items);
       ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
       { timeout: POWERSHELL_TIMEOUT_MS, windowsHide: true, maxBuffer: 1024 * 1024 },
     );
-    return parseTrashOutput(stdout, items);
+    return parseTrashOutput(decodeConsole(stdout), items);
   } catch (err) {
     // 可能已经删掉了其中一部分，所以不能抛 500 让前端误判为「全部失败」；
     // 返回逐项结果，前端随后重列目录即可看到真实状态。
-    const detail = String(err?.stderr || '').trim().slice(0, 200);
+    const detail = decodeConsole(err?.stderr).trim().slice(0, 200);
     return items.map((item) => ({
       path: item.p,
       ok: false,
