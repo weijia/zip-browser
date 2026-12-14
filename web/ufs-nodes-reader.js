@@ -129,6 +129,11 @@ export function normalizeUfsNodes(raws) {
         usedSpaceGB: asNumber(l.UsedSpaceGB),
         usagePercent: asNumber(l.UsagePercent),
         driveType: asNumber(l.DriveType),
+        // 写端会把「这次没采到」的卷标成 Online:false 留在文档里，而不是删掉。
+        // 老文档没有这个字段，按在线处理。
+        online: l.Online !== false,
+        lastSeenAt: asString(l.LastSeenAt) || null,
+        offlineSince: asString(l.OfflineSince) || null,
       });
     }
     return result;
@@ -151,6 +156,10 @@ export function normalizeUfsNodes(raws) {
       mediaType: pm ? asString(pm.MediaType) : null,
       partitions: pm ? asNumber(pm.Partitions) : null,
       status: pm ? asString(pm.Status) : null,
+      // 盘级离线标记同卷：本次没采到不等于这块盘不存在。
+      online: pm ? pm.Online !== false : true,
+      lastSeenAt: pm ? (asString(pm.LastSeenAt) || null) : null,
+      offlineSince: pm ? (asString(pm.OfflineSince) || null) : null,
       logicalDisks: buildLogical(serial, physicalDeviceId, detail),
       hasSmart: !!smart,
       hasDetail: !!pm,
@@ -344,4 +353,33 @@ export async function fetchUfsNodesRaw(credentials, options = {}) {
   diag.rawCount = out.length;
   cache = { key, at: Date.now(), value: out };
   return out;
+}
+
+/**
+ * 把一份遥测文档写进 RS 账户根的 `ufs-nodes/`（整份写入，与 cpp-daemon reporter 同语义）。
+ *
+ * 注意「整份写入」不等于「只看这一次采集」：调用方要先跟上一份合并（web/telemetry-offline.js），
+ * 把这次没采到的盘/卷标成 Online:false 留住，否则盘一拔历史就没了。
+ *
+ * 只由用户点「上报遥测」触发，不做定时、不做归并后自动写：
+ * 这个目录不属于同步组数据组（`ufs-nodes/` 在账户根、与 basePath 同级），
+ * 写它不会产生任何数据组同步 diff，但也没必要自己反复刷。
+ *
+ * 写完清掉读缓存并立即读回，避免「写成功但页面还是旧的」被当成失败。
+ */
+export async function putUfsNodeFile(credentials, fileName, payload) {
+  if (!credentials?.href || !credentials?.token) {
+    throw new Error('未找到 RemoteStorage 凭据：请先在同步面板连接一个含 RemoteStorage 后端的同步组');
+  }
+  const name = String(fileName || '').replace(/^\/+/, '');
+  if (!name || name.includes('/')) throw new Error(`遥测文件名非法：${fileName}`);
+  await ensureClient();
+  const Ctor = globalThis.ZenRSClient.RemoteStorageFileSystem;
+  const fs = getRsFs(Ctor, credentials);
+  const path = `${UFS_DIR}/${name}`;
+  const text = JSON.stringify(payload, null, 2);
+  await fs.writeFile(path, text);
+  cache = { key: '', at: 0, value: null };
+  const back = await decodeFileText(await fs.readFile(path));
+  return { path, bytes: text.length, text: back };
 }

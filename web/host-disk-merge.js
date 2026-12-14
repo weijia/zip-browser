@@ -371,6 +371,12 @@ export function mergeHostsWithVolumes(hosts, volumes, mappingIndex, hostAliases,
         sizeGB: ld?.sizeGB ?? null,
         freeSpaceGB: ld?.freeSpaceGB ?? null,
         usagePercent: ld?.usagePercent ?? null,
+        // 卷的在线状态来自遥测里的 Online 标记：离线卷保留容量（最后一次读到），
+        // 但页面不能把它当作当前的可用空间来算合计。
+        online: ld ? (ld.online !== false) : true,
+        lastSeenAt: ld?.lastSeenAt || null,
+        offlineSince: ld?.offlineSince || null,
+        diskOnline: disk ? (disk.online !== false) : null,
         smart: disk ? {
           model: disk.model, temperature: disk.temperature,
           health: disk.health, hasSmart: disk.hasSmart,
@@ -524,6 +530,9 @@ export function buildHostTree(mergeResult) {
         health: null,
         temperature: null,
         hasSmart: false,
+        online: null,
+        lastSeenAt: null,
+        offlineSince: null,
         logicalDisks: [],
         volumes: [],
       };
@@ -568,6 +577,10 @@ export function buildHostTree(mergeResult) {
         health: d.health,
         temperature: d.temperature,
         hasSmart: d.hasSmart,
+        // 盘级离线标记要跟着走：写回 v2 文档时这块盘仍然是「存在但离线」。
+        online: d.online === false ? false : (d.online === true ? true : null),
+        lastSeenAt: d.lastSeenAt || null,
+        offlineSince: d.offlineSince || null,
         logicalDisks: d.logicalDisks,
       });
       if (Array.isArray(d.logicalDisks) && !disk.logicalDisks.length) disk.logicalDisks = d.logicalDisks;
@@ -647,6 +660,10 @@ export function buildHostDiskDocument(mergeResult, source) {
         model: d.model,
         health: d.health,
         temperature: d.temperature,
+        // 盘级离线状态进 v2 文档：后面读这份文档的人也能知道「这块盘在，只是这次没出现」。
+        ...(d.online === false ? { online: false } : {}),
+        ...(d.lastSeenAt ? { lastSeenAt: d.lastSeenAt } : {}),
+        ...(d.offlineSince ? { offlineSince: d.offlineSince } : {}),
         logicalDisks: d.logicalDisks || [],
         volumes: d.volumes.map((r) => r.volumeId),
       })),

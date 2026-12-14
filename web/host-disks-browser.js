@@ -837,6 +837,8 @@ export function describeVirtual(doc, rawPath, { hideNoDiskHosts = false, local =
         logical.sizeGB != null ? `容量 ${logical.sizeGB} GB` : '',
         logical.freeSpaceGB != null ? `剩余 ${logical.freeSpaceGB} GB` : '',
         logical.usagePercent != null ? `已用 ${logical.usagePercent}%` : '',
+        // 遥测写端把这次没采到的卷标成 Online:false 保留，不是删掉：这里照样列出来但要说清。
+        logical.online === false ? `离线${logical.lastSeenAt ? `（最后读到 ${logical.lastSeenAt}）` : ''}` : '',
         `关联卷 ${p.volumes.length}`,
         localPath ? '本机' : '',
       ].filter(Boolean).join(' · ');

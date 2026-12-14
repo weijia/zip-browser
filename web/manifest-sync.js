@@ -521,6 +521,39 @@ async function requestLocalHostInfo() {
 
 const hostInfoCache = createHostInfoCache({ load: requestLocalHostInfo, ttl: HOSTINFO_TTL_MS });
 
+/**
+ * 本机上报遥测的身份（uuid / device_name）。
+ * 存在服务端 `server/data/local-identity.json`：本机专属、不进同步组。
+ * uuid 必须与已有遥测里这条主机的 device_uuid 一致，否则 ufs-nodes/ 下会变成两台主机。
+ */
+export async function fetchLocalIdentity() {
+  const response = await fetch(apiUrlOf('/api/local-identity'), { headers: authHeaders() });
+  if (!response.ok) throw new Error(`读取本机身份失败：HTTP ${response.status}`);
+  return await response.json();
+}
+
+export async function saveLocalIdentity({ uuid, name } = {}) {
+  const response = await fetch(apiUrlOf('/api/local-identity'), {
+    method: 'POST',
+    headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ uuid, name }),
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body?.error || `保存本机身份失败：HTTP ${response.status}`);
+  return body;
+}
+
+/** 取一份可直接写进 ufs-nodes/{uuid}_disks.json 的遥测文档（字段与 cpp-daemon reporter 一致）。 */
+export async function fetchTelemetryPayload({ uuid, name } = {}) {
+  const query = new URLSearchParams();
+  if (uuid) query.set('uuid', uuid);
+  if (name) query.set('name', name);
+  const response = await fetch(apiUrlOf(`/api/hostinfo/telemetry?${query.toString()}`), { headers: authHeaders() });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body?.error || `生成遥测文档失败：HTTP ${response.status}`);
+  return body;
+}
+
 /** 供调用方判断缓存新鲜度（面板上标「数据来自 X 分钟前」）。 */
 export function hostInfoCacheState() {
   return hostInfoCache.state();

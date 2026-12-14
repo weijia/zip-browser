@@ -696,6 +696,9 @@ export function hostDisksPageModel({
       percent: Number.isFinite(percent) ? percent : null,
       band: freeBand(Number.isFinite(percent) ? percent : null),
       local: localIds.has(lower(id)),
+      // 遥测里标了 Online:false 的卷：记录还在，但这台机这次没看见它（盘拔了/没挂载）。
+      offline: base.online === false,
+      lastSeenAt: String(base.lastSeenAt || ''),
       label: String(base.alias || base.volumeName || (base.drive ? `${base.drive} 卷` : `卷 ${id.slice(0, 10)}`)),
       raw: rawVolumeById.get(lower(id)) || null,
       rawKind: 'volume',
@@ -735,6 +738,10 @@ export function hostDisksPageModel({
           copies: keyed?.copies || null,
           raw: part,
           rawKind: 'partition',
+          // 分区来自遥测磁盘明细：Online:false 表示这块空间这次没出现在采集结果里，
+          // 容量是「最后一次读到」的值，不能计入当前合计。
+          offline: part.online === false,
+          lastSeenAt: String(part.lastSeenAt || ''),
           // 分区本身没有上报时间，时间只能挂在文档上；磁盘与主机信息一起带着，详情里才说得清「这块空间在哪」。
           disk: disk,
           host,
@@ -841,11 +848,14 @@ export function hostDisksPageModel({
   const metaMap = normalizeStorageMeta(storageMeta);
   const diskRowOf = (host, disk) => {
     const allocations = [
-      ...disk.partitions.map((part) => ({ sizeBytes: part.sizeBytes, freeBytes: part.freeBytes })),
-      ...disk.volumes.map((row) => ({ sizeBytes: row.sizeBytes, freeBytes: row.freeBytes })),
+      ...disk.partitions.map((part) => ({ sizeBytes: part.sizeBytes, freeBytes: part.freeBytes, online: part.offline ? false : true })),
+      ...disk.volumes.map((row) => ({ sizeBytes: row.sizeBytes, freeBytes: row.freeBytes, online: row.offline ? false : true })),
     ];
-    const sizeBytes = allocations.reduce((sum, item) => sum + (Number(item.sizeBytes) || 0), 0);
-    const freeBytes = allocations.reduce((sum, item) => sum + (Number(item.freeBytes) || 0), 0);
+    // 离线卷/分区保留在清单里（不能被覆盖掉），但它的容量是旧值，不能算进「这台机现在有多少」。
+    const live = allocations.filter((item) => item.online !== false);
+    const sizeBytes = live.reduce((sum, item) => sum + (Number(item.sizeBytes) || 0), 0);
+    const freeBytes = live.reduce((sum, item) => sum + (Number(item.freeBytes) || 0), 0);
+    const offlineCount = allocations.length - live.length;
     const percent = sizeBytes > 0 ? Math.round((freeBytes / sizeBytes) * 100) : null;
     const metaKey = storageMetaKey({ kind: 'disk', disk, serial: disk.serial, diskId: disk.diskId, deviceId: disk.deviceId, hostname: host?.hostname });
     const meta = metaMap[metaKey] || {};
@@ -869,6 +879,8 @@ export function hostDisksPageModel({
       band: freeBand(percent),
       partitionsCount: disk.partitions.length,
       volumesCount: disk.volumes.length,
+      offline: disk.online === false,
+      offlineCount,
       // 这块盘上每个分区 / 卷的「盘符 → 卷 ID」：磁盘详情里一次列全，不用挨个展开子行才知道 ID。
       volumeIds: [
         ...disk.partitions.map((part) => ({ drive: part.deviceId || part.driveKey || '', volumeId: part.volumeId || '' })),
@@ -1625,7 +1637,7 @@ function diskSpec(view) {
       .filter(Boolean).join(' · ');
     return `<div class="hd-store-wrap" data-hd-store>
       <div class="hd-disk-card hd-band-${row.band}">
-        <div class="hd-disk-title">${pinButtonHtml(row, `磁盘 ${row.serial || row.label || '未命名'}`)}<b class="hd-sn">${esc(row.serial || row.label)}</b><span class="hd-tag">${row.manual ? '手建' : '磁盘'}</span>${row.local ? '<span class="hd-row-local">本机</span>' : ''}${pctHtml(row.percent, row.band)}</div>
+        <div class="hd-disk-title">${pinButtonHtml(row, `磁盘 ${row.serial || row.label || '未命名'}`)}<b class="hd-sn">${esc(row.serial || row.label)}</b><span class="hd-tag">${row.manual ? '手建' : '磁盘'}</span>${row.local ? '<span class="hd-row-local">本机</span>' : ''}${row.offline ? '<span class="hd-tag off" title="这块盘这次采集没出现（拔了 / 盘转不起来）：记录保留，容量是最后一次读到的值，不计入合计">离线</span>' : (row.offlineCount ? `<span class="hd-tag off" title="盘上有 ${row.offlineCount} 个卷这次没出现，容量不计入合计">离线卷 ${row.offlineCount}</span>` : '')}${pctHtml(row.percent, row.band)}</div>
         <div class="hd-disk-meta">${esc(bit)}</div>
       </div>
       ${storageMetaHtml(row)}
@@ -1775,7 +1787,7 @@ function storagesSpec(view) {
       row.label, row.drive, row.volumeId, row.hostname, row.disk?.serial, row.disk?.model, row.dir,
     ].filter(Boolean).join(' '))}" data-hd-tags="${esc((row.tags || []).join(' '))}">
       <div class="hd-store hd-band-${row.band}" data-kind="${row.kind}"${row.dir ? ` data-dir="${esc(row.dir)}"` : ''}${row.volumeId ? ` data-volume="${esc(row.volumeId)}"` : ''}>
-        <div class="hd-store-name">${pinButtonHtml(row, row.label)}<b>${esc(row.label)}</b>${volumeIdChip(row.volumeId, row.label)}<span class="hd-tag${row.kind === 'net' ? ' net' : ''}">${esc(row.tag)}</span>${row.ufsOnly ? '<span class="hd-tag off" title="只在 /ufs/ 快照里记过，struct 清单与主机遥测都没有这个卷">仅 UFS</span>' : ''}${row.copiesOnly ? '<span class="hd-tag off" title="只在 /copies/ 副本账里记过：副本写到了这块盘，但 struct 清单与主机遥测都没有它">仅副本</span>' : ''}${row.local ? '<span class="hd-row-local">本机</span>' : ''}${identBadge}${row.kind === 'volume' && row.disk
+        <div class="hd-store-name">${pinButtonHtml(row, row.label)}<b>${esc(row.label)}</b>${volumeIdChip(row.volumeId, row.label)}<span class="hd-tag${row.kind === 'net' ? ' net' : ''}">${esc(row.tag)}</span>${row.ufsOnly ? '<span class="hd-tag off" title="只在 /ufs/ 快照里记过，struct 清单与主机遥测都没有这个卷">仅 UFS</span>' : ''}${row.offline ? `<span class="hd-tag off" title="遥测里标了离线：这次采集没看到它，记录与最后容量保留${row.lastSeenAt ? `（最后读到 ${esc(row.lastSeenAt)}）` : ''}；离线容量不计入合计">离线</span>` : ''}${row.copiesOnly ? '<span class="hd-tag off" title="只在 /copies/ 副本账里记过：副本写到了这块盘，但 struct 清单与主机遥测都没有它">仅副本</span>' : ''}${row.local ? '<span class="hd-row-local">本机</span>' : ''}${identBadge}${row.kind === 'volume' && row.disk
     ? `<span class="hd-row-disk" data-hd-row-disk="${esc(row.disk.serial || row.disk.model || row.disk.deviceId || '')}">盘 ${esc(row.disk.serial || row.disk.model || row.disk.deviceId || '未命名')}${row.disk.manual ? ' · 手建' : ''}</span>` : ''}</div>
         <div class="hd-store-meta">${esc([
     capacityText(row),

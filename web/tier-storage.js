@@ -52,6 +52,10 @@ export function recordedVolumesFromDoc(doc, aliases = {}) {
       volumeName: String(tel.volumeName || '').trim(),
       fileSystem: String(tel.fileSystem || '').trim(),
       hostname: String(tel.hostname || tel.deviceName || vol?.sourceHost || '').trim(),
+      // 遥测写端会把「这次没采到」的卷标成 offline 保留下来（见 telemetry-offline.js）；
+      // 老记录没有这个字段，按在线处理。容量留着，但别当当前可用空间算。
+      online: tel.online !== false,
+      lastSeenAt: String(tel.lastSeenAt || ''),
       sizeBytes,
       freeBytes,
       percent: Number.isFinite(used) ? Math.max(0, Math.min(100, 100 - used)) : null,

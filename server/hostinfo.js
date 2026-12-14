@@ -18,6 +18,7 @@ import { execFileSync } from 'node:child_process';
 import { listDrives } from './fs-service.js';
 import { IS_POSIX, VOLUME_MARKER } from './platform.js';
 import { readMarker } from './volume-marker.js';
+import { PS_UTF8_PREFIX, decodeConsole } from './win-text.js';
 
 export { VOLUME_MARKER };
 
@@ -38,16 +39,17 @@ function volumeSerial(root) {
     return null;
   };
   try {
-    const out = execFileSync('cmd', ['/c', 'vol', `${letter}:`], {
+    // cmd 的输出是 OEM 码页（中文机器 cp936），不能直接 toString() 当 UTF-8 读。
+    const out = decodeConsole(execFileSync('cmd', ['/c', 'vol', `${letter}:`], {
       windowsHide: true, timeout: 3000,
-    }).toString();
+    }));
     const serial = parse(out);
     if (serial) return serial;
   } catch { /* 尝试 fsutil */ }
   try {
-    const out = execFileSync('cmd', ['/c', 'fsutil', 'fsinfo', 'volumeinfo', `${letter}:\\`], {
+    const out = decodeConsole(execFileSync('cmd', ['/c', 'fsutil', 'fsinfo', 'volumeinfo', `${letter}:\\`], {
       windowsHide: true, timeout: 3000,
-    }).toString();
+    }));
     return parse(out);
   } catch { return null; }
 }
@@ -82,14 +84,20 @@ const ZERO_SERIAL_RE = /^0+$/;
  * 盘本身有 PNPDeviceID 等标识，SN 只是其中一条 alias，不能因为 SN 读不到就整盘丢掉。
  */
 const DISK_QUERY = [
+  // 重定向的 stdout 默认走 OEM 代码页，中文卷标（如「资料」）到这边会变成乱码；
+  // 先把输出编码钉成 UTF-8（见 win-text.js），Node 侧按 utf8 解码才对得上。
+  PS_UTF8_PREFIX,
   '$ErrorActionPreference="SilentlyContinue";',
-  '$d = Get-CimInstance Win32_DiskDrive | ForEach-Object { [pscustomobject]@{ deviceId = $_.DeviceID; index = $_.Index; model = $_.Model; serial = $_.SerialNumber; pnp = $_.PNPDeviceID; bus = $_.InterfaceType; media = $_.MediaType; size = $_.Size } };',
+  '$d = Get-CimInstance Win32_DiskDrive | ForEach-Object { [pscustomobject]@{ deviceId = $_.DeviceID; index = $_.Index; model = $_.Model; serial = $_.SerialNumber; pnp = $_.PNPDeviceID; bus = $_.InterfaceType; media = $_.MediaType; size = $_.Size; caption = $_.Caption; status = $_.Status; firmware = $_.FirmwareRevision; parts = $_.Partitions } };',
   '$dp = Get-CimInstance Win32_DiskDriveToDiskPartition | ForEach-Object { [pscustomobject]@{ disk = $_.Antecedent.DeviceID; partition = $_.Dependent.DeviceID } };',
   '$pl = Get-CimInstance Win32_LogicalDiskToPartition | ForEach-Object { [pscustomobject]@{ partition = $_.Antecedent.DeviceID; logical = $_.Dependent.DeviceID } };',
   // 卷容量与剩余空间：只取本地固定盘（DriveType=3），网络盘/光驱的体积与占用没有意义。
-  '$ld = Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | ForEach-Object { [pscustomobject]@{ id = $_.DeviceID; size = $_.Size; free = $_.FreeSpace } };',
+  '$ld = Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | ForEach-Object { [pscustomobject]@{ id = $_.DeviceID; size = $_.Size; free = $_.FreeSpace; label = $_.VolumeName; fs = $_.FileSystem } };',
   '[pscustomobject]@{ disks = @($d); diskPart = @($dp); partLogical = @($pl); logicals = @($ld) } | ConvertTo-Json -Compress -Depth 5',
 ].join(' ');
+
+/** 测试钩子：断言编码前缀没被后来的改动吃掉。 */
+export const __hostInfoInternals = { DISK_QUERY, volumeSerial };
 
 /**
  * 管理员用 smartctl 采集到的真 SN，按物理盘号覆盖 WMI 的全零值。
@@ -132,9 +140,9 @@ function readDiskTable() {
   if (process.platform !== 'win32') return null;
   let raw;
   try {
-    raw = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', DISK_QUERY], {
+    raw = decodeConsole(execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', DISK_QUERY], {
       windowsHide: true, timeout: 20000,
-    }).toString().trim();
+    })).trim();
   } catch { return null; }
   if (!raw) return null;
   let parsed;
@@ -285,6 +293,163 @@ export function listVolumeUsage() {
 }
 
 /**
+ * 本机上报遥测时用的身份（uuid + device_name）。
+ *
+ * 存在 server/data/local-identity.json —— 和 disk-serial-override.json 同一个约定：
+ * **本机专属文件，不进同步组**。uuid 必须和已有遥测里这条主机的 device_uuid 一致，
+ * 否则 ufs-nodes/ 下会多出一台同名主机，卷被拆到两条下面。
+ *
+ * 读不到就返回空，由调用方（面板）先按主机名去遥测里对齐，再调 writeLocalIdentity 落盘。
+ */
+function localIdentityPath() {
+  // 测试用：ZB_LOCAL_IDENTITY 指到临时文件，避免动到真实的本机身份。
+  const override = String(process.env.ZB_LOCAL_IDENTITY || '').trim();
+  if (override) return override;
+  return path.join(path.dirname(fileURLToPath(import.meta.url)), 'data', 'local-identity.json');
+}
+
+function cleanIdentity(raw) {
+  const uuid = String(raw?.uuid ?? '').trim();
+  const name = String(raw?.name ?? '').trim();
+  return {
+    uuid: /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/.test(uuid) ? uuid : '',
+    name: name.slice(0, 80),
+    at: String(raw?.at ?? ''),
+  };
+}
+
+export function readLocalIdentity() {
+  try {
+    return cleanIdentity(JSON.parse(fs.readFileSync(localIdentityPath(), 'utf8')));
+  } catch {
+    return { uuid: '', name: '', at: '' };
+  }
+}
+
+export function writeLocalIdentity({ uuid, name } = {}) {
+  const clean = cleanIdentity({ uuid, name, at: new Date().toISOString() });
+  if (!clean.uuid) throw new Error('uuid 必须是标准 36 位 UUID');
+  const target = localIdentityPath();
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, `${JSON.stringify({ uuid: clean.uuid, name: clean.name, at: clean.at }, null, 2)}\n`, 'utf8');
+  return clean;
+}
+
+const round2 = (n) => (Number.isFinite(n) ? Math.round(n * 100) / 100 : null);
+const gbOf = (bytes) => {
+  const n = Number(bytes);
+  return Number.isFinite(n) && n > 0 ? round2(n / 1024 ** 3) : null;
+};
+/** 单卷报出 ≥1 PiB 视为虚拟盘占位值（FUSE 挂载常见），不计入容量、也不往遥测里写。 */
+const VIRTUAL_VOLUME_GB = 1024 * 1024;
+
+/**
+ * 纯函数：把 WMI 表拼成 cpp-daemon reporter 同款遥测文档。
+ *
+ * 字段名必须与 `tray-app/cpp-daemon/src/plugins/reporter/reporter.cpp:1158-1216`
+ * 逐字一致（host_info / physical_disks / logical_disks / disk_partition_mappings），
+ * 否则读取侧（web/ufs-nodes-reader.js）拼不出主机→盘→卷，页面会多出一台主机。
+ */
+export function buildTelemetryPayload(table, { uuid, name, hostname, platformVersion = '', machine = '', serialNumber = '' } = {}) {
+  const now = new Date().toISOString();
+  const disks = Array.isArray(table?.disks) ? table.disks : [];
+  const diskParts = Array.isArray(table?.diskParts) ? table.diskParts : [];
+  const partLogicals = Array.isArray(table?.partLogicals) ? table.partLogicals : [];
+  const logicals = Array.isArray(table?.logicals) ? table.logicals : [];
+  const override = table?.override || {};
+
+  const serialOf = (disk) => {
+    const key = String(disk?.index ?? '');
+    const overrideSerial = String(override[key] ?? '').trim();
+    if (overrideSerial) return overrideSerial;
+    const wmiSerial = String(disk?.serial ?? '').trim();
+    return wmiSerial || null;
+  };
+
+  const physicalDisks = disks.map((disk) => ({
+    DeviceID: String(disk?.deviceId ?? ''),
+    Caption: String(disk?.caption ?? '').trim() || null,
+    Model: String(disk?.model ?? '').trim() || null,
+    SerialNumber: serialOf(disk),
+    SizeGB: gbOf(disk?.size),
+    InterfaceType: String(disk?.bus ?? '').trim() || null,
+    MediaType: String(disk?.media ?? '').trim() || null,
+    Partitions: Number.isFinite(Number(disk?.parts)) ? Number(disk.parts) : null,
+    Status: String(disk?.status ?? '').trim() || null,
+    FirmwareRevision: String(disk?.firmware ?? '').trim() || null,
+  }));
+
+  const logicalDisks = [];
+  for (const item of logicals) {
+    const size = Number(item?.size);
+    // Number(null) 是 0：剩余读不到时必须显式判空，否则会被当成「剩下 0 字节」，
+    // 页面上就成了「满了」，比显示未知更糟。
+    const freeRaw = item?.free;
+    const freeNum = (freeRaw == null || freeRaw === '') ? null : Number(freeRaw);
+    const hasSize = Number.isFinite(size) && size > 0;
+    if (hasSize && size / 1024 ** 3 >= VIRTUAL_VOLUME_GB) continue; // 1 PiB 占位值：不写
+    const hasFree = freeNum != null && Number.isFinite(freeNum) && hasSize;
+    const free = hasFree ? Math.min(Math.max(freeNum, 0), size) : null;
+    const used = hasFree ? Math.max(0, size - free) : null;
+    logicalDisks.push({
+      DeviceID: String(item?.id ?? ''),
+      VolumeName: String(item?.label ?? '').trim(),
+      FileSystem: String(item?.fs ?? '').trim(),
+      SizeGB: gbOf(size),
+      FreeSpaceGB: free == null ? null : gbOf(free),
+      UsedSpaceGB: used == null ? null : gbOf(used),
+      UsagePercent: used == null ? null : round2((used / size) * 100),
+      DriveType: 3,
+    });
+  }
+  const reportedLetters = new Set(logicalDisks.map((d) => d.DeviceID.toUpperCase()));
+
+  const partitionToDisk = new Map();
+  for (const link of diskParts) {
+    const partition = String(link?.partition ?? '').toLowerCase();
+    if (partition) partitionToDisk.set(partition, String(link?.disk ?? ''));
+  }
+  const diskByDevice = new Map(disks.map((disk) => [String(disk?.deviceId ?? '').toLowerCase(), disk]));
+  const logByLetter = new Map(logicals.map((item) => [String(item?.id ?? '').toUpperCase(), item]));
+
+  const mappings = [];
+  for (const link of partLogicals) {
+    const partition = String(link?.partition ?? '');
+    const physicalDisk = partitionToDisk.get(partition.toLowerCase());
+    if (!physicalDisk) continue;
+    const disk = diskByDevice.get(physicalDisk.toLowerCase());
+    const logicalDisk = String(link?.logical ?? '').toUpperCase();
+    if (!disk || !logicalDisk) continue;
+    if (!reportedLetters.has(logicalDisk)) continue; // 虚拟盘占位卷没上报，映射也不留孤儿
+    mappings.push({
+      PhysicalDisk: String(disk.deviceId ?? ''),
+      PhysicalDiskModel: String(disk.model ?? '').trim() || null,
+      PhysicalDiskSerial: serialOf(disk),
+      Partition: partition,
+      LogicalDisk: logicalDisk,
+      VolumeName: String(logByLetter.get(logicalDisk)?.label ?? '').trim(),
+    });
+  }
+
+  return {
+    host_info: {
+      device_uuid: String(uuid || ''),
+      device_name: String(name || ''),
+      hostname: String(hostname || ''),
+      platform: IS_POSIX ? 'Linux' : 'Windows',
+      platform_version: platformVersion,
+      machine,
+      serial_number: serialNumber,
+    },
+    collection_time: now,
+    last_updated: now,
+    physical_disks: physicalDisks,
+    logical_disks: logicalDisks,
+    disk_partition_mappings: mappings,
+  };
+}
+
+/**
  * 本机稳定标识（Windows 注册表 MachineGuid / Linux machine-id）。
  *
  * 身份注册表按主机分片，分片键 = 主机名 + 这个标识的短前缀。只用主机名不够：
@@ -312,6 +477,24 @@ export function getMachineId() {
     }
   } catch { /* 读不到就退化为纯主机名 */ }
   return machineIdCache;
+}
+
+/**
+ * 生成一份可直接 PUT 到 `ufs-nodes/{uuid}_disks.json` 的遥测文档。
+ * 表读不到（WMI 失败）时抛错——空数组上报出去等于把主机清空，比不报更糟。
+ */
+export function getTelemetryPayload({ uuid, name } = {}) {
+  const table = readDiskTable();
+  if (!table) throw new Error('读不到本机磁盘表（WMI 查询失败），不生成空遥测');
+  let hostname = '';
+  try { hostname = os.hostname() || ''; } catch { /* 保持空 */ }
+  return buildTelemetryPayload(table, {
+    uuid,
+    name,
+    hostname,
+    platformVersion: String(os.release() || ''),
+    machine: String(os.arch() || ''),
+  });
 }
 
 /**

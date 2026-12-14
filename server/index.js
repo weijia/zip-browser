@@ -25,7 +25,7 @@ import {
 import { handleContent } from './content.js';
 import { handleThumb } from './thumb.js';
 import { getVersionInfo } from './version.js';
-import { getHostInfo } from './hostinfo.js';
+import { getHostInfo, getMachineId, getTelemetryPayload, readLocalIdentity, writeLocalIdentity } from './hostinfo.js';
 import { applyMarkerChange, markerPreflight } from './volume-marker-api.js';
 import { trashPaths, rmdirEmptyDirs } from './trash-service.js';
 import {
@@ -223,6 +223,32 @@ async function handleApi(req, res, url) {
   // v2 清单导出需要主机名与盘稳定身份（浏览器拿不到，且不允许写盘）。
   if (req.method === 'GET' && pathname === '/api/hostinfo') {
     return json(res, 200, await getHostInfo());
+  }
+
+  // 本机上报遥测的身份（uuid / device_name）：本机专属，存 server/data/local-identity.json，
+  // 不进同步组——uuid 是「这台机器是谁」，写进数据组会被别的机器覆盖。
+  if (req.method === 'GET' && pathname === '/api/local-identity') {
+    return json(res, 200, { ...readLocalIdentity(), machineId: getMachineId(), hostname: os.hostname() });
+  }
+  if (req.method === 'POST' && pathname === '/api/local-identity') {
+    const body = await readJson(req);
+    try {
+      return json(res, 200, writeLocalIdentity({ uuid: body?.uuid, name: body?.name }));
+    } catch (err) {
+      return json(res, 400, { error: err?.message || String(err) });
+    }
+  }
+  // 遥测文档：字段与 cpp-daemon reporter 一致，前端拿到后直接 PUT 到 ufs-nodes/{uuid}_disks.json。
+  if (req.method === 'GET' && pathname === '/api/hostinfo/telemetry') {
+    const stored = readLocalIdentity();
+    const uuid = url.searchParams.get('uuid') || stored.uuid;
+    const name = url.searchParams.get('name') || stored.name;
+    if (!uuid) return json(res, 400, { error: '缺少 uuid（先保存本机身份，避免和已有遥测变成两台主机）' });
+    try {
+      return json(res, 200, getTelemetryPayload({ uuid, name }));
+    } catch (err) {
+      return json(res, 500, { error: err?.message || String(err) });
+    }
   }
 
   // 卷身份标记：preflight 只读（身份现状 + 候选标记 + 为什么某个位置写不进），
