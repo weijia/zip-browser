@@ -1164,3 +1164,83 @@ test('T34b 别的层已经有份数：tierState 要把「Cold 现 2 份」也写
   assert.match(html, /Archive 要 2 份、现 0 份（含异地）/);
   assert.match(html, /Cold 不要求、现 2 份/, '副本被算在 Cold 上，必须写出来');
 });
+
+// 盘离线读不到容量时，probeCopyExistence 一律返回 unknown——那不是「没有」，只是这回没核到。
+// 把它当 0 份，就会出现「明明有两份副本，退役区却说现 0 份」：份数必须先认出账上的实物。
+function offlineDiff() {
+  const diff = diffOf({
+    copies: [{ tier: 'Archive', count: 2, offsite: true }],
+    placed: [
+      placedOfSource(),
+      { tier: 'Archive', diskId: 'vol:G', record: record('cp_g', 'vol:G', 'Archive/2026/vol_C/a.txt') },
+      { tier: 'Archive', diskId: 'vol:D', record: record('cp_d', 'vol:D', 'Archive/2026/vol_C/a.txt') },
+    ],
+  });
+  diff.spec.hash = 'sha256:x';
+  diff.spec.sourcePath = 'C:\\Users\\vivia\\a.txt';
+  return diff;
+}
+
+test('T38 两份副本都在离线盘上：仍算凑够，候选照列，但不给退役按钮', () => {
+  const diff = offlineDiff();
+  const existence = new Map([['cp_g', 'unknown'], ['cp_d', 'unknown']]);
+  const letterOf = (diskId) => ({ 'vol:C': 'C', 'vol:D': 'D', 'vol:G': 'G' })[diskId] || '';
+  const plan = planRedundancy({
+    diffs: [diff],
+    existence,
+    sourceExistence: new Map([['vol:C/a.txt', 'present']]),
+    physicalKeyOf: phys,
+    letterOf,
+  });
+  assert.equal(plan.retire.length, 1, '凑够了就要进退役区，不能被 unknown 挡回「缺份数」');
+  const row = plan.retire[0];
+  assert.equal(row.hashOk, true);
+  assert.equal(row.retirable, false, '没核到实物，不给按钮');
+  assert.equal(row.reason, 'off-tier-source-unverified');
+  assert.equal(plan.droppableCopies, 0, 'unknown 不进可撤集合');
+  assert.equal(plan.retireBlocked.length, 0);
+});
+
+test('T39 只有一份在离线盘上：算 1 份并说清「其中 1 份盘上没核到」', () => {
+  const diff = diffOf({
+    copies: [{ tier: 'Archive', count: 2, offsite: true }],
+    placed: [
+      placedOfSource(),
+      { tier: 'Archive', diskId: 'vol:D', record: record('cp_d', 'vol:D', 'Archive/2026/vol_C/a.txt') },
+    ],
+  });
+  diff.spec.hash = 'sha256:x';
+  const plan = planRedundancy({
+    diffs: [diff],
+    existence: new Map([['cp_d', 'unknown']]),
+    physicalKeyOf: phys,
+  });
+  const row = plan.retireBlocked[0];
+  assert.equal(row.reason, 'layers-not-met', '还差 1 份，确实进不了退役');
+  const archive = row.tierState.find((state) => state.tier === 'Archive');
+  assert.equal(archive.have, 1, '账上那份要算进份数');
+  assert.equal(archive.unverified, 1);
+  assert.equal(archive.want, 2);
+  const html = retireBlockedFilesHtml([row], 'b:c:\\users\\vivia');
+  assert.match(html, /Archive 要 2 份、现 1 份（含异地）（其中 1 份盘上没核到）/);
+});
+
+test('T40 账上有、盘上确实没了（ghost）：不算份数', () => {
+  const diff = diffOf({
+    copies: [{ tier: 'Archive', count: 2, offsite: true }],
+    placed: [
+      placedOfSource(),
+      { tier: 'Archive', diskId: 'vol:D', record: record('cp_d', 'vol:D', 'Archive/2026/vol_C/a.txt') },
+    ],
+  });
+  diff.spec.hash = 'sha256:x';
+  const plan = planRedundancy({
+    diffs: [diff],
+    existence: new Map([['cp_d', 'ghost']]),
+    physicalKeyOf: phys,
+  });
+  assert.equal(plan.retire.length, 0);
+  const archive = plan.retireBlocked[0].tierState.find((state) => state.tier === 'Archive');
+  assert.equal(archive.have, 0, 'ghost 是「真的没了」，不能算份数');
+  assert.equal(archive.unverified, 0);
+});

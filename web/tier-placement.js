@@ -626,8 +626,12 @@ export function planRedundancy({
       // `bundleKeyFor` 把清单摘要写进了目录名（`copy-store.js:127`），清单一变就换目录，
       // 老目录里的记录不会被置成新状态——数据组里 960 条 active 有 403 组是同一目标同一内容的两条。
       // 份数必须按「目标 + 内容」去重，否则一份副本被数成两份，退役门槛吃的是假数据。
+      // `unknown` 也算一份：盘没插上、目录读不到、大小对不上都只是「这次没核到」，
+      // 不是「文件没了」。只把它算进份数、不进任何可撤集合（可撤只认 `present`），
+      // 否则离线盘上的副本会被判成 0 份——账上明明有，页面却说没有。
+      // 真正「没了」只有 `ghost`（目录列出来了、里面确实没有这个文件）。
       const rawPresent = items
-        .filter((entry) => entry.state === 'present' || entry.state === 'ledger');
+        .filter((entry) => entry.state === 'present' || entry.state === 'ledger' || entry.state === 'unknown');
       const present = [];
       const seenContent = new Map();
       let duplicateRecords = 0;
@@ -662,8 +666,11 @@ export function planRedundancy({
       const verifiedOnly = new Set(
         items.filter((entry) => entry.state === 'present').map((entry) => str(entry.item.record?.id)),
       );
-      const stale = items.filter((entry) => entry.state !== 'present' && entry.state !== 'ledger').length;
+      const stale = items.filter((entry) => entry.state === 'ghost').length;
       const ledger = items.filter((entry) => entry.state === 'ledger').length;
+      // 算进份数、但这次没能实核的那几份（盘没插上 / 目录读不到 / 大小对不上）。
+      // 只用于说明「现 N 份里有 M 份没核到」，不进可撤集合。
+      const unverified = items.filter((entry) => entry.state === 'unknown').length;
       perTier.push({
         tier,
         wanted,
@@ -671,6 +678,7 @@ export function planRedundancy({
         verifiedOnly,
         ledger,
         stale,
+        unverified,
         duplicateRecords,
         have: present.length,
         copies: present.filter((item) => item.source !== true).length,
@@ -774,6 +782,7 @@ export function planRedundancy({
           tier: entry.tier,
           want: num(entry.wanted.count, 0),
           have: entry.have,
+          unverified: num(entry.unverified, 0),
           offsite: entry.wanted.offsite === true,
         }));
       const everyWantMet = unmet.length === 0;
@@ -816,6 +825,7 @@ export function planRedundancy({
                 tier: entry.tier,
                 want: num(entry.wanted.count, 0),
                 have: entry.have,
+                unverified: num(entry.unverified, 0),
                 offsite: entry.wanted.offsite === true,
               })),
             ...offTierFacts(diff),

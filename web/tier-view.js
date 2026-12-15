@@ -1180,10 +1180,14 @@ function blockedRowDetail(row) {
       const want = Number(state.want) || 0;
       const have = Number(state.have) || 0;
       const offsite = state.offsite === true ? '（含异地）' : '';
+      // 算进份数、但这次没能实核的那几份要说出来：不然「现 2 份」会让人以为盘上的实物都点过了，
+      // 而「现 0 份」又正是这几份被漏算时的样子。
+      const unverified = Number(state.unverified) || 0;
+      const unverifiedNote = unverified > 0 ? `（其中 ${unverified} 份盘上没核到）` : '';
       // 该层不要求份数、却有实物：写成「不要求、现几份」，别让人以为「要 0 份」是个缺口。
       parts.push(want > 0
-        ? `${esc(String(state.tier || '?'))} 要 ${want} 份、现 ${have} 份${offsite}`
-        : `${esc(String(state.tier || '?'))} 不要求、现 ${have} 份`);
+        ? `${esc(String(state.tier || '?'))} 要 ${want} 份、现 ${have} 份${offsite}${unverifiedNote}`
+        : `${esc(String(state.tier || '?'))} 不要求、现 ${have} 份${unverifiedNote}`);
     }
   }
   // 账上有副本、却没算进份数：不说这一句，用户只会觉得「我明明有两份」。
