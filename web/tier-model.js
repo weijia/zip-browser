@@ -19,6 +19,7 @@ import {
 } from './tier-placement.js';
 import { parseQuotaSize } from './tier-storage.js';
 import { isNetRef, netDirOf } from './storage-ref.js';
+import { fileKeyFromSource } from './file-key.js';
 
 export { capacityOf, placementPolicy, planRebalance, planRedundancy };
 
@@ -370,19 +371,9 @@ export function copyTargetsOfConfig(rawConfig) {
   return [...out];
 }
 
-/** bundle 源 + 节点 rel → fileKey（与 copy-store.volumeFileKey 同规则，此处独立实现以保持纯函数）。 */
+/** bundle 源 + 节点 rel → fileKey。实现只有 file-key.js 的 fileKeyFromSource 一处。 */
 export function fileKeyForNode(meta, rel, hostId = 'pc') {
-  const source = meta?.source || {};
-  const clean = str(rel).replace(/^\/+/, '');
-  if (source.kind === 'volume' && source.volumeId) {
-    const base = str(source.rel).replace(/^\/+|\/+$/g, '');
-    return `vol:${source.volumeId}/${base ? `${base}/` : ''}${clean}`.replace(/\/+$/, '');
-  }
-  if (source.kind === 'local' && source.path) {
-    const base = str(source.path).replace(/[\\/]+$/, '');
-    return `local:${hostId}:${base}${clean ? `/${clean}` : ''}`;
-  }
-  return '';
+  return fileKeyFromSource(meta?.source || {}, rel, hostId);
 }
 
 /**

@@ -7,7 +7,7 @@
 // 这里只放纯数据逻辑与自己算出来的派生值（url、本机可读路径），不碰 DOM。
 
 import { appendShard, listShards, planShards, safeKey, shortHash, stamp, ufsTagKey } from './tags-sharded.js';
-import { normalizeRel } from './file-key.js';
+import { fileKeyFromSource, normalizeRel } from './file-key.js';
 
 // 规范化规则只有 file-key.js 一处实现，这里只转发，方便老调用点继续从这里取。
 export { normalizeRel };
@@ -23,23 +23,10 @@ export function normalizeHash(value) {
 
 /**
  * UFS bundle 源 + 节点 rel → fileKey。
- * 卷：`vol:<volumeId>/<source.rel>/<node.rel>`；本机目录：`local:<hostId>:<abs>`。
- * zip 源不参与发布，返回空串。
+ * 实现只有 file-key.js 的 fileKeyFromSource 一处，这里保留老名字给既有调用点。
  */
 export function volumeFileKey(source, nodeRel, hostId = 'pc') {
-  const kind = String(source?.kind || '');
-  const rel = normalizeRel(nodeRel);
-  if (kind === 'volume') {
-    const volumeId = String(source?.volumeId || '');
-    if (!volumeId) return '';
-    const base = normalizeRel(source?.rel);
-    return `vol:${volumeId}/${base ? `${base}/` : ''}${rel}`.replace(/\/+$/, '');
-  }
-  if (kind === 'local' && source?.path) {
-    const base = String(source.path).replace(/[\\/]+$/, '');
-    return `local:${hostId}:${base}${rel ? `/${rel}` : ''}`;
-  }
-  return '';
+  return fileKeyFromSource(source, nodeRel, hostId);
 }
 
 /** 远端路径：`<年>/<bundleKey>/<rel>`，由三元组唯一决定，写一次后不再变。 */

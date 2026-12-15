@@ -16,3 +16,27 @@ export function normalizeRel(value) {
   if (parts.some((part) => part === '..')) return '';
   return parts.join('/');
 }
+
+/**
+ * UFS 源 + 节点 rel → 文件键。唯一的构造入口。
+ *
+ * 卷：`vol:<volumeId>/<source.rel>/<node.rel>`；本机目录：`local:<hostId>:<绝对路径>`。
+ * zip 源不参与发布，返回空串。
+ * 本机源的原样保留盘符与反斜杠（`local:pc:D:\Photos/a.jpg`）——历史分片里就是这个形态，
+ * 改了就成两把不同的键。
+ */
+export function fileKeyFromSource(source, nodeRel, hostId = 'pc') {
+  const kind = String(source?.kind || '');
+  const rel = normalizeRel(nodeRel);
+  if (kind === 'volume') {
+    const volumeId = String(source?.volumeId || '');
+    if (!volumeId) return '';
+    const base = normalizeRel(source?.rel);
+    return `vol:${volumeId}/${base ? `${base}/` : ''}${rel}`.replace(/\/+$/, '');
+  }
+  if (kind === 'local' && source?.path) {
+    const base = String(source.path).replace(/[\\/]+$/, '');
+    return `local:${hostId}:${base}${rel ? `/${rel}` : ''}`;
+  }
+  return '';
+}
