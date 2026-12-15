@@ -2306,6 +2306,7 @@ async function loadSnapshot({ configOverride = null, probes = true } = {}) {
 
 export async function renderTierDashboard(options = {}) {
   pageMode = 'tier';
+  mark('zb:tier:render-call');
   const stage = document.getElementById('stage');
   if (cache) {
     paint(cache);

@@ -101,6 +101,33 @@ export function readMarker(root) {
 }
 
 /**
+ * 只读的异步版：判定顺序、返回值与 readMarker 完全一致。
+ *
+ * 为什么要两份：网络盘 / rclone-FUSE 盘上 `statSync`、`readFileSync` 会真等 IO，
+ * 一条 X: 盘转两秒，同步版就把 Node 事件循环卡两秒——/api/hostinfo 冷启动时
+ * 连静态文件请求都要陪等。异步版给 hostinfo 的卷身份探测用，同步版留给
+ * 只写标记那类显式动作（本来就是人点一下等结果）。
+ */
+export async function readMarkerAsync(root) {
+  if (!root) return { id: null, via: null, path: null, tried: [] };
+  const tried = [];
+  const positions = [{ path: path.join(String(root), VOLUME_MARKER), where: 'root', dir: String(root) }];
+  for (const name of MARKER_SUBDIRS) {
+    const dir = path.join(String(root), name);
+    let dirOk = false;
+    try { dirOk = (await fs.promises.stat(dir)).isDirectory(); } catch { dirOk = false; }
+    if (dirOk) positions.push({ path: path.join(dir, VOLUME_MARKER), where: name, dir });
+  }
+  for (const pos of positions) {
+    tried.push(pos.path);
+    let id = null;
+    try { id = parseMarkerId(await fs.promises.readFile(pos.path, 'utf8')); } catch { id = null; }
+    if (id) return { id, via: `marker:${pos.where}`, path: pos.path, tried };
+  }
+  return { id: null, via: null, path: null, tried };
+}
+
+/**
  * 写标记：按顺序尝试，写不进（EPERM / EACCES / EROFS / 静默失败）就降级下一个已存在的候选目录。
  * 三个都写不进就不写——调用方按既有回退走卷序列号，不要编一个值。
  * @returns {{ok: boolean, path?: string, via?: string, attempts: {path: string, error: string}[], error?: string}}

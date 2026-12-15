@@ -25,7 +25,7 @@ import {
 import { handleContent } from './content.js';
 import { handleThumb } from './thumb.js';
 import { getVersionInfo } from './version.js';
-import { getHostInfo, getMachineId, getTelemetryPayload, readLocalIdentity, writeLocalIdentity } from './hostinfo.js';
+import { getHostInfo, getMachineId, getTelemetryPayload, readLocalIdentity, warmDiskTable, writeLocalIdentity } from './hostinfo.js';
 import { applyMarkerChange, markerPreflight } from './volume-marker-api.js';
 import { trashPaths, rmdirEmptyDirs } from './trash-service.js';
 import {
@@ -246,7 +246,7 @@ async function handleApi(req, res, url) {
     const name = url.searchParams.get('name') || stored.name;
     if (!uuid) return json(res, 400, { error: '缺少 uuid（先保存本机身份，避免和已有遥测变成两台主机）' });
     try {
-      return json(res, 200, getTelemetryPayload({ uuid, name }));
+      return json(res, 200, await getTelemetryPayload({ uuid, name }));
     } catch (err) {
       return json(res, 500, { error: err?.message || String(err) });
     }
@@ -630,6 +630,10 @@ function lanUrls() {
 }
 
 server.listen(PORT, HOST, async () => {
+  // 预热：盘表（PowerShell 约 2.6 秒）与卷身份（每盘一次 vol）都提前在后台查好，
+  // 首个页面请求的 /api/hostinfo 直接命中缓存，不再等子进程。
+  warmDiskTable();
+  void getHostInfo().catch(() => {});
   const info = await getVersionInfo().catch(() => null);
   const label = info ? ` v${info.version} (${info.sha})` : '';
   const local = HOST === '127.0.0.1' || HOST === '::1' || HOST === 'localhost';

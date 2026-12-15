@@ -274,19 +274,30 @@ async function applyConnection(detail, { keepIfMissing = false } = {}) {
 async function connectLocalDataGroup() {
   if (appFs) return getConnectedFs();
   if (localGroupConnectPromise) return localGroupConnectPromise;
+  // 分段计时（只记时间、不改流程）：首屏前这段黑箱到底耗在 connectV2 还是取组上。
+  const bootMark = (name) => {
+    try {
+      performance.mark(name);
+    } catch {
+      /* 计时不可用时忽略 */
+    }
+  };
   localGroupConnectPromise = (async () => {
     // 全局 zen-fs-config 的旧 connect 在当前包里 preload 不兼容；UI 包导出的
     // connectV2 是同版本的可用入口，且返回官方 AppRepo 小接口。
     const api = globalThis.ZenFSConfigUI || (typeof window !== 'undefined' ? window.ZenFSConfigUI : null);
     if (!api || typeof api.connectV2 !== 'function') return null;
     let appRepo;
+    bootMark('zb:boot:connect-call');
     try {
       appRepo = await api.connectV2(APP_ID);
     } catch (err) {
       console.warn('[manifest-sync] 本地数据组连接失败：', err);
       return null;
     }
+    bootMark('zb:boot:connect-v2');
     const group = await appRepo.getDefaultDataGroup().catch(() => null);
+    bootMark('zb:boot:group');
     if (!group?.fs) return null;
     // 远端连接抢在前面：本地 fallback 不再覆盖它。
     if (appFs) return getConnectedFs();

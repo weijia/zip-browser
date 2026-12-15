@@ -77,6 +77,9 @@ import {
   selectedItems, clearSelection,
 } from './trash-ui.js';
 
+// 模块图执行完的那一刻（只记时间）：用来把「脚本装载」和「后面的连接/渲染」分开算。
+try { performance.mark('zb:app:module'); } catch { /* 计时不可用时忽略 */ }
+
 const HOST = (typeof window !== 'undefined' && window.ZB_HOST) || {};
 const BASE = String(HOST.basePath || '').replace(/\/+$/, '');
 const AUTH_MODE = HOST.auth === 'bearer';
