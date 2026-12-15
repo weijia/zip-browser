@@ -7,6 +7,10 @@
 // 这里只放纯数据逻辑与自己算出来的派生值（url、本机可读路径），不碰 DOM。
 
 import { appendShard, listShards, planShards, safeKey, shortHash, stamp, ufsTagKey } from './tags-sharded.js';
+import { normalizeRel } from './file-key.js';
+
+// 规范化规则只有 file-key.js 一处实现，这里只转发，方便老调用点继续从这里取。
+export { normalizeRel };
 
 export const COPIES_ROOT = 'copies';
 
@@ -15,16 +19,7 @@ export function normalizeHash(value) {
   return String(value ?? '').trim().replace(/^sha256:/i, '').toLowerCase();
 }
 
-/** 相对路径规范化：NFC、`/` 分隔、去掉首尾与重复分隔符、拒绝 . 与 ..。 */
-export function normalizeRel(value) {
-  const parts = String(value ?? '')
-    .normalize('NFC')
-    .replace(/\\/g, '/')
-    .split('/')
-    .filter((part) => part && part !== '.');
-  if (parts.some((part) => part === '..')) return '';
-  return parts.join('/');
-}
+/** 相对路径规范化：见 file-key.js（唯一实现），此处沿用原导出名。 */
 
 /**
  * UFS bundle 源 + 节点 rel → fileKey。

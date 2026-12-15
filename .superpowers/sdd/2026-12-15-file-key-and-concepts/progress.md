@@ -18,3 +18,6 @@
 
 ## Progress
 
+- T1 `web/concepts/location.js` — RED（模块不存在）→ 实现 → 5/5 绿。提交 `feat(concepts): 位置与文件键的形状判断`。
+- T2 `web/file-key.js` 承接 `normalizeRel`，`copy-store.js` 改为 `import` + `export {}` 转发 — RED（模块不存在）→ 绿（file-key + copy-store 23/23）；全量 `npm test` 1065 项 / 1064 pass / 1 skip / 0 fail。提交 `refactor(file-key): 规范化规则收到 file-key.js`。
+
