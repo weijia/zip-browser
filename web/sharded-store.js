@@ -115,39 +115,47 @@ export function createShardStore({ connected, listTtlMs, limit = DEFAULT_LIMIT, 
   }
 
   /**
-   * 跨年（含年下月目录）枚举所有片，按片名升序。
-   * 行为与 `tags-sharded.listShards` 一致：月片与平铺片一起收，排序只看片名——
-   * 片名里带完整 `YYYYMMDD-HHMMSS`，按路径排会把 `2026/x.json` 排到 `2026/12/y.json` 之后。
+   * 只列不读：返回按片名升序的 `{name, path}`。
+   * 增量首读靠它——差出新增片，只读新增的那些。
    */
-  async function listShards(baseDir) {
+  async function listShardIndex(baseDir) {
     const years = (await readdir(baseDir)).filter((name) => YEAR_RE.test(name)).sort();
-    const paths = [];
+    const index = [];
     for (const year of years) {
       const yearDir = `${baseDir}/${year}`;
       for (const name of await readdir(yearDir)) {
         if (MONTH_RE.test(name)) {
           const monthDir = `${yearDir}/${name}`;
           for (const file of (await readdir(monthDir)).filter((n) => JSON_RE.test(n))) {
-            paths.push(`${monthDir}/${file}`);
+            index.push({ name: file, path: `${monthDir}/${file}` });
           }
           continue;
         }
         if (!JSON_RE.test(name)) continue;
-        paths.push(`${yearDir}/${name}`);
+        index.push({ name, path: `${yearDir}/${name}` });
       }
     }
-    const docs = await mapLimit(paths, (path) => readShardDoc(path));
+    index.sort(byShardName);
+    return index;
+  }
+
+  /**
+   * 跨年（含年下月目录）枚举所有片，按片名升序。
+   * 行为与 `tags-sharded.listShards` 一致：月片与平铺片一起收，排序只看片名——
+   * 片名里带完整 `YYYYMMDD-HHMMSS`，按路径排会把 `2026/x.json` 排到 `2026/12/y.json` 之后。
+   */
+  async function listShards(baseDir) {
+    const index = await listShardIndex(baseDir);
+    const docs = await mapLimit(index, (entry) => readShardDoc(entry.path));
     const shards = [];
-    paths.forEach((path, index) => {
-      const doc = docs[index];
-      if (!doc) return;
-      shards.push({ name: path.slice(path.lastIndexOf('/') + 1), path, doc });
+    index.forEach((entry, i) => {
+      if (!docs[i]) return;
+      shards.push({ name: entry.name, path: entry.path, doc: docs[i] });
     });
-    shards.sort(byShardName);
     return shards;
   }
 
-  return { readdir, readFile, writeNew, invalidate, mapLimit, listShards, stats, listTtlMs: ttl, limit };
+  return { readdir, readFile, writeNew, invalidate, mapLimit, listShardIndex, listShards, stats, listTtlMs: ttl, limit };
 }
 
 const storesByConnected = new WeakMap();
