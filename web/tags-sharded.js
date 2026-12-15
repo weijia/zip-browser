@@ -18,6 +18,7 @@ import {
   ufsTagsLegacyPath,
   volumeTagsDir,
 } from './tags/paths.js';
+import { shardStoreFor } from './sharded-store.js';
 
 export {
   fileTagPath,
@@ -42,6 +43,9 @@ const JSON_RE = /\.json$/i;
 function pad(value, size = 2) {
   return String(value).padStart(size, '0');
 }
+
+/** 片排序口径：先片名、同名再按路径（planShards 也用它）。 */
+const byShardName = (a, b) => a.name.localeCompare(b.name) || a.path.localeCompare(b.path);
 
 /** 片内最新事件时间；旧整表 / 旧单片没有 at 时返回空串。 */
 function lastUpdatedAt(shards) {
@@ -115,22 +119,18 @@ export function stamp(now = Date.now(), random = Math.random()) {
 }
 
 async function entries(connected, dir) {
-  const { fp, pathFor } = connected;
-  const names = await fp.readdir(pathFor(dir)).catch(() => []);
-  return names.map(String);
+  return shardStoreFor(connected).readdir(dir);
 }
 
 async function readShard(connected, path) {
   try {
-    const doc = JSON.parse(await connected.fp.readFile(connected.pathFor(path), 'utf8'));
+    const doc = JSON.parse(await shardStoreFor(connected).readFile(path, 'utf8'));
     if (!doc || typeof doc !== 'object') return null;
     return { name: path.slice(path.lastIndexOf('/') + 1), path, doc };
   } catch {
     return null;
   }
 }
-
-const byShardName = (a, b) => a.name.localeCompare(b.name) || a.path.localeCompare(b.path);
 
 /**
  * 跨年（以及年下的月）目录枚举所有片，按片名升序返回 {name, path, doc}。
@@ -139,28 +139,11 @@ const byShardName = (a, b) => a.name.localeCompare(b.name) || a.path.localeCompa
  * `<baseDir>/<年>/<月>/`。两者必须一起收进来，否则新片写了也读不到（静默丢标签）。
  * 排序只按片名——片名里带完整 `YYYYMMDD-HHMMSS`，所以平铺片与月片能自然交错；
  * 按路径排会把 `2026/tags-a.json` 排到 `2026/12/tags-b.json` 之后。
+ *
+ * 实现与缓存都在 sharded-store.js：同一目录 60 秒内只列一次、同一片只读一次。
  */
 export async function listShards(connected, baseDir) {
-  const years = (await entries(connected, baseDir)).filter((name) => YEAR_RE.test(name)).sort();
-  const out = [];
-  for (const year of years) {
-    const yearDir = `${baseDir}/${year}`;
-    for (const name of await entries(connected, yearDir)) {
-      if (MONTH_RE.test(name)) {
-        const monthDir = `${yearDir}/${name}`;
-        for (const file of (await entries(connected, monthDir)).filter((n) => JSON_RE.test(n))) {
-          const shard = await readShard(connected, `${monthDir}/${file}`);
-          if (shard) out.push(shard);
-        }
-        continue;
-      }
-      if (!JSON_RE.test(name)) continue;
-      const shard = await readShard(connected, `${yearDir}/${name}`);
-      if (shard) out.push(shard);
-    }
-  }
-  out.sort(byShardName);
-  return out;
+  return shardStoreFor(connected).listShards(baseDir);
 }
 
 /**
@@ -177,9 +160,7 @@ export async function appendShard(connected, baseDir, prefix, doc, options = {})
   if (options.dir) dir = `${baseDir}/${options.dir}`;
   else if (options.monthly) dir = `${baseDir}/${year}/${pad(date.getMonth() + 1)}`;
   const path = `${dir}/${prefix}-${stamp(now, options.random)}.json`;
-  const { fp, pathFor } = connected;
-  await fp.mkdir(pathFor(dir), { recursive: true }).catch(() => {});
-  await fp.writeFile(pathFor(path), `${JSON.stringify(doc, null, 2)}\n`);
+  await shardStoreFor(connected).writeNew(dir, path, `${JSON.stringify(doc, null, 2)}\n`);
   return path;
 }
 

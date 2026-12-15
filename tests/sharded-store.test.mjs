@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createShardStore } from '../web/sharded-store.js';
+import { createShardStore, shardStoreFor } from '../web/sharded-store.js';
+import { appendCopyRecords, makeCopyRecord, readCopyRecords } from '../web/copy-store.js';
 
 /** 假 fs：路径即 key，readdir 只返回直接子项，所有调用都计数。 */
 export function fakeConnected() {
@@ -40,7 +41,7 @@ export function fakeConnected() {
 
 test('同一目录 60 秒内只列一次', async () => {
   const { connected, calls } = fakeConnected();
-  const store = createShardStore({ connected, now: () => 1000 });
+  const store = createShardStore({ connected, listTtlMs: 60000, now: () => 1000 });
   await store.readdir('copies/a');
   await store.readdir('copies/a');
   assert.equal(calls.readdir, 1);
@@ -51,7 +52,7 @@ test('过了有效期要重列，旧片内容仍然命中缓存', async () => {
   const { connected, files, calls } = fakeConnected();
   let clock = 1000;
   files.set('copies/a/2026/x.json', '{"a":1}');
-  const store = createShardStore({ connected, now: () => clock });
+  const store = createShardStore({ connected, listTtlMs: 60000, now: () => clock });
   await store.readdir('copies/a');
   await store.readFile('copies/a/2026/x.json', 'utf8');
   clock += 61000;
@@ -63,7 +64,7 @@ test('过了有效期要重列，旧片内容仍然命中缓存', async () => {
 
 test('写新片后同目录立刻能看见，不用等 TTL', async () => {
   const { connected, calls } = fakeConnected();
-  const store = createShardStore({ connected, now: () => 1000 });
+  const store = createShardStore({ connected, listTtlMs: 60000, now: () => 1000 });
   await store.readdir('copies/a');
   await store.writeNew('copies/a', 'copies/a/new.json', '{}');
   const names = await store.readdir('copies/a');
@@ -77,7 +78,7 @@ test('两次枚举同一目录，第二次不再读片', async () => {
   files.set('copies/a/2026/12/copies-2.json', '{"records":[{"id":"2"}]}');
   files.set('copies/a/2026/notes.txt', 'ignore');
   files.set('copies/a/other/x.json', '{}');
-  const store = createShardStore({ connected, now: () => 1000 });
+  const store = createShardStore({ connected, listTtlMs: 60000, now: () => 1000 });
   const first = await store.listShards('copies/a');
   const afterFirst = calls.readFile;
   const second = await store.listShards('copies/a');
@@ -91,7 +92,7 @@ test('坏片跳过，不拖垮整次枚举', async () => {
   const { connected, files } = fakeConnected();
   files.set('copies/a/2026/a.json', '{"records":[]}');
   files.set('copies/a/2026/b.json', '{not json');
-  const store = createShardStore({ connected, now: () => 1000 });
+  const store = createShardStore({ connected, listTtlMs: 60000, now: () => 1000 });
   const shards = await store.listShards('copies/a');
   assert.deepEqual(shards.map((s) => s.name), ['a.json']);
 });
@@ -111,4 +112,36 @@ test('同时在飞的请求数不超过上限', async () => {
   await store.mapLimit([1, 2, 3, 4, 5, 6, 7, 8, 9], (n) => store.readFile(`x/${n}.json`));
   assert.ok(peak <= 3, `峰值 ${peak} 超过上限 3`);
   assert.ok(peak > 1, `峰值 ${peak} 说明没有并发`);
+});
+
+test('同一个 connected 拿到同一个 store，不同 connected 互相隔离', () => {
+  const a = fakeConnected().connected;
+  const b = fakeConnected().connected;
+  assert.equal(shardStoreFor(a), shardStoreFor(a));
+  assert.notEqual(shardStoreFor(a), shardStoreFor(b));
+});
+
+test('readCopyRecords 连读两次，第二次不读片', async () => {
+  const { connected, files } = fakeConnected();
+  let reads = 0;
+  const base = connected.fp.readFile.bind(connected.fp);
+  connected.fp.readFile = async (p) => {
+    reads++;
+    return base(p);
+  };
+  const record = makeCopyRecord({
+    fileKey: 'vol:v/a.jpg',
+    contentHash: 'abc123',
+    targetId: 'WebDav-1',
+    remotePath: '2026/b/a.jpg',
+  });
+  await appendCopyRecords(connected, { targetId: 'WebDav-1', records: [record], at: 1 });
+  assert.ok(files.size > 0, '假 fs 上应该落了一片');
+  const first = await readCopyRecords(connected, 'WebDav-1');
+  const afterFirst = reads;
+  const second = await readCopyRecords(connected, 'WebDav-1');
+  assert.equal(first.length, 1);
+  assert.deepEqual(second, first);
+  assert.equal(reads, afterFirst, '第二次不该再读片');
+  assert.ok(afterFirst > 0, '第一次应该真读过片');
 });

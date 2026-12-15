@@ -147,3 +147,19 @@ export function createShardStore({ connected, listTtlMs, limit = DEFAULT_LIMIT, 
 
   return { readdir, readFile, writeNew, invalidate, mapLimit, listShards, stats, listTtlMs: ttl, limit };
 }
+
+const storesByConnected = new WeakMap();
+
+/**
+ * 一个 `connected` 实例配一个 store：缓存跟着文件接口走，不跟着模块走。
+ * `app.js` 里 `connected` 是单例，于是整页共用同一份缓存；测试里每个用例新建一个，
+ * 天然互不干扰（见 Review Focus 第 4 条）。
+ */
+export function shardStoreFor(connected) {
+  let store = storesByConnected.get(connected);
+  if (!store) {
+    store = createShardStore({ connected });
+    storesByConnected.set(connected, store);
+  }
+  return store;
+}

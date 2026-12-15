@@ -10,3 +10,7 @@ import path from 'node:path';
 if (!process.env.ZIPB_SCAN_CACHE) {
   process.env.ZIPB_SCAN_CACHE = path.join(os.tmpdir(), `zb-test-scan-cache-${process.pid}`);
 }
+
+// 分片读取的目录清单缓存同样要在测试里关掉：用例里的假 fs 会绕过 store 直接改文件，
+// 缓存在 60 秒内不失效就会让「写完再读」的用例读到旧目录。（片内容缓存不用关，片名唯一。）
+globalThis.__ZB_SHARD_LIST_TTL_MS = 0;
