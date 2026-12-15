@@ -34,6 +34,7 @@ import {
   importEntries as importDriveEntries,
 } from './drive-cache.js';
 import { openInExplorer } from './explorer-service.js';
+import { readSnapshot, writeSnapshot, SNAPSHOT_MAX_BYTES } from './shard-snapshot-store.js';
 import { scanPaths, listTreeLevel, readMtimes } from './manifest-scan.js';
 import { startScanJob, scanJobStatus, cancelScanJob, streamScanJob } from './scan-jobs.js';
 import { streamUfsScan, hashLocalFile } from './ufs-scan.js';
@@ -332,6 +333,23 @@ async function handleApi(req, res, url) {
     const { codesRoot, cacheRoot } = await ensureCacheRoot();
     const result = await importDriveEntries(cacheRoot, body.entries);
     return json(res, 200, { codesRoot, cacheRoot, ...result });
+  }
+
+  // 分片快照：页面重载后只读新增片，靠的就是这一对读写。
+  // 快照只是本机加速用的派生数据，读不到一律当没有；写失败也只影响速度，不影响正确性。
+  if (req.method === 'GET' && pathname === '/api/shard-cache') {
+    const { cacheRoot } = await ensureCacheRoot();
+    const root = path.join(cacheRoot, 'shard-snapshots');
+    return json(res, 200, { value: await readSnapshot(root, url.searchParams.get('key') || '') });
+  }
+  if (req.method === 'POST' && pathname === '/api/shard-cache') {
+    // 上限按快照的真实量级给（最大目标 8301 条 / 约 4 MiB），不能用 readJson 默认的 64 KiB。
+    const body = await readJson(req, SNAPSHOT_MAX_BYTES);
+    const { cacheRoot } = await ensureCacheRoot();
+    const root = path.join(cacheRoot, 'shard-snapshots');
+    if (!body?.key) return json(res, 400, { error: '缺少 key' });
+    const result = await writeSnapshot(root, body.key, body.value);
+    return json(res, 200, { ok: true, path: result.path });
   }
 
   // 清单生成：物理扫描只在用户显式点「重新扫描并生成」时触发。
