@@ -32,6 +32,7 @@ import {
 import { copyViewState, copyViewIndex, initCopyView, refreshCopyView, setLegacyCopyRefs } from './copy-view.js';
 import { remoteTargetForRef } from './copy-ref-convert.js';
 import { readAllCopyRecords, appendCopyRecords, makeBoundCopyRecord } from './copy-store.js';
+import { fileKeyFromSource } from './file-key.js';
 import { parseUfsRef } from './ufs-copy-model.js';
 import { readCopiesAll } from './copies-lookup.js';
 import { sanitizeCopyRefs } from './manifest-selection.js';
@@ -1440,7 +1441,9 @@ function remotePathUnder(baseRel, rel) {
 async function fileKeyForLocalPath(path) {
   const local = await localVolumeForPath(path).catch(() => null);
   if (!local) return null;
-  return { fileKey: `vol:${local.volumeId}/${local.rel}`, volumeId: local.volumeId, rel: local.rel };
+  const source = { kind: 'volume', volumeId: local.volumeId, rel: local.rel };
+  // 键一律由构造器拼：rel 本身就是这个文件的卷内路径，所以节点 rel 传空。
+  return { fileKey: fileKeyFromSource(source, ''), volumeId: local.volumeId, rel: local.rel };
 }
 
 /** 现算本机文件的 SHA-256（只读本地，不碰远端）。 */

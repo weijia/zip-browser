@@ -130,3 +130,12 @@ test('不做路径折叠：同一文件的不同写法必须判不等', () => {
   assert.equal(samePath('vol:v1/a/./b.jpg', 'vol:v1/a/b.jpg'), false);
   assert.equal(samePath('vol:v1/a//b.jpg', 'vol:v1/a/b.jpg'), false);
 });
+
+test('本机文件转卷内身份时，键与卷源构造器同形', () => {
+  const volumeId = 'A47A-8033';
+  const rel = 'Users/vivia';
+  assert.equal(
+    fileKeyFromSource({ kind: 'volume', volumeId, rel }, ''),
+    `vol:${volumeId}/${rel}`,
+  );
+});
