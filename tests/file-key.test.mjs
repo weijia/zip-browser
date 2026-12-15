@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeRel, fileKeyFromSource, fileKeyFromBundleId } from '../web/file-key.js';
+import { normalizeRel, fileKeyFromSource, fileKeyFromBundleId, samePath } from '../web/file-key.js';
 import * as copyStore from '../web/copy-store.js';
 import { fileKeyForNode } from '../web/tier-model.js';
 import { entryId } from '../web/ufs-store.js';
@@ -115,4 +115,18 @@ test('本机源是历史遗留：两条路径不可互推，且新代码不许�
   const fromBundle = fileKeyFromBundleId(entryId({ kind: 'local', path: 'D:\\Photos' }), 'a.jpg');
   assert.equal(fromSource, 'local:pc:D:\\Photos/a.jpg');
   assert.notEqual(fromSource, fromBundle);
+});
+
+test('逐字节相等才算同一条', () => {
+  assert.equal(samePath('vol:v1/a.jpg', 'vol:v1/a.jpg'), true);
+  assert.equal(samePath('vol:v1/a.jpg', 'vol:v1/a.jpg/'), false);
+  assert.equal(samePath('vol:v1/a.jpg', 'vol:V1/a.jpg'), false);
+  assert.equal(samePath('vol:v1/a.jpg', 'local:pc:D:\\a.jpg'), false);
+  assert.equal(samePath('', ''), false);
+  assert.equal(samePath(null, undefined), false);
+});
+
+test('不做路径折叠：同一文件的不同写法必须判不等', () => {
+  assert.equal(samePath('vol:v1/a/./b.jpg', 'vol:v1/a/b.jpg'), false);
+  assert.equal(samePath('vol:v1/a//b.jpg', 'vol:v1/a/b.jpg'), false);
 });

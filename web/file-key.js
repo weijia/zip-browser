@@ -53,3 +53,12 @@ export function fileKeyFromBundleId(bundleId, rel) {
   if (!cleanRel) return bundle;
   return `${bundle}/${cleanRel}`;
 }
+
+/**
+ * 两个键是不是同一个文件：**逐字节相等**才算，空串/非字符串一律不算。
+ * 故意不做 normalizeRel、不折叠大小写、不 trim 尾斜杠——
+ * 折叠会把两个不同的键静默并成一个，那正是设计里否决的做法。
+ */
+export function samePath(a, b) {
+  return typeof a === 'string' && typeof b === 'string' && a.length > 0 && a === b;
+}
