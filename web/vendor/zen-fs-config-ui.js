@@ -29630,6 +29630,12 @@ var ZenFSConfigUI = (() => {
     }
     return result;
   }
+  var PATH_KEYED_LOCAL_TYPE = "IndexedDBPath";
+  function decidePlaceholderScan(input) {
+    const layoutDefault = input.primaryType !== PATH_KEYED_LOCAL_TYPE;
+    const pick2 = (value) => value ?? input.scan ?? layoutDefault;
+    return { keep: pick2(input.keep), mtime: pick2(input.mtime) };
+  }
   var S_IFDIR32 = 16384;
   function isDir(stat5) {
     return typeof stat5.mode === "number" && (stat5.mode & S_IFDIR32) === S_IFDIR32;
@@ -30061,6 +30067,12 @@ var ZenFSConfigUI = (() => {
        * `'auto'`：组里有远端后端就换 path-keyed 库，零后端的组保持老布局。
        */
       __publicField(this, "dataLocalLayout", "auto");
+      /**
+       * 是否在启动时巡检本地主库的历史泄漏（`.keep` / `.mtime`）。
+       * 缺省（`undefined`）按本地库类型自动判断：path-keyed 副本库不扫，老布局照扫。
+       * 见 `CreateConfigRepoOptions.scanLocalPlaceholders`。
+       */
+      __publicField(this, "scanLocalPlaceholders");
       __publicField(this, "fullFS");
       __publicField(this, "serializer");
       __publicField(this, "syncEngine");
@@ -34941,12 +34953,14 @@ var ZenFSConfigUI = (() => {
     async init(opts = {}) {
       const storeName = dataGroupLocalStoreName(this.appId, this.groupId);
       const dataLayout = this.parent.dataLocalLayout === "auto" ? this._backends.length > 0 ? "path" : "storefs" : this.parent.dataLocalLayout;
+      let localPrimaryTypeName = "";
       try {
         const localPrimary = await resolveLocalPrimary(this.appId, "data", {
           groupId: this.groupId,
           layout: dataLayout,
           ...this.groupId === "default" ? {} : { idbStoreName: storeName }
         });
+        localPrimaryTypeName = localPrimary.type;
         this.localFS = await createBackend(localPrimary);
       } catch (err3) {
         if (isLocalStorageUnavailableError(err3)) {
@@ -34964,27 +34978,35 @@ var ZenFSConfigUI = (() => {
         );
         throw wrapped;
       }
-      try {
-        const purged = await purgeMtimeSidecars(this.localFS);
-        if (purged.removed.length > 0) {
-          log6.warn(
-            `[AppDataGroup:${this.groupId}] purged ${purged.removed.length} leaked .mtime sidecar(s):`,
-            purged.removed
-          );
+      const scanPlaceholders = decidePlaceholderScan({
+        primaryType: localPrimaryTypeName,
+        scan: this.parent.scanLocalPlaceholders
+      });
+      if (scanPlaceholders.mtime) {
+        try {
+          const purged = await purgeMtimeSidecars(this.localFS);
+          if (purged.removed.length > 0) {
+            log6.warn(
+              `[AppDataGroup:${this.groupId}] purged ${purged.removed.length} leaked .mtime sidecar(s):`,
+              purged.removed
+            );
+          }
+        } catch (err3) {
+          log6.warn(`[AppDataGroup:${this.groupId}] .mtime purge failed:`, err3?.message ?? err3);
         }
-      } catch (err3) {
-        log6.warn(`[AppDataGroup:${this.groupId}] .mtime purge failed:`, err3?.message ?? err3);
       }
-      try {
-        const purgedKeep = await purgeKeepFiles(this.localFS);
-        if (purgedKeep.removed.length > 0) {
-          log6.warn(
-            `[AppDataGroup:${this.groupId}] purged ${purgedKeep.removed.length} leaked .keep placeholder(s):`,
-            purgedKeep.removed
-          );
+      if (scanPlaceholders.keep) {
+        try {
+          const purgedKeep = await purgeKeepFiles(this.localFS);
+          if (purgedKeep.removed.length > 0) {
+            log6.warn(
+              `[AppDataGroup:${this.groupId}] purged ${purgedKeep.removed.length} leaked .keep placeholder(s):`,
+              purgedKeep.removed
+            );
+          }
+        } catch (err3) {
+          log6.warn(`[AppDataGroup:${this.groupId}] .keep purge failed:`, err3?.message ?? err3);
         }
-      } catch (err3) {
-        log6.warn(`[AppDataGroup:${this.groupId}] .keep purge failed:`, err3?.message ?? err3);
       }
       this.localSyncable = backendToSyncableFS(this.localFS, `local(${this.groupId})`);
       this.tombstones = new TombstoneStore(this.localFS, this.localBackendId);
@@ -35988,7 +36010,13 @@ var ZenFSConfigUI = (() => {
     const primaryInstance = await createBackend(localPrimary);
     phase("local-primary");
     const cachedFS = primaryInstance;
-    if (options.purgeMtimeSidecars !== false) {
+    const configScanPlaceholders = decidePlaceholderScan({
+      primaryType: localPrimary.type,
+      scan: options.scanLocalPlaceholders,
+      mtime: options.purgeMtimeSidecars === false ? false : void 0,
+      keep: options.purgeKeepFiles === false ? false : void 0
+    });
+    if (configScanPlaceholders.mtime) {
       try {
         const purged = await purgeMtimeSidecars(cachedFS);
         if (purged.removed.length > 0) {
@@ -36001,7 +36029,7 @@ var ZenFSConfigUI = (() => {
         log6.warn(`[createConfigRepo] .mtime purge failed:`, err3?.message ?? err3);
       }
     }
-    if (options.purgeKeepFiles !== false) {
+    if (configScanPlaceholders.keep) {
       try {
         const purged = await purgeKeepFiles(cachedFS);
         if (purged.removed.length > 0) {
@@ -36141,6 +36169,7 @@ var ZenFSConfigUI = (() => {
     );
     repo.localPrimaryTypeName = localPrimary.type;
     repo.dataLocalLayout = options.dataLocalLayout ?? "auto";
+    repo.scanLocalPlaceholders = options.scanLocalPlaceholders;
     try {
       const nameDescriptor = await repo.getConfigSyncGroupDescriptor();
       if (nameDescriptor?.name) repo.name = nameDescriptor.name;
@@ -38458,7 +38487,7 @@ var ZenFSConfigUI = (() => {
     }
     // ── Version logging ──────────────────────────────────────────────────
     logVersion() {
-      const uiVersion = true ? "0.6.7" : "dev";
+      const uiVersion = true ? "0.6.8" : "dev";
       console.log(
         `%c[zen-fs-config-ui] v${uiVersion}%c (appId=${this.props.appId})`,
         "color:#2563eb;font-weight:bold",
