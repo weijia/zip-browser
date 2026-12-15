@@ -20,4 +20,12 @@
 
 - T1 `web/concepts/location.js` — RED（模块不存在）→ 实现 → 5/5 绿。提交 `feat(concepts): 位置与文件键的形状判断`。
 - T2 `web/file-key.js` 承接 `normalizeRel`，`copy-store.js` 改为 `import` + `export {}` 转发 — RED（模块不存在）→ 绿（file-key + copy-store 23/23）；全量 `npm test` 1065 项 / 1064 pass / 1 skip / 0 fail。提交 `refactor(file-key): 规范化规则收到 file-key.js`。
+- T3 `fileKeyFromSource` + `copy-store.volumeFileKey`、`tier-model.fileKeyForNode` 双委托 — 11/11 绿。**过程记录**：第一条「委托后与构造器一致」用例用 `rel: 'Photos/'` 写，旧实现也会裁尾斜杠，测试一开始就绿（等于没测），改用 `'a\b.jpg'` 才真正压住差异。全量 1072 项 0 fail。提交 `refactor(file-key): fileKeyFromSource 统一 volumeFileKey 与 fileKeyForNode`。
+- T4 `fileKeyFromBundleId` + `copies-backfill.fileKeyFromBundle` 委托 — 14/14 绿；含「卷源两条构造路径逐字节一致」守卫（红=真 bug，不许改断言）与「本机源不可互推」记录。全量 1075 项 0 fail。提交 `refactor(file-key): fileKeyFromBundleId 统一包侧反推`。
+- T5 `samePath` 严格相等 — 16/16 绿（`''`/`null` 不算同一条；不折叠 `./`、`//`、大小写、尾斜杠）。提交 `feat(file-key): samePath 严格相等，不做路径折叠`。
+- T6 `app.js` 的 `fileKeyForLocalPath` 改走构造器（`rel` 传空串，`fileKeyFromSource` 自动裁尾斜杠）；加一条锁形状的测试。全量 1078 项 0 fail。提交 `refactor(app): 本机文件键改走 fileKeyFromSource`。
+- T7 `scripts/check-legacy-names.mjs` + `tests/legacy-names.test.mjs` — 3/3 绿，CLI 可跑（退出码恒 0）。提交 `chore: 旧名使用点巡检脚本`。
+- 加做（计划外，记一笔）：把剩下 4 处**调用点**（`ufs-public-publisher.js`、`file-copy-ui.js`、`tier-dashboard.js`、`scripts/tier-plan.mjs`）也切到 `fileKeyFromSource`，让旧名只剩委托定义与测试引用，符合设计 §7「收敛不是删除」。纯改名 + 改 import 路径，全量 1081 项 0 fail。提交 `refactor: 四处旧名调用点改走 fileKeyFromSource`。
+- 浏览器实看：`127.0.0.1:4174` 重载后页面正常推进（「已合并 303 条旧网络副本…」），无模块加载错误；控制台只有 1 条 404（favicon 级资源，非 JS）。
+- 遗留（本轮不做，属后续计划）：`web/app.js` 私有函数名 `fileKeyForLocalPath` 保留原名（它是本机定位入口，不是共享生成器，巡检会列出来属预期噪音）；`sharded-store` / `data-access` 各有独立计划。
 
