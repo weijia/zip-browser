@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createShardStore } from '../web/sharded-store.js';
 import { mergeRecords, reconcileShardDir } from '../web/shard-snapshot.js';
+import { readCopyRecords, setCopiesSnapshotAdapter } from '../web/copy-store.js';
 
 function fakeConnected() {
   const files = new Map();
@@ -94,4 +95,26 @@ test('快照读失败或版本不符，退回全读且不抛错', async () => {
   assert.deepEqual(result.records.map((r) => r.id), ['1']);
   assert.equal(calls.readFile, 1);
   assert.equal(result.readShards, 1);
+});
+
+test('copy-store 装上适配器后第二次读不再读老片，适配器坏掉退回全量', async () => {
+  const { connected, files, calls } = fakeConnected();
+  files.set('copies/t1/2026/copies-a.json', JSON.stringify({
+    records: [{ id: '1', fileKey: 'vol:v/a.jpg', remotePath: '2026/b/a.jpg' }],
+  }));
+  try {
+    setCopiesSnapshotAdapter(memoryAdapter());
+    const first = await readCopyRecords(connected, 't1');
+    const afterFirst = calls.readFile;
+    const second = await readCopyRecords(connected, 't1');
+    assert.equal(first.length, 1);
+    assert.deepEqual(second, first);
+    assert.equal(calls.readFile, afterFirst, '第二次不该再读老片');
+
+    setCopiesSnapshotAdapter({ async load() { throw new Error('boom'); }, async save() { throw new Error('boom'); } });
+    const third = await readCopyRecords(connected, 't1');
+    assert.equal(third.length, 1, '适配器坏掉时仍要读全');
+  } finally {
+    setCopiesSnapshotAdapter(null);
+  }
 });

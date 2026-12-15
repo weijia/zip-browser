@@ -31,7 +31,7 @@ import {
 } from './hidden-dirs.js';
 import { copyViewState, copyViewIndex, initCopyView, refreshCopyView, setLegacyCopyRefs } from './copy-view.js';
 import { remoteTargetForRef } from './copy-ref-convert.js';
-import { readAllCopyRecords, appendCopyRecords, makeBoundCopyRecord } from './copy-store.js';
+import { readAllCopyRecords, appendCopyRecords, makeBoundCopyRecord, setCopiesSnapshotAdapter } from './copy-store.js';
 import { fileKeyFromSource } from './file-key.js';
 import { parseUfsRef } from './ufs-copy-model.js';
 import { readCopiesAll } from './copies-lookup.js';
@@ -1745,6 +1745,18 @@ async function api(url, options = {}) {
   }
   return data;
 }
+
+// 分片快照接本机 /api/shard-cache：命中时只读上次之后新增的片。
+// 失败一律当「没有快照」，由 readCopyRecords 退回全量读，不影响正确性。
+setCopiesSnapshotAdapter({
+  async load(key) {
+    const data = await api(`/api/shard-cache?key=${encodeURIComponent(key)}`).catch(() => null);
+    return data?.value || null;
+  },
+  async save(key, value) {
+    await api('/api/shard-cache', { method: 'POST', body: JSON.stringify({ key, value }) }).catch(() => null);
+  },
+});
 
 // 扫描任务用一条 NDJSON 长连接：进度与最终结果逐行到，避免等一个整包 JSON。
 async function apiNdjson(url, { signal, onEvent } = {}) {

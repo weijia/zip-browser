@@ -8,6 +8,16 @@
 
 import { appendShard, listShards, planShards, safeKey, shortHash, stamp, ufsTagKey } from './tags-sharded.js';
 import { fileKeyFromSource, normalizeRel } from './file-key.js';
+import { reconcileShardDir } from './shard-snapshot.js';
+import { shardStoreFor } from './sharded-store.js';
+
+/** 快照适配器：`{ load(key), save(key, value) }`。没装时 `readCopyRecords` 走原来的全量读。 */
+let copiesSnapshotAdapter = null;
+
+export function setCopiesSnapshotAdapter(adapter) {
+  copiesSnapshotAdapter = adapter || null;
+  return copiesSnapshotAdapter;
+}
 
 // 规范化规则只有 file-key.js 一处实现，这里只转发，方便老调用点继续从这里取。
 export { normalizeRel };
@@ -268,6 +278,22 @@ export async function listCopyTargets(connected) {
 
 export async function readCopyRecords(connected, targetId) {
   if (!connected?.fp) return [];
+  // 装了快照适配器才走增量：列目录、只读新增片、按 id 合并。
+  // 任何异常都退回下面的全量读——快照只允许影响速度，不允许影响结果正确性。
+  if (copiesSnapshotAdapter) {
+    try {
+      const result = await reconcileShardDir({
+        store: shardStoreFor(connected),
+        baseDir: copiesDir(targetId),
+        key: `copies-${targetId}`,
+        adapter: copiesSnapshotAdapter,
+        readRecords: (doc) => (Array.isArray(doc?.records) ? doc.records : []),
+      });
+      return result.records.filter((record) => record && record.fileKey && record.remotePath);
+    } catch {
+      // 落到全量读
+    }
+  }
   // 桶级封口：某月有 merged 片时只读它，跳过该月普通片（planShards 负责安全降级）。
   const shards = planShards(await listShards(connected, copiesDir(targetId))).kept;
   const out = [];
