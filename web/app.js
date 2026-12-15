@@ -53,6 +53,8 @@ import {
   listBundles as listUfsBundles,
   readBundle as readUfsBundle,
   readBundleMeta as readUfsBundleMeta,
+  readBundleText as readUfsBundleText,
+  writeBundleText as writeUfsBundleText,
   writeBundle as writeUfsBundle,
   archiveYearOf as ufsArchiveYear,
   mergeNodeTags,
@@ -60,6 +62,7 @@ import {
   nodeId as ufsNodeId,
 } from './ufs-store.js';
 import { localBundleId } from './ufs-local-id.js';
+import { parseBundleText as parseUfsBundleText, buildBundleText as buildUfsBundleText, backfillBundleHashes } from './ufs-hash-backfill.js';
 import { rowUfsButtonsHtml } from './row-ufs-buttons.js';
 import { initUfsCopyPicker, openUfsPickFile, openUfsPickDir } from './ufs-copy-picker.js';
 import {
@@ -3723,6 +3726,15 @@ function ufsRootTagsInner(view) {
     + `<button type="button" class="tz-add" data-action="ufs-tag-add" data-rel="${rel}" title="给整份快照打标签（public 表示发布整份）">+标签</button>`;
 }
 
+/** 快照里「待补算 hash」的文件节点数（含单文件 bundle 的根节点）。 */
+function ufsPendingHashCount(view) {
+  let count = 0;
+  for (const node of view?.byId?.values() || []) {
+    if (node && node.type === 'file' && !node.hash && !node.hashError) count += 1;
+  }
+  return count;
+}
+
 function ufsTreeHeaderHtml(view) {
   const meta = view.meta || {};
   const summary = meta.summary || {};
@@ -3739,9 +3751,12 @@ function ufsTreeHeaderHtml(view) {
     ? `<button type="button" data-action="ufs-hash-failed" title="查看是哪几个文件失败、失败原因" style="margin-left:8px;padding:0;border:0;background:none;color:#c0392b;text-decoration:underline;cursor:pointer;font:inherit">${hashFailedCount} 个文件 hash 失败</button>`
     : '';
   // 采集默认不读内容，所以「待补算」是常态，不是异常。
-  const hashPendingCount = Number(summary.hashPending) || 0;
+  // 数量按树里的节点实算，不用 meta.summary.hashPending：summary 口径把根节点排除在外，
+  // 而「单个文件的快照」整个 bundle 就一个根文件，用它算会永远是 0、按钮不出现。
+  const hashPendingCount = ufsPendingHashCount(view);
+  // 补算是按整份 bundle 做的：源文件在本机的才算，算完写回这份 bundle（写一次，不多次写数据组）。
   const hashPending = hashPendingCount > 0
-    ? `<span style="margin-left:8px;color:var(--text-3)">${hashPendingCount} 个文件待补算 hash</span>`
+    ? `<button type="button" data-action="ufs-hash-backfill" title="给这份快照里「待补算」的文件补 SHA-256：源文件在本机（同一块卷、文件还在）的才算，算完写回这份 bundle；源文件不在本机的保持待补算" style="margin-left:8px;padding:0;border:0;background:none;color:var(--accent);text-decoration:underline;cursor:pointer;font:inherit">${hashPendingCount} 个文件待补算 hash · 补算</button>`
     : '';
   const hint = isFile
     ? '这是 UFS 快照；本机来源文件可用时可打开实时文件。'
@@ -4240,6 +4255,79 @@ async function renderUfsTree(target) {
     const head = $('ufsTreeHead');
     if (head) head.innerHTML = ufsTreeHeaderHtml(ufsTreeView);
   }).catch(() => {});
+}
+
+/**
+ * 补算这份 bundle 里「待补算」的 hash（bundle 树页头部的按钮）。
+ * 只算本机能对上源文件的那些；算完整份写回同一路径——一次写，不对数据组反复写。
+ * 源文件不在本机（卷不在这台机 / 文件已删）只跳过，不标 hashError：换台机器还该能算。
+ */
+async function backfillUfsHashes() {
+  const view = ufsTreeView;
+  const bundlePath = String(view?.target?.path || '');
+  if (!bundlePath) {
+    status('这份快照没有可写回的路径', true);
+    return;
+  }
+  const fs = await ufsWriteFs();
+  if (!fs) {
+    status(ufsBlockedText('补算 hash'), true);
+    return;
+  }
+  let text = '';
+  try {
+    text = await readUfsBundleText(fs, bundlePath);
+  } catch (err) {
+    status(`读 bundle 失败：${err?.message || err}`, true);
+    return;
+  }
+  const parsed = parseUfsBundleText(text);
+  if (!parsed.meta) {
+    status('bundle 首行读不出来，不写回（免得把整份快照写坏）', true);
+    return;
+  }
+  const source = parsed.meta.source || null;
+  const letters = view.letters instanceof Map ? view.letters : await ufsVolumeLetters().catch(() => new Map());
+  status('正在补算 hash…');
+  let out;
+  try {
+    out = await backfillBundleHashes({
+      meta: parsed.meta,
+      nodes: parsed.nodes,
+      // 本机路径解析复用发布器那一份：按卷 ID 反查盘符，解析不出就是「本机没有这个卷」。
+      resolve: (node) => ufsResolveSource(source, node.rel, letters),
+      allow: (paths) => api('/api/fs/allow', { method: 'POST', body: JSON.stringify({ paths }) }),
+      hashLocal: (path) => api('/api/ufs/hash', { method: 'POST', body: JSON.stringify({ path }) }),
+      onProgress: ({ index, total, node }) => status(`补算 hash ${index}/${total}：${node?.name || node?.rel || ''}`),
+    });
+  } catch (err) {
+    status(`补算 hash 失败：${err?.message || err}`, true);
+    return;
+  }
+  const notes = [];
+  if (out.skipped.length) notes.push(`跳过 ${out.skipped.length} 项（源文件不在本机或已删，保持待补算）`);
+  if (out.failed.length) notes.push(`失败 ${out.failed.length} 项（行上标「hash 失败」）`);
+  if (parsed.broken) notes.push(`${parsed.broken} 行坏行原样保留`);
+  if (!out.written) {
+    status(`没有补到 hash${notes.length ? `：${notes.join('；')}` : ''}`, true);
+    return;
+  }
+  try {
+    // 写回必须用「解析出来的那一份节点」：backfill 只改 hash 字段、不增删行。
+    // 行数对不上就说明数据在中间被动了，宁可不写，也不能把快照写成只剩 meta 的空壳。
+    const nextNodes = Array.isArray(out.nodes) ? out.nodes : parsed.nodes;
+    if (!Array.isArray(nextNodes) || nextNodes.length !== parsed.nodes.length) {
+      status('节点行数与解析结果对不上，不写回（免得把整份快照写坏）', true);
+      return;
+    }
+    await writeUfsBundleText(fs, bundlePath, buildUfsBundleText({ ...parsed.meta, summary: out.summary }, nextNodes));
+  } catch (err) {
+    status(`hash 算好了但写回失败：${err?.message || err}`, true);
+    return;
+  }
+  status(`已补算 hash：写回 ${out.written} 项${notes.length ? `；${notes.join('；')}` : ''}`, out.failed.length > 0);
+  // 重新读一遍再画：树上是新 hash，头部「待补算」计数也会跟着掉。
+  await renderUfsTree(view.target).catch(showError);
 }
 
 async function ufsOpenLocalDirectory() {
@@ -6152,6 +6240,24 @@ document.addEventListener('click', async (event) => {
     event.preventDefault();
     event.stopPropagation();
     openUfsHashFailedDialog();
+    return;
+  }
+  if (action === 'ufs-hash-backfill') {
+    event.preventDefault();
+    event.stopPropagation();
+    // 重入保护：一次补算可能跑几分钟，重复点会并发写同一份 bundle。
+    if (element.dataset.busy === '1') return;
+    element.dataset.busy = '1';
+    element.disabled = true;
+    try {
+      await backfillUfsHashes();
+    } finally {
+      // 写回失败时页面可能没重绘，按钮要自己恢复可点。
+      if (element.isConnected) {
+        element.dataset.busy = '';
+        element.disabled = false;
+      }
+    }
     return;
   }
   if (action === 'ufs-remove') {

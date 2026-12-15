@@ -377,6 +377,20 @@ export async function readBundleMeta(fs, path) {
   }
 }
 
+/**
+ * 原样读 / 写 bundle 文本。
+ * 补 hash 这种「改几行再整份写回」的动作不能经 normalizeBundleNode：那会把 hashPending
+ * 之类的派生字段写进文件，读端再读就跟原格式不一样了。
+ */
+export async function readBundleText(fs, path) {
+  return await readText(io(fs), path);
+}
+
+export async function writeBundleText(fs, path, text) {
+  await io(fs).writeFile(path, text);
+  return path;
+}
+
 export async function readBundle(fs, path) {
   const text = await readText(io(fs), path);
   const lines = String(text || '').split(/\r?\n/);
