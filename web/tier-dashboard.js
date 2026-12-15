@@ -23,7 +23,8 @@ import { hostDisksPageModel, renderHostDisksPageHtml, hostDisksPageSidebar, disk
 import { createDeviceRegistryStore } from './device-registry-store.js';
 import { openVolumeMarkerDialog } from './volume-marker-view.js';
 import { collectMarkerUsage } from './volume-marker-usage.js';
-import { composeTierView, resolveNodeTags, fileKeyForNode, matrixModel, subtreeGroups, layoutModel, volumeAbsolutePath, tierOfDisk } from './tier-model.js';
+import { composeTierView, resolveNodeTags, matrixModel, subtreeGroups, layoutModel, volumeAbsolutePath, tierOfDisk } from './tier-model.js';
+import { fileKeyFromSource } from './file-key.js';
 import {
   runCopyAction,
   runCopyGroup,
@@ -2080,7 +2081,7 @@ async function loadSnapshot({ configOverride = null, probes = true } = {}) {
             if (node?.type !== 'file') continue;
             count += 1;
             const rel = String(node.rel || '');
-            const fileKey = fileKeyForNode(read.meta, rel);
+            const fileKey = fileKeyFromSource(read.meta?.source || {}, rel);
             if (!fileKey) continue;
             const hash = String(node.hash || '');
             files.push({

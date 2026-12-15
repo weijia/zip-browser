@@ -4,7 +4,7 @@
 
 import { copyRefsFor } from './manifest-selection.js';
 import { isBoundCopy } from './copy-store.js';
-import { fileKeyForNode } from './tier-model.js';
+import { fileKeyFromSource } from './file-key.js';
 import { parseUfsRef } from './ufs-copy-model.js';
 
 function esc(value) {
@@ -134,7 +134,7 @@ export function ufsCopyFactBadgeHtml({ index = null, meta = null, node = null, l
   if (!index) {
     return '<span class="ufs-copy-fact unknown" title="副本账没读到：数据同步组未就绪，或 copies/ 读取失败">副本 ?</span>';
   }
-  const key = fileKeyForNode(meta, node.rel);
+  const key = fileKeyFromSource(meta?.source || {}, node.rel);
   const records = (key && index.byFileKey?.get?.(key)) || [];
   const active = records.filter((record) => record?.status === 'active' || record?.status === 'skipped');
   // 绑定的副本（远端本来就有，不是我们传的）只多一个小标记，不另算一套。

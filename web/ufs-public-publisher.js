@@ -26,8 +26,8 @@ import {
   normalizeHash,
   readCopyRecords,
   verdictAtRemote,
-  volumeFileKey,
 } from './copy-store.js';
+import { fileKeyFromSource } from './file-key.js';
 import { PUBLIC_TAG as PUBLIC_TAG_NAME, PUBLIC_TARGET_TAG } from './tags/constants.js';
 
 // 模块可能被 Node 测试直接导入，顶层不假设 window 存在。
@@ -248,7 +248,7 @@ export async function preparePublish() {
           year: String(row.year),
           rel: node.rel,
           bundleKey,
-          fileKey: volumeFileKey(bundle.source, node.rel, hostId),
+          fileKey: fileKeyFromSource(bundle.source, node.rel, hostId),
           source: bundle.source,
           size: Number(node.size) || 0,
           mtime: Number(node.mtime) || 0,
