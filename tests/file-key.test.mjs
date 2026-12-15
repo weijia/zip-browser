@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeRel, fileKeyFromSource } from '../web/file-key.js';
+import { normalizeRel, fileKeyFromSource, fileKeyFromBundleId } from '../web/file-key.js';
 import * as copyStore from '../web/copy-store.js';
 import { fileKeyForNode } from '../web/tier-model.js';
+import { entryId } from '../web/ufs-store.js';
 
 test('normalizeRel 归一化分隔符与重复段', () => {
   assert.equal(normalizeRel('/Photos//2026/a.jpg/'), 'Photos/2026/a.jpg');
@@ -83,4 +84,35 @@ test('copy-store.volumeFileKey 与构造器对同一批入参给同一结果', (
       JSON.stringify(source),
     );
   }
+});
+
+test('包侧反推：前缀原样保留，只接 rel', () => {
+  assert.equal(fileKeyFromBundleId('vol:v1/Photos', 'a.jpg'), 'vol:v1/Photos/a.jpg');
+  assert.equal(fileKeyFromBundleId('vol:v1', '2024/a.jpg'), 'vol:v1/2024/a.jpg');
+  assert.equal(fileKeyFromBundleId('vol:v1/', '/a.jpg'), 'vol:v1/a.jpg');
+  assert.equal(fileKeyFromBundleId('', 'a.jpg'), '');
+  assert.equal(fileKeyFromBundleId('vol:v1', ''), 'vol:v1');
+});
+
+test('卷源的两条构造路径必须逐字节一致（这条红了就是真 bug，不许改断言）', () => {
+  const cases = [
+    [{ volumeId: 'v1', rel: 'Photos' }, 'a.jpg'],
+    [{ volumeId: 'v1', rel: 'Photos/' }, 'sub/a.jpg'],
+    [{ volumeId: 'v1', rel: '' }, 'a.jpg'],
+    [{ volumeId: 'A47A-8033', rel: 'Users/vivia' }, '手机备份/SD卡/a.jpg'],
+  ];
+  for (const [source, rel] of cases) {
+    assert.equal(
+      fileKeyFromBundleId(entryId({ kind: 'volume', ...source }), rel),
+      fileKeyFromSource({ kind: 'volume', ...source }, rel, 'pc'),
+      `${JSON.stringify(source)} / ${rel}`,
+    );
+  }
+});
+
+test('本机源是历史遗留：两条路径不可互推，且新代码不许再产生', () => {
+  const fromSource = fileKeyFromSource({ kind: 'local', path: 'D:\\Photos' }, 'a.jpg', 'pc');
+  const fromBundle = fileKeyFromBundleId(entryId({ kind: 'local', path: 'D:\\Photos' }), 'a.jpg');
+  assert.equal(fromSource, 'local:pc:D:\\Photos/a.jpg');
+  assert.notEqual(fromSource, fromBundle);
 });

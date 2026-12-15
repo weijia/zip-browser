@@ -40,3 +40,16 @@ export function fileKeyFromSource(source, nodeRel, hostId = 'pc') {
   }
   return '';
 }
+
+/**
+ * 包侧反推：bundleId（已是完整键前缀，`vol:v1/Photos` / `local:pc:D:\x`）+ 节点 rel → 文件键。
+ * bundleId 只去尾斜杠（反斜杠转正斜杠，保持历史输出形态）；rel 走 normalizeRel。
+ * 卷源与 fileKeyFromSource 逐字节一致（有守卫测试）；本机源不一致属历史遗留，见 docs §7。
+ */
+export function fileKeyFromBundleId(bundleId, rel) {
+  const bundle = String(bundleId ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!bundle) return '';
+  const cleanRel = normalizeRel(rel);
+  if (!cleanRel) return bundle;
+  return `${bundle}/${cleanRel}`;
+}
