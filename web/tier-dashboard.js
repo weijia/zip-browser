@@ -50,7 +50,7 @@ import {
   runMigrateDir,
   runReconcileDisk,
 } from './tier-actions.js';
-import { renderTierHtml, tierSidebarHtml, tierBlocks, layoutHtml, renderConfigHtml, configBlocks, configSidebarHtml, esc, when, formatBytes, TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH } from './tier-view.js';
+import { renderTierHtml, tierSidebarHtml, tierBlocks, layoutHtml, renderConfigHtml, configBlocks, configSidebarHtml, esc, when, formatBytes, retireBlockedFilesHtml, TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH } from './tier-view.js';
 import { describeMove, describeMoves } from './tier-placement.js';
 import { recordedVolumesFromDoc, filterEditorOptions } from './tier-storage.js';
 import {
@@ -459,6 +459,13 @@ export function initTierDashboard(options = {}) {
       toggleDirRow(dirToggle);
       return;
     }
+    // 「没进列表」的目录：文件行不预先铺进 DOM，点开这一下才算、才插。
+    const blockedToggle = event.target?.closest?.('[data-action="tier-retire-blocked-toggle"]');
+    if (blockedToggle) {
+      event.preventDefault();
+      toggleBlockedDirRow(blockedToggle);
+      return;
+    }
     const dirAll = event.target?.closest?.('[data-action="tier-dir-all"]');
     if (dirAll) {
       event.preventDefault();
@@ -755,6 +762,31 @@ function toggleDirRow(button) {
 /** 折叠状态按路径记（详见 tier-dom.js）：规则一改行序全变，序号对不上，路径能对上。 */
 function syncDirRows(table) {
   applyDirRows(table, dirState);
+}
+
+/**
+ * 「没进列表」的目录行：第一次点开才把这一目录下的文件行算出来插进表里。
+ *
+ * 上千条 blocked 一次算完再铺进 DOM，既拖慢首屏也没人看得下去；目录行只有几十条，
+ * 先让人看见「哪几个目录、各卡在什么原因」，具体是哪些文件等他点。
+ */
+function toggleBlockedDirRow(button) {
+  const key = button.dataset.dirKey;
+  const dir = String(button.dataset.blockedDir || '');
+  const table = button.closest('table');
+  if (!key || !table) return;
+  const collapsed = button.dataset.collapsed === '1';
+  if (collapsed && button.dataset.loaded !== '1') {
+    const all = Array.isArray(cache?.redundancy?.retireBlocked) ? cache.redundancy.retireBlocked : [];
+    const want = dir.toLowerCase();
+    const rows = all.filter((row) => String(row.absDir || '').toLowerCase() === want);
+    const html = retireBlockedFilesHtml(rows, key);
+    const tr = button.closest('tr');
+    if (html && tr) tr.insertAdjacentHTML('afterend', html);
+    button.dataset.loaded = '1';
+  }
+  dirState.set(key, !collapsed);
+  syncDirRows(table);
 }
 
 /**
@@ -1846,12 +1878,18 @@ async function readRawConfigBestEffort(degraded = []) {
  * 盘没挂载、目录读不到、条目对不上大小，一律 `unknown`——绝不把「读不到」当成「文件没了」，
  * 那会让冗余判断去删一份其实还在的副本。
  */
-async function probeCopyExistence(records, hostInfo, { maxDirs = 300 } = {}) {
+async function probeCopyExistence(records, hostInfo, { maxDirs = 300, degraded = null } = {}) {
   const existence = new Map();
   const letterByVolume = new Map();
   for (const [letter, volumeId] of Object.entries(hostInfo?.volumes || {})) {
     if (volumeId) letterByVolume.set(String(volumeId).replace(/^vol:/i, '').toLowerCase(), letter);
   }
+  // 盘不在就别去 list：读不到容量的卷（没插上 / 没就绪 / 盘符是残留）上面那些副本
+  // 一律「不知道」，一次 `/api/list` 都不发——那几百次必然失败的请求只会拖慢首屏，
+  // 换不来任何信息。没有容量数据可参照时退回老做法（照常核），不误伤。
+  const usage = hostInfo?.volumeUsage && typeof hostInfo.volumeUsage === 'object' ? hostInfo.volumeUsage : null;
+  const usageKnown = Boolean(usage && Object.keys(usage).length > 0);
+  const skipped = new Set();
   const groups = new Map();
   const roots = new Set();
   for (const record of records) {
@@ -1869,6 +1907,11 @@ async function probeCopyExistence(records, hostInfo, { maxDirs = 300 } = {}) {
       else existence.set(record.id, 'unknown');
       continue;
     }
+    if (usageKnown && !usage[letter]) {
+      skipped.add(letter);
+      existence.set(record.id, 'unknown');
+      continue;
+    }
     const abs = `${letter}:\\${TIER_ROOT_DIRNAME}\\${String(record.remotePath).replace(/\//g, '\\')}`;
     const cut = abs.lastIndexOf('\\');
     const dir = cut > 3 ? abs.slice(0, cut) : abs;
@@ -1876,6 +1919,9 @@ async function probeCopyExistence(records, hostInfo, { maxDirs = 300 } = {}) {
     if (!groups.has(key)) groups.set(key, { dir, items: [] });
     groups.get(key).items.push({ id: record.id, name: abs.slice(cut + 1), size: record.size });
     roots.add(`${letter}:\\${TIER_ROOT_DIRNAME}`);
+  }
+  if (skipped.size && Array.isArray(degraded)) {
+    degraded.push(`这些盘这次没读到容量（多半没插上 / 没就绪）：${[...skipped].sort().map((letter) => `${letter}:`).join('、')}——它们上面的副本没有核，一律按「不知道」处理`);
   }
   if (!groups.size) return existence;
   try {
@@ -1996,7 +2042,7 @@ async function waitDataGroupReady({ totalMs = 44000 } = {}) {
   return ready();
 }
 
-async function loadSnapshot({ configOverride = null } = {}) {
+async function loadSnapshot({ configOverride = null, probes = true } = {}) {
   const degraded = [];
   // 与「分层配置」「主机磁盘」两页对齐：刚打开时数据组可能还在连，不等够就会
   // 把「还没连上」画成「缺配置」，整份视图（含冗余/退役）都按空数据算出来。
@@ -2148,9 +2194,9 @@ async function loadSnapshot({ configOverride = null } = {}) {
   degraded.push(...layouts.degraded);
   // 冗余副本要先知道「这一份到底还在不在盘上」，否则账上多一份就会去撤一份真的。
   let redundancyExistence = null;
-  if (copyIndex?.byId instanceof Map) {
+  if (probes && copyIndex?.byId instanceof Map) {
     try {
-      redundancyExistence = await probeCopyExistence([...copyIndex.byId.values()], hostInfo);
+      redundancyExistence = await probeCopyExistence([...copyIndex.byId.values()], hostInfo, { degraded });
     } catch (error) {
       degraded.push(`核对副本是否还在盘上失败：${error?.message || error}（冗余判断只算账面，不给撤）`);
     }
@@ -2159,14 +2205,21 @@ async function loadSnapshot({ configOverride = null } = {}) {
   // 只核候选——先按账面算一遍，拿到「错层原版」那几条的源绝对路径，再去盘上逐个核；
   // 全部 800+ 文件的父目录都 list 一遍又慢又会把服务压住，真需要判断的只有这一小撮。
   let sourceExistence = null;
-  try {
-    const preview = buildView({ rawConfig, files, bundles, copyIndex, shards, hostInfo, netDrives, identity, degraded, layoutByLetter: layouts.byLetter, redundancyExistence, sourceExistence: null });
-    const candidates = preview.redundancy?.retire || [];
-    if (candidates.length) sourceExistence = await probeSourceExistence(candidates);
-  } catch (error) {
-    degraded.push(`核对原版是否还在源盘失败：${error?.message || error}（原版一律按未知处理，不给退役）`);
+  if (probes) {
+    try {
+      const preview = buildView({ rawConfig, files, bundles, copyIndex, shards, hostInfo, netDrives, identity, degraded, layoutByLetter: layouts.byLetter, redundancyExistence, sourceExistence: null });
+      const candidates = preview.redundancy?.retire || [];
+      if (candidates.length) sourceExistence = await probeSourceExistence(candidates);
+    } catch (error) {
+      degraded.push(`核对原版是否还在源盘失败：${error?.message || error}（原版一律按未知处理，不给退役）`);
+    }
+  } else {
+    // 首屏不等这两轮逐目录 list：800+ 文件的账要走几百次 `/api/list`，
+    // 盘一多就是十几秒。页面先按「还没核过」画出来（口径就是「不给按钮」），
+    // 探完再回头补一次——见 `startBackgroundProbes`。
+    degraded.push('副本 / 原版是否还在盘上，正在后台核对：核对完这两块会给按钮');
   }
-  return { rawConfig, files, bundles, copyIndex, shards, hostInfo, netDrives, identity, degraded, layoutByLetter: layouts.byLetter, redundancyExistence, sourceExistence };
+  return { rawConfig, files, bundles, copyIndex, shards, hostInfo, netDrives, identity, degraded, layoutByLetter: layouts.byLetter, redundancyExistence, sourceExistence, probesDone: probes };
 }
 
 export async function renderTierDashboard(options = {}) {
@@ -2178,10 +2231,12 @@ export async function renderTierDashboard(options = {}) {
   }
   if (stage) {
     stage.innerHTML = `<div class="stage-tools tier-tools"><span class="tier-tools-title">分层存储</span><span class="tier-tools-sub">正在读取同步组…</span></div>
-      <div class="stage-scroll tier-scroll"><div class="tier-block"><p class="tier-note">正在读 ufs 快照、标签、副本记录与主机遥测。</p></div></div>`;
+      <div class="stage-scroll tier-scroll"><div class="tier-block"><p class="tier-note">正在读 ufs 快照、标签、副本记录与主机遥测。
+      数据同步组还没连上时，这里最多等 44 秒（连接慢通常是这个原因）；连上后自动往下走。
+      <b>副本 / 原版是否还在盘上</b>要逐个目录核，这几百次核对放到页面出来之后后台做——所以先看到的「不给按钮」是正常的，核完会自己补上。</p></div></div>`;
   }
   if (!loading) {
-    loading = loadSnapshot({ configOverride: options.rawConfig })
+    loading = loadSnapshot({ configOverride: options.rawConfig, probes: false })
       .then((snapshot) => {
         lastSnapshot = snapshot;
         return buildView(snapshot);
@@ -2194,7 +2249,44 @@ export async function renderTierDashboard(options = {}) {
         loading = null;
       });
   }
-  paint(await loading);
+  const view = await loading;
+  paint(view);
+  // 逐目录核对副本与原版在不在盘上，是最慢的一段（几百次 `/api/list`）：
+  // 先让页面用「还没核过」的口径画出来，核对完再补一次，只换变了的块。
+  void startBackgroundProbes();
+  return view;
+}
+
+/** 后台把「副本 / 原版在不在盘上」核一遍，补进快照后重画一次。 */
+let probing = null;
+async function startBackgroundProbes() {
+  let snapshot = lastSnapshot;
+  if (probing || !snapshot || snapshot.probesDone) return;
+  if (!(snapshot.copyIndex?.byId instanceof Map)) return;
+  probing = (async () => {
+    let redundancyExistence = null;
+    try {
+      const notes = [];
+      redundancyExistence = await probeCopyExistence([...snapshot.copyIndex.byId.values()], snapshot.hostInfo, { degraded: notes });
+      if (notes.length) snapshot = { ...snapshot, degraded: [...(snapshot.degraded || []), ...notes] };
+    } catch {
+      redundancyExistence = null;
+    }
+    // 原版只核「错层」那一小撮：先按账面算一遍拿候选路径。
+    let sourceExistence = null;
+    try {
+      const preview = buildView({ ...snapshot, redundancyExistence, sourceExistence: null });
+      const candidates = preview.redundancy?.retire || [];
+      if (candidates.length) sourceExistence = await probeSourceExistence(candidates);
+    } catch {
+      sourceExistence = null;
+    }
+    const next = { ...snapshot, redundancyExistence, sourceExistence, probesDone: true };
+    lastSnapshot = next;
+    cache = buildView(next);
+    // 只换变了的块：整页重画会把滚动位置和刚点开的目录一起丢掉。
+    if (pageMode === 'tier' && !patchStage(cache)) paint(cache);
+  })().finally(() => { probing = null; });
 }
 
 /**

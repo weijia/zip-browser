@@ -542,6 +542,21 @@ export function planRedundancy({
   const skipped = [];
   // 原版该退役：标签要的是别的层，原版所在层一份都不要，而要求层都已达标。
   const retireRows = [];
+  // 「原版本该退役、却没被列出来」的那些：判定链上有五道闸门，任何一道不过都被静默吞掉，
+  // 页面上就只剩「看不到」。这里把每一条卡在哪一道记下来，界面上直接摊开，
+  // 否则只能靠猜是缺 hash 还是某层没凑够。`want-not-zero` 不进来——原版本来就该留在原层，
+  // 那占绝大多数，列出来只会淹掉真正的问题，它单独计数。
+  const blocked = [];
+  let sourceStays = 0;
+  // 「账上有副本、但那份没算进任何层」的摘要：用户看到「Archive 要 2、现 0」时，
+  // 真正想知道的是「我那两份到底被算到哪去了」。有盘符没登记的、网盘没登记的都要说出来。
+  const offTierFacts = (diff) => {
+    const items = asArray(diff?.offTier);
+    const disks = [...new Set(items
+      .map((item) => str(letterOfDisk(item.diskId) || item.letter).replace(/:$/, '').trim())
+      .filter(Boolean))].sort();
+    return { offTierCopies: items.length, offTierDisks: disks };
+  };
   // 目录级退役：`total` / `retirable` 都按**子树**口径数（含子目录里的文件）——
   // 「整棵可退」要求这棵树下每个文件都能退，缺一个就只能逐行点。
   // 先数一遍全部文件（不只候选），候选只统计能点的。
@@ -557,6 +572,20 @@ export function planRedundancy({
     const spec = diff?.spec || {};
     if (diff?.status === 'insufficient' || spec.incomplete) {
       skipped.push({ fileKey: str(diff?.fileKey), reason: '所在 bundle 不完整或缺少 hash，不判断达标' });
+      blocked.push({
+        fileKey: str(diff?.fileKey),
+        name: str(spec.name),
+        rel: str(spec.rel),
+        dir: str(spec.rel).replace(/\\/g, '/').split('/').slice(0, -1).join('/'),
+        bundleId: str(spec.bundleId),
+        bundleRel: bundleRelOf(str(spec.bundleId)),
+        tier: str(asArray(diff?.placed).find((item) => item?.source === true)?.tier),
+        path: str(spec.sourcePath),
+        absDir: absDirOfPath(str(spec.sourcePath)),
+        size: num(spec.size, 0),
+        reason: 'bundle-incomplete-or-no-hash',
+        ...offTierFacts(diff),
+      });
       continue;
     }
     const wantByTier = new Map();
@@ -739,12 +768,61 @@ export function planRedundancy({
       const srcTier = str(srcItem.tier);
       const srcWant = num(wantByTier.get(srcTier)?.count, 0);
       const wantedLayers = perTier.filter((entry) => num(entry.wanted.count, 0) > 0);
-      const everyWantMet = wantedLayers.every((entry) => entry.have >= num(entry.wanted.count, 0));
+      const unmet = wantedLayers
+        .filter((entry) => entry.have < num(entry.wanted.count, 0))
+        .map((entry) => ({
+          tier: entry.tier,
+          want: num(entry.wanted.count, 0),
+          have: entry.have,
+          offsite: entry.wanted.offsite === true,
+        }));
+      const everyWantMet = unmet.length === 0;
       const srcState = sourceExistence instanceof Map
         ? (sourceExistence.get(str(diff?.fileKey)) || 'unknown')
         : 'unknown';
       const letter = letterOfDisk(srcItem.diskId);
       const sourcePath = str(spec.sourcePath);
+      // 五道闸门按顺序判：原版所在层还要份数 → 正常文件（不进 blocked，只计数）；
+      // 否则一路记下第一个没过的闸门，界面按它分组说明。
+      if (srcWant !== 0) {
+        sourceStays += 1;
+      } else {
+        const gate = !wantedLayers.length ? 'no-requirement'
+          : !everyWantMet ? 'layers-not-met'
+            : !letter ? 'no-letter'
+              : !sourcePath ? 'no-source-path'
+                : '';
+        if (gate) {
+          blocked.push({
+            fileKey: str(diff?.fileKey),
+            name: str(spec.name),
+            rel: str(spec.rel),
+            dir: str(spec.rel).replace(/\\/g, '/').split('/').slice(0, -1).join('/'),
+            bundleId: str(spec.bundleId),
+            bundleRel: bundleRelOf(str(spec.bundleId)),
+            tier: srcTier,
+            letter,
+            path: sourcePath,
+            absDir: absDirOfPath(sourcePath),
+            size: num(spec.size, 0),
+            reason: gate,
+            want: srcWant,
+            unmet,
+            // 这个文件的「要几份 / 现几份」按层全摊开：只写缺口的话，用户看不到
+            // 那两份副本其实被算在别的层（或者根本没算进层）。
+            tierState: perTier
+              .filter((entry) => num(entry.wanted.count, 0) > 0 || entry.have > 0)
+              .map((entry) => ({
+                tier: entry.tier,
+                want: num(entry.wanted.count, 0),
+                have: entry.have,
+                offsite: entry.wanted.offsite === true,
+              })),
+            ...offTierFacts(diff),
+            rulePath: asArray(spec.rulePath).map(str),
+          });
+        }
+      }
       if (srcWant === 0 && wantedLayers.length > 0 && everyWantMet && letter && sourcePath) {
         // 记录里的 contentHash 入库时已去前缀，bundle 的 hash 可能带 `sha256:`——比较前统一裸小写十六进制。
         const bareHash = (value) => str(value).trim().replace(/^sha256:/i, '').toLowerCase();
@@ -810,6 +888,27 @@ export function planRedundancy({
           }
         }
       }
+    } else if (asArray(diff?.placed).length) {
+      // 有副本记录、却连原版都没认出来：源不在任何登记盘上（卷没登记层 / 记录里的
+      // targetId 折算不出层）。这种也永远进不了退役区，得说出来。
+      blocked.push({
+        fileKey: str(diff?.fileKey),
+        name: str(spec.name),
+        rel: str(spec.rel),
+        dir: str(spec.rel).replace(/\\/g, '/').split('/').slice(0, -1).join('/'),
+        bundleId: str(spec.bundleId),
+        bundleRel: bundleRelOf(str(spec.bundleId)),
+        tier: '',
+        letter: '',
+        path: str(spec.sourcePath),
+        absDir: absDirOfPath(str(spec.sourcePath)),
+        size: num(spec.size, 0),
+        reason: 'no-source-item',
+        want: 0,
+        unmet: [],
+        ...offTierFacts(diff),
+        rulePath: asArray(spec.rulePath).map(str),
+      });
     }
 
     const tierPlans = [];
@@ -1046,6 +1145,46 @@ export function planRedundancy({
     };
   }).sort((a, b) => a.dir.localeCompare(b.dir));
 
+  // 「没进列表」的那些也按目录收拢：可能上千条，页面先只出目录行，
+  // 文件行等用户点开某一行再取（`retireBlocked` 里原样留着）。
+  const blockedDirAgg = new Map();
+  for (const row of blocked) {
+    const chain = retireDirChain(row.path, row.bundleId, row.rel);
+    if (!chain.length) {
+      const key = 'b:';
+      if (!blockedDirAgg.has(key)) {
+        blockedDirAgg.set(key, { key, dir: '', depth: 0, letter: '', tier: '', total: 0, bytes: 0, byReason: {} });
+      }
+      const agg = blockedDirAgg.get(key);
+      agg.total += 1;
+      agg.bytes += num(row.size, 0);
+      agg.byReason[row.reason] = (agg.byReason[row.reason] || 0) + 1;
+      continue;
+    }
+    for (const node of chain) {
+      const key = `b:${node.key}`;
+      if (!blockedDirAgg.has(key)) {
+        blockedDirAgg.set(key, {
+          key,
+          dir: node.abs,
+          depth: node.depth,
+          letter: str(row.letter),
+          tier: str(row.tier),
+          total: 0,
+          bytes: 0,
+          byReason: {},
+        });
+      }
+      const agg = blockedDirAgg.get(key);
+      agg.total += 1;
+      agg.bytes += num(row.size, 0);
+      agg.byReason[row.reason] = (agg.byReason[row.reason] || 0) + 1;
+      if (!agg.letter && row.letter) agg.letter = str(row.letter);
+      if (!agg.tier && row.tier) agg.tier = str(row.tier);
+    }
+  }
+  const retireBlockedDirs = [...blockedDirAgg.values()].sort((a, b) => a.dir.localeCompare(b.dir));
+
   return {
     rows: surface,
     held,
@@ -1059,6 +1198,16 @@ export function planRedundancy({
     // 原版该退役：错层、且要求层已达标。hash 对得上的才给按钮。
     retire: retireRows,
     retireDirs,
+    // 本该退役却没进列表的（缺 hash / 某层没凑够 / 认不出原版…），按原因分组给界面摊开。
+    retireBlocked: blocked,
+    // 同一批按目录收拢：页面只画这几十行，文件行点开才算。
+    retireBlockedDirs,
+    retireBlockedByReason: blocked.reduce((acc, row) => {
+      acc[row.reason] = (acc[row.reason] || 0) + 1;
+      return acc;
+    }, {}),
+    // 原版本来就该留在它那一层（want>0）——正常文件，只计数不列举。
+    retireSourceStays: sourceStays,
     retireFiles: retireRows.filter((row) => row.retirable).length,
     retireBytes: retireRows.filter((row) => row.retirable).reduce((sum, row) => sum + row.size, 0),
     actionableFiles: actionable.length,
@@ -1090,6 +1239,13 @@ function bundleRelOf(bundleId) {
  * `bundleRel` 的各段 + `rel` 去掉文件名后的各段；从 `sourcePath` 倒推每级的绝对路径。
  * 停在 bundle 根，不往上爬到 `C:\Users\vivia\Documents`——那几层是用户的，不是这次要处置的对象。
  */
+/** 源文件的父目录（绝对路径）。盘符根 / 认不出就给空串。 */
+function absDirOfPath(sourcePath) {
+  const full = str(sourcePath).replace(/\//g, '\\');
+  const cut = full.lastIndexOf('\\');
+  return cut > 2 ? full.slice(0, cut) : '';
+}
+
 export function retireDirChain(sourcePath, bundleId, rel) {
   const full = str(sourcePath).replace(/\//g, '\\');
   const cut = full.lastIndexOf('\\');

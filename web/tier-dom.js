@@ -28,7 +28,9 @@ export function createDirState() {
 export function syncDirRows(table, dirState) {
   if (!table) return;
   const toggles = new Map();
-  for (const toggle of table.querySelectorAll('[data-action="tier-dir-toggle"]')) {
+  // 「原版该退役」那张表用 tier-dir-toggle；「没进列表」的目录行用 tier-retire-blocked-toggle
+  // （它还要负责点开时才生成文件行）。折叠语义一样，这里一并收进来。
+  for (const toggle of table.querySelectorAll('[data-action="tier-dir-toggle"], [data-action="tier-retire-blocked-toggle"]')) {
     const key = toggle.dataset.dirKey;
     if (!key) continue;
     toggles.set(key, toggle);

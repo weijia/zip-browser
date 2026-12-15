@@ -1012,7 +1012,8 @@ export function redundancyHtml(view) {
 export function retireHtml(view) {
   const plan = view?.redundancy || {};
   const rows = Array.isArray(plan.retire) ? plan.retire : [];
-  if (!rows.length) return '';
+  const blockedRows = Array.isArray(plan.retireBlocked) ? plan.retireBlocked : [];
+  if (!rows.length && !blockedRows.length) return '';
   const ready = rows.filter((row) => row.retirable === true || (row.retirable == null && row.hashOk));
   const dirs = Array.isArray(plan.retireDirs) ? plan.retireDirs : [];
   const blockedNote = (row) => {
@@ -1127,17 +1128,188 @@ export function retireHtml(view) {
     : '';
 
   return `<div class="tier-block" data-tier-block="retire">
-    <div class="tier-block-title">原版该退役 <span class="tier-count">${ready.length} 个可退役${rows.length > ready.length ? ` · ${rows.length - ready.length} 个还点不了` : ''} · ${esc(formatBytes(Number(plan.retireBytes) || 0))}</span></div>
+    <div class="tier-block-title">原版该退役 <span class="tier-count">${ready.length} 个可退役${rows.length > ready.length ? ` · ${rows.length - ready.length} 个还点不了` : ''}${blockedRows.length ? ` · 另有 ${blockedRows.length} 个没进列表` : ''} · ${esc(formatBytes(Number(plan.retireBytes) || 0))}</span></div>
     ${bulkBar}
-    <p class="tier-note">这些文件<b>标签要的是别的层</b>（例如 <code>Archive×2</code>），要求层已经<b>全部达标、且异地满足</b>——所以源盘上的原版是一份<b>错层</b>的实体：<b>删掉它，归档层的份数一份都不会少</b>。
+    ${rows.length ? `<p class="tier-note">这些文件<b>标签要的是别的层</b>（例如 <code>Archive×2</code>），要求层已经<b>全部达标、且异地满足</b>——所以源盘上的原版是一份<b>错层</b>的实体：<b>删掉它，归档层的份数一份都不会少</b>。
     退役 = 把源文件送进<b>回收站</b>（可还原），不复制、不搬、不改副本记录；只有 bundle 里记了 hash、且与副本记录的 hash 对得上的才给按钮。
     <b>整棵</b>按钮只在这棵树里每个文件都能退时才出现，点完会把腾空的目录一并摘掉。</p>
     <div class="tier-table-wrap"><table class="tier-table">
       <thead><tr><th>目录 / 文件</th><th class="num">体积</th><th>原版在哪</th><th>操作</th></tr></thead>
       <tbody>${body.join('')}</tbody>
+    </table></div>` : ''}
+    ${blockedSection(blockedRows, plan)}
+  </div>`;
+}
+
+/** 原版该退役的六道闸门：把「没进列表」的原因摊开，不然页面上只剩「看不到」。 */
+const RETIRE_BLOCKED_TEXT = {
+  'bundle-incomplete-or-no-hash': ['缺 hash，没法判达标', 'bundle 不完整或这个文件没 hash，整条进不了达标判定——先去 UFS 里把 hash 补齐'],
+  'layers-not-met': ['要求层还没凑够', '规则要的那几层还有缺口，原版现在删不得'],
+  'no-requirement': ['规则没对它提层要求', '命中的是索引类规则（例如 keep:index-only），不谈副本数'],
+  'no-letter': ['算不出原版在哪块盘', '卷没登记到任何一层，盘符也就无从取'],
+  'no-source-path': ['拼不出原版路径', '规则里没有 sourcePath，核不了源文件'],
+  'no-source-item': ['没认出原版在哪', '有副本记录，但原版不在任何登记了层的盘上'],
+};
+
+/** 目录行上的短原因名：一行要放三四种原因，长名字塞不下。 */
+const RETIRE_BLOCKED_SHORT = {
+  'bundle-incomplete-or-no-hash': '缺 hash',
+  'layers-not-met': '要求层没凑够',
+  'no-requirement': '规则没提要求',
+  'no-letter': '算不出盘符',
+  'no-source-path': '拼不出路径',
+  'no-source-item': '认不出原版',
+};
+
+function blockedReasonSummary(byReason) {
+  return Object.entries(byReason || {})
+    .sort((a, b) => b[1] - a[1])
+    .map(([reason, count]) => `${RETIRE_BLOCKED_SHORT[reason] || reason} ${count}`)
+    .join(' · ');
+}
+
+/** 单个文件「卡在哪」的明细：层级缺口写清要几份、现几份，再有规则路径可对照。 */
+function blockedRowDetail(row) {
+  const parts = [];
+  if (String(row.reason) === 'layers-not-met') {
+    // 有 tierState 就按层全摊（含「别的层现几份」），否则退回只报缺口。
+    const states = Array.isArray(row.tierState) && row.tierState.length
+      ? row.tierState
+      : (Array.isArray(row.unmet) ? row.unmet : []);
+    for (const state of states) {
+      const want = Number(state.want) || 0;
+      const have = Number(state.have) || 0;
+      const offsite = state.offsite === true ? '（含异地）' : '';
+      // 该层不要求份数、却有实物：写成「不要求、现几份」，别让人以为「要 0 份」是个缺口。
+      parts.push(want > 0
+        ? `${esc(String(state.tier || '?'))} 要 ${want} 份、现 ${have} 份${offsite}`
+        : `${esc(String(state.tier || '?'))} 不要求、现 ${have} 份`);
+    }
+  }
+  // 账上有副本、却没算进份数：不说这一句，用户只会觉得「我明明有两份」。
+  if (Number(row.offTierCopies) > 0) {
+    const disks = (Array.isArray(row.offTierDisks) ? row.offTierDisks : [])
+      .map((letter) => `${esc(String(letter))}:`)
+      .join('、');
+    parts.push(`另有 ${Number(row.offTierCopies)} 份副本记在 ${disks || '没有盘符的目标'} 上，${disks ? '这几块盘' : '那个目标'}没登记进任何层，所以不算份数`);
+  }
+  if (row.tier) parts.push(`原版在 ${esc(String(row.tier))}`);
+  if (row.letter) parts.push(`${esc(String(row.letter))}:`);
+  const rules = Array.isArray(row.rulePath) ? row.rulePath.filter(Boolean) : [];
+  if (rules.length) parts.push(esc(rules.join(' · ')));
+  return parts.join(' · ');
+}
+
+/**
+ * 一个目录下的「没进列表」文件行。
+ *
+ * 单独导出：目录行先只算这几十行，文件行等用户点开那一个目录才生成——
+ * 上千条 blocked 一次铺进 DOM，既慢又没人看得下去。
+ */
+export function retireBlockedFilesHtml(rows, parentKey) {
+  const key = esc(String(parentKey || ''));
+  return (Array.isArray(rows) ? rows : []).map((row) => {
+    const abs = String(row.path || '');
+    const letter = String(row.letter || '');
+    const size = Number(row.size) || 0;
+    const [title] = RETIRE_BLOCKED_TEXT[String(row.reason)] || [String(row.reason || '')];
+    return `<tr data-parent-key="${key}">
+      <td class="tier-file" title="${esc(abs)}" style="padding-left:32px">${esc(String(row.name || row.rel || row.fileKey || '?'))}<span class="tier-dir-sub">${esc(String(row.tier || '未登记层'))} · ${esc(formatBytes(size))}</span></td>
+      <td class="num">${esc(formatBytes(size))}</td>
+      <td class="mono">${letter ? `${esc(letter)}:` : '—'}<span class="tier-path-mini" title="${esc(abs)}">${esc(abs)}</span></td>
+      <td class="tier-reason"><span class="tier-blocked">${esc(title)}</span> ${blockedRowDetail(row)}</td>
+    </tr>`;
+  }).join('');
+}
+
+function blockedSection(rows, plan) {
+  if (!Array.isArray(rows) || !rows.length) return '';
+  const stays = Number(plan?.retireSourceStays) || 0;
+  const head = `<p class="tier-note">下面这些<b>本该按「原版该退役」处理、却没进上表</b>：判定链上有一条没过。${stays ? `另有 ${stays} 个原版本来就在需要它的那一层，不属退役范围。` : ''}</p>`;
+  const dirs = Array.isArray(plan?.retireBlockedDirs) ? plan.retireBlockedDirs : [];
+
+  // 没有目录聚合（旧快照 / 手工拼的 view）时退回平铺，块不能因为缺一个字段就整块消失。
+  if (!dirs.length) {
+    const groups = new Map();
+    for (const row of rows) {
+      const key = String(row.reason || 'unknown');
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(row);
+    }
+    const blocks = [...groups.entries()]
+      .sort((a, b) => b[1].length - a[1].length)
+      .map(([reason, list]) => {
+        const [title, hint] = RETIRE_BLOCKED_TEXT[reason] || [reason, ''];
+        const shown = list.slice(0, 200);
+        const more = list.length - shown.length;
+        return `<details class="tier-note"${rows.length <= 8 ? ' open' : ''}>
+        <summary><b>${esc(title)}</b> · ${list.length} 个${hint ? ` <span class="tier-dir-sub">${esc(hint)}</span>` : ''}</summary>
+        <ul>${shown.map((row) => `<li>${esc(String(row.name || row.rel || row.fileKey || '?'))} <span class="tier-dir-sub">${blockedRowDetail(row)}</span></li>`).join('')}
+        ${more > 0 ? `<li class="tier-dir-sub">…还有 ${more} 个没列出来</li>` : ''}</ul>
+      </details>`;
+      })
+      .join('');
+    return `<div class="tier-retire-blocked">${head}${blocks}</div>`;
+  }
+
+  // 目录树：和「原版该退役」那张表一个样子（目录行 + 缩进的文件行），
+  // 但文件行这里先不生成，点开目录才取。
+  const known = new Set(dirs.map((dir) => String(dir.key)));
+  const children = new Map();
+  const roots = [];
+  for (const dir of dirs) {
+    const key = String(dir.key);
+    const cut = String(dir.dir).lastIndexOf('\\');
+    const parentKey = cut > 0 ? `b:${String(dir.dir).slice(0, cut).toLowerCase()}` : '';
+    if (parentKey && known.has(parentKey)) {
+      if (!children.has(parentKey)) children.set(parentKey, []);
+      children.get(parentKey).push(dir);
+    } else {
+      roots.push(dir);
+    }
+  }
+
+  const dirRow = (dir, depth) => {
+    const key = String(dir.key);
+    const abs = String(dir.dir || '');
+    const label = abs ? abs.split('\\').pop() : '(认不出目录)';
+    const total = Number(dir.total) || 0;
+    const bytes = Number(dir.bytes) || 0;
+    const letter = String(dir.letter || '');
+    const reasons = blockedReasonSummary(dir.byReason);
+    const cut = abs.lastIndexOf('\\');
+    const candidate = cut > 0 ? `b:${abs.slice(0, cut).toLowerCase()}` : '';
+    const parentKey = known.has(candidate) ? candidate : '';
+    return `<tr class="tier-dir-row" data-dir-key="${esc(key)}" data-parent-key="${esc(parentKey)}">
+      <td class="tier-file" title="${esc(abs)}" style="padding-left:${8 + depth * 18}px">
+        <button type="button" class="tier-dir-toggle collapsed" data-action="tier-retire-blocked-toggle"
+          data-dir-key="${esc(key)}" data-blocked-dir="${esc(abs)}" data-collapsed="1" aria-expanded="false"
+          title="点开才把这些文件逐个算出来（不一次铺满整页）">▾</button>
+        <b>${esc(label)}</b>
+        <span class="tier-dir-meta">${total} 个 · ${esc(formatBytes(bytes))}</span>
+      </td>
+      <td class="num">${esc(formatBytes(bytes))}</td>
+      <td class="mono">${letter ? `${esc(letter)}:` : '—'}</td>
+      <td class="tier-reason">${esc(reasons || '—')}<span class="tier-dir-sub">点开看每个文件</span></td>
+    </tr>`;
+  };
+
+  const body = [];
+  const walk = (dir, depth) => {
+    body.push(dirRow(dir, depth));
+    for (const child of children.get(String(dir.key)) || []) walk(child, depth + 1);
+  };
+  for (const dir of roots) walk(dir, 0);
+
+  return `<div class="tier-retire-blocked">
+    ${head}
+    <div class="tier-table-wrap"><table class="tier-table">
+      <thead><tr><th>目录 / 文件</th><th class="num">体积</th><th>原版在哪</th><th>为什么没进列表</th></tr></thead>
+      <tbody>${body.join('')}</tbody>
     </table></div>
   </div>`;
 }
+
 
 
 /**
