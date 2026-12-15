@@ -16,6 +16,28 @@ const YEAR_RE = /^\d{4}$/;
 const MONTH_RE = /^\d{2}$/;
 const JSON_RE = /\.json$/i;
 
+/**
+ * 固定窗口并发：同时在飞的调用数不超过 limit，结果按入参顺序返回。
+ *
+ * 单独导出是因为「一串小读串行跑」是本模块之外也反复踩到的坑（ufs 扫描一个 bundle
+ * 一个 bundle 地读）。实测同一批读，串行 100 秒级、6 并发降到 20 秒级。
+ */
+export async function runWithLimit(items, fn, limit = DEFAULT_LIMIT) {
+  const list = Array.isArray(items) ? items : [];
+  const out = new Array(list.length);
+  let cursor = 0;
+  const workerCount = Math.max(1, Math.min(Number(limit) || 1, list.length));
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (cursor < list.length) {
+      const index = cursor;
+      cursor += 1;
+      out[index] = await fn(list[index], index);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
+
 /** 与 `tags-sharded.js` 同一口径：先片名、同名片名再按路径。 */
 const byShardName = (a, b) => a.name.localeCompare(b.name) || a.path.localeCompare(b.path);
 
@@ -83,21 +105,9 @@ export function createShardStore({ connected, listTtlMs, limit = DEFAULT_LIMIT, 
     return path;
   }
 
-  /** 固定窗口并发：同时在飞的调用数不超过 limit。 */
+  /** 固定窗口并发：同时在飞的调用数不超过 limit（与导出的 runWithLimit 同一实现）。 */
   async function mapLimit(items, fn) {
-    const list = Array.isArray(items) ? items : [];
-    const out = new Array(list.length);
-    let cursor = 0;
-    const workerCount = Math.max(1, Math.min(limit, list.length));
-    const workers = Array.from({ length: workerCount }, async () => {
-      while (cursor < list.length) {
-        const index = cursor;
-        cursor += 1;
-        out[index] = await fn(list[index], index);
-      }
-    });
-    await Promise.all(workers);
-    return out;
+    return runWithLimit(items, fn, limit);
   }
 
   /** 读一片：坏 JSON / 非对象一律返回 null，调用方不用 try。 */

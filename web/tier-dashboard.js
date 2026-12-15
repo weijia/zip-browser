@@ -8,6 +8,7 @@
 
 import { getDataGroupFs, getConnectedFs, waitForDataGroupFs } from './manifest-sync.js';
 import { listBundleYears, listBundles, readBundle } from './ufs-store.js';
+import { runWithLimit } from './sharded-store.js';
 import { loadUfsVolumeStats } from './ufs-volume-stats.js';
 import { collectVolumeCopyStats } from './copies-volume-stats.js';
 import { readUfsTags } from './tags-sharded.js';
@@ -2031,6 +2032,40 @@ async function probeSourceExistence(rows, { maxDirs = 300 } = {}) {
  * 而且第一次评估之后不会再自己重算。这里按 4/4/8/12/16 秒多等几轮，
  * 一旦就绪立刻往下走；实在等不到才降级（届时的告警会说是「未就绪」而不是「没有配置」）。
  */
+/**
+ * ufs 扫描的并发窗口。
+ *
+ * 每个 bundle = 一次整份读 + 一次 tags 读；串行 116 份在冷路径上要一百多秒。
+ * 取 4 而不是 6：tags 读自己还会走分片 store（内部也是 6 并发），两层相乘会同时
+ * 打出 24 个请求，本地 IndexedDB 上反而更慢。
+ */
+const UFS_READ_LIMIT = 4;
+
+/**
+ * 计时探针：只打 `performance.mark`，不改任何行为。
+ *
+ * 用途：页面到底把时间花在哪一段（等数据组 / 扫 ufs / 读副本 / 取主机信息），
+ * 只有分段 mark 能回答；在控制台或工具里读
+ * `performance.getEntriesByName('zb:tier:…')` 即可。
+ * 计时 API 不可用时静默跳过，不影响主流程。
+ */
+function mark(name) {
+  try {
+    performance.mark(name);
+  } catch {
+    /* 计时不可用（极老环境）时忽略 */
+  }
+}
+
+/** 带明细的探针：detail 会挂在 `performance.getEntriesByName(name)[0].detail`。 */
+function note(name, detail) {
+  try {
+    performance.mark(name, { detail });
+  } catch {
+    /* 同上 */
+  }
+}
+
 async function waitDataGroupReady({ totalMs = 44000 } = {}) {
   const ready = () => Boolean(getConnectedFs()?.fp && getDataGroupFs());
   if (ready()) return true;
@@ -2045,9 +2080,11 @@ async function waitDataGroupReady({ totalMs = 44000 } = {}) {
 
 async function loadSnapshot({ configOverride = null, probes = true } = {}) {
   const degraded = [];
+  mark('zb:tier:load-start');
   // 与「分层配置」「主机磁盘」两页对齐：刚打开时数据组可能还在连，不等够就会
   // 把「还没连上」画成「缺配置」，整份视图（含冗余/退役）都按空数据算出来。
   await waitDataGroupReady();
+  mark('zb:tier:group-ready');
   const connected = getConnectedFs();
   const fs = getDataGroupFs();
 
@@ -2063,19 +2100,43 @@ async function loadSnapshot({ configOverride = null, probes = true } = {}) {
 
   const files = [];
   const bundles = [];
+  let yearCount = 0;
+  let bundleCount = 0;
+  // 分段计时：只统计，不改流程。用来回答「ufs 这段到底耗在哪一步」。
+  const ufsCost = { listYears: 0, listBundles: 0, readHead: 0, readBundle: 0, readTags: 0 };
+  const lap = (key, t0) => {
+    ufsCost[key] += Date.now() - t0;
+  };
   if (!fs) {
     degraded.push('数据同步组文件系统未就绪，读不到 ufs 快照');
   } else {
     try {
-      for (const row of await listBundleYears(fs)) {
-        const listed = await listBundles(fs, row.year);
-        for (const bundle of listed.bundles || []) {
-          const read = await readBundle(fs, bundle.bundlePath).catch(() => null);
-          if (!read?.meta) {
-            degraded.push(`bundle 读不出来：${bundle.bundlePath || bundle.id}`);
-            continue;
+      let t = Date.now();
+      const years = await listBundleYears(fs);
+      lap('listYears', t);
+      for (const row of years) {
+        yearCount += 1;
+        t = Date.now();
+        // `full: true`：整份只读一遍就同时拿到 meta 与 nodes，不再「先读头、再整读」。
+        const listed = await listBundles(fs, row.year, { full: true });
+        lap('listBundles', t);
+        // 一个 bundle 一次读 + 一次 tags 读，串行跑 116 份是两位数分钟级的来源。
+        // 用固定窗口并发（与 copies 分片读同一个实现），结果按 bundle 顺序摊平，
+        // 保证 files/bundles 的输出顺序与串行版一致。
+        const perBundle = await runWithLimit(listed.bundles || [], async (bundle) => {
+          let read = null;
+          if (Array.isArray(bundle.nodes)) {
+            read = { meta: bundle, nodes: bundle.nodes };
+          } else {
+            const started = Date.now();
+            read = await readBundle(fs, bundle.bundlePath).catch(() => null);
+            lap('readBundle', started);
           }
+          if (!read?.meta) return null;
+          const tagsStarted = Date.now();
           const tags = connected?.fp ? await readUfsTags(connected, read.meta.id).catch(() => new Map()) : new Map();
+          lap('readTags', tagsStarted);
+          const rows = [];
           let count = 0;
           for (const node of read.nodes || []) {
             if (node?.type !== 'file') continue;
@@ -2084,7 +2145,7 @@ async function loadSnapshot({ configOverride = null, probes = true } = {}) {
             const fileKey = fileKeyFromSource(read.meta?.source || {}, rel);
             if (!fileKey) continue;
             const hash = String(node.hash || '');
-            files.push({
+            rows.push({
               fileKey,
               name: rel.split('/').pop() || rel,
               size: Number(node.size) || 0,
@@ -2100,7 +2161,20 @@ async function loadSnapshot({ configOverride = null, probes = true } = {}) {
               tags: resolveNodeTags(rel, tags),
             });
           }
-          bundles.push({ id: read.meta.id, files: count, partial: read.meta?.summary?.partial === true });
+          return {
+            rows,
+            bundle: { id: read.meta.id, files: count, partial: read.meta?.summary?.partial === true },
+          };
+        }, UFS_READ_LIMIT);
+        for (const entry of perBundle) {
+          if (!entry) {
+            bundleCount += 1;
+            degraded.push('bundle 读不出来（已跳过）');
+            continue;
+          }
+          bundleCount += 1;
+          for (const row of entry.rows) files.push(row);
+          bundles.push(entry.bundle);
         }
       }
     } catch (error) {
@@ -2108,6 +2182,8 @@ async function loadSnapshot({ configOverride = null, probes = true } = {}) {
     }
   }
 
+  note('zb:tier:ufs-detail', { years: yearCount, bundles: bundleCount, files: files.length, cost: ufsCost });
+  mark('zb:tier:ufs-done');
   let copyIndex = null;
   let shards = null;
   // 完全没连上数据组时保持 null（视图会显示「副本事实缺失」），
@@ -2135,6 +2211,11 @@ async function loadSnapshot({ configOverride = null, probes = true } = {}) {
     }
   }
 
+  note('zb:tier:copies-detail', {
+    records: copyIndex?.byId instanceof Map ? copyIndex.byId.size : null,
+    sources: Array.isArray(copyIndex?.sources) ? copyIndex.sources.length : null,
+  });
+  mark('zb:tier:copies-done');
   let hostInfo = null;
   let netDrives = [];
   if (typeof hooks.api === 'function') {
@@ -2251,6 +2332,7 @@ export async function renderTierDashboard(options = {}) {
       });
   }
   const view = await loading;
+  mark('zb:tier:view-done');
   paint(view);
   // 逐目录核对副本与原版在不在盘上，是最慢的一段（几百次 `/api/list`）：
   // 先让页面用「还没核过」的口径画出来，核对完再补一次，只换变了的块。

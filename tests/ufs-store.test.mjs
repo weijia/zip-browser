@@ -244,8 +244,43 @@ test('listBundles/listBundleYears：年份目录只放 bundle，不再按 mtime 
   assert.deepEqual(years, [{ year: '2026', bundles: 1, legacy: 0 }]);
 });
 
-test('archiveYearOf：文件按创建年，目录按加入年，创建时间缺失逐级退回', () => {
-  const added = new Date(2026, 11, 7).getTime();
+test('listBundles({full:true})：每个 bundle 只读一遍，直接带回 nodes', async () => {
+  const fs = memoryFs();
+  const now = new Date(2026, 10, 25, 10, 0, 0).getTime();
+  const entry = mod.makeEntry({
+    name: 'mixed',
+    type: 'dir',
+    source: { kind: 'volume', volumeId: 'vol-1', rel: 'mixed' },
+    addedAt: now,
+  }, now);
+  const written = await mod.writeBundle(fs, entry, [
+    { type: 'dir', rel: '', name: 'mixed' },
+    { type: 'file', rel: 'a.pdf', name: 'a.pdf', size: 1, mtime: now, hash: 'sha256:a' },
+  ], { now, random: 0.3, summary: { dirs: 1, files: 1, size: 1, partial: false, hashFailed: 0 } });
+
+  // 数每个路径被 readFile 了几次：这正是「冷路径每次读约 200 ms」的成本来源。
+  const reads = new Map();
+  const readFileOnce = fs.promises.readFile;
+  fs.promises.readFile = async (path) => {
+    reads.set(path, (reads.get(path) || 0) + 1);
+    return readFileOnce(path);
+  };
+
+  const full = await mod.listBundles(fs, 2026, { full: true });
+  assert.equal(full.bundles.length, 1);
+  assert.equal(reads.get(written.path), 1, '整份只读一遍');
+  assert.ok(Array.isArray(full.bundles[0].nodes), 'nodes 随 bundle 一起返回');
+  assert.equal(full.bundles[0].nodes.filter((n) => n.type === 'file').length, 1);
+
+  // 默认（只列清单）不返回 nodes，仍然只读文件头。
+  reads.clear();
+  const head = await mod.listBundles(fs, 2026);
+  assert.equal(head.bundles.length, 1);
+  assert.equal(head.bundles[0].nodes, undefined);
+  assert.equal(reads.get(written.path), 1);
+});
+
+test('archiveYearOf：文件按创建年，目录按加入年，创建时间缺失逐级退回', () => {  const added = new Date(2026, 11, 7).getTime();
   const file = { type: 'file', addedAt: added, mtime: new Date(2020, 4, 1).getTime() };
   assert.equal(mod.archiveYearOf(file, new Date(2019, 0, 1).getTime()), 2019);
   assert.equal(mod.archiveYearOf(file, null), 2020);

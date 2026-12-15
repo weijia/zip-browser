@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createShardStore, shardStoreFor } from '../web/sharded-store.js';
+import { createShardStore, runWithLimit, shardStoreFor } from '../web/sharded-store.js';
 import { appendCopyRecords, makeCopyRecord, readCopyRecords } from '../web/copy-store.js';
 
 /** 假 fs：路径即 key，readdir 只返回直接子项，所有调用都计数。 */
@@ -114,8 +114,22 @@ test('同时在飞的请求数不超过上限', async () => {
   assert.ok(peak > 1, `峰值 ${peak} 说明没有并发`);
 });
 
-test('同一个 connected 拿到同一个 store，不同 connected 互相隔离', () => {
-  const a = fakeConnected().connected;
+test('runWithLimit：跨模块复用同一并发实现，结果按入参顺序', async () => {
+  let inFlight = 0;
+  let peak = 0;
+  const out = await runWithLimit([1, 2, 3, 4, 5, 6, 7], async (n) => {
+    inFlight++;
+    peak = Math.max(peak, inFlight);
+    await new Promise((r) => setTimeout(r, 3));
+    inFlight--;
+    return n * 2;
+  }, 3);
+  assert.deepEqual(out, [2, 4, 6, 8, 10, 12, 14], '顺序与入参一致');
+  assert.ok(peak <= 3, `峰值 ${peak} 超过上限 3`);
+  assert.ok(peak > 1, `峰值 ${peak} 说明没有并发`);
+});
+
+test('同一个 connected 拿到同一个 store，不同 connected 互相隔离', () => {  const a = fakeConnected().connected;
   const b = fakeConnected().connected;
   assert.equal(shardStoreFor(a), shardStoreFor(a));
   assert.notEqual(shardStoreFor(a), shardStoreFor(b));

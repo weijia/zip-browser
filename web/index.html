@@ -1,6 +1,23 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
+<script>performance.mark('zb:boot');</script>
+<script>
+// 长任务探针：只记录「主线程被独占 ≥50ms」的片段，用来区分「在等 IO」和「在算」。
+// 读法：控制台 `__zbLong` —— [开始毫秒, 持续毫秒] 的数组。
+window.__zbLong = [];
+(function () {
+  try {
+    new PerformanceObserver(function (list) {
+      list.getEntries().forEach(function (entry) {
+        window.__zbLong.push([Math.round(entry.startTime), Math.round(entry.duration)]);
+      });
+    }).observe({ entryTypes: ['longtask'] });
+  } catch (e) { /* 不支持 longtask 的环境忽略 */ }
+})();
+</script>
+<!-- 首屏性能探针：默认不生效，URL 加 ?probe=1 或 ?idbprobe=1 才开（见 perf-probe.js）。 -->
+<script src="perf-probe.js"></script>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>文件浏览器</title>

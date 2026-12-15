@@ -42,8 +42,36 @@ const LAST_KEY = 'zip-browser:manifest-last';
 const SCAN_BASES_KEY = 'zip-browser:scan-shard-bases';
 const FILE_LIST_PATHS_KEY = 'zip-browser:file-list-paths';
 const DATA_GROUP_KEY = 'zip-browser:data-group-id';
+// 上一次成功导出时「本地输入」的指纹。自动导出靠它跳过「什么都没变」的重导：
+// syncNow 要读远端 file-tags（几千个文件的标签）再写分片，是重活；它和首屏读撞在
+// 同一套 IndexedDB 上时，首屏的读会被拖成几十秒一跳（实测 20–70 秒的停摆）。
+const EXPORT_FINGERPRINT_KEY = 'zip-browser:manifest-export-fingerprint';
 
 const $ = (id) => document.getElementById(id);
+
+/** 键序稳定的 JSON：只用来比「有没有变」，不参与任何内容的语义。 */
+function canonicalJson(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value ?? null);
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(',')}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(',')}}`;
+}
+
+/**
+ * 清单导出输入的指纹：只看本地决定清单内容的三样（收藏/注释、选中文件、副本引用）。
+ *
+ * 用途只有一个——自动导出前比一次，没变就不导。远端状态不进来：导出是「把本地状态
+ * 推上去」，远端变了不该触发一次推送。
+ */
+export function exportFingerprint({ snapshot = null, fileSelection = null, copyRefs = null } = {}) {
+  const text = `${canonicalJson(snapshot)}\u0000${canonicalJson(fileSelection)}\u0000${canonicalJson(copyRefs)}`;
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < text.length; index += 1) {
+    hash ^= text.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return `${hash.toString(16)}:${text.length}`;
+}
 
 let appFs = null;
 let prefix = null;
@@ -63,6 +91,8 @@ let timer = null;
 let syncGroupsPoll = null;
 let running = false;
 let queued = false;
+// 下一次自动导出的原因：'connect'（连接建立/变更）还是 'mutate'（本地真的改了东西）。
+let pendingReason = null;
 let connectRetry = null;
 /** 上一次广播 zb:host-disks-change 时的「组 + 后端」签名，用来吞掉重复广播。 */
 let lastBroadcastKey = '';
@@ -231,7 +261,7 @@ async function applyConnection(detail, { keepIfMissing = false } = {}) {
   // 只在「连接真的建立 / 换了组或后端」时补一次导出。
   // 每次 'sync' 事件都补导出会变成自我喂养：导出写 struct/<host>.json → 触发一轮同步
   // → 又来一个 sync 事件 → 再导出，于是数据组每十几秒多一个提交。启动首屏那一次仍然会导。
-  if (remotes.length && connectionChanged) scheduleSync(0);
+  if (remotes.length && connectionChanged) scheduleSync(0, 'connect');
 }
 
 /**
@@ -662,15 +692,41 @@ export async function patchCopyRefs(copyRefs = getCopyRefs()) {
 async function runSync(manual) {
   if (running) { queued = manual || queued; return; }
   running = true;
+  const reason = pendingReason || 'mutate';
+  pendingReason = null;
   try {
     if (prefix === null) {
       if (manual) report(`清单导出不可用：${blockReason}`, false);
       return;
     }
+    const fileSelection = getFileSelection();
+    const copyRefs = getCopyRefs();
+    const fingerprint = exportFingerprint({ snapshot: getSnapshot(), fileSelection, copyRefs });
+    if (!manual) {
+      // 自动导出先过两道闸，避免它和首屏读抢同一套 IndexedDB（实测会把首屏的读拖成
+      // 20–70 秒一跳，整页从十几秒变成三分钟）：
+      //   1) 连接建立这种「不是本地改动」的触发，十分钟内只导一次 —— 重载页面不重跑；
+      //   2) 本地三样输入跟上次导出时一模一样，也不用重导。
+      const skip = shouldSkipAutoExport({
+        reason,
+        lastExportAt: Number(readRaw(LAST_KEY) ? JSON.parse(readRaw(LAST_KEY)).at : 0) || 0,
+        now: Date.now(),
+      });
+      if (skip) {
+        report('刚导过、连接无变化，跳过清单导出', true, `原因 ${reason}`);
+        return;
+      }
+      const lastFingerprint = readRaw(EXPORT_FINGERPRINT_KEY);
+      if (lastFingerprint && lastFingerprint === fingerprint) {
+        report('本地无变更，跳过清单导出', true, `指纹 ${fingerprint}`);
+        return;
+      }
+    }
     if (manual) report('正在导出 v2 清单…');
     const stats = await syncNow(null, {
-      fileSelection: getFileSelection(), copyRefs: getCopyRefs(),
+      fileSelection, copyRefs,
     });
+    writeRaw(EXPORT_FINGERPRINT_KEY, fingerprint);
     const detail = `${stats.bookmarkShardCount} 书签分片 · ${stats.scanShardCount} 扫描分片 · ${stats.tagFileCount} 标签文件 · r${stats.revision}`;
     report(`已导出 v2 清单（${new Date().toLocaleTimeString()}）`, true, detail);
   } catch (err) {
@@ -681,8 +737,25 @@ async function runSync(manual) {
   }
 }
 
-export function scheduleSync(delay = 300) {
+/**
+ * 自动导出该不该跳过。
+ *
+ * 只有「连接建立/变更」这种非本地改动才受时间窗限制：它每次重载都会触发一次，
+ * 而导出本身要读远端几千个文件标签再写分片，和首屏读争同一套 IndexedDB。
+ * 用户真的改了东西（mutate）时照常导，不受时间窗影响；手动导出也不受影响。
+ */
+export function shouldSkipAutoExport({ reason = 'mutate', lastExportAt = 0, now = Date.now(), windowMs = 600000 } = {}) {
+  if (reason !== 'connect') return false;
+  if (!lastExportAt) return false;
+  const elapsed = now - lastExportAt;
+  // 时间倒退（换了系统时钟）不算「刚导过」，宁可导一次。
+  if (elapsed < 0) return false;
+  return elapsed < windowMs;
+}
+
+export function scheduleSync(delay = 300, reason = 'mutate') {
   if (timer) clearTimeout(timer);
+  pendingReason = reason;
   timer = setTimeout(() => { timer = null; void runSync(false); }, delay);
 }
 

@@ -60,7 +60,16 @@ async function readDoc(store, path) {
  * @returns {Promise<{records: Array, readShards: number, reusedShards: number, snapshot: object}>}
  */
 export async function reconcileShardDir({ store, baseDir, key, adapter, readRecords }) {
+  const probe = (name, detail) => {
+    try {
+      performance.mark(name, detail ? { detail } : undefined);
+    } catch {
+      /* 计时不可用时忽略 */
+    }
+  };
+  probe(`zb:shard:list-start`, { key });
   const index = await store.listShardIndex(baseDir);
+  probe(`zb:shard:listed`, { key, entries: index.length });
 
   let snapshot = null;
   try {
@@ -72,6 +81,12 @@ export async function reconcileShardDir({ store, baseDir, key, adapter, readReco
     && snapshot.v === SNAPSHOT_VERSION
     && Array.isArray(snapshot.names)
     && Array.isArray(snapshot.records);
+  probe(`zb:shard:snapshot`, {
+    key,
+    usable: Boolean(usable),
+    names: usable ? snapshot.names.length : 0,
+    records: usable ? snapshot.records.length : 0,
+  });
 
   const known = new Set(usable ? snapshot.names.map(String) : []);
   const fresh = usable ? index.filter((entry) => !known.has(entry.name)) : index;
@@ -79,6 +94,7 @@ export async function reconcileShardDir({ store, baseDir, key, adapter, readReco
   const docs = await store.mapLimit(fresh, (entry) => readDoc(store, entry.path));
   const freshRecords = docs.map((doc) => (doc ? readRecords(doc) : []));
   const records = usable ? mergeRecords(snapshot.records, freshRecords) : mergeRecords([], freshRecords);
+  probe(`zb:shard:merged`, { key, fresh: fresh.length, total: index.length, records: records.length });
 
   const next = {
     v: SNAPSHOT_VERSION,
