@@ -5,6 +5,7 @@
 // 不再写回——副本从此只有 /copies 一个入口。
 
 import { mergeCopyRefLists } from './file-copy-ui.js';
+import { createFoldedKeys } from './folded-keys.js';
 import { hostRelativePath } from './manifest-export.js';
 import { emptyCopyRefs, sanitizeCopyRefs } from './manifest-selection.js';
 import { buildCopyIndex, hostPathForFileKey, isBoundCopy, readAllCopyRecords, remoteUrlFor } from './copy-store.js';
@@ -36,8 +37,10 @@ export function setLegacyCopyRefs(refs) {
   rebuild();
 }
 
-function buildDerived(records, letters, entries) {
+export function buildDerived(records, letters, entries) {
   const out = {};
+  // 折叠表只做「大小写算同一条」的判定：key 用首次出现的写法，查回来是 O(1)。
+  const folded = createFoldedKeys();
   for (const record of records) {
     if (!(record.status === 'active' || record.status === 'skipped')) continue;
     const hostPath = hostPathForFileKey(record.fileKey, letters);
@@ -53,7 +56,7 @@ function buildDerived(records, letters, entries) {
     const volumeId = /^vol:/i.test(targetId) ? targetId.replace(/^vol:/i, '') : '';
     const drive = volumeId ? (letters.get(volumeId) || letters.get(targetId) || '') : '';
     if (!url && !volumeId) continue;
-    const key = Object.keys(out).find((item) => item.toLowerCase() === rel.toLowerCase()) || rel;
+    const key = folded.ensure(rel);
     const list = out[key] || (out[key] = []);
     if (list.some((ref) => ref.id === record.id)) continue;
     const code = isShare && record.share.code ? ` 提取码 ${record.share.code}` : '';
@@ -78,10 +81,11 @@ function rebuild() {
     Object.entries(legacy?.refs || {}).map(([key, list]) => [key.toLowerCase(), list]),
   );
   const keys = [...new Set([...Object.keys(derived), ...legacyMap.keys()])];
+  const folded = createFoldedKeys();
   for (const key of keys) {
-    const target = Object.keys(refs).find((item) => item.toLowerCase() === key.toLowerCase()) || key;
+    const target = folded.ensure(key);
     // /copies 记录排在前面：同一 URL 与 selection.json 旧引用重复时保留新记录。
-    refs[target] = mergeCopyRefLists(refs[target] || [], derived[key] || [], legacyMap.get(key.toLowerCase()) || []);
+    refs[target] = mergeCopyRefLists(refs[target] || [], derived[target] || [], legacyMap.get(key.toLowerCase()) || []);
   }
   state = sanitizeCopyRefs({ v: 1, updatedAt: Date.now(), refs });
   if (typeof options.onChange === 'function') options.onChange(state);
