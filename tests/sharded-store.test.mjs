@@ -14,9 +14,13 @@ export function fakeConnected() {
         async readdir(dir) {
           calls.readdir++;
           const prefix = `${dir}/`;
-          return [...files.keys()]
-            .filter((p) => p.startsWith(prefix) && !p.slice(prefix.length).includes('/'))
-            .map((p) => p.slice(prefix.length));
+          const names = new Set();
+          for (const p of files.keys()) {
+            if (!p.startsWith(prefix)) continue;
+            const rest = p.slice(prefix.length);
+            names.add(rest.includes('/') ? rest.split('/')[0] : rest);
+          }
+          return [...names].sort();
         },
         async readFile(path) {
           calls.readFile++;
@@ -65,4 +69,46 @@ test('写新片后同目录立刻能看见，不用等 TTL', async () => {
   const names = await store.readdir('copies/a');
   assert.deepEqual(names, ['new.json']);
   assert.equal(calls.readdir, 2);
+});
+
+test('两次枚举同一目录，第二次不再读片', async () => {
+  const { connected, files, calls } = fakeConnected();
+  files.set('copies/a/2026/copies-1.json', '{"records":[{"id":"1"}]}');
+  files.set('copies/a/2026/12/copies-2.json', '{"records":[{"id":"2"}]}');
+  files.set('copies/a/2026/notes.txt', 'ignore');
+  files.set('copies/a/other/x.json', '{}');
+  const store = createShardStore({ connected, now: () => 1000 });
+  const first = await store.listShards('copies/a');
+  const afterFirst = calls.readFile;
+  const second = await store.listShards('copies/a');
+  assert.deepEqual(first.map((s) => s.name), ['copies-1.json', 'copies-2.json']);
+  assert.deepEqual(second.map((s) => s.path), first.map((s) => s.path));
+  assert.equal(calls.readFile, afterFirst, '第二次不该再读片');
+  assert.equal(first[1].doc.records[0].id, '2');
+});
+
+test('坏片跳过，不拖垮整次枚举', async () => {
+  const { connected, files } = fakeConnected();
+  files.set('copies/a/2026/a.json', '{"records":[]}');
+  files.set('copies/a/2026/b.json', '{not json');
+  const store = createShardStore({ connected, now: () => 1000 });
+  const shards = await store.listShards('copies/a');
+  assert.deepEqual(shards.map((s) => s.name), ['a.json']);
+});
+
+test('同时在飞的请求数不超过上限', async () => {
+  const { connected, files } = fakeConnected();
+  let inFlight = 0;
+  let peak = 0;
+  connected.fp.readFile = async (path) => {
+    inFlight++;
+    peak = Math.max(peak, inFlight);
+    await new Promise((r) => setTimeout(r, 5));
+    inFlight--;
+    return files.get(path) ?? '{}';
+  };
+  const store = createShardStore({ connected, limit: 3 });
+  await store.mapLimit([1, 2, 3, 4, 5, 6, 7, 8, 9], (n) => store.readFile(`x/${n}.json`));
+  assert.ok(peak <= 3, `峰值 ${peak} 超过上限 3`);
+  assert.ok(peak > 1, `峰值 ${peak} 说明没有并发`);
 });

@@ -10,6 +10,13 @@
 const DEFAULT_LIST_TTL_MS = 60000;
 const DEFAULT_LIMIT = 6;
 
+const YEAR_RE = /^\d{4}$/;
+const MONTH_RE = /^\d{2}$/;
+const JSON_RE = /\.json$/i;
+
+/** 与 `tags-sharded.js` 同一口径：先片名、同名片名再按路径。 */
+const byShardName = (a, b) => a.name.localeCompare(b.name) || a.path.localeCompare(b.path);
+
 /** 测试预加载（`tests/setup-scan-cache.mjs`）会把清单 TTL 置 0：假 fs 会绕过 store 直接改文件。 */
 function listTtlFromEnv() {
   const raw = globalThis.__ZB_SHARD_LIST_TTL_MS;
@@ -74,5 +81,69 @@ export function createShardStore({ connected, listTtlMs, limit = DEFAULT_LIMIT, 
     return path;
   }
 
-  return { readdir, readFile, writeNew, invalidate, stats, listTtlMs: ttl, limit };
+  /** 固定窗口并发：同时在飞的调用数不超过 limit。 */
+  async function mapLimit(items, fn) {
+    const list = Array.isArray(items) ? items : [];
+    const out = new Array(list.length);
+    let cursor = 0;
+    const workerCount = Math.max(1, Math.min(limit, list.length));
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (cursor < list.length) {
+        const index = cursor;
+        cursor += 1;
+        out[index] = await fn(list[index], index);
+      }
+    });
+    await Promise.all(workers);
+    return out;
+  }
+
+  /** 读一片：坏 JSON / 非对象一律返回 null，调用方不用 try。 */
+  async function readShardDoc(path) {
+    const text = await readFile(path, 'utf8').catch(() => '');
+    if (!text) return null;
+    let doc;
+    try {
+      doc = JSON.parse(text);
+    } catch {
+      return null;
+    }
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return null;
+    return doc;
+  }
+
+  /**
+   * 跨年（含年下月目录）枚举所有片，按片名升序。
+   * 行为与 `tags-sharded.listShards` 一致：月片与平铺片一起收，排序只看片名——
+   * 片名里带完整 `YYYYMMDD-HHMMSS`，按路径排会把 `2026/x.json` 排到 `2026/12/y.json` 之后。
+   */
+  async function listShards(baseDir) {
+    const years = (await readdir(baseDir)).filter((name) => YEAR_RE.test(name)).sort();
+    const paths = [];
+    for (const year of years) {
+      const yearDir = `${baseDir}/${year}`;
+      for (const name of await readdir(yearDir)) {
+        if (MONTH_RE.test(name)) {
+          const monthDir = `${yearDir}/${name}`;
+          for (const file of (await readdir(monthDir)).filter((n) => JSON_RE.test(n))) {
+            paths.push(`${monthDir}/${file}`);
+          }
+          continue;
+        }
+        if (!JSON_RE.test(name)) continue;
+        paths.push(`${yearDir}/${name}`);
+      }
+    }
+    const docs = await mapLimit(paths, (path) => readShardDoc(path));
+    const shards = [];
+    paths.forEach((path, index) => {
+      const doc = docs[index];
+      if (!doc) return;
+      shards.push({ name: path.slice(path.lastIndexOf('/') + 1), path, doc });
+    });
+    shards.sort(byShardName);
+    return shards;
+  }
+
+  return { readdir, readFile, writeNew, invalidate, mapLimit, listShards, stats, listTtlMs: ttl, limit };
 }
