@@ -1,12 +1,21 @@
-// 量一次：接 sharded-store 之后，把 /copies 全部目标读一遍要多少次请求、多少秒；
-// 紧接着读第二遍，看 readFile 增量是不是 0。
+// 量一次 /copies 全部目标的读取成本：请求次数、字节数、耗时。
 //
-// 只读脚本：不写任何东西（fp.writeFile 直接抛错）。
-// 数据组的目录列举是 GET <dir>/ 返回 { items: { ... } }，所以 fp.readdir 走它。
+// 两种模式：
+//   默认               —— 直接 listShards，等价于「没有快照」的全量读
+//   --snapshot <dir>   —— 走增量对账（快照落 <dir>），第二次跑只该读新增片
+//
+// 每一遍都新建 store（缓存清零），所以「第二遍」等于页面重载后的第一次读。
+// 只读脚本：不往数据组写任何东西（fp.writeFile 直接抛错）。
 import { createShardStore } from '../web/sharded-store.js';
+import { reconcileShardDir } from '../web/shard-snapshot.js';
+import { readSnapshot, writeSnapshot } from '../server/shard-snapshot-store.js';
 
 const BASE = 'https://storage.5apps.com/weijia/app_data/folders';
 const TOKEN = process.env.ZB_TOKEN || 'f22b31e1ec086667aaf08d226b24fbff';
+
+const argv = process.argv.slice(2);
+const snapshotDir = argv.includes('--snapshot') ? argv[argv.indexOf('--snapshot') + 1] : '';
+const passes = argv.includes('--second-only') ? [2] : [1, 2];
 
 const stats = { readdir: 0, readFile: 0, bytes: 0 };
 
@@ -23,8 +32,7 @@ async function get(path) {
 const fp = {
   async readdir(dir) {
     stats.readdir++;
-    const text = await (await get(`${dir}/`)).text();
-    const items = JSON.parse(text).items || {};
+    const items = JSON.parse(await (await get(`${dir}/`)).text()).items || {};
     return Object.keys(items).map((key) => key.replace(/\/+$/, ''));
   },
   async readFile(path) {
@@ -39,39 +47,46 @@ const fp = {
   },
 };
 
-function snapshot() {
-  return { readdir: stats.readdir, readFile: stats.readFile, bytes: stats.bytes };
-}
-
-function delta(after, before) {
-  return {
-    readdir: after.readdir - before.readdir,
-    readFile: after.readFile - before.readFile,
-    mib: +(((after.bytes - before.bytes) / 1048576).toFixed(2)),
-  };
-}
-
 const connected = { fp, pathFor: (p) => p };
-const store = createShardStore({ connected, limit: 6 });
+const adapter = snapshotDir
+  ? {
+      load: (key) => readSnapshot(snapshotDir, key),
+      save: (key, value) => writeSnapshot(snapshotDir, key, value),
+    }
+  : null;
 
 const targets = (await fp.readdir('copies')).filter((name) => !name.includes('.'));
-console.log(`目标 ${targets.length} 个：${targets.join(', ')}`);
+console.log(`目标 ${targets.length} 个；模式 ${adapter ? `增量（快照 ${snapshotDir}）` : '全量'}`);
 
-async function pass(label) {
-  const before = snapshot();
+for (const round of passes) {
+  const store = createShardStore({ connected, limit: 6 });
+  const before = { ...stats };
   const t0 = Date.now();
-  const result = await store.mapLimit(targets, (target) => store.listShards(`copies/${target}`));
+  let shards = 0;
+  let records = 0;
+  const results = await store.mapLimit(targets, async (target) => {
+    const baseDir = `copies/${target}`;
+    if (!adapter) return store.listShards(baseDir);
+    return reconcileShardDir({
+      store,
+      baseDir,
+      key: `copies-${target}`,
+      adapter,
+      readRecords: (doc) => (Array.isArray(doc?.records) ? doc.records : []),
+    });
+  });
+  for (const result of results) {
+    if (Array.isArray(result)) {
+      shards += result.length;
+    } else {
+      shards += result.readShards + result.reusedShards;
+      records += result.records.length;
+    }
+  }
   const ms = Date.now() - t0;
-  const shards = result.reduce((sum, list) => sum + list.length, 0);
   console.log(
-    `${label}: ${(ms / 1000).toFixed(1)}s  ${shards} 片  ` +
-      `readdir ${delta(snapshot(), before).readdir}  readFile ${delta(snapshot(), before).readFile}  ` +
-      `${delta(snapshot(), before).mib} MiB`,
+    `第${round}遍: ${(ms / 1000).toFixed(1)}s  ${shards} 片  ${records ? `${records} 条记录  ` : ''}` +
+      `readdir ${stats.readdir - before.readdir}  readFile ${stats.readFile - before.readFile}  ` +
+      `${((stats.bytes - before.bytes) / 1048576).toFixed(2)} MiB`,
   );
-  return { ms, shards, ...delta(snapshot(), before) };
 }
-
-const first = await pass('第一遍');
-const second = await pass('第二遍（应只命中缓存）');
-console.log('');
-console.log(`结论：第二遍 readFile 增量 ${second.readFile}（期望 0），耗时从 ${(first.ms / 1000).toFixed(1)}s 降到 ${(second.ms / 1000).toFixed(1)}s`);
