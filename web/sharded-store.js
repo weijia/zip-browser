@@ -7,7 +7,9 @@
 //
 // 写新片会立刻作废所在目录的清单；片内容缓存不用动，因为新片是新名字。
 
-const DEFAULT_LIST_TTL_MS = 60000;
+// 清单有效期 5 分钟：实测列一个目录约 2 秒，8 个目标 × 2 层就是 16 次、33 秒；
+// 片内容才是大头（2239 片 / 15.7 MiB / 225 秒），但它已经按路径永久缓存了。
+const DEFAULT_LIST_TTL_MS = 300000;
 const DEFAULT_LIMIT = 6;
 
 const YEAR_RE = /^\d{4}$/;
