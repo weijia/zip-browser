@@ -36897,7 +36897,8 @@ var ZenFSConfigUI = (() => {
         syncPollIntervalMs: options.syncPollIntervalMs,
         deferReplicaSetup,
         migrateVersionSidecars: options.migrateVersionSidecars,
-        scanLocalPlaceholders: options.scanLocalPlaceholders
+        scanLocalPlaceholders: options.scanLocalPlaceholders,
+        localLayout: options.localLayout
       });
       perfMark("zb:boot:cfg-repo-done");
       const appDataGroups2 = [];
@@ -39093,7 +39094,7 @@ var ZenFSConfigUI = (() => {
     }
     // ── Version logging ──────────────────────────────────────────────────
     logVersion() {
-      const uiVersion = true ? "0.6.13" : "dev";
+      const uiVersion = true ? "0.6.14" : "dev";
       console.log(
         `%c[zen-fs-config-ui] v${uiVersion}%c (appId=${this.props.appId})`,
         "color:#2563eb;font-weight:bold",

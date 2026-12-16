@@ -295,9 +295,14 @@ async function connectLocalDataGroup() {
       // 这里只要句柄，迁移由首屏画完后 startDeferredVersionMigration() 分片推进。
       // `.keep` / `.mtime` 残留巡检同理：dir-struct 本地库上每次启动都整树
       // readdir + 逐文件 stat（实测 760 个 inode、命中 0 条），纯给连接段加成本。
+      // 本地库也用 path-keyed：配置组原来跑 StoreFS（inode 表），打开时要逐 key
+      // 预热整库（760 次 get ≈ 1.0~1.7 s），而且目录树是内存索引，两个标签页
+      // 各持一份、互不可见。path 库路径即 key，无预热、跨标签页靠事务串行化。
+      // 新库首开为空，等于这台设备「没有本地缓存」，后端清单由远端重建。
       appRepo = await api.connectV2(APP_ID, {
         migrateVersionSidecars: false,
         scanLocalPlaceholders: false,
+        localLayout: 'path',
       });
     } catch (err) {
       console.warn('[manifest-sync] 本地数据组连接失败：', err);

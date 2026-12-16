@@ -103,6 +103,9 @@ test('没有 configurator 连接时，用纯本地数据组兜底读 fs', async 
     // dir-struct 库上每次启动都白走全树（实测 2,650 文件、命中 0 条），同样关掉。
     assert.equal(connectOptions?.migrateVersionSidecars, false);
     assert.equal(connectOptions?.scanLocalPlaceholders, false);
+    // 配置组本地库改走 path-keyed：没有 inode 表、没有共享目录清单，
+    // 每个操作一个事务（跨标签页靠 IndexedDB 串行化），也就不用整库预热。
+    assert.equal(connectOptions?.localLayout, 'path');
   } finally {
     globalThis.window = saved.window;
     globalThis.document = saved.document;
