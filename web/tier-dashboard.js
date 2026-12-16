@@ -2203,12 +2203,14 @@ async function loadSnapshot({ configOverride = null, probes = true } = {}) {
     } catch (error) {
       degraded.push(`读副本记录失败：${error?.message || error}`);
     }
+    mark('zb:tier:copies-records-done');
     // 分片清单：只用来指出「整片都被后来的一片取代」的旧账，不参与份数计算。
     try {
       shards = await readCopyShardInventory(connected);
     } catch (error) {
       degraded.push(`读账分片清单失败：${error?.message || error}（旧账清理这一块先不显示）`);
     }
+    mark('zb:tier:copies-shards-done');
   }
 
   note('zb:tier:copies-detail', {
