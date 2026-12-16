@@ -290,7 +290,10 @@ async function connectLocalDataGroup() {
     let appRepo;
     bootMark('zb:boot:connect-call');
     try {
-      appRepo = await api.connectV2(APP_ID);
+      // 旧命名 `.x.version` 侧车迁移不在连接路径上整树走：它逐目录 stat，
+      // 而本地 StoreFS 的每次 stat 都是一个写事务，会在首屏窗口里抢提交通道。
+      // 这里只要句柄，迁移由首屏画完后 startDeferredVersionMigration() 分片推进。
+      appRepo = await api.connectV2(APP_ID, { migrateVersionSidecars: false });
     } catch (err) {
       console.warn('[manifest-sync] 本地数据组连接失败：', err);
       return null;
@@ -304,6 +307,12 @@ async function connectLocalDataGroup() {
     const conn = typeof api.getUiConnection === 'function'
       ? api.getUiConnection(appRepo)
       : { appId: APP_ID, repo: null, dataGroup: group };
+    // 把迁移游标登记给 UI，等首屏画完再由空闲驱动跑（见 tier-dashboard）。
+    try {
+      api.scheduleVersionMigration?.(conn.repo || appRepo, { appId: APP_ID });
+    } catch (err) {
+      console.warn('[manifest-sync] 侧车迁移登记失败：', err);
+    }
     appFs = group.fs;
     prefix = '';
     activeGroupId = group.id || group.groupId || 'default';

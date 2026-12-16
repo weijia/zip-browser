@@ -2335,10 +2335,33 @@ export async function renderTierDashboard(options = {}) {
   const view = await loading;
   mark('zb:tier:view-done');
   paint(view);
+  // 首屏画完了，这时才允许旧命名 `.x.version` 侧车迁移开工：它要逐目录
+  // stat 本地整棵树，而 StoreFS 的每次 stat 都是 readwrite 事务，放在首屏
+  // 之前会跟取数挤同一条提交通道（实测多花 1.4 s）。
+  startSidecarMigration();
   // 逐目录核对副本与原版在不在盘上，是最慢的一段（几百次 `/api/list`）：
   // 先让页面用「还没核过」的口径画出来，核对完再补一次，只换变了的块。
   void startBackgroundProbes();
   return view;
+}
+
+/** 让 zen-fs-config-ui 把挂起的旧命名侧车迁移摊到空闲时间上跑。 */
+function startSidecarMigration() {
+  const api = globalThis.ZenFSConfigUI
+    || (typeof window !== 'undefined' ? window.ZenFSConfigUI : null);
+  try {
+    const run = api?.startDeferredVersionMigration?.();
+    if (!run) return;
+    // 诊断用：迁移是后台活，跑没跑完、报了什么错，得能在控制台/探针里看见。
+    globalThis.__zbMigration = { started: true, steps: 0, finished: null, error: null };
+    run.done.then((r) => {
+      globalThis.__zbMigration = { started: true, steps: r.steps, finished: r.finished, error: null };
+    }).catch((err) => {
+      globalThis.__zbMigration = { started: true, steps: 0, finished: false, error: String(err && err.message || err) };
+    });
+  } catch (err) {
+    globalThis.__zbMigration = { started: false, error: String(err && err.message || err) };
+  }
 }
 
 /** 后台把「副本 / 原版在不在盘上」核一遍，补进快照后重画一次。 */
