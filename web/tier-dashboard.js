@@ -6,7 +6,8 @@
 //
 // 分工：tier-model 负责算（纯函数），tier-view 负责拼 HTML（纯字符串），本文件只负责取数与挂载。
 
-import { getDataGroupFs, getConnectedFs, waitForDataGroupFs } from './manifest-sync.js';
+import { getDataGroupFs, getConnectedFs, waitForDataGroupFs, whenSyncIdle, whenMainThreadCalm } from './manifest-sync.js';
+import { nextConnectRefreshAction } from './connect-refresh-policy.js';
 import { listBundleYears, listBundles, readBundle } from './ufs-store.js';
 import { runWithLimit } from './sharded-store.js';
 import { loadUfsVolumeStats } from './ufs-volume-stats.js';
@@ -3115,6 +3116,47 @@ export function resetTierCache() {
 // 主机页首屏可能已经按「还没 fs」画完，所以这里等它到了再整页重读一次。
 // 分层页同理：它整页都读自数据组，不重读就会一直停在「缺配置 / 同步组还没连上」——
 // 而「缺配置」看起来像真的没有配置，实际只是这一页画在连上之前。
+/**
+ * 连上远端之后补一次重读。
+ *
+ * 首屏是在「纯本地组」上画完的（那时 connected 还是 false），远端连好之后事实
+ * 确实要重读一次。但连上那一刻两头都在忙：我们这边的导出一启动，zen-fs-config
+ * 也立刻跑一轮镜像，gitee 客户端的大 JSON 处理会按住主线程 6 秒（实测一帧 6.1 s）。
+ * 这时候重读，每个 IndexedDB 请求都排在后面——实测 `listBundles(full)` 从 232 ms
+ * 涨到 10,838 ms、`readTags` 从 2.6 s 涨到 22.9 s，整页从 5.1 s 变 16 s。
+ *
+ * 所以两道闸：先等我们自己的引擎空闲，再等主线程安静一会儿。都超时也照读，
+ * 宁可慢一次也不把旧事实一直摆着。
+ */
+let connectRefresh = null;
+let connectRefreshAttempts = 0;
+let connectRefreshAt = 0;
+function refreshAfterConnect() {
+  if (connectRefresh) return connectRefresh;
+  const action = nextConnectRefreshAction({
+    viewConnected: cache?.connected === true,
+    attempts: connectRefreshAttempts,
+    sinceLastMs: connectRefreshAt ? Date.now() - connectRefreshAt : Number.POSITIVE_INFINITY,
+  });
+  if (action !== 'refresh') return null;
+  connectRefreshAttempts += 1;
+  connectRefreshAt = Date.now();
+  connectRefresh = (async () => {
+    try {
+      await whenSyncIdle({ timeoutMs: 180000 });
+      await whenMainThreadCalm({ calmMs: 1500, timeoutMs: 120000 });
+      if (pageMode !== 'tier') return;
+      cache = null;
+      await renderTierDashboard({ kind: 'tier', path: '/refresh' });
+    } catch {
+      /* 重读失败就保持当前画面；下一次事件按准入规则再试 */
+    } finally {
+      connectRefresh = null;
+    }
+  })();
+  return connectRefresh;
+}
+
 if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
   window.addEventListener('zb:host-disks-change', () => {
     if (pageMode === 'host-disks') {
@@ -3130,8 +3172,7 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
       : false;
     if (!staleOffline) return;
     if (pageMode === 'tier') {
-      cache = null;
-      void renderTierDashboard({ kind: 'tier', path: '/' }).catch(() => {});
+      void refreshAfterConnect();
     } else if (pageMode === 'config') {
       configPageView = null;
       void renderConfigPage().catch(() => {});

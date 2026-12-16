@@ -33,11 +33,48 @@
   // 阶段标签：包住 performance.mark，把每个 IDB 操作归到「上一条 zb:* 标记之后」的阶段里。
   // 业务代码不用改——它本来就在打 zb:* 标记。
   var phase = 'boot';
+  // 「这一页为什么画了两次以上」：整页渲染入口每次进来抓一次栈，
+  // 再配一份 zb:* 事件流水（含派发方栈），才能说清第二次是谁触发的。
+  var renderCalls = [];
+  var eventLog = [];
+  window.__zbRenderCalls = renderCalls;
+  window.__zbEvents = eventLog;
   try {
     var originalMark = performance.mark;
     performance.mark = function () {
-      try { if (arguments.length) phase = String(arguments[0]); } catch (e) { /* ignore */ }
+      try {
+        if (arguments.length) {
+          phase = String(arguments[0]);
+          if (phase === 'zb:tier:render-call' && renderCalls.length < 50) {
+            renderCalls.push({
+              at: Math.round(performance.now()),
+              stack: String((new Error()).stack || '').split('\n').slice(1, 9).map(function (line) {
+                return line.trim().replace(/^at\s+/, '').replace(/\(?([^/\\()]+:\d+:\d+)\)?$/, '$1').slice(0, 80);
+              })
+            });
+          }
+        }
+      } catch (e) { /* ignore */ }
       return originalMark.apply(performance, arguments);
+    };
+  } catch (e) { /* ignore */ }
+  // 事件流水：只记 zb:* 自定义事件（连接就绪、磁盘回写这些），每条带派发方栈。
+  try {
+    var originalDispatch = window.dispatchEvent;
+    window.dispatchEvent = function (ev) {
+      try {
+        var type = ev && ev.type ? String(ev.type) : '';
+        if (type.indexOf('zb:') === 0 && eventLog.length < 200) {
+          eventLog.push({
+            at: Math.round(performance.now()),
+            type: type,
+            stack: String((new Error()).stack || '').split('\n').slice(1, 7).map(function (line) {
+              return line.trim().replace(/^at\s+/, '').replace(/\(?([^/\\()]+:\d+:\d+)\)?$/, '$1').slice(0, 80);
+            })
+          });
+        }
+      } catch (e) { /* ignore */ }
+      return originalDispatch.apply(window, arguments);
     };
   } catch (e) { /* ignore */ }
   var phases = Object.create(null);
@@ -309,6 +346,38 @@
   };
 
   window.__zbSlow = function () { return slow.slice().sort(function (a, b) { return a.t - b.t; }); };
+
+  /** 整页渲染入口被调了几次、每次是谁调的；以及 zb:* 事件流水（谁派发的）。 */
+  window.__zbRepaint = function () {
+    return { renders: renderCalls, events: eventLog };
+  };
+
+  // 「主线程被谁堵住了」：long-animation-frame 会给每个 >50ms 的帧列出脚本归属
+  // （文件 + 函数名 + 各自耗时），比只看到「卡了 10 秒」有用得多。
+  window.__zbLoaf = [];
+  try {
+    var loafObserver = new PerformanceObserver(function (list) {
+      list.getEntries().forEach(function (entry) {
+        if (window.__zbLoaf.length >= 120) return;
+        var scripts = (entry.scripts || []).map(function (s) {
+          return {
+            src: String(s.sourceURL || '').replace(/^https?:\/\/[^/]+/, '').slice(0, 60),
+            fn: String(s.sourceFunctionName || '').slice(0, 40),
+            ms: Math.round(s.duration || 0),
+            invoker: String(s.invoker || '').slice(0, 30)
+          };
+        }).filter(function (s) { return s.ms >= 20; }).sort(function (a, b) { return b.ms - a.ms; });
+        window.__zbLoaf.push({
+          at: Math.round(entry.startTime),
+          ms: Math.round(entry.duration || 0),
+          blocking: Math.round(entry.blockingDuration || 0),
+          style: Math.round(entry.styleAndLayoutDuration || 0),
+          scripts: scripts.slice(0, 5)
+        });
+      });
+    });
+    loafObserver.observe({ type: 'long-animation-frame', buffered: true });
+  } catch (e) { /* 旧浏览器没有这个类型 */ }
 
   // 独立探针库：每秒对「应用没用到的库」做一次 put+get，看卡顿是整站级还是某个库级。
   window.__zbPing = [];

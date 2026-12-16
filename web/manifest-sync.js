@@ -794,6 +794,87 @@ export function cancelScheduledSync() {
   timer = null;
 }
 
+/**
+ * 同步引擎当前是否在忙：正在跑一轮，或已经排了一轮还没开始。
+ *
+ * 导出给视图用：连上远端那一刻引擎会立刻跑一轮镜像/导出，它的大 JSON 处理
+ * 会按住主线程好几秒（实测一帧 6.1 s 全在 gitee 客户端里）。这时候去重读事实，
+ * 读到的既可能是半同步状态，单条 IndexedDB 请求也会被排到十几秒后——
+ * ufs 那 116 份 bundle 从 0.2 s 变 10.8 s 就是这么来的。
+ */
+export function isSyncBusy() {
+  return running === true || Boolean(timer);
+}
+
+/**
+ * 等到同步引擎空闲再返回。超时也返回（`idle: false`），由调用方决定要不要继续。
+ */
+export function whenSyncIdle({ timeoutMs = 120000, stepMs = 250 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve) => {
+    const tick = () => {
+      if (!isSyncBusy()) {
+        resolve({ idle: true, waitedMs: timeoutMs - Math.max(0, deadline - Date.now()) });
+        return;
+      }
+      if (Date.now() >= deadline) {
+        resolve({ idle: false, waitedMs: timeoutMs });
+        return;
+      }
+      setTimeout(tick, stepMs);
+    };
+    tick();
+  });
+}
+
+// 长任务观察器：只记「最近一次长任务什么时候结束」，用来判断主线程现在稳不稳。
+// 同步引擎自己的那一轮不只是我们这边的导出：连上远端后 zen-fs-config 也会立刻
+// 跑一轮镜像，它的大 JSON 处理在 gitee 客户端里按住主线程 6 秒（实测一帧 6.1 s）。
+// 那段不在 `running` 里，只能用长任务来判断「现在去读会不会被堵住」。
+let longTaskEndedAt = 0;
+let longTaskObserver = null;
+function ensureLongTaskObserver() {
+  if (longTaskObserver || typeof PerformanceObserver !== 'function') return;
+  try {
+    longTaskObserver = new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) {
+        const ended = entry.startTime + entry.duration;
+        if (ended > longTaskEndedAt) longTaskEndedAt = ended;
+      }
+    });
+    longTaskObserver.observe({ type: 'longtask', buffered: false });
+  } catch {
+    // 没有 longtask 类型（旧浏览器 / 非浏览器环境）：当作「一直很稳」，不额外加等待。
+    longTaskObserver = null;
+    longTaskEndedAt = -1;
+  }
+}
+
+/**
+ * 等到主线程安静 `calmMs` 之后返回。没有长任务的环境（含测试）立刻返回。
+ */
+export function whenMainThreadCalm({ calmMs = 1200, timeoutMs = 120000, stepMs = 200 } = {}) {
+  ensureLongTaskObserver();
+  if (longTaskEndedAt < 0) return Promise.resolve({ calm: true, waitedMs: 0 });
+  const started = Date.now();
+  return new Promise((resolve) => {
+    const tick = () => {
+      const sinceLast = performance.now() - longTaskEndedAt;
+      const waitedMs = Date.now() - started;
+      if (longTaskEndedAt === 0 || sinceLast >= calmMs) {
+        resolve({ calm: true, waitedMs });
+        return;
+      }
+      if (waitedMs >= timeoutMs) {
+        resolve({ calm: false, waitedMs });
+        return;
+      }
+      setTimeout(tick, stepMs);
+    };
+    tick();
+  });
+}
+
 // 首屏 restore() 早于同步组连接：config repo 的 connected 事件先到，app-data 数据组
 // 可能还在后台 bootstrap。早期 applyConnection 拿不到组会清空连接句柄，而组件
 // 对延迟加载的组不一定补发 connected/sync。这里在未就绪时做有限次短间隔重试，
