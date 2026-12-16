@@ -13,6 +13,7 @@ import {
   readAllCopyRecords,
   readCopyRecords,
   readCopyRecordsFromGroups,
+  readCopyShardInventory,
   remotePathFor,
   remoteUrlFor,
   sha1Hex,
@@ -236,6 +237,23 @@ test('同组内多个目标并行读：慢目标不挡住其它目标开工', as
   await sleep(15);
   assert.ok(order.includes('copies/T2'), `慢目标没读完时 T2 就该开工，实际 ${JSON.stringify(order)}`);
   await pending;
+});
+
+test('分片清单并行列：慢目标不挡住其它目标', async () => {
+  const order = [];
+  const fp = {
+    async readdir(p) {
+      if (p === 'copies') return ['T1', 'T2'];
+      order.push(p);
+      if (p === 'copies/T1') await sleep(40);
+      return [];
+    },
+  };
+  const pending = readCopyShardInventory({ fp, pathFor: (p) => p });
+  await sleep(15);
+  assert.ok(order.includes('copies/T2'), `慢目标没列完时 T2 就该开工，实际 ${JSON.stringify(order)}`);
+  const inventory = await pending;
+  assert.deepEqual(inventory.shards, []);
 });
 
 test('跨组同 id：publishedAt 新的覆盖旧的（撤副本不能被旧组翻回来）', async () => {

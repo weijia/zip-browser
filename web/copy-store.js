@@ -534,9 +534,11 @@ export async function readCopyShardInventory(connected) {
   if (!connected?.fp) return { shards: [], superseded: [] };
   const targets = await listCopyTargets(connected);
   const shards = [];
-  for (const target of targets) {
-    const list = await listShards(connected, copiesDir(target));
-    for (const shard of list) {
+  // 与读记录同一个毛病：8 个目标一个接一个列（2,239 片摊到这 8 次列举里）。
+  // 目标之间互不依赖，并发列举，再按 targets 顺序展开，`planSupersededShards` 的输入顺序不变。
+  const perTarget = await runWithLimit(targets, (target) => listShards(connected, copiesDir(target)));
+  targets.forEach((target, index) => {
+    for (const shard of perTarget[index]) {
       const doc = shard.doc || {};
       const records = Array.isArray(doc.records) ? doc.records.filter(Boolean) : [];
       const shardAt = Number(doc.at) || 0;
@@ -553,7 +555,7 @@ export async function readCopyShardInventory(connected) {
         })),
       });
     }
-  }
+  });
   return { shards, superseded: planSupersededShards(shards) };
 }
 
