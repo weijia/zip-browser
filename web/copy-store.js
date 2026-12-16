@@ -9,7 +9,7 @@
 import { appendShard, listShards, planShards, safeKey, shortHash, stamp, ufsTagKey } from './tags-sharded.js';
 import { fileKeyFromSource, normalizeRel } from './file-key.js';
 import { reconcileShardDir } from './shard-snapshot.js';
-import { shardStoreFor } from './sharded-store.js';
+import { runWithLimit, shardStoreFor } from './sharded-store.js';
 
 /** 快照适配器：`{ load(key), save(key, value) }`。没装时 `readCopyRecords` 走原来的全量读。 */
 let copiesSnapshotAdapter = null;
@@ -331,9 +331,10 @@ export async function readAllCopyRecords(connected, { extraTargets = [] } = {}) 
     targets.push(name);
   }
   const map = new Map();
-  for (const target of targets) {
-    map.set(target, await readCopyRecords(connected, target));
-  }
+  // 目标之间互相独立（各自的目录、各自的片），串行读等于把 8 个目标的耗时长加起来。
+  // 结果按 targets 顺序写回，读的顺序不影响 buildCopyIndex 的判定（它按 publishedAt 取新）。
+  const perTarget = await runWithLimit(targets, (target) => readCopyRecords(connected, target));
+  targets.forEach((target, index) => map.set(target, perTarget[index]));
   return map;
 }
 
@@ -346,19 +347,28 @@ export async function readAllCopyRecords(connected, { extraTargets = [] } = {}) 
  * 合并是安全的：`buildCopyIndex` 按 `id` 去重、同 id 以 `publishedAt` 新的为准。
  */
 export async function readCopyRecordsFromGroups(groups = [], options = {}) {
+  const list = (Array.isArray(groups) ? groups : []).filter((group) => group?.fp);
+  // 组与组之间没有依赖：各自一个数据组、各自的库。串行读会让「慢组」挡住其它组开工
+  // （实测 8 个组是一个连一个读完的）。这里并发读，结果仍按入参顺序组装。
+  const perGroup = await runWithLimit(list, async (group) => {
+    const id = String(group.id || '');
+    try {
+      const map = await readAllCopyRecords(group, options);
+      return { id, rows: [...map.values()].flat() };
+    } catch (error) {
+      return { id, message: error?.message || String(error) };
+    }
+  });
   const records = [];
   const sources = [];
   const errors = [];
-  for (const group of Array.isArray(groups) ? groups : []) {
-    if (!group?.fp) continue;
-    try {
-      const map = await readAllCopyRecords(group, options);
-      const rows = [...map.values()].flat();
-      sources.push({ id: String(group.id || ''), count: rows.length });
-      records.push(...rows);
-    } catch (error) {
-      errors.push({ id: String(group.id || ''), message: error?.message || String(error) });
+  for (const item of perGroup) {
+    if (item.message !== undefined) {
+      errors.push({ id: item.id, message: item.message });
+      continue;
     }
+    sources.push({ id: item.id, count: item.rows.length });
+    records.push(...item.rows);
   }
   return { records, sources, errors };
 }

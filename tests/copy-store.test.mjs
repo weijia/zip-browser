@@ -42,6 +42,7 @@ function memoryFs() {
 }
 
 const connected = (fp) => ({ fp, pathFor: (p) => p });
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 test('sha1Hex 与标准实现一致（id 可跨端复现）', () => {
   assert.equal(sha1Hex('abc'), 'a9993e364706816aba3e25717850c26c9cd0d89d');
@@ -199,6 +200,42 @@ test('副本记录逐组读取后合并：账写在另一个组也要看得见',
   const index = buildCopyIndex(merged.records);
   assert.equal(index.byFileKey.get('vol:v1/WIN安装教程.doc')?.length, 1);
   assert.equal(index.byFileKey.get('vol:v1/PS2021.zip')?.length, 1, '另一个组的副本也要算进来');
+});
+
+test('多组并行读：慢组不挡住其它组开工', async () => {
+  // 串行读的表现：8 个组一个接一个，首屏那 3 秒是它们的和。
+  const order = [];
+  const slowFp = {
+    async readdir() { order.push('slow'); await sleep(40); return []; },
+  };
+  const fastFp = {
+    async readdir() { order.push('fast'); return []; },
+  };
+  const pending = readCopyRecordsFromGroups([
+    { id: 'slow', fp: slowFp, pathFor: (p) => p },
+    { id: 'fast', fp: fastFp, pathFor: (p) => p },
+  ]);
+  await sleep(15);
+  assert.deepEqual(order, ['slow', 'fast'], '慢组还没读完时，另一个组就该开工');
+  const merged = await pending;
+  assert.deepEqual(merged.sources.map((source) => source.id), ['slow', 'fast'], '结果顺序仍按入参');
+  assert.deepEqual(merged.errors, []);
+});
+
+test('同组内多个目标并行读：慢目标不挡住其它目标开工', async () => {
+  const order = [];
+  const fp = {
+    async readdir(p) {
+      if (p === 'copies') return ['T1', 'T2'];
+      order.push(p);
+      if (p === 'copies/T1') await sleep(40);
+      return [];
+    },
+  };
+  const pending = readCopyRecordsFromGroups([{ id: 'g', fp, pathFor: (p) => p }]);
+  await sleep(15);
+  assert.ok(order.includes('copies/T2'), `慢目标没读完时 T2 就该开工，实际 ${JSON.stringify(order)}`);
+  await pending;
 });
 
 test('跨组同 id：publishedAt 新的覆盖旧的（撤副本不能被旧组翻回来）', async () => {
