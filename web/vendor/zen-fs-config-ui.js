@@ -27820,6 +27820,13 @@ var ZenFSConfigUI = (() => {
       }, timeoutMs);
     });
   }
+  function perfMark(name) {
+    try {
+      const perf = globalThis.performance;
+      if (perf && typeof perf.mark === "function") perf.mark(name);
+    } catch {
+    }
+  }
   function versionPathFor(configFilePath) {
     const lastSlash = configFilePath.lastIndexOf("/");
     const dir = lastSlash >= 0 ? configFilePath.slice(0, lastSlash) : "";
@@ -36418,6 +36425,7 @@ var ZenFSConfigUI = (() => {
     const phase = (name, extra) => {
       const ms = Math.round(nowMs() - connectStartedAt);
       log6.log(`[connect-timing] ${name}: ${ms}ms${extra ? ` (${extra})` : ""}`);
+      perfMark(`zb:boot:cfg-${name}`);
     };
     phase("start");
     const localPrimary = await resolveLocalPrimary(appId, "config", {
@@ -36426,7 +36434,9 @@ var ZenFSConfigUI = (() => {
       layout: options.localLayout
     });
     log6.log(`[createConfigRepo] Creating local primary (type: ${localPrimary.type})...`);
+    perfMark("zb:boot:cfg-local-resolved");
     const primaryInstance = await createBackend(localPrimary);
+    perfMark("zb:boot:cfg-local-mounted");
     phase("local-primary");
     const cachedFS = primaryInstance;
     const configScanPlaceholders = decidePlaceholderScan({
@@ -36886,13 +36896,17 @@ var ZenFSConfigUI = (() => {
         onConflict: options.onConflict,
         syncPollIntervalMs: options.syncPollIntervalMs,
         deferReplicaSetup,
-        migrateVersionSidecars: options.migrateVersionSidecars
+        migrateVersionSidecars: options.migrateVersionSidecars,
+        scanLocalPlaceholders: options.scanLocalPlaceholders
       });
+      perfMark("zb:boot:cfg-repo-done");
       const appDataGroups2 = [];
       const descriptors2 = await repo2.listAppDataGroups();
+      perfMark("zb:boot:cfg-groups-listed");
       for (const d of descriptors2) {
         try {
           appDataGroups2.push(await repo2.getAppDataGroup(d.id));
+          perfMark("zb:boot:cfg-group-loaded");
         } catch (err3) {
           log7(`connect: failed to load app data group "${d.id}":`, err3);
         }
@@ -39079,7 +39093,7 @@ var ZenFSConfigUI = (() => {
     }
     // ── Version logging ──────────────────────────────────────────────────
     logVersion() {
-      const uiVersion = true ? "0.6.12" : "dev";
+      const uiVersion = true ? "0.6.13" : "dev";
       console.log(
         `%c[zen-fs-config-ui] v${uiVersion}%c (appId=${this.props.appId})`,
         "color:#2563eb;font-weight:bold",

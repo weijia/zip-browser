@@ -293,7 +293,12 @@ async function connectLocalDataGroup() {
       // 旧命名 `.x.version` 侧车迁移不在连接路径上整树走：它逐目录 stat，
       // 而本地 StoreFS 的每次 stat 都是一个写事务，会在首屏窗口里抢提交通道。
       // 这里只要句柄，迁移由首屏画完后 startDeferredVersionMigration() 分片推进。
-      appRepo = await api.connectV2(APP_ID, { migrateVersionSidecars: false });
+      // `.keep` / `.mtime` 残留巡检同理：dir-struct 本地库上每次启动都整树
+      // readdir + 逐文件 stat（实测 760 个 inode、命中 0 条），纯给连接段加成本。
+      appRepo = await api.connectV2(APP_ID, {
+        migrateVersionSidecars: false,
+        scanLocalPlaceholders: false,
+      });
     } catch (err) {
       console.warn('[manifest-sync] 本地数据组连接失败：', err);
       return null;
