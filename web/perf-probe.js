@@ -30,25 +30,60 @@
   // 慢操作时间线：只留 >800ms 的，用来判断「零星大卡顿」还是「整体都在等」。
   var slow = [];
 
-  function callerOf() {
-    var stack = String((new Error()).stack || '').split('\n').slice(3, 6);
+  // 阶段标签：包住 performance.mark，把每个 IDB 操作归到「上一条 zb:* 标记之后」的阶段里。
+  // 业务代码不用改——它本来就在打 zb:* 标记。
+  var phase = 'boot';
+  try {
+    var originalMark = performance.mark;
+    performance.mark = function () {
+      try { if (arguments.length) phase = String(arguments[0]); } catch (e) { /* ignore */ }
+      return originalMark.apply(performance, arguments);
+    };
+  } catch (e) { /* ignore */ }
+  var phases = Object.create(null);
+
+  // 每个库/模式的「事务占用」：同一库的读写事务是串行的，事务总时长≈这块库被占住的时间。
+  var dbBusy = Object.create(null);
+
+  function callerOf(from, to) {
+    var stack = String((new Error()).stack || '').split('\n').slice(from || 3, to || 6);
     return stack.map(function (line) {
       return line.trim().replace(/^at\s+/, '').replace(/\(.*?([^/\\]+:\d+:\d+)\)/, '$1').slice(0, 70);
     }).join(' < ');
   }
 
+  // 事务里到底做了读还是写：@zenfs/dom 的 IndexedDBStore 一律开 readwrite，
+  // 于是「读一个文件」也占一条写通道。这里按事务里实际发过的请求给它归类，
+  // 才能说清「3,000 多个 readwrite 事务里有几个是真写」。
+  var WRITE_OPS = { put: 1, add: 1, delete: 1, clear: 1 };
+  var txKinds = Object.create(null);
+  // 「谁开的这些事务」：抽样抓栈（每 8 条抓 1 条），按创建者聚合耗时。
+  // 全量抓栈会自己把首屏拖慢，抽样足够看出是哪个代码路径在刷事务。
+  var txWho = Object.create(null);
+  var txWhoSeq = 0;
+
   function wrap(proto, name) {
     var original = proto[name];
     if (typeof original !== 'function') return;
     proto[name] = function () {
-      var key = name + ' @ ' + callerOf();
       var call = this;
       var args = arguments;
       var startedAt = performance.now();
+      var ph = phase;
       var where = '';
       try {
         where = (call.transaction && call.transaction.db ? call.transaction.db.name : '?') + '/' + call.name;
       } catch (e) { where = '?'; }
+      try {
+        var ownerTx = call.transaction;
+        if (ownerTx && ownerTx.__zbOps) {
+          if (WRITE_OPS[name]) ownerTx.__zbOps.write += 1;
+          else ownerTx.__zbOps.read += 1;
+        }
+      } catch (e) { /* ignore */ }
+      // 热路径不抓调用栈：每个操作都 new Error() 会自己把首屏拖慢十几秒，
+      // 那样测出来的就不是应用的问题。栈只在「慢操作」上采样。
+      var key = name + ' ' + where;
       var argKey = '';
       var bytes = 0;
       try {
@@ -74,11 +109,19 @@
         bucket[key].ms += cost;
         if (cost > bucket[key].max) bucket[key].max = Math.round(cost);
         total.ms += cost;
+        var pb = phases[ph] || (phases[ph] = { calls: 0, ms: 0, ops: Object.create(null) });
+        pb.calls += 1;
+        pb.ms += cost;
+        var opKey = name + ' ' + where;
+        var po = pb.ops[opKey] || (pb.ops[opKey] = { calls: 0, ms: 0, max: 0 });
+        po.calls += 1;
+        po.ms += cost;
+        if (cost > po.max) po.max = Math.round(cost);
         if (byDb[where]) {
           byDb[where].ms += cost;
           if (cost > byDb[where].max) byDb[where].max = Math.round(cost);
         }
-        if (cost > 800) {
+        if (cost > 120) {
           slow.push({
             t: Math.round(startedAt),
             ms: Math.round(cost),
@@ -86,7 +129,7 @@
             where: where,
             key: argKey,
             bytes: bytes,
-            at: key.slice(0, 110)
+            at: callerOf().slice(0, 110)
           });
           if (slow.length > 400) slow.shift();
         }
@@ -115,28 +158,135 @@
     });
   } catch (e) { /* 没有 IDB 的环境忽略 */ }
 
-  // 事务探针：readwrite 事务会挡住后面的读，所以要看「谁把写事务挂那么久」。
-  // 只留 >1s 的，且不设条数上限，避免被大量短事务挤掉真正的大头。
+  // 事务探针：同一库的读写事务是串行的，事务总时长≈这块库被占住的时间。
+  // 除了保留 >1s 的明细，还按「库/模式」累计次数、总时长、最长，用来判断
+  // 卡顿是「某个库被写事务挂住」还是「整体都在排队」。
   var txns = [];
   try {
     var originalTx = IDBDatabase.prototype.transaction;
     IDBDatabase.prototype.transaction = function (scope, mode) {
       var tx = originalTx.apply(this, arguments);
-      if (mode === 'readwrite') {
-        var rec = { at: Math.round(performance.now()), done: null, key: callerOf(), db: '', scope: String(scope) };
-        try { rec.db = tx.db.name; } catch (e) { /* ignore */ }
-        tx.addEventListener('complete', function () {
-          rec.done = Math.round(performance.now());
-          if (rec.done - rec.at > 1000 && txns.length < 2000) txns.push(rec);
-        }, { once: true });
-        tx.addEventListener('abort', function () {
-          rec.done = -1;
-          if (txns.length < 2000) txns.push(rec);
-        }, { once: true });
+      var modeName = mode || 'readonly';
+      var dbName = '';
+      try { dbName = tx.db.name; } catch (e) { /* ignore */ }
+      var bucketKey = dbName + '/' + modeName;
+      var txPhase = phase;
+      // 只在读写事务上抓栈：读写事务会锁住整个库，必须知道是谁开的。
+      var rec = { at: Math.round(performance.now()), done: null, total: 0, key: modeName === 'readwrite' ? callerOf(2, 9) : '', db: dbName, mode: modeName, scope: String(scope), phase: txPhase };
+      var busy = dbBusy[bucketKey] || (dbBusy[bucketKey] = { count: 0, ms: 0, max: 0, open: 0 });
+      busy.count += 1;
+      busy.open += 1;
+      // 这条事务实际做了读还是写（@zenfs/dom 把所有事务都开成 readwrite）
+      var ops = { read: 0, write: 0 };
+      rec.ops = ops;
+      try { tx.__zbOps = ops; } catch (e) { /* ignore */ }
+      var pbk = phases[txPhase] || (phases[txPhase] = { calls: 0, ms: 0, ops: Object.create(null), tx: { count: 0, ms: 0, rw: Object.create(null) } });
+      if (!pbk.tx) pbk.tx = { count: 0, ms: 0, rw: Object.create(null) };
+      // 抽样记录「这条事务是谁开的」：只对 config/数据组库、每 8 条抓 1 条。
+      var who = '';
+      try {
+        if (dbName.indexOf('zen-fs-config-config-dir-struct-gen') >= 0 && (txWhoSeq++ % 8) === 0) {
+          who = callerOf(2, 11);
+        }
+      } catch (e) { /* ignore */ }
+      function settle() {
+        rec.done = Math.round(performance.now());
+        rec.total = rec.done - rec.at;
+        busy.open -= 1;
+        busy.ms += rec.total;
+        if (rec.total > busy.max) busy.max = rec.total;
+        var kind = ops.write > 0
+          ? (ops.read > 0 ? 'mix' : 'write')
+          : (ops.read > 0 ? 'read' : 'empty');
+        rec.kind = kind;
+        var kk = bucketKey + '|' + kind;
+        var tk = txKinds[kk] || (txKinds[kk] = { db: bucketKey, kind: kind, count: 0, ms: 0, max: 0 });
+        tk.count += 1;
+        tk.ms += rec.total;
+        if (rec.total > tk.max) tk.max = rec.total;
+        if (who) {
+          var wb = txWho[who] || (txWho[who] = { n: 0, ms: 0, max: 0, kind: '' });
+          wb.n += 1;
+          wb.ms += rec.total;
+          if (rec.total > wb.max) wb.max = rec.total;
+          if (!wb.kind) wb.kind = kind;
+        }
+        if (rec.total > 300) {
+          var g = pbk.tx.rw[bucketKey] || (pbk.tx.rw[bucketKey] = { count: 0, ms: 0, max: 0, who: '' });
+          g.count += 1;
+          g.ms += rec.total;
+          if (rec.total > g.max) g.max = rec.total;
+          if (!g.who && rec.key) g.who = rec.key;
+          pbk.tx.count += 1;
+          pbk.tx.ms += rec.total;
+        }
+        if (rec.total > 1000 && txns.length < 2000) {
+          txns.push(rec);
+        }
       }
+      tx.addEventListener('complete', settle, { once: true });
+      tx.addEventListener('abort', function () {
+        rec.done = -1;
+        rec.total = Math.round(performance.now()) - rec.at;
+        busy.open -= 1;
+        busy.ms += rec.total;
+        if (rec.total > busy.max) busy.max = rec.total;
+        if (txns.length < 2000) txns.push(rec);
+      }, { once: true });
       return tx;
     };
   } catch (e) { /* ignore */ }
+
+  /** 按「库/模式 + 这条事务实际读还是写」的拆分：次数、总时长、最长。 */
+  window.__zbTxKinds = function () {
+    var rows = Object.keys(txKinds).map(function (k) {
+      var t = txKinds[k];
+      return { db: t.db, kind: t.kind, count: t.count, ms: Math.round(t.ms), max: t.max };
+    });
+    rows.sort(function (a, b) { return b.ms - a.ms; });
+    return { uptime: Math.round(performance.now() - started), rows: rows };
+  };
+
+  /** 抽样版「谁开的 config 库事务」：按创建者聚合次数/总时长/最长。 */
+  window.__zbTxWho = function () {
+    var rows = Object.keys(txWho).map(function (k) {
+      var w = txWho[k];
+      return { who: k, n: w.n, ms: Math.round(w.ms), max: w.max, kind: w.kind };
+    });
+    rows.sort(function (a, b) { return b.ms - a.ms; });
+    return { uptime: Math.round(performance.now() - started), total: Object.keys(txWho).length, rows: rows.slice(0, 12) };
+  };
+
+  /** 按「库/模式」的串行占用：事务次数、总时长、最长、仍在开着的个数。 */  window.__zbDbBusy = function () {
+    var now = performance.now();
+    var rows = Object.keys(dbBusy).map(function (key) {
+      var b = dbBusy[key];
+      return { db: key, count: b.count, ms: Math.round(b.ms), max: b.max, open: b.open };
+    });
+    rows.sort(function (a, b) { return b.ms - a.ms; });
+    return { uptime: Math.round(now - started), rows: rows };
+  };
+
+  /** 按阶段（zb:* 标记之间）汇总的 IDB 操作：次数、墙钟总和、最长的几个操作。 */
+  window.__zbPhaseTable = function () {
+    var out = [];
+    Object.keys(phases).forEach(function (name) {
+      var p = phases[name];
+      var ops = Object.keys(p.ops).map(function (k) {
+        return { op: k, calls: p.ops[k].calls, ms: Math.round(p.ops[k].ms), max: p.ops[k].max };
+      }).sort(function (a, b) { return b.ms - a.ms; });
+      var txGroups = [];
+      if (p.tx && p.tx.rw) {
+        Object.keys(p.tx.rw).forEach(function (k) {
+          txGroups.push({ db: k, count: p.tx.rw[k].count, ms: Math.round(p.tx.rw[k].ms), max: p.tx.rw[k].max, who: p.tx.rw[k].who });
+        });
+        txGroups.sort(function (a, b) { return b.ms - a.ms; });
+      }
+      out.push({ phase: name, calls: p.calls, ms: Math.round(p.ms), ops: ops.slice(0, 6), tx: txGroups.slice(0, 5) });
+    });
+    out.sort(function (a, b) { return b.ms - a.ms; });
+    return out;
+  };
 
   window.__zbTx = function () {
     var now = performance.now();
@@ -188,6 +338,22 @@
         once();
       };
     } catch (e) { /* 没有 IDB 的环境忽略 */ }
+  })();
+
+  // 主线程事件循环滞后探针：50ms 心跳，记录「被饿住 ≥150ms」的空档。
+  // 用来区分两种完全不同的卡顿：主线程在算（这里会有大空档）vs 主线程空闲但 IDB 请求本身排不上队（这里空档很小）。
+  window.__zbLag = [];
+  window.__zbLagState = 'init';
+  (function () {
+    var last = performance.now();
+    setInterval(function () {
+      var now = performance.now();
+      var gap = Math.round(now - last - 50);
+      window.__zbLagState = document.visibilityState + '/' + (document.hasFocus() ? 'focus' : 'blur');
+      if (gap > 150) window.__zbLag.push([Math.round(last), gap]);
+      if (window.__zbLag.length > 500) window.__zbLag.shift();
+      last = now;
+    }, 50);
   })();
 
   window.__zbIdb = function () {
