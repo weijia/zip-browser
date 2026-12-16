@@ -25625,7 +25625,7 @@ var ZenFSConfigUI = (() => {
     const ctorName = fs.constructor?.name;
     return ctorName && ctorName !== "Object" ? ctorName : "unknown";
   }
-  async function walkFiles(fs, root, filter2) {
+  async function walkEntries(fs, root, filter2) {
     const results = [];
     const normalizedRoot = normalizePath3(root);
     async function visit(dir) {
@@ -25662,7 +25662,7 @@ var ZenFSConfigUI = (() => {
             );
             continue;
           }
-          results.push(relPath);
+          results.push({ path: relPath, stat: stat5 });
         }
       }
     }
@@ -25683,19 +25683,14 @@ var ZenFSConfigUI = (() => {
       log2(`buildSnapshot(${fsName}): unreachable, returning null`);
       return null;
     }
-    const files = await walkFiles(fs, root, filter2);
+    const files = await walkEntries(fs, root, filter2);
     const snapshot = /* @__PURE__ */ new Map();
-    for (const relPath of files) {
-      const fullPath = resolvePath(normalizedRoot, relPath);
-      try {
-        const stat5 = await fs.stat(fullPath);
-        snapshot.set(relPath, {
-          path: relPath,
-          size: stat5.size,
-          mtimeMs: stat5.mtimeMs
-        });
-      } catch {
-      }
+    for (const file of files) {
+      snapshot.set(file.path, {
+        path: file.path,
+        size: file.stat.size,
+        mtimeMs: file.stat.mtimeMs
+      });
     }
     return snapshot;
   }
@@ -39084,7 +39079,7 @@ var ZenFSConfigUI = (() => {
     }
     // ── Version logging ──────────────────────────────────────────────────
     logVersion() {
-      const uiVersion = true ? "0.6.11" : "dev";
+      const uiVersion = true ? "0.6.12" : "dev";
       console.log(
         `%c[zen-fs-config-ui] v${uiVersion}%c (appId=${this.props.appId})`,
         "color:#2563eb;font-weight:bold",
