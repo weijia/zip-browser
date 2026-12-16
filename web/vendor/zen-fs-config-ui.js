@@ -52,7 +52,7 @@ var ZenFSConfigUI = (() => {
     }
   });
 
-  // node_modules/zen-fs-config/dist/chunk-R76BWKIR.mjs
+  // node_modules/zen-fs-config/dist/chunk-NMP5MWVU.mjs
   function idbFactory() {
     return globalThis.indexedDB ?? null;
   }
@@ -128,14 +128,33 @@ var ZenFSConfigUI = (() => {
     if (!root || root.t !== "d") os.put(dirRec(Date.now()), "/");
     await txDone(tx);
   }
+  async function recordChanges(os, rawPaths, limit) {
+    const paths = rawPaths.map((p) => p.length > 1 && p.endsWith("/") ? p.slice(0, -1) : p);
+    if (paths.length === 0) return;
+    const rec = await reqP(os.get(CHANGELOG_KEY));
+    let rev = rec?.rev ?? 0;
+    let baseRev = rec?.baseRev ?? 0;
+    const byPath = /* @__PURE__ */ new Map();
+    for (const [r, p] of rec?.log ?? []) byPath.set(p, r);
+    for (const p of paths) {
+      rev += 1;
+      byPath.set(p, rev);
+    }
+    let log9 = Array.from(byPath.entries()).map(([p, r]) => [r, p]).sort((a, b) => a[0] - b[0]);
+    while (log9.length > limit) {
+      const [droppedRev] = log9.shift();
+      baseRev = droppedRev;
+    }
+    os.put({ t: "c", rev, baseRev, log: log9 }, CHANGELOG_KEY);
+  }
   async function openPathDb(name) {
     const fs = new IdbPathFS(name);
     await fs.ready();
     return fs;
   }
-  var PATH_STORE, S_IFDIR, S_IFREG, DIR_MODE, FILE_MODE, UPPER, IdbPathFS;
-  var init_chunk_R76BWKIR = __esm({
-    "node_modules/zen-fs-config/dist/chunk-R76BWKIR.mjs"() {
+  var PATH_STORE, S_IFDIR, S_IFREG, DIR_MODE, FILE_MODE, UPPER, META, CHANGELOG_KEY, AUX_PREFIX, DEFAULT_CHANGE_LOG_LIMIT, IdbPathFS;
+  var init_chunk_NMP5MWVU = __esm({
+    "node_modules/zen-fs-config/dist/chunk-NMP5MWVU.mjs"() {
       "use strict";
       PATH_STORE = "path";
       S_IFDIR = 16384;
@@ -143,12 +162,17 @@ var ZenFSConfigUI = (() => {
       DIR_MODE = S_IFDIR | 493;
       FILE_MODE = S_IFREG | 420;
       UPPER = "\uFFFF";
+      META = "\0";
+      CHANGELOG_KEY = `${META}chg`;
+      AUX_PREFIX = `${META}aux:`;
+      DEFAULT_CHANGE_LOG_LIMIT = 4e3;
       IdbPathFS = class {
         constructor(name = "zen-fs-path") {
           __publicField(this, "name");
           __publicField(this, "_db", null);
           __publicField(this, "_opening", null);
           __publicField(this, "_changeCb", null);
+          __publicField(this, "_changeLogLimit", DEFAULT_CHANGE_LOG_LIMIT);
           this.name = name;
         }
         /**
@@ -268,6 +292,69 @@ var ZenFSConfigUI = (() => {
             return false;
           }
         }
+        // -- 变更登记（给同步引擎用的增量信号）----------------------------------
+        /** 当前版本号。只在真正写数据时前进。 */
+        async getRev() {
+          const db = await this.db();
+          const tx = db.transaction(PATH_STORE, "readonly");
+          const rec = await reqP(tx.objectStore(PATH_STORE).get(CHANGELOG_KEY));
+          return rec?.rev ?? 0;
+        }
+        /**
+         * 「我上次看到 rev=N，之后改了哪些路径？」
+         *
+         * 调用方据此只对这些路径重新 stat，而不是把整棵树重扫一遍。
+         * 游标比 `baseRev` 还旧时返回 `truncated: true`，调用方应退回全量扫描。
+         */
+        async readChangesSince(rev) {
+          const db = await this.db();
+          const tx = db.transaction(PATH_STORE, "readonly");
+          const rec = await reqP(tx.objectStore(PATH_STORE).get(CHANGELOG_KEY));
+          const current = rec?.rev ?? 0;
+          const wanted = Number.isFinite(rev) ? rev : 0;
+          if (wanted >= current) return { rev: current, paths: [], truncated: false };
+          const baseRev = rec?.baseRev ?? 0;
+          const paths = (rec?.log ?? []).filter(([r]) => r > wanted).map(([, p]) => p);
+          return { rev: current, paths, truncated: wanted < baseRev };
+        }
+        /** 调整变更日志上限（主要给测试与诊断用）。 */
+        async setChangeLogLimit(limit) {
+          const n = Math.max(1, Math.floor(Number(limit) || 1));
+          this._changeLogLimit = n;
+          const db = await this.db();
+          const tx = db.transaction(PATH_STORE, "readwrite");
+          const os = tx.objectStore(PATH_STORE);
+          const rec = await reqP(os.get(CHANGELOG_KEY));
+          if (!rec) {
+            await txDone(tx);
+            return;
+          }
+          let baseRev = rec.baseRev;
+          const log9 = rec.log.slice();
+          while (log9.length > n) {
+            const [droppedRev] = log9.shift();
+            baseRev = droppedRev;
+          }
+          os.put({ t: "c", rev: rec.rev, baseRev, log: log9 }, CHANGELOG_KEY);
+          await txDone(tx);
+        }
+        /**
+         * 读同步缓存（快照等）。
+         *
+         * 与数据同库但独立键空间：不参与 readdir，不推进 rev，不进变更日志。
+         */
+        async readAux(key) {
+          const db = await this.db();
+          const tx = db.transaction(PATH_STORE, "readonly");
+          const rec = await reqP(tx.objectStore(PATH_STORE).get(AUX_PREFIX + key));
+          return rec && rec.t === "a" ? rec.value : null;
+        }
+        async writeAux(key, value) {
+          const db = await this.db();
+          const tx = db.transaction(PATH_STORE, "readwrite");
+          tx.objectStore(PATH_STORE).put({ t: "a", value }, AUX_PREFIX + key);
+          await txDone(tx);
+        }
         // -- 写 -----------------------------------------------------------------
         async writeFile(path, data, options) {
           const bytes = toBytes(data);
@@ -279,6 +366,7 @@ var ZenFSConfigUI = (() => {
           if (dir && dir.t === "d") throw err("EISDIR", `${path}: is a directory`);
           for (const parent of parentsOf(path)) os.put(dirRec(mtimeMs), dirKeyOf(parent));
           os.put({ t: "f", data: bytes, mode: FILE_MODE, mtimeMs }, fileKeyOf(path));
+          await recordChanges(os, [fileKeyOf(path)], this._changeLogLimit);
           await txDone(tx);
           this._notify();
         }
@@ -299,6 +387,7 @@ var ZenFSConfigUI = (() => {
           }
           const now = Date.now();
           for (const dir of chain) os.put(dirRec(now), dirKeyOf(dir));
+          await recordChanges(os, [dirKeyOf(target)], this._changeLogLimit);
           await txDone(tx);
           return { mode: DIR_MODE };
         }
@@ -310,6 +399,7 @@ var ZenFSConfigUI = (() => {
           const rec = await reqP(os.get(key));
           if (rec && rec.t === "f") {
             os.delete(key);
+            await recordChanges(os, [key], this._changeLogLimit);
             await txDone(tx);
             this._notify();
             return;
@@ -333,6 +423,7 @@ var ZenFSConfigUI = (() => {
           const keys = await reqP(os.getAllKeys(childRange(target)));
           if (keys.some((k) => k !== key)) throw err("ENOTEMPTY", `${path}: directory not empty`);
           os.delete(key);
+          await recordChanges(os, [key], this._changeLogLimit);
           await txDone(tx);
         }
         async rename(oldPath, newPath) {
@@ -351,6 +442,7 @@ var ZenFSConfigUI = (() => {
             for (const parent of parentsOf(to)) os.put(dirRec(now), dirKeyOf(parent));
             os.put({ ...file, mtimeMs: now }, fileKeyOf(to));
             os.delete(fileKeyOf(from3));
+            await recordChanges(os, [fileKeyOf(from3), fileKeyOf(to)], this._changeLogLimit);
             await txDone(tx);
             this._notify();
             return;
@@ -364,12 +456,15 @@ var ZenFSConfigUI = (() => {
           const keys = await reqP(os.getAllKeys(range));
           const values = await reqP(os.getAll(range));
           for (const parent of parentsOf(to)) os.put(dirRec(now), dirKeyOf(parent));
+          const moved = [];
           for (let i = 0; i < keys.length; i++) {
             const key = keys[i];
             const suffix = key.slice(fromPrefix.length);
             os.put(values[i], toPrefix + suffix);
             os.delete(key);
+            moved.push(key, toPrefix + suffix);
           }
+          await recordChanges(os, moved, this._changeLogLimit);
           await txDone(tx);
           this._notify();
         }
@@ -23622,9 +23717,9 @@ var ZenFSConfigUI = (() => {
     }
   });
 
-  // node_modules/zen-fs-config/dist/idb-path-fs-6B67WKUB.mjs
-  var idb_path_fs_6B67WKUB_exports = {};
-  __export(idb_path_fs_6B67WKUB_exports, {
+  // node_modules/zen-fs-config/dist/idb-path-fs-FVYBMU2Q.mjs
+  var idb_path_fs_FVYBMU2Q_exports = {};
+  __export(idb_path_fs_FVYBMU2Q_exports, {
     DIR_MODE: () => DIR_MODE,
     FILE_MODE: () => FILE_MODE,
     IdbPathFS: () => IdbPathFS,
@@ -23634,14 +23729,14 @@ var ZenFSConfigUI = (() => {
     normalizePath: () => normalizePath,
     openPathDb: () => openPathDb
   });
-  var init_idb_path_fs_6B67WKUB = __esm({
-    "node_modules/zen-fs-config/dist/idb-path-fs-6B67WKUB.mjs"() {
+  var init_idb_path_fs_FVYBMU2Q = __esm({
+    "node_modules/zen-fs-config/dist/idb-path-fs-FVYBMU2Q.mjs"() {
       "use strict";
-      init_chunk_R76BWKIR();
+      init_chunk_NMP5MWVU();
     }
   });
 
-  // node_modules/zen-fs-config/dist/chunk-CXOYVSSB.mjs
+  // node_modules/zen-fs-config/dist/chunk-U4DKZHYF.mjs
   function idb() {
     return globalThis.indexedDB;
   }
@@ -24381,8 +24476,8 @@ var ZenFSConfigUI = (() => {
     }, WEBDAV_BACKEND_METADATA);
   }
   var INODE_SIZE, S_IFMT2, S_IFDIR3, LEGACY_LISTING_MAGIC, request2, INO_BLOCK, META_DB_SUFFIX, META_STORE, HWM_KEY, WTRACE_KEY, WTRACE_TAG_KEY, WTRACE_ENV, cachedTag, registry, metadataRegistry, REGISTRY_TOKEN, REGISTRY_GLOBAL_KEY, inMemoryCounter, _memCache, OPTIONAL_BACKEND_GLOBALS, OPTIONAL_BACKEND_SUBPATHS, GITHUB_BACKEND_METADATA, GITEE_BACKEND_METADATA, REMOTESTORAGE_BACKEND_METADATA, WEBDAV_BACKEND_METADATA;
-  var init_chunk_CXOYVSSB = __esm({
-    "node_modules/zen-fs-config/dist/chunk-CXOYVSSB.mjs"() {
+  var init_chunk_U4DKZHYF = __esm({
+    "node_modules/zen-fs-config/dist/chunk-U4DKZHYF.mjs"() {
       "use strict";
       INODE_SIZE = 4096;
       S_IFMT2 = 61440;
@@ -24451,7 +24546,7 @@ var ZenFSConfigUI = (() => {
         identityFields: ["storeName"]
       });
       registerBackend("IndexedDBPath", async (options) => {
-        const { IdbPathFS: IdbPathFS2 } = await Promise.resolve().then(() => (init_idb_path_fs_6B67WKUB(), idb_path_fs_6B67WKUB_exports));
+        const { IdbPathFS: IdbPathFS2 } = await Promise.resolve().then(() => (init_idb_path_fs_FVYBMU2Q(), idb_path_fs_FVYBMU2Q_exports));
         const storeName = options.storeName || "zen-fs-path";
         return new IdbPathFS2(storeName);
       }, {
@@ -24594,9 +24689,9 @@ var ZenFSConfigUI = (() => {
     }
   });
 
-  // node_modules/zen-fs-config/dist/backend-registry-2JCSRJXJ.mjs
-  var backend_registry_2JCSRJXJ_exports = {};
-  __export(backend_registry_2JCSRJXJ_exports, {
+  // node_modules/zen-fs-config/dist/backend-registry-M47S3LX3.mjs
+  var backend_registry_M47S3LX3_exports = {};
+  __export(backend_registry_M47S3LX3_exports, {
     GITEE_BACKEND_METADATA: () => GITEE_BACKEND_METADATA,
     GITHUB_BACKEND_METADATA: () => GITHUB_BACKEND_METADATA,
     REMOTESTORAGE_BACKEND_METADATA: () => REMOTESTORAGE_BACKEND_METADATA,
@@ -24618,10 +24713,10 @@ var ZenFSConfigUI = (() => {
     unregisterBackend: () => unregisterBackend,
     wrapZenFSFileSystem: () => wrapZenFSFileSystem
   });
-  var init_backend_registry_2JCSRJXJ = __esm({
-    "node_modules/zen-fs-config/dist/backend-registry-2JCSRJXJ.mjs"() {
+  var init_backend_registry_M47S3LX3 = __esm({
+    "node_modules/zen-fs-config/dist/backend-registry-M47S3LX3.mjs"() {
       "use strict";
-      init_chunk_CXOYVSSB();
+      init_chunk_U4DKZHYF();
     }
   });
 
@@ -25077,9 +25172,9 @@ var ZenFSConfigUI = (() => {
     }
   });
 
-  // node_modules/zen-fs-config/dist/cache-wrapper-BMOR5CBF.mjs
-  var cache_wrapper_BMOR5CBF_exports = {};
-  __export(cache_wrapper_BMOR5CBF_exports, {
+  // node_modules/zen-fs-config/dist/cache-wrapper-HFFU7VHS.mjs
+  var cache_wrapper_HFFU7VHS_exports = {};
+  __export(cache_wrapper_HFFU7VHS_exports, {
     wrapWithCache: () => wrapWithCache
   });
   function wrapWithCache(backend, backendId, options) {
@@ -25111,10 +25206,15 @@ var ZenFSConfigUI = (() => {
     if (typeof backend.createSnapshot === "function") {
       wrapped.createSnapshot = (root, filter2) => backend.createSnapshot(root, filter2);
     }
+    for (const name of ["getRev", "readChangesSince", "readAux", "writeAux"]) {
+      if (typeof backend[name] === "function") {
+        wrapped[name] = (...args) => backend[name](...args);
+      }
+    }
     return wrapped;
   }
-  var init_cache_wrapper_BMOR5CBF = __esm({
-    "node_modules/zen-fs-config/dist/cache-wrapper-BMOR5CBF.mjs"() {
+  var init_cache_wrapper_HFFU7VHS = __esm({
+    "node_modules/zen-fs-config/dist/cache-wrapper-HFFU7VHS.mjs"() {
       "use strict";
       init_dist6();
     }
@@ -25287,8 +25387,8 @@ var ZenFSConfigUI = (() => {
     writeGroupDescriptor: () => writeGroupDescriptor,
     writeVersion: () => writeVersion
   });
-  init_chunk_R76BWKIR();
-  init_chunk_CXOYVSSB();
+  init_chunk_NMP5MWVU();
+  init_chunk_U4DKZHYF();
 
   // node_modules/@richard432/localstorage-logger/dist/index.mjs
   var PREFIX = "debug:";
@@ -25714,11 +25814,12 @@ var ZenFSConfigUI = (() => {
   }
   var log22 = createLogger2("detector");
   var IncrementalDetector = class {
-    async detect(source, target, root, prevSnapshots, filter2) {
+    async detect(source, target, root, prevSnapshots, filter2, snapshot) {
+      const snap = snapshot ?? ((fs) => buildSnapshot(fs, root, filter2));
       if (!prevSnapshots || prevSnapshots.size === 0) {
         log22(`[FULL] no prevSnapshots, scanning source + target (root=${root})`);
-        const currentSnap = await buildSnapshot(source, root, filter2);
-        const targetSnap = await buildSnapshot(target, root, filter2);
+        const currentSnap = await snap(source);
+        const targetSnap = await snap(target);
         if (currentSnap === null || targetSnap === null) {
           log22(`[FULL] one side unreachable (null) \u2014 skipping sync cycle`);
           return [];
@@ -25729,7 +25830,7 @@ var ZenFSConfigUI = (() => {
         return changes2;
       }
       log22(`[INCREMENTAL] scanning source vs prevSnapshots (${prevSnapshots.size} entries, root=${root})`);
-      const currentSourceSnap = await buildSnapshot(source, root, filter2);
+      const currentSourceSnap = await snap(source);
       if (currentSourceSnap === null) {
         log22(`[INCREMENTAL] source unreachable (null) \u2014 skipping sync cycle`);
         return [];
@@ -25842,6 +25943,7 @@ var ZenFSConfigUI = (() => {
         pollIntervalMs: options.pollIntervalMs ?? 30 * 60 * 1e3,
         // 30 min
         mergeStaleSubsetDocs: options.mergeStaleSubsetDocs ?? false,
+        snapshotKey: options.snapshotKey,
         filter: options.filter,
         preSyncHook: options.preSyncHook,
         postSyncHook: options.postSyncHook
@@ -26128,12 +26230,14 @@ var ZenFSConfigUI = (() => {
         tgt,
         this.root,
         this.prevSrcSnap,
-        this.options.filter
+        this.options.filter,
+        // 传快照提供者：让检测器也走增量快路径，而不是自己再全量 walk 一遍
+        (fs) => this.getSnapshot(fs, fs === src ? "src" : "tgt")
       );
       if (changes.length > 0) {
         log3(`[zen-fs-sync] syncOneWay START direction=${directionLabel} changes=${changes.length}`);
       }
-      const newSnap = await this.getSnapshot(src);
+      const newSnap = await this.getSnapshot(src, "src");
       if (newSnap !== null) {
         this.prevSrcSnap = newSnap;
       }
@@ -26237,8 +26341,8 @@ var ZenFSConfigUI = (() => {
     async syncBidirectional() {
       const startTime = Date.now();
       const [srcSnap, tgtSnap] = await Promise.all([
-        this.getSnapshot(this.source),
-        this.getSnapshot(this.target)
+        this.getSnapshot(this.source, "src"),
+        this.getSnapshot(this.target, "tgt")
       ]);
       if (srcSnap === null || tgtSnap === null) {
         log3(`[zen-fs-sync] syncBidirectional SKIP (one side unreachable)`);
@@ -26467,14 +26571,108 @@ var ZenFSConfigUI = (() => {
     // Helpers
     // -----------------------------------------------------------------------
     /**
-     * Build a snapshot for the given FS, using its own createSnapshot() if
-     * available, falling back to the generic buildSnapshot() (walkFiles + stat).
+     * Build a snapshot for the given FS.
+     *
+     * 优先级：
+     *   1. 增量快路径（仅本地后端 + 配了 `snapshotKey`）：取「上次快照 + 变更游标」，
+     *      只对改动过的路径重新 stat；没改动就是 0 次 readdir / 0 次 stat。
+     *   2. FS 自带 `createSnapshot()`（远端可用 Git tree 之类的批量接口）。
+     *   3. 通用 `buildSnapshot()`（walkFiles + stat）。
      */
-    async getSnapshot(fs) {
+    async getSnapshot(fs, side = "src") {
+      const incremental = await this.getIncrementalSnapshot(fs, side);
+      if (incremental !== void 0) return incremental;
       if (fs.createSnapshot) {
         return fs.createSnapshot(this.root, this.options.filter);
       }
       return buildSnapshot(fs, this.root, this.options.filter);
+    }
+    /**
+     * aux 里存快照用的键名。
+     *
+     * 一个 pair 里两端有可能都支持增量（本地↔本地），也可能多个 pair 共用同一个
+     * 本地库，所以键名必须同时带上「pair 的 snapshotKey」和「哪一端」。
+     */
+    snapshotAuxKey(side) {
+      const key = this.options.snapshotKey;
+      return key ? `snap:${key}:${side}` : null;
+    }
+    /**
+     * 增量快照。返回 `undefined` 表示「本 FS 不支持，走其它路径」。
+     *
+     * 正确性要点：
+     * - 冷启动（没有缓存）时先取 rev 再扫描，落盘用扫描前的 rev：扫描期间发生的
+     *   写入会在下一轮被 `readChangesSince` 重放，重复 stat 一个路径是幂等的。
+     * - 目录从快照里删掉（快照只含文件）；stat 失败当作文件已删除。
+     * - `truncated` 表示日志已经滚掉了需要的部分，只能退回全量扫描。
+     */
+    async getIncrementalSnapshot(fs, side) {
+      const auxKey = this.snapshotAuxKey(side);
+      if (!auxKey || !fs.readChangesSince || !fs.readAux || !fs.writeAux) return void 0;
+      const cached = await this.readCachedSnapshot(fs, auxKey);
+      if (cached) {
+        let delta;
+        try {
+          delta = await fs.readChangesSince(cached.rev);
+        } catch {
+          return void 0;
+        }
+        if (!delta.truncated) {
+          const snapshot2 = new Map(cached.entries);
+          for (const relPath of delta.paths) {
+            const fullPath = resolvePath(this.root, relPath);
+            try {
+              const st = await fs.stat(fullPath);
+              if (isDirectory2(st) || !isFile2(st)) {
+                snapshot2.delete(relPath);
+              } else {
+                snapshot2.set(relPath, { path: relPath, size: st.size, mtimeMs: st.mtimeMs });
+              }
+            } catch {
+              snapshot2.delete(relPath);
+            }
+          }
+          await this.writeCachedSnapshot(fs, auxKey, delta.rev, snapshot2);
+          log3(
+            `[zen-fs-sync] incremental snapshot ${auxKey}: ${cached.entries.size} cached + ${delta.paths.length} changed \u2192 ${snapshot2.size}`
+          );
+          return snapshot2;
+        }
+        log3(`[zen-fs-sync] incremental snapshot ${auxKey}: cursor ${cached.rev} truncated, falling back to full walk`);
+      }
+      let revBefore;
+      try {
+        revBefore = fs.getRev ? await fs.getRev() : void 0;
+      } catch {
+        revBefore = void 0;
+      }
+      const snapshot = fs.createSnapshot ? await fs.createSnapshot(this.root, this.options.filter) : await buildSnapshot(fs, this.root, this.options.filter);
+      if (snapshot && typeof revBefore === "number") {
+        await this.writeCachedSnapshot(fs, auxKey, revBefore, snapshot);
+      }
+      return snapshot;
+    }
+    async readCachedSnapshot(fs, auxKey) {
+      try {
+        const raw = await fs.readAux?.(auxKey);
+        if (!raw || typeof raw.rev !== "number" || !Array.isArray(raw.entries)) return null;
+        const entries2 = /* @__PURE__ */ new Map();
+        for (const item of raw.entries) {
+          if (!Array.isArray(item)) continue;
+          entries2.set(item[0], { path: item[0], size: item[1], mtimeMs: item[2] });
+        }
+        return { rev: raw.rev, entries: entries2 };
+      } catch {
+        return null;
+      }
+    }
+    async writeCachedSnapshot(fs, auxKey, rev, snapshot) {
+      try {
+        const entries2 = [];
+        for (const [path, entry] of snapshot) entries2.push([path, entry.size, entry.mtimeMs]);
+        await fs.writeAux?.(auxKey, { rev, entries: entries2 });
+      } catch {
+      }
     }
     /**
      * Compare two snapshots for equality (same paths, same size, same mtime).
@@ -26657,8 +26855,8 @@ var ZenFSConfigUI = (() => {
       if (this.paused) return;
       if (this.options.direction === "bi-directional") {
         const [srcSnap, tgtSnap] = await Promise.all([
-          this.getSnapshot(this.source),
-          this.getSnapshot(this.target)
+          this.getSnapshot(this.source, "src"),
+          this.getSnapshot(this.target, "tgt")
         ]);
         if (srcSnap === null || tgtSnap === null) {
           log3(`buildInitialSnapshots: one side unreachable (null) \u2014 skipping init`);
@@ -26671,7 +26869,7 @@ var ZenFSConfigUI = (() => {
         this.prevSrcSnap = srcSnap;
         this.prevTgtSnap = tgtSnap;
       } else {
-        const snap = await this.getSnapshot(this.source);
+        const snap = await this.getSnapshot(this.source, "src");
         if (this.state !== "watching") {
           log3(`buildInitialSnapshots: state changed to ${this.state} during build \u2014 discarding snapshots`);
           return;
@@ -27241,6 +27439,18 @@ var ZenFSConfigUI = (() => {
     if (typeof backend.createSnapshot === "function") {
       syncable.createSnapshot = (root, filter2) => backend.createSnapshot(root, filter2);
     }
+    if (typeof backend.getRev === "function") {
+      syncable.getRev = () => backend.getRev();
+    }
+    if (typeof backend.readChangesSince === "function") {
+      syncable.readChangesSince = (rev) => backend.readChangesSince(rev);
+    }
+    if (typeof backend.readAux === "function") {
+      syncable.readAux = (key) => backend.readAux(key);
+    }
+    if (typeof backend.writeAux === "function") {
+      syncable.writeAux = (key, value) => backend.writeAux(key, value);
+    }
     if (typeof backend.writeFileWithMtime === "function") {
       syncable.writeFileWithMtime = (path, data, mtimeMs) => backend.writeFileWithMtime(path, data, mtimeMs);
     }
@@ -27338,7 +27548,7 @@ var ZenFSConfigUI = (() => {
         const pathMod = await Promise.resolve().then(() => (init_stub_path(), stub_path_exports));
         const dir = options.path;
         const store = new FolderStore({ path: dir, label: options.label, fs, pathMod });
-        return (await Promise.resolve().then(() => (init_backend_registry_2JCSRJXJ(), backend_registry_2JCSRJXJ_exports))).wrapZenFSFileSystem({ backend: FolderBackend, path: dir, label: options.label });
+        return (await Promise.resolve().then(() => (init_backend_registry_M47S3LX3(), backend_registry_M47S3LX3_exports))).wrapZenFSFileSystem({ backend: FolderBackend, path: dir, label: options.label });
       },
       {
         type: "Folder",
@@ -31707,7 +31917,7 @@ var ZenFSConfigUI = (() => {
           const instance = entry.instance;
           let fsInstance = instance;
           if (this.cacheOptions) {
-            const { wrapWithCache: wrapWithCache2 } = await Promise.resolve().then(() => (init_cache_wrapper_BMOR5CBF(), cache_wrapper_BMOR5CBF_exports));
+            const { wrapWithCache: wrapWithCache2 } = await Promise.resolve().then(() => (init_cache_wrapper_HFFU7VHS(), cache_wrapper_HFFU7VHS_exports));
             fsInstance = wrapWithCache2(instance, desc.id, this.cacheOptions);
             log6.log(`[ConfigRepo] Replica ${desc.id} wrapped with CachedFileSystem (store=${this.cacheOptions.storeType ?? "IdbCacheStore"})`);
           }
@@ -31719,6 +31929,9 @@ var ZenFSConfigUI = (() => {
               direction: SyncDirection.BiDirectional,
               conflictStrategy: "source-wins",
               pollIntervalMs,
+              // 本地侧快照缓存键（每个 pair 唯一）：本地库只由本程序写入，
+              // 用「rev + 变更日志」增量更新快照，避免每轮全量 walk 一遍。
+              snapshotKey: `cfg:${desc.id}`,
               // 墓碑未清理前排除被删路径：副本残留（含 `.keep` 占位）不会被当成
               // "远端新增"再拉回本地。
               filter: this.syncFilter,
@@ -32638,6 +32851,8 @@ var ZenFSConfigUI = (() => {
         {
           direction: SyncDirection.BiDirectional,
           conflictStrategy: "source-wins",
+          // 本地侧快照缓存键（每个 pair 唯一），走「rev + 变更日志」增量快照。
+          snapshotKey: `cfg:${id}`,
           // 墓碑未清理前排除被删路径，避免副本残留复活到本地。
           filter: this.syncFilter,
           preSyncHook: async () => {
@@ -35140,6 +35355,8 @@ var ZenFSConfigUI = (() => {
           direction: SyncDirection.OneWay,
           conflictStrategy: "source-wins",
           pollIntervalMs: this._pollIntervalMs,
+          // 本地侧（target）快照缓存键：增量快照，避免每轮全量 walk。
+          snapshotKey: `data:${desc.id}:ro`,
           filter: this.readOnlySyncFilter,
           // 只读对不跑墓碑写流程（既不确认、也不写远端墓碑）。
           preSyncHook: async () => {
@@ -35156,6 +35373,8 @@ var ZenFSConfigUI = (() => {
         direction: SyncDirection.BiDirectional,
         conflictStrategy: "source-wins",
         pollIntervalMs: this._pollIntervalMs,
+        // 本地侧（source）快照缓存键：增量快照，避免每轮全量 walk。
+        snapshotKey: `data:${desc.id}`,
         // 数据组里多是「整份重写」的登记表（drive-registry / 书签 / 平台清单）。
         // 某个客户端只认识自己那几条时会把整份文档按自己的视图重建再写回，
         // 它的文档是另一端的真子集、mtime 又更新 —— 按 source-wins 会把另一端
@@ -38487,7 +38706,7 @@ var ZenFSConfigUI = (() => {
     }
     // ── Version logging ──────────────────────────────────────────────────
     logVersion() {
-      const uiVersion = true ? "0.6.8" : "dev";
+      const uiVersion = true ? "0.6.10" : "dev";
       console.log(
         `%c[zen-fs-config-ui] v${uiVersion}%c (appId=${this.props.appId})`,
         "color:#2563eb;font-weight:bold",

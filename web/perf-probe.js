@@ -15,7 +15,13 @@
  *   __zbPing    每秒对独立探针库做一次 put+get 的耗时（区分「某库级卡」还是「整站卡」）
  */
 (function () {
-  if (!/[?&](probe|idbprobe)=1/.test(location.search)) return;
+  // 用 href 而不是 search：本页是 hash 路由，任何改写 query 的动作都会让 search 变空，
+  // 探针会在真正做事之前就退出（表现为 __zbIdb 一直 undefined）。
+  var gate = String(location.href || '');
+  if (!/[?&](probe|idbprobe)=1/.test(gate)) {
+    window.__zbProbeSkipped = gate;
+    return;
+  }
 
   var bucket = Object.create(null);
   var byDb = Object.create(null);
