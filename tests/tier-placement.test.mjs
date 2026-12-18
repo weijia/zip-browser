@@ -790,3 +790,44 @@ test('runRetireDir：不可点的行不送，缺路径直接报错', async () =>
 
   await assert.rejects(() => runRetireDir({ dir: root, rows: [] }, { api }), /没有可退役的文件/);
 });
+
+test('runRetireDir：一个目录里超过 10 个文件，按 10 个一片送回收站，不是整组塞过去', async () => {
+  const root = 'C:\\Users\\vivia\\Docs';
+  const rows = Array.from({ length: 15 }, (_, i) => ({ path: `${root}\\f${i}.txt`, retirable: true, hashOk: true }));
+  const { api, calls } = fakeApi({
+    '/api/fs/allow': {},
+    '/api/trash': (body) => ({ ok: true, trashed: body.paths.length, results: body.paths.map((p) => ({ path: p, ok: true })) }),
+    '/api/rmdir-empty': { ok: true, removed: [root], kept: [] },
+  });
+  const result = await runRetireDir({ dir: root, rows }, { api });
+  assert.equal(result.ok, true);
+  assert.equal(result.trashed, 15);
+  const trashes = calls.filter((call) => call.url === '/api/trash');
+  assert.deepEqual(trashes.map((call) => call.body.paths.length), [10, 5], '回收站接口一次最多 10 项，客户端自己分片');
+  assert.deepEqual(trashes.map((call) => call.body.dir), [root, root]);
+  assert.equal(new Set(trashes.flatMap((call) => call.body.paths)).size, 15, '一片不重不漏');
+  const rmdir = calls.find((call) => call.url === '/api/rmdir-empty');
+  assert.deepEqual(rmdir.body.paths, [root], '全部送完才清空壳');
+});
+
+test('runRetireDir：分片里第二片失败，停在那一片并说出已经删掉几个', async () => {
+  const root = 'C:\\Users\\vivia\\Docs';
+  const rows = Array.from({ length: 12 }, (_, i) => ({ path: `${root}\\f${i}.txt`, retirable: true, hashOk: true }));
+  let n = 0;
+  const { api, calls } = fakeApi({
+    '/api/fs/allow': {},
+    '/api/trash': (body) => {
+      n += 1;
+      if (n === 1) return { ok: true, trashed: body.paths.length, results: body.paths.map((p) => ({ path: p, ok: true })) };
+      return { ok: false, trashed: 0, results: body.paths.map((p) => ({ path: p, ok: false, error: '回收站拒收：目标卷回收站容量不足' })) };
+    },
+    '/api/rmdir-empty': { ok: true, removed: [], kept: [] },
+  });
+  const bad = await runRetireDir({ dir: root, rows }, { api });
+  assert.equal(bad.ok, false);
+  assert.equal(bad.trashed, 10, '第一片已经删掉的要如实算进来');
+  assert.match(bad.message, /回收站拒收/);
+  assert.match(bad.message, /第 2 片/, '要说是哪一片停的，不然看不出退到哪儿了');
+  assert.equal(calls.filter((call) => call.url === '/api/trash').length, 2, '失败片之后不再继续');
+  assert.ok(!calls.some((call) => call.url === '/api/rmdir-empty'), '没删完就不许清目录');
+});

@@ -1074,12 +1074,29 @@ export async function runRetireDir({ dir, rows } = {}, { api, status } = {}) {
   for (const group of groups.values()) {
     const rmdirDirs = chainToRoot(group.dir);
     await api('/api/fs/allow', { method: 'POST', body: JSON.stringify({ paths: [group.dir, ...group.paths] }) });
-    const trash = await api('/api/trash', { method: 'POST', body: JSON.stringify({ dir: group.dir, paths: group.paths, rmdirDirs }) });
-    const described = describeTrash(trash, group.paths);
-    if (!described.ok) {
-      const message = `退役整棵停在第 ${done.length + 1} 组（${group.dir}）：${described.message}`;
-      if (typeof status === 'function') status(message, true);
-      return { ok: false, message, trashed: done.reduce((sum, item) => sum + item.paths.length, 0), removed: 0 };
+    // 回收站接口一次最多收 10 项（服务端护栏，误勾选时把影响面压到最小）：
+    // 一个目录里常有好几十个文件，整组塞过去会被整片拒掉。这里按 10 个一片送，
+    // 哪片失败就停在哪片，并把已经送走的如实算进 trashed。
+    const landedTotal = () => done.reduce((sum, item) => sum + item.paths.length, 0);
+    let landed = 0;
+    for (let index = 0; index < group.paths.length; index += TRASH_BATCH_SIZE) {
+      const chunk = group.paths.slice(index, index + TRASH_BATCH_SIZE);
+      const sliceNo = Math.floor(index / TRASH_BATCH_SIZE) + 1;
+      let described;
+      try {
+        const trash = await api('/api/trash', { method: 'POST', body: JSON.stringify({ dir: group.dir, paths: chunk, rmdirDirs }) });
+        described = describeTrash(trash, chunk);
+      } catch (error) {
+        described = { ok: false, message: error?.message || String(error), results: [] };
+      }
+      const okRows = Array.isArray(described.results) ? described.results.filter((row) => row?.ok === true).length : 0;
+      landed += okRows;
+      if (!described.ok) {
+        const where = group.paths.length > TRASH_BATCH_SIZE ? `第 ${sliceNo} 片` : '';
+        const message = `退役整棵停在第 ${done.length + 1} 组（${group.dir}${where}）：${described.message}`;
+        if (typeof status === 'function') status(message, true);
+        return { ok: false, message, trashed: landedTotal() + landed, removed: 0 };
+      }
     }
     done.push({ ...group, rmdirDirs });
   }
