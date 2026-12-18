@@ -10,6 +10,7 @@ import { getDataGroupFs, getConnectedFs, waitForDataGroupFs, whenSyncIdle, whenM
 import { nextConnectRefreshAction } from './connect-refresh-policy.js';
 import { listBundleYears, listBundles, readBundle } from './ufs-store.js';
 import { runWithLimit } from './sharded-store.js';
+import { groupSourceProbes, PROBE_CONCURRENCY, PROBE_TIMEOUT_MS } from './probe-plan.js';
 import { loadUfsVolumeStats } from './ufs-volume-stats.js';
 import { collectVolumeCopyStats } from './copies-volume-stats.js';
 import { readUfsTags } from './tags-sharded.js';
@@ -66,6 +67,13 @@ import {
 } from './tier-dom.js';
 
 const CONFIG_FALLBACKS = [TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH];
+
+/**
+ * 首屏时先挂这句话。两段核对都做完要把它摘掉——以前它永不消失，
+ * 于是「正在后台核对」和「根本核不动」在界面上长得一模一样。
+ */
+const PROBE_PENDING_NOTE = '副本 / 原版是否还在盘上，正在后台核对：核对完这两块会给按钮';
+
 
 let hooks = {};
 let cache = null;
@@ -1948,14 +1956,18 @@ async function probeCopyExistence(records, hostInfo, { maxDirs = 300, degraded =
   }
   const dirs = [...groups.values()].slice(0, maxDirs);
   const listing = new Map();
-  await Promise.allSettled(dirs.map(async (group) => {
+  // 同源核对一样：有限并发 + 单次超时。17,226 条副本记录摊出来的目录一次全打出去，
+  // 只要有一条不返回，这一段就永远不结束——退役按钮也跟着永远不出现。
+  await runWithLimit(dirs, async (group) => {
     try {
-      const res = await hooks.api(`/api/list?path=${encodeURIComponent(group.dir)}`);
+      const res = await hooks.api(`/api/list?path=${encodeURIComponent(group.dir)}`, {
+        signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+      });
       listing.set(group.dir.toLowerCase(), Array.isArray(res?.items) ? res.items : null);
     } catch {
       listing.set(group.dir.toLowerCase(), null);
     }
-  }));
+  }, PROBE_CONCURRENCY);
   for (const group of dirs) {
     const items = listing.get(group.dir.toLowerCase());
     for (const item of group.items) {
@@ -1986,39 +1998,30 @@ async function probeCopyExistence(records, hostInfo, { maxDirs = 300, degraded =
  * 而且真需要判断的只有「要求层已达标、原版落在规则不要的层」这一小撮。
  * 按父目录分组、一个目录只 list 一次；读不到一律 unknown，绝不当成「文件没了」。
  */
-async function probeSourceExistence(rows, { maxDirs = 300 } = {}) {
+async function probeSourceExistence(rows, { maxDirs = Infinity, phase = '' } = {}) {
   const existence = new Map();
-  const groups = new Map();
-  for (const row of Array.isArray(rows) ? rows : []) {
-    const key = String(row?.fileKey || '');
-    if (!key) continue;
-    const abs = String(row?.path || '');
-    const cut = abs.lastIndexOf('\\');
-    if (!abs || cut <= 2) {
-      existence.set(key, 'unknown');
-      continue;
-    }
-    const dir = abs.slice(0, cut);
-    const groupKey = dir.toLowerCase();
-    if (!groups.has(groupKey)) groups.set(groupKey, { dir, items: [] });
-    groups.get(groupKey).items.push({ id: key, name: abs.slice(cut + 1), size: row.size });
-  }
-  if (!groups.size) return existence;
-  const dirs = [...groups.values()].slice(0, maxDirs);
+  const { dirs, unprobeable } = groupSourceProbes(rows, { maxDirs });
+  // 切不出父目录的（`C:\`、空路径）核不了，按「不知道」；不能当成「没了」。
+  for (const key of unprobeable) existence.set(key, 'unknown');
+  if (!dirs.length) return existence;
   try {
     await hooks.api('/api/fs/allow', { method: 'POST', body: JSON.stringify({ paths: dirs.map((group) => group.dir) }) });
   } catch {
     // 放行失败下面会逐目录报错，全部落 unknown，不动任何判断。
   }
   const listing = new Map();
-  await Promise.allSettled(dirs.map(async (group) => {
+  // 有限并发 + 单次超时：任何一个目录挂住，也只是这一条变 unknown，
+  // 不会让整段核对永不返回（那样退役按钮就永远是「还没核」）。
+  await runWithLimit(dirs, async (group) => {
     try {
-      const res = await hooks.api(`/api/list?path=${encodeURIComponent(group.dir)}`);
+      const res = await hooks.api(`/api/list?path=${encodeURIComponent(group.dir)}`, {
+        signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+      });
       listing.set(group.dir.toLowerCase(), Array.isArray(res?.items) ? res.items : null);
     } catch {
       listing.set(group.dir.toLowerCase(), null);
     }
-  }));
+  }, PROBE_CONCURRENCY);
   for (const group of dirs) {
     const items = listing.get(group.dir.toLowerCase());
     for (const item of group.items) {
@@ -2035,6 +2038,17 @@ async function probeSourceExistence(rows, { maxDirs = 300 } = {}) {
       existence.set(item.id, sizeOk ? 'present' : 'unknown');
     }
   }
+  // 这一轮到底探了多少、几种结论各多少：没有这行，出了「全都还没核」只能靠猜。
+  const tally = { present: 0, ghost: 0, unknown: 0 };
+  for (const value of existence.values()) tally[value] = (tally[value] || 0) + 1;
+  note('zb:tier:source-probe', {
+    phase,
+    rows: Array.isArray(rows) ? rows.length : 0,
+    dirs: dirs.length,
+    unprobeable: unprobeable.length,
+    failedDirs: dirs.filter((group) => listing.get(group.dir.toLowerCase()) === null).length,
+    ...tally,
+  });
   return existence;
 }
 
@@ -2308,7 +2322,7 @@ async function loadSnapshot({ configOverride = null, probes = true } = {}) {
     try {
       const preview = buildView({ rawConfig, files, bundles, copyIndex, shards, hostInfo, netDrives, identity, degraded, layoutByLetter: layouts.byLetter, redundancyExistence, sourceExistence: null });
       const candidates = preview.redundancy?.retire || [];
-      if (candidates.length) sourceExistence = await probeSourceExistence(candidates);
+      if (candidates.length) sourceExistence = await probeSourceExistence(candidates, { phase: 'load' });
     } catch (error) {
       degraded.push(`核对原版是否还在源盘失败：${error?.message || error}（原版一律按未知处理，不给退役）`);
     }
@@ -2316,7 +2330,7 @@ async function loadSnapshot({ configOverride = null, probes = true } = {}) {
     // 首屏不等这两轮逐目录 list：800+ 文件的账要走几百次 `/api/list`，
     // 盘一多就是十几秒。页面先按「还没核过」画出来（口径就是「不给按钮」），
     // 探完再回头补一次——见 `startBackgroundProbes`。
-    degraded.push('副本 / 原版是否还在盘上，正在后台核对：核对完这两块会给按钮');
+    degraded.push(PROBE_PENDING_NOTE);
   }
   return { rawConfig, files, bundles, copyIndex, shards, hostInfo, netDrives, identity, degraded, layoutByLetter: layouts.byLetter, redundancyExistence, sourceExistence, probesDone: probes };
 }
@@ -2381,35 +2395,97 @@ function startSidecarMigration() {
   }
 }
 
-/** 后台把「副本 / 原版在不在盘上」核一遍，补进快照后重画一次。 */
+/**
+ * 后台把「副本 / 原版在不在盘上」核一遍，补进快照后重画。
+ *
+ * 两段分开跑，各自完成各自补画：
+ * - 第一段只核原版（退役按钮等这一段）。以前它排在 1.7 万条副本核对后面，
+ *   副本那段一慢，退役区就永远是「还没核源盘」。
+ * - 第二段核副本（冗余副本能不能撤）。
+ * 两段都结束后摘掉首屏那句「正在后台核对」，不再让它冒充永远在跑。
+ */
 let probing = null;
 async function startBackgroundProbes() {
   let snapshot = lastSnapshot;
   if (probing || !snapshot || snapshot.probesDone) return;
   if (!(snapshot.copyIndex?.byId instanceof Map)) return;
+
+  const publish = () => {
+    lastSnapshot = snapshot;
+    try {
+      cache = buildView(snapshot);
+    } catch (error) {
+      // 算不出来就别假装补画成功：把错写进探针，页面保持上一版。
+      note('zb:tier:publish', { stage: 'buildView', error: String(error?.message || error) });
+      throw error;
+    }
+    // 只换变了的块：整页重画会把滚动位置和刚点开的目录一起丢掉。
+    let patched = null;
+    try {
+      patched = pageMode === 'tier' ? patchStage(cache) : true;
+    } catch (error) {
+      note('zb:tier:publish', { stage: 'patch', error: String(error?.message || error) });
+      patched = false;
+    }
+    // 补画的这一刻，「行上到底变成什么状态」要能查：不然后台核完没变，只能猜。
+    const states = {};
+    for (const row of cache?.redundancy?.retire || []) {
+      const key = String(row.sourceState || '-');
+      states[key] = (states[key] || 0) + 1;
+    }
+    note('zb:tier:publish', { stage: 'done', rows: (cache?.redundancy?.retire || []).length, states, patched, probesDone: snapshot.probesDone === true });
+    if (!patched) paint(cache);
+  };
+  // 注意别叫 `note`：那会和模块级「带明细的探针」重名，把回写降级提示的调用吞掉。
+  const addNote = (text) => {
+    snapshot = { ...snapshot, degraded: [...(snapshot.degraded || []).filter((line) => line !== text), text] };
+  };
+
   probing = (async () => {
-    let redundancyExistence = null;
+    // 先等主线程安静：首屏刚过时同步高峰还在跑，这一串 list 挤在浏览器那 6 条连接
+    // 后面排队，排队时间照样算进单次超时——实测这样几乎全被掐成「还没核」。
+    try {
+      await whenMainThreadCalm({ calmMs: 1200, timeoutMs: 60000 });
+    } catch {
+      // 等不到就照常开跑，最坏也就是这一轮多点 unknown。
+    }
+
+    // 第一段：原版。候选取自账面（副本状态还没核也照样能算出错层的那一撮）。
+    try {
+      const preview = buildView({ ...snapshot, sourceExistence: null });
+      const candidates = preview.redundancy?.retire || [];
+      if (candidates.length) {
+        snapshot = { ...snapshot, sourceExistence: await probeSourceExistence(candidates, { phase: 'background' }) };
+        publish();
+      }
+    } catch {
+      snapshot = { ...snapshot, sourceExistence: null };
+      addNote('核对原版失败：这次没核成，原版那块仍按「不知道」显示');
+      publish();
+    }
+
+    // 第二段：副本。同样等主线程安静再打，理由同上。
+    try {
+      await whenMainThreadCalm({ calmMs: 1200, timeoutMs: 60000 });
+    } catch {
+      // 同上：等不到就照常跑。
+    }
     try {
       const notes = [];
-      redundancyExistence = await probeCopyExistence([...snapshot.copyIndex.byId.values()], snapshot.hostInfo, { degraded: notes });
+      const exists = await probeCopyExistence([...snapshot.copyIndex.byId.values()], snapshot.hostInfo, { degraded: notes });
+      snapshot = { ...snapshot, redundancyExistence: exists };
       if (notes.length) snapshot = { ...snapshot, degraded: [...(snapshot.degraded || []), ...notes] };
     } catch {
-      redundancyExistence = null;
+      addNote('核对副本失败：这次没核成，副本那块仍按「不知道」显示');
     }
-    // 原版只核「错层」那一小撮：先按账面算一遍拿候选路径。
-    let sourceExistence = null;
-    try {
-      const preview = buildView({ ...snapshot, redundancyExistence, sourceExistence: null });
-      const candidates = preview.redundancy?.retire || [];
-      if (candidates.length) sourceExistence = await probeSourceExistence(candidates);
-    } catch {
-      sourceExistence = null;
-    }
-    const next = { ...snapshot, redundancyExistence, sourceExistence, probesDone: true };
-    lastSnapshot = next;
-    cache = buildView(next);
-    // 只换变了的块：整页重画会把滚动位置和刚点开的目录一起丢掉。
-    if (pageMode === 'tier' && !patchStage(cache)) paint(cache);
+
+    // 收尾：两段都过了，那句「正在后台核对」就不该再挂着。
+    snapshot = {
+      ...snapshot,
+      degraded: (snapshot.degraded || []).filter((line) => line !== PROBE_PENDING_NOTE),
+      probesDone: true,
+    };
+    publish();
   })().finally(() => { probing = null; });
 }
 

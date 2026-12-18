@@ -858,6 +858,33 @@ export function planRedundancy({
         const retirable = srcState === 'present' && hashOk && (hashOkVerified || hashOkVerifiable);
         const cut = sourcePath.lastIndexOf('\\');
         const absDir = cut > 2 ? sourcePath.slice(0, cut) : '';
+        // 账上这份原版有哪些副本、落在哪层哪块盘、核没核过——行上要直接看见，
+        // 不能只靠「要求层达标了」这句话让人自己相信归档里真有一份。
+        const copyFacts = copies
+          .map((item) => {
+            const entry = perTier.find((one) => one.present.includes(item));
+            const diskId = str(item.diskId);
+            return {
+              tier: str(item.tier) || str(entry?.tier),
+              diskId,
+              letter: letterOfDisk(diskId) || str(item.letter),
+              verified: Boolean(entry?.verifiedOnly?.has(str(item.record?.id))),
+              targetKind: str(item.record?.targetKind),
+              size: num(item.record?.size, 0),
+            };
+          })
+          .sort((a, b) => String(a.letter || a.diskId).localeCompare(String(b.letter || b.diskId)));
+        // 每一层「要几份 / 现在几份」都摊在行上：退役的底气是「别的层已经够了」，
+        // 只写「已达标」不写数，用户没法自己判断，只能信。
+        const tierState = perTier
+          .filter((entry) => num(entry.wanted.count, 0) > 0 || entry.have > 0)
+          .map((entry) => ({
+            tier: entry.tier,
+            want: num(entry.wanted.count, 0),
+            have: entry.have,
+            unverified: num(entry.unverified, 0),
+            offsite: entry.wanted.offsite === true,
+          }));
         retireRows.push({
           fileKey: str(diff?.fileKey),
           name: str(spec.name),
@@ -876,6 +903,9 @@ export function planRedundancy({
           hash: wantHash,
           hashOk,
           hashOkVerified,
+          copyCount: copyFacts.length,
+          copies: copyFacts,
+          tierState,
           sourceState: srcState,
           retirable,
           reason: !hashOk

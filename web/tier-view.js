@@ -1017,13 +1017,23 @@ export function retireHtml(view) {
   const ready = rows.filter((row) => row.retirable === true || (row.retirable == null && row.hashOk));
   const dirs = Array.isArray(plan.retireDirs) ? plan.retireDirs : [];
   const blockedNote = (row) => {
+    const letter = String(row.letter || '');
+    const where = letter ? `${letter}:` : '源盘';
     if (row.hashOk === false) {
       return `<span class="tier-blocked" title="bundle 或副本记录里没有可比的 hash，无法确认归档里那份和源是同一内容——不给按钮，先去重新扫描">缺 hash，先扫一遍</span>`;
     }
-    if (String(row.sourceState || '') === 'ghost') {
-      return `<span class="tier-blocked" title="按源相对路径去 ${esc(String(row.letter || ''))}: 上找，父目录在、文件不在——源可能已经被你删了或挪走了，不用再退役">源盘上已没有这份</span>`;
+    const state = String(row.sourceState || '');
+    if (state === 'ghost') {
+      return `<span class="tier-blocked" title="按源相对路径去 ${esc(where)} 上找，父目录在、文件不在——源可能已经被你删了或挪走了，不用再退役">${esc(where)} 上已没有这份</span>`;
     }
-    return `<span class="tier-blocked" title="还没核过源盘上这份在不在（页面刚打开或核对失败）；核对过一次才给按钮">还没核源盘</span>`;
+    // 源核到了、但归档那几份副本这次没实核（盘离线就核不到）：这跟「还没核源盘」
+    // 是两件事，以前混成一句，用户看不出到底是哪一头没核。
+    if (state === 'present') {
+      return `<span class="tier-blocked" title="源文件在 ${esc(where)} 上核到了；卡住的是归档那几份副本——副本所在盘离线时核不到，不给按钮是为了不盲删唯一被证实的实物（插上盘、或让副本落在在线盘上再评估）">源在，副本没实核</span>`;
+    }
+    // 「源盘」= 这份文件自己所在的那块盘（不是副本落的目标盘）。说清楚是哪一块，
+    // 不然 7,890 个「还没核源盘」看不出到底在等哪块盘。
+    return `<span class="tier-blocked" title="还没核过 ${esc(where)} 上这份在不在（源盘 = 这份文件自己所在的盘，不是副本落的目标盘）；核对一次才给按钮，核不到不给">还没核 ${esc(where)} 上这份</span>`;
   };
 
   // 目录 → 直属文件；目录 → 子目录。目录认绝对路径（小写），父级由路径前缀决定：
@@ -1062,8 +1072,25 @@ export function retireHtml(view) {
     const ufsLink = String(row.bundleId || '')
       ? `<button type="button" class="tier-ufs-link" data-action="tier-open-ufs" data-bundle="${esc(String(row.bundleId))}" data-rel="${esc(String(row.rel || ''))}" title="在 UFS 里看这份：hash、标签、active 副本份数与所在盘">UFS ↗</button>`
       : '';
+    // 账上副本与层达标都摊在行上：说明「为什么能退役」，也说明「那些副本在哪块盘」。
+    const copies = Array.isArray(row.copies) ? row.copies : [];
+    const unverifiedCopies = copies.filter((copy) => copy.verified !== true).length;
+    // 盘离线时没有盘符，只能拿卷号：`vol:78DD-162C` 太长，去掉前缀给短名。
+    const diskWord = (copy) => {
+      const letter = String(copy.letter || '');
+      if (letter) return `${letter}:`;
+      const id = String(copy.diskId || '').replace(/^vol:/i, '');
+      return id ? (id.length > 12 ? `${id.slice(0, 8)}…` : id) : '?';
+    };
+    const copyNote = copies.length
+      ? ` · 副本 ${copies.length}（${copies.map(diskWord).join(' ')}）${unverifiedCopies ? ` · 未实核 ${unverifiedCopies}` : ''}`
+      : ' · 副本 0';
+    const state = Array.isArray(row.tierState) ? row.tierState.filter((one) => Number(one.want) > 0 || Number(one.have) > 0) : [];
+    const stateNote = state.length
+      ? ` · ${state.map((one) => `${String(one.tier)} ${Number(one.have) || 0}/${Number(one.want) || 0}`).join(' · ')}`
+      : '';
     return `<tr data-parent-key="${esc(String(row.absDir || '').toLowerCase())}">
-      <td class="tier-file" title="${esc(abs)}" style="padding-left:${8 + depth * 18}px">${esc(row.name)}${ufsLink}<span class="tier-dir-sub">${esc(row.tier)} · ${esc(formatBytes(Number(row.size) || 0))}</span></td>
+      <td class="tier-file" title="${esc(abs)}" style="padding-left:${8 + depth * 18}px">${esc(row.name)}${ufsLink}<span class="tier-dir-sub">${esc(row.tier)} · ${esc(formatBytes(Number(row.size) || 0))}${esc(copyNote)}${esc(stateNote)}</span></td>
       <td class="num">${esc(formatBytes(Number(row.size) || 0))}</td>
       <td class="mono">${letter ? `${esc(letter)}:` : '—'}<span class="tier-path-mini" title="${esc(abs)}">${esc(abs)}</span></td>
       <td class="mono">${button}</td>
@@ -1086,8 +1113,8 @@ export function retireHtml(view) {
       : retirable > 0
         // 只退子树里能退的那几个：剩下的（缺 hash / 源盘已没有 / 没核过）原地留着，
         // 所以不摘目录——摘了就把它们变成父目录没了的碎片。
-        ? `<button type="button" class="tier-act" data-action="tier-retire-scope" data-scope-dir="${esc(key)}" data-dir="${esc(String(dir.dir || ''))}" data-letter="${esc(letter)}" data-files="${retirable}" data-total="${total}" data-size="${bytes}" title="把这棵树里现在 ${retirable} 个能退的原版逐个送进回收站（可还原）；另有 ${total - retirable} 个缺 hash / 源盘已没有 / 没核过的不会被碰，所以腾出来的目录不摘；归档层那几份不动">退役这层可退的 ${retirable} 个</button>`
-        : `<span class="tier-blocked" title="这棵树里 ${total} 个文件现在都退不了（缺 hash / 源盘已没有 / 还没核过），展开逐行看看是哪种">${retirable}/${total} 可退役</span>`;
+        ? `<button type="button" class="tier-act" data-action="tier-retire-scope" data-scope-dir="${esc(key)}" data-dir="${esc(String(dir.dir || ''))}" data-letter="${esc(letter)}" data-files="${retirable}" data-total="${total}" data-size="${bytes}" title="把这棵树里现在 ${retirable} 个能退的原版逐个送进回收站（可还原）；另有 ${total - retirable} 个缺 hash / 源盘已没有 / 副本没实核 / 没核过的不会被碰，所以腾出来的目录不摘；归档层那几份不动">退役这层可退的 ${retirable} 个</button>`
+        : `<span class="tier-blocked" title="这棵树里 ${total} 个文件现在都退不了（缺 hash / 源盘已没有 / 副本没实核 / 还没核过），展开逐行看看是哪种">${retirable}/${total} 可退役</span>`;
     return `<tr class="tier-dir-row${depth === 0 ? ' tier-dir-root' : ''}" data-dir-key="${esc(key)}">
       <td class="tier-file" title="${esc(String(dir.dir || ''))}" style="padding-left:${8 + depth * 18}px">
         <button type="button" class="tier-dir-toggle collapsed" data-action="tier-dir-toggle" data-dir-key="${esc(key)}"
@@ -1129,14 +1156,15 @@ export function retireHtml(view) {
     ? `<p class="tier-note tier-bulk">
       <button type="button" class="tier-act" data-action="tier-retire-ready" data-count="${ready.length}" data-size="${readyBytes}"
         title="把这 ${ready.length} 个可退役的原版逐个送进回收站（可还原）；某一个失败不影响其它，最后汇总报出来">退役全部可退役 · ${ready.length} 个 · ${esc(formatBytes(readyBytes))}</button>
-      <span class="tier-dir-sub">只含现在真能退的（有 hash、源盘上还在、核过）；${blockedCount ? `另外 ${blockedCount} 个点不了的不会被它碰` : '没有点不了的'}</span>
+      <span class="tier-dir-sub">只含现在真能退的（有 hash、源盘上还在、副本实核过）；${blockedCount ? `另外 ${blockedCount} 个缺证据的不会被它碰` : '没有缺证据的'}</span>
     </p>`
     : '';
 
   return `<div class="tier-block" data-tier-block="retire">
-    <div class="tier-block-title">原版该退役 <span class="tier-count">${ready.length} 个可退役${rows.length > ready.length ? ` · ${rows.length - ready.length} 个还点不了` : ''}${blockedRows.length ? ` · 另有 ${blockedRows.length} 个没进列表` : ''} · ${esc(formatBytes(Number(plan.retireBytes) || 0))}</span></div>
+    <div class="tier-block-title">原版该退役 <span class="tier-count">${ready.length} 个可退役${rows.length > ready.length ? ` · ${rows.length - ready.length} 个缺证据` : ''}${blockedRows.length ? ` · 另有 ${blockedRows.length} 个没进列表` : ''} · ${esc(formatBytes(Number(plan.retireBytes) || 0))}</span></div>
     ${bulkBar}
     ${rows.length ? `<p class="tier-note">这些文件<b>标签要的是别的层</b>（例如 <code>Archive×2</code>），要求层已经<b>全部达标、且异地满足</b>——所以源盘上的原版是一份<b>错层</b>的实体：<b>删掉它，归档层的份数一份都不会少</b>。
+    行上写的是账：<b>副本 N（落在哪块盘）</b>、<b>每层现几份 / 要几份</b>。给按钮要两个证据同时齐：<b>源盘上这份确实还在</b>、<b>归档那份副本实核过</b>——盘离线时核不到副本，只会显示「源在，副本没实核」，不会给你按钮。
     退役 = 把源文件送进<b>回收站</b>（可还原），不复制、不搬、不改副本记录；只有 bundle 里记了 hash、且与副本记录的 hash 对得上的才给按钮。
     <b>整棵</b>按钮只在这棵树里每个文件都能退时才出现，点完会把腾空的目录一并摘掉。</p>
     <div class="tier-table-wrap"><table class="tier-table">

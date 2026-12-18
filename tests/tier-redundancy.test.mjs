@@ -846,6 +846,82 @@ test('T33 原版退役：原版落在规则不要的层、要求层已达标 →
   assert.equal(bad.retireFiles, 0, '缺证据不算可退役');
 });
 
+test('T34c 退役行带账上副本：份数、盘符、层达标都画出来，说清在等哪块盘', () => {
+  const letterOf = (diskId) => ({ 'vol:C': 'C', 'vol:D': 'D', 'vol:F': 'F' })[diskId] || '';
+  const diff = diffOf({
+    copies: [{ tier: 'Archive', count: 2, offsite: true }],
+    placed: [
+      placedOfSource('vol:C'),
+      { tier: 'Archive', diskId: 'vol:D', record: record('cp_d', 'vol:D', 'Archive/2026/vol_C/a.txt', { contentHash: 'sha256:aaa' }) },
+      { tier: 'Archive', diskId: 'vol:F', record: record('cp_f', 'vol:F', 'Archive/2026/vol_C/a.txt', { contentHash: 'sha256:aaa' }) },
+    ],
+  });
+  diff.spec.hash = 'sha256:aaa';
+  diff.spec.sourcePath = 'C:\\Users\\vivia\\a.txt';
+  const plan = planRedundancy({
+    diffs: [diff],
+    existence: allPresent(diff),
+    sourceExistence: new Map([['vol:C/a.txt', 'unknown']]),
+    physicalKeyOf: phys,
+    letterOf,
+  });
+  const row = plan.retire[0];
+  assert.equal(row.copyCount, 2, '行上要能直接说「副本 2」');
+  assert.deepEqual(row.copies.map((copy) => copy.letter), ['D', 'F'], '副本落在哪两块盘要列出来');
+  assert.ok(row.copies.every((copy) => copy.verified === true), '实核过的要标出来');
+  assert.equal(row.tierState.find((one) => one.tier === 'Archive').have, 2, '要求层实有几份要算进来');
+
+  const html = retireHtml({ redundancy: plan });
+  assert.match(html, /副本 2（D: F:）/, '份数与盘符画在行上，不用点进去才看得见');
+  assert.match(html, /Archive 2\/2/, '要求层「现几份 / 要几份」也要摊出来');
+  assert.match(html, /还没核 C: 上这份/, 'unknown 要说清核的是哪块盘');
+});
+
+test('T34d 源盘上已没有这份：文案带盘符，且不再笼统说「还点不了」', () => {
+  const letterOf = (diskId) => ({ 'vol:C': 'C' })[diskId] || '';
+  const diff = diffOf({
+    copies: [{ tier: 'Archive', count: 1 }],
+    placed: [placedOfSource('vol:C'), { tier: 'Archive', diskId: 'vol:D', record: record('cp_d', 'vol:D', 'Archive/2026/vol_C/a.txt', { contentHash: 'sha256:aaa' }) }],
+  });
+  diff.spec.hash = 'sha256:aaa';
+  diff.spec.sourcePath = 'C:\\Users\\vivia\\a.txt';
+  const plan = planRedundancy({
+    diffs: [diff],
+    existence: allPresent(diff),
+    sourceExistence: new Map([['vol:C/a.txt', 'ghost']]),
+    physicalKeyOf: phys,
+    letterOf,
+  });
+  const html = retireHtml({ redundancy: plan });
+  assert.match(html, /C: 上已没有这份/, '要说清是哪块盘上没了');
+  assert.doesNotMatch(html, /还没核源盘/, '「源盘」这个说法太含糊');
+});
+
+test('T34e 源核到了、副本没实核：不能说成「还没核源盘」', () => {
+  const letterOf = (diskId) => ({ 'vol:C': 'C', 'vol:D': 'D' })[diskId] || '';
+  const diff = diffOf({
+    copies: [{ tier: 'Archive', count: 1 }],
+    placed: [placedOfSource('vol:C'), { tier: 'Archive', diskId: 'vol:D', record: record('cp_d', 'vol:D', 'Archive/2026/vol_C/a.txt', { contentHash: 'sha256:aaa' }) }],
+  });
+  diff.spec.hash = 'sha256:aaa';
+  diff.spec.sourcePath = 'C:\\Users\\vivia\\a.txt';
+  const plan = planRedundancy({
+    diffs: [diff],
+    // 副本那份没实核（盘离线）：existence 里没有 cp_d，于是 verifiedOnly 为空。
+    existence: new Map(),
+    sourceExistence: new Map([['vol:C/a.txt', 'present']]),
+    physicalKeyOf: phys,
+    letterOf,
+  });
+  const row = plan.retire[0];
+  assert.equal(row.sourceState, 'present', '源确实核到了');
+  assert.equal(row.retirable, false, '副本没实核就不给按钮');
+
+  const html = retireHtml({ redundancy: plan });
+  assert.match(html, /源在，副本没实核/, '要说清卡在副本那头');
+  assert.doesNotMatch(html, /还没核 C: 上这份/, '源明明核到了，不能再说还没核源盘');
+});
+
 test('T34 原版退役的渲染：按钮字段齐全，hash 对不上不给按钮', () => {
   const html = retireHtml({
     redundancy: {
@@ -892,7 +968,7 @@ test('T34b 批量退役：两个以上可退役才出总按钮，只数能退的
   assert.match(html, /data-count="2"/, '只数现在真能退的那几个，灰行不算');
   assert.match(html, /data-size="3072"/, '体积也只算能退的那些');
   assert.match(html, /退役全部可退役 · 2 个/);
-  assert.match(html, /另外 1 个点不了的不会被它碰/, '要写清灰行不受影响');
+  assert.match(html, /另外 1 个缺证据的不会被它碰/, '要写清灰行不受影响');
   assert.match(html, /data-action="tier-retire-source"/, '逐行按钮还在，不是被批量按钮替换掉');
 
   const single = retireHtml({
