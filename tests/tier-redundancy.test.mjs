@@ -968,7 +968,7 @@ test('T34b 批量退役：两个以上可退役才出总按钮，只数能退的
   assert.match(html, /data-count="2"/, '只数现在真能退的那几个，灰行不算');
   assert.match(html, /data-size="3072"/, '体积也只算能退的那些');
   assert.match(html, /退役全部可退役 · 2 个/);
-  assert.match(html, /另外 1 个缺证据的不会被它碰/, '要写清灰行不受影响');
+  assert.match(html, /另外 1 个不能退的不会被它碰（1 个缺 hash）/, '要写清灰行不受影响，并说明卡在哪一头');
   assert.match(html, /data-action="tier-retire-source"/, '逐行按钮还在，不是被批量按钮替换掉');
 
   const single = retireHtml({

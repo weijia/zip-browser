@@ -54,7 +54,7 @@ import {
   runMigrateDir,
   runReconcileDisk,
 } from './tier-actions.js';
-import { renderTierHtml, tierSidebarHtml, tierBlocks, layoutHtml, renderConfigHtml, configBlocks, configSidebarHtml, esc, when, formatBytes, retireBlockedFilesHtml, TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH } from './tier-view.js';
+import { renderTierHtml, tierSidebarHtml, tierBlocks, layoutHtml, renderConfigHtml, configBlocks, configSidebarHtml, esc, when, formatBytes, retireBlockedFilesHtml, retirePageHtml, retirePageBodyHtml, TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH } from './tier-view.js';
 import { describeMove, describeMoves } from './tier-placement.js';
 import { recordedVolumesFromDoc, filterEditorOptions } from './tier-storage.js';
 import {
@@ -184,6 +184,9 @@ export function initTierDashboard(options = {}) {
   hooks = options;
   document.getElementById('tierBtn')?.addEventListener('click', () => {
     if (typeof hooks.navigate === 'function') hooks.navigate({ kind: 'tier', path: '/' });
+  });
+  document.getElementById('retireBtn')?.addEventListener('click', () => {
+    if (typeof hooks.navigate === 'function') hooks.navigate({ kind: 'retire', path: '/' });
   });
   // 折叠是 <details> 自己的事，不重绘整页；监听用捕获，因为 toggle 不冒泡。
   document.addEventListener('toggle', (event) => {
@@ -569,6 +572,20 @@ export function initTierDashboard(options = {}) {
       runSingleRetireSource(retireButton).catch((error) => {
         if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
       });
+      return;
+    }
+    // 退役明细搬到独立页了：摘要卡上的入口只做导航，取数与核对都还是这一套模块。
+    const openRetire = event.target?.closest?.('[data-action="tier-open-retire"]');
+    if (openRetire) {
+      event.preventDefault();
+      if (typeof hooks.navigate === 'function') hooks.navigate({ kind: 'retire', path: '/' });
+      return;
+    }
+    // 退役页回看板。
+    const openTier = event.target?.closest?.('[data-action="tier-open-tier"]');
+    if (openTier) {
+      event.preventDefault();
+      if (typeof hooks.navigate === 'function') hooks.navigate({ kind: 'tier', path: '/' });
       return;
     }
     // 退役行 → UFS：这里只递坐标（bundleId + bundle 内相对路径），路径解析和副本账都在 UFS 树页做，
@@ -2335,20 +2352,13 @@ async function loadSnapshot({ configOverride = null, probes = true } = {}) {
   return { rawConfig, files, bundles, copyIndex, shards, hostInfo, netDrives, identity, degraded, layoutByLetter: layouts.byLetter, redundancyExistence, sourceExistence, probesDone: probes };
 }
 
-export async function renderTierDashboard(options = {}) {
-  pageMode = 'tier';
-  mark('zb:tier:render-call');
-  const stage = document.getElementById('stage');
-  if (cache) {
-    paint(cache);
-    return;
-  }
-  if (stage) {
-    stage.innerHTML = `<div class="stage-tools tier-tools"><span class="tier-tools-title">分层存储</span><span class="tier-tools-sub">正在读取同步组…</span></div>
-      <div class="stage-scroll tier-scroll"><div class="tier-block"><p class="tier-note">正在读 ufs 快照、标签、副本记录与主机遥测。
-      数据同步组还没连上时，这里最多等 44 秒（连接慢通常是这个原因）；连上后自动往下走。
-      <b>副本 / 原版是否还在盘上</b>要逐个目录核，这几百次核对放到页面出来之后后台做——所以先看到的「不给按钮」是正常的，核完会自己补上。</p></div></div>`;
-  }
+/**
+ * 分层看板与「原版退役」页共用同一份事实：谁先打开谁读，另一页进来自动命中缓存。
+ *
+ * 退役页的数据跟看板完全一样（同一份快照、同一套探测），只是只画退役块；
+ * 单独拆出来是为了不让七八千行退役明细挤在分层页首屏里排版。
+ */
+async function ensureTierView(options = {}) {
   if (!loading) {
     loading = loadSnapshot({ configOverride: options.rawConfig, probes: false })
       .then((snapshot) => {
@@ -2363,15 +2373,60 @@ export async function renderTierDashboard(options = {}) {
         loading = null;
       });
   }
-  const view = await loading;
+  return loading;
+}
+
+export async function renderTierDashboard(options = {}) {
+  pageMode = 'tier';
+  mark('zb:tier:render-call');
+  const stage = document.getElementById('stage');
+  if (cache) {
+    paintPage(cache);
+    return;
+  }
+  if (stage) {
+    stage.innerHTML = `<div class="stage-tools tier-tools"><span class="tier-tools-title">分层存储</span><span class="tier-tools-sub">正在读取同步组…</span></div>
+      <div class="stage-scroll tier-scroll"><div class="tier-block"><p class="tier-note">正在读 ufs 快照、标签、副本记录与主机遥测。
+      数据同步组还没连上时，这里最多等 44 秒（连接慢通常是这个原因）；连上后自动往下走。
+      <b>副本 / 原版是否还在盘上</b>要逐个目录核，这几百次核对放到页面出来之后后台做——所以先看到的「不给按钮」是正常的，核完会自己补上。</p></div></div>`;
+  }
+  const view = await ensureTierView(options);
   mark('zb:tier:view-done');
-  paint(view);
+  paintPage(view);
   // 首屏画完了，这时才允许旧命名 `.x.version` 侧车迁移开工：它要逐目录
   // stat 本地整棵树，而 StoreFS 的每次 stat 都是 readwrite 事务，放在首屏
   // 之前会跟取数挤同一条提交通道（实测多花 1.4 s）。
   startSidecarMigration();
   // 逐目录核对副本与原版在不在盘上，是最慢的一段（几百次 `/api/list`）：
   // 先让页面用「还没核过」的口径画出来，核对完再补一次，只换变了的块。
+  void startBackgroundProbes();
+  return view;
+}
+
+/**
+ * 「原版退役」独立页。
+ *
+ * 事实与看板同源（ensureTierView 命中同一份 cache），只画退役块；后台核对
+ * 完成后也只换这一块，不整页重画。侧栏沿用看板的分级摘要，用户能对照着看。
+ */
+export async function renderRetirePage(options = {}) {
+  pageMode = 'retire';
+  mark('zb:tier:render-call');
+  const stage = document.getElementById('stage');
+  if (cache) {
+    paintPage(cache);
+    void startBackgroundProbes();
+    return cache;
+  }
+  if (stage) {
+    stage.innerHTML = `<div class="stage-tools tier-tools"><span class="tier-tools-title">原版退役</span><span class="tier-tools-sub">正在读取同步组…</span></div>
+      <div class="stage-scroll tier-scroll"><div class="tier-block"><p class="tier-note">退役页和分层看板读的是同一份快照，所以从看板过来通常立刻就有内容；
+      第一次直接进这一页时，要先把 ufs 快照、标签、副本记录与主机遥测读一遍（数据组没连上最多等 44 秒）。
+      读完之后<b>原版是否还在盘上</b>还要逐个目录核，核完自己补上按钮。</p></div></div>`;
+  }
+  const view = await ensureTierView(options);
+  mark('zb:tier:view-done');
+  paintPage(view);
   void startBackgroundProbes();
   return view;
 }
@@ -2422,7 +2477,7 @@ async function startBackgroundProbes() {
     // 只换变了的块：整页重画会把滚动位置和刚点开的目录一起丢掉。
     let patched = null;
     try {
-      patched = pageMode === 'tier' ? patchStage(cache) : true;
+      patched = patchCurrentPage(cache);
     } catch (error) {
       note('zb:tier:publish', { stage: 'patch', error: String(error?.message || error) });
       patched = false;
@@ -3094,6 +3149,54 @@ function buildView(snapshot) {
   return view;
 }
 
+/** 按当前页面决定画哪一张：分层看板整页，退役页只画退役块。 */
+function paintPage(view) {
+  if (pageMode === 'retire') {
+    paintRetirePage(view);
+    return;
+  }
+  paint(view);
+}
+
+/**
+ * 退役页：工具栏 + 退役块 + 侧栏摘要。
+ *
+ * 这一页刻意不套 renderTierHtml——它不该顺带把告警、组树、队列那十几块
+ * 一起画出来（那正是当初拖慢首屏的部分）。
+ */
+function paintRetirePage(view) {
+  const stage = document.getElementById('stage');
+  if (!stage) return;
+  const sidebar = document.getElementById('sidebar');
+  if (sidebar) sidebar.innerHTML = tierSidebarHtml(view);
+  stage.innerHTML = retirePageHtml(view);
+  stage.classList.add('list-mode');
+  for (const table of stage.querySelectorAll('.tier-table')) syncDirRows(table);
+  debugDump(view);
+}
+
+/**
+ * 只换退役页里那一块：核对完补画时不能整页重来，否则滚动位置和刚展开的目录都会丢。
+ * 返回 false 表示页面上没有可替换的容器（还没画过），调用方退回整页 paint。
+ */
+function patchRetireStage(view) {
+  const stage = document.getElementById('stage');
+  const box = stage?.querySelector('#retireStage');
+  if (!box) return false;
+  box.innerHTML = retirePageBodyHtml(view);
+  for (const table of box.querySelectorAll('.tier-table')) syncDirRows(table);
+  const sidebar = document.getElementById('sidebar');
+  if (sidebar) sidebar.innerHTML = tierSidebarHtml(view);
+  return true;
+}
+
+/** 补画时按当前页面选补画方式；别的页（配置 / 落点 / 主机盘）不参与补画。 */
+function patchCurrentPage(view, names = BLOCK_ORDER) {
+  if (pageMode === 'retire') return patchRetireStage(view);
+  if (pageMode === 'tier') return patchStage(view, names);
+  return true;
+}
+
 function paint(view) {
   const stage = document.getElementById('stage');
   if (!stage) return;
@@ -3187,8 +3290,8 @@ async function refreshInPlace({ config = null, message = '', bad = false, reread
   const view = buildView(snapshot);
   lastSnapshot = snapshot;
   cache = view;
-  if (!patchStage(view)) {
-    paint(view);
+  if (!patchCurrentPage(view)) {
+    paintPage(view);
   }
   if (message) {
     if (typeof hooks.status === 'function') hooks.status(message, bad === true);
@@ -3235,9 +3338,11 @@ function refreshAfterConnect() {
     try {
       await whenSyncIdle({ timeoutMs: 180000 });
       await whenMainThreadCalm({ calmMs: 1500, timeoutMs: 120000 });
-      if (pageMode !== 'tier') return;
+      if (pageMode !== 'tier' && pageMode !== 'retire') return;
+      const here = pageMode;
       cache = null;
-      await renderTierDashboard({ kind: 'tier', path: '/refresh' });
+      if (here === 'retire') await renderRetirePage({ kind: 'retire', path: '/refresh' });
+      else await renderTierDashboard({ kind: 'tier', path: '/refresh' });
     } catch {
       /* 重读失败就保持当前画面；下一次事件按准入规则再试 */
     } finally {
@@ -3257,11 +3362,12 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
     // 正在算的时候不再叠一次：syncAll 会回写 struct/host-disks，事件一串一串来。
     if (loading) return;
     const staleOffline = pageMode === 'tier' ? cache?.connected !== true
+      : pageMode === 'retire' ? cache?.connected !== true
       : pageMode === 'config' ? configPageView?.connected !== true
       : pageMode === 'layout' ? true
       : false;
     if (!staleOffline) return;
-    if (pageMode === 'tier') {
+    if (pageMode === 'tier' || pageMode === 'retire') {
       void refreshAfterConnect();
     } else if (pageMode === 'config') {
       configPageView = null;

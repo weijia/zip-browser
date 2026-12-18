@@ -130,6 +130,16 @@ test('location hash round-trips the virtual host-disks mount', () => {
   assert.deepEqual(localTargetFromCompact(snap.t), target);
 });
 
+// 退役独立页也要能进 hash：不写 compactTarget 分支时它会被压成 drives，
+// 表现就是「点进退役页，URL 停在此电脑，一刷新就掉回首页」。
+test('location hash round-trips the 退役 page', () => {
+  const target = { kind: 'retire', path: '/' };
+  const compact = compactTarget(target);
+  assert.equal(compact.k, 'retire', '退役页要有自己的 k，不能被压成 drives');
+  const snap = decodeLocation(encodeLocation({ t: compact, view: 'list' }));
+  assert.deepEqual(localTargetFromCompact(snap.t), target);
+});
+
 test('compact zip target keeps url small and rebuilds preview paths', () => {
   const zip = {
     kind: 'zip', id: 'abc123', zipName: 'a.zip', zipDir: 'C:\\samples',

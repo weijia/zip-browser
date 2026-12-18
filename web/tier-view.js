@@ -1004,6 +1004,94 @@ export function redundancyHtml(view) {
 }
 
 /**
+ * 退役区的账：候选有多少、各自卡在哪一头、能点的有几个。
+ *
+ * 摘要页和独立页都从这里取数，避免两处各算一遍、算出两个数字。
+ */
+function retireStats(view) {
+  const plan = view?.redundancy || {};
+  const rows = Array.isArray(plan.retire) ? plan.retire : [];
+  const blockedRows = Array.isArray(plan.retireBlocked) ? plan.retireBlocked : [];
+  const ready = rows.filter((row) => row.retirable === true || (row.retirable == null && row.hashOk));
+  // 只统计「退不了的那些」：能退的行本来就该走按钮，混进「卡在哪一头」会把数字说糊。
+  const readySet = new Set(ready);
+  const blocked = { noHash: 0, ghost: 0, copyUnverified: 0, unchecked: 0 };
+  for (const row of rows) {
+    if (readySet.has(row)) continue;
+    const state = String(row.sourceState || '');
+    if (row.hashOk === false) blocked.noHash += 1;
+    else if (state === 'ghost') blocked.ghost += 1;
+    else if (state === 'present') blocked.copyUnverified += 1;
+    else blocked.unchecked += 1;
+  }
+  return { plan, rows, blockedRows, ready, blocked, bytes: Number(plan.retireBytes) || 0 };
+}
+
+/** 一层层数拼成一句话：「7,887 源在、副本没实核 · 3 源盘上已没有」。 */
+function retireBlockedText(blocked) {
+  const parts = [];
+  if (blocked.copyUnverified) parts.push(`${blocked.copyUnverified} 个源在、副本没实核`);
+  if (blocked.ghost) parts.push(`${blocked.ghost} 个源盘上已没有`);
+  if (blocked.unchecked) parts.push(`${blocked.unchecked} 个还没核过`);
+  if (blocked.noHash) parts.push(`${blocked.noHash} 个缺 hash`);
+  return parts.join(' · ');
+}
+
+/**
+ * 分层页上只放摘要：明细（常是七八千行）搬到独立页，首屏不再为它排版。
+ *
+ * 挪走的直接收益是首屏少渲染整张退役表；摘要留着，是为了还能一眼看到
+ * 「有多少个、卡在哪一头」，而不是把这块彻底藏起来。
+ */
+export function retireSummaryHtml(view) {
+  const { rows, blockedRows, ready, blocked, bytes } = retireStats(view);
+  if (!rows.length && !blockedRows.length) return '';
+  const detail = retireBlockedText(blocked);
+  return `<div class="tier-block" data-tier-block="retire">
+    <div class="tier-block-title">原版该退役 <span class="tier-count">${ready.length} 个可退役${detail ? ` · ${esc(detail)}` : ''}${blockedRows.length ? ` · 另有 ${blockedRows.length} 个没进列表` : ''}${ready.length ? ` · ${esc(formatBytes(bytes))}` : ''}</span></div>
+    <p class="tier-note">明细在单独页面：<button type="button" class="tv-mini" data-action="tier-open-retire" title="打开「原版退役」：每行的账上副本、落在哪块盘、哪些副本还没实核、以及退役按钮">打开「原版退役」</button>
+    <span class="tier-dir-sub">这一步只把源文件送进回收站（可还原），不搬、不复制、不改副本记录。</span></p>
+  </div>`;
+}
+
+/**
+ * 退役页的块内容（不含工具栏与外层滚动容器）：补画时只换这一段。
+ */
+export function retirePageBodyHtml(view) {
+  return view?.missingConfig
+    ? missingConfigHtml(view)
+    : `${retireHtml(view) || `<div class="tier-block"><p class="tier-note">现在没有该退役的原版：规则要的层上份数都还没凑够，或者原版所在层本身就是规则要的。</p></div>`}
+      ${retireNotesHtml(view)}`;
+}
+
+/**
+ * 「原版退役」独立页：工具栏 + 退役块 + 与核对有关的降级提示。
+ *
+ * 只读：这里不发任何写请求，按钮的写操作仍走 tier-actions 的退役流程。
+ */
+export function retirePageHtml(view) {
+  const { rows, blockedRows } = retireStats(view);
+  return `<div class="stage-tools tier-tools">
+      <span class="tier-tools-title">原版退役</span>
+      <span class="tier-tools-sub">${view?.missingConfig ? '缺配置' : `评估于 ${esc(when(view?.generatedAt))}`}${rows.length ? ` · ${rows.length} 个候选` : ''}${blockedRows.length ? ` · ${blockedRows.length} 个没进列表` : ''}</span>
+      <button type="button" class="tv-mini" data-action="tier-open-tier" title="回到分层存储看板">分层存储</button>
+      <button type="button" class="tv-mini" data-action="tier-refresh">重新评估</button>
+    </div>
+    <div class="stage-scroll tier-scroll" id="retireStage">${retirePageBodyHtml(view)}</div>`;
+}
+
+/** 只挑与「核源盘 / 核副本」有关的降级语：别的告警在分层页看就够。 */
+export function retireNotesHtml(view) {
+  const lines = (Array.isArray(view?.degraded) ? view.degraded : [])
+    .filter((line) => /核对|盘符|退役/.test(String(line)));
+  if (!lines.length) return '';
+  return `<div class="tier-block" data-tier-block="retire-notes">
+    <div class="tier-block-title">核对状态 <span class="tier-count">${lines.length} 条</span></div>
+    <ul>${lines.map((line) => `<li>${esc(String(line))}</li>`).join('')}</ul>
+  </div>`;
+}
+
+/**
  * 原版该退役：标签要的是别的层，原版所在层规则一份都不要，而要求层已经全部达标。
  *
  * 它不是副本，所以份数判定里既不算超额也不给撤——但它确实占着源盘的空间，
@@ -1152,16 +1240,18 @@ export function retireHtml(view) {
   // retirable 的挑出来一起退，灰行原样留着。
   const readyBytes = ready.reduce((sum, row) => sum + (Number(row.size) || 0), 0);
   const blockedCount = rows.length - ready.length;
+  // 一次算出「退不了的卡在哪一头」，标题与批量条共用，别各算一遍算出两个数字。
+  const blockedText = blockedCount ? retireBlockedText(retireStats(view).blocked) : '';
   const bulkBar = ready.length >= 2
     ? `<p class="tier-note tier-bulk">
       <button type="button" class="tier-act" data-action="tier-retire-ready" data-count="${ready.length}" data-size="${readyBytes}"
         title="把这 ${ready.length} 个可退役的原版逐个送进回收站（可还原）；某一个失败不影响其它，最后汇总报出来">退役全部可退役 · ${ready.length} 个 · ${esc(formatBytes(readyBytes))}</button>
-      <span class="tier-dir-sub">只含现在真能退的（有 hash、源盘上还在、副本实核过）；${blockedCount ? `另外 ${blockedCount} 个缺证据的不会被它碰` : '没有缺证据的'}</span>
+      <span class="tier-dir-sub">只含现在真能退的（有 hash、源盘上还在、副本实核过）；${blockedCount ? `另外 ${blockedCount} 个不能退的不会被它碰（${esc(blockedText)}）` : '没有不能退的'}</span>
     </p>`
     : '';
 
   return `<div class="tier-block" data-tier-block="retire">
-    <div class="tier-block-title">原版该退役 <span class="tier-count">${ready.length} 个可退役${rows.length > ready.length ? ` · ${rows.length - ready.length} 个缺证据` : ''}${blockedRows.length ? ` · 另有 ${blockedRows.length} 个没进列表` : ''} · ${esc(formatBytes(Number(plan.retireBytes) || 0))}</span></div>
+    <div class="tier-block-title">原版该退役 <span class="tier-count">${ready.length} 个可退役${rows.length > ready.length ? ` · ${esc(blockedText)}` : ''}${blockedRows.length ? ` · 另有 ${blockedRows.length} 个没进列表` : ''} · ${esc(formatBytes(Number(plan.retireBytes) || 0))}</span></div>
     ${bulkBar}
     ${rows.length ? `<p class="tier-note">这些文件<b>标签要的是别的层</b>（例如 <code>Archive×2</code>），要求层已经<b>全部达标、且异地满足</b>——所以源盘上的原版是一份<b>错层</b>的实体：<b>删掉它，归档层的份数一份都不会少</b>。
     行上写的是账：<b>副本 N（落在哪块盘）</b>、<b>每层现几份 / 要几份</b>。给按钮要两个证据同时齐：<b>源盘上这份确实还在</b>、<b>归档那份副本实核过</b>——盘离线时核不到副本，只会显示「源在，副本没实核」，不会给你按钮。
@@ -1918,7 +2008,7 @@ export function renderTierHtml(view) {
     <div class="stage-scroll tier-scroll">
       ${view.missingConfig ? '' : cardsHtml(view)}
       ${fleetHtml(view)}
-      ${view.missingConfig ? missingConfigHtml(view) : `${alertsHtml(view)}${groupsHtml(view)}${rebalanceHtml(view)}${redundancyHtml(view)}${retireHtml(view)}${reconcileHtml(view)}${layoutSummaryHtml(view)}${queueHtml(view)}${devicesHtml(view)}`}
+      ${view.missingConfig ? missingConfigHtml(view) : `${alertsHtml(view)}${groupsHtml(view)}${rebalanceHtml(view)}${redundancyHtml(view)}${retireSummaryHtml(view)}${reconcileHtml(view)}${layoutSummaryHtml(view)}${queueHtml(view)}${devicesHtml(view)}`}
       ${configSummaryHtml(view)}
     </div>`;
 }
@@ -1937,7 +2027,7 @@ export function tierBlocks(view) {
     groups: view.missingConfig ? '' : groupsHtml(view),
     rebalance: view.missingConfig ? '' : rebalanceHtml(view),
     redundancy: view.missingConfig ? '' : redundancyHtml(view),
-    retire: view.missingConfig ? '' : retireHtml(view),
+    retire: view.missingConfig ? '' : retireSummaryHtml(view),
     reconcile: view.missingConfig ? '' : reconcileHtml(view),
     layout: view.missingConfig ? '' : layoutSummaryHtml(view),
     queue: view.missingConfig ? '' : queueHtml(view),

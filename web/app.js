@@ -18,7 +18,7 @@ import { loadStorageMeta } from './storage-meta-store.js';
 import { installPublisherCommand, runPublicPublish, readPublishHistory, readPublishQueue, setPublicTarget, resolveSource as ufsResolveSource, volumeLetters as ufsVolumeLetters } from './ufs-public-publisher.js';
 import { buildQueueTree, buildQueueDestinations, isPublishable, queueRowKey, summarizeQueue, filesFilterOfKeys, targetsFilterOfKeys } from './ufs-publish-queue.js';
 import { initDriveCache } from './drive-cache.js';
-import { initTierDashboard, renderTierDashboard, renderLayoutPage, renderConfigPage, renderHostDisksPage } from './tier-dashboard.js';
+import { initTierDashboard, renderTierDashboard, renderRetirePage, renderLayoutPage, renderConfigPage, renderHostDisksPage } from './tier-dashboard.js';
 import { initManifestVolumeImport } from './manifest-volume-import.js';
 import { initHostDisksPanel, hostDisksCacheInfo, hostDisksCachedDoc, cacheHostDisksDoc, restoreHostDisksFromCache, writeHostDisksDoc, rememberManualSerial } from './host-disks-panel.js';
 import { loadHostDisksDoc, describeVirtual, describeTreePath, treePath, probeVolumeSources, readHideNoDisk, writeHideNoDisk, invalidateHostDisksDoc, volumeAliasesFor, setLocalVolumeAlias, applyManualDiskSerial, readPendingSerials, addPendingSerial, clearPendingSerial, applyDerivedSerials, attachVolumeAliases, partitionAliasesFor, setLocalPartitionAlias } from './host-disks-browser.js';
@@ -2012,6 +2012,10 @@ function renderCrumbs(target) {
     parts.push({ label: '标签视图' });
   } else if (target.kind === 'tier') {
     parts.push({ label: '分层存储' });
+  } else if (target.kind === 'retire') {
+    // 退役页是从看板拆出来的，面包屑保留这条来路，点一下就能回去对照。
+    parts.push({ label: '分层存储', target: { kind: 'tier', path: '/' } });
+    parts.push({ label: '原版退役' });
   } else if (target.kind === 'tier-config') {
     parts.push({ label: '分层配置' });
   } else if (target.kind === 'layout') {
@@ -5708,6 +5712,7 @@ async function render(target) {
     else if (target.kind === 'ufs-tree') await renderUfsTree(target);
     else if (target.kind === 'tags') renderTagView(target);
     else if (target.kind === 'tier') await renderTierDashboard(target);
+    else if (target.kind === 'retire') await renderRetirePage(target);
     else if (target.kind === 'tier-config') await renderConfigPage(target);
     else if (target.kind === 'layout') await renderLayoutPage(target);
     else if (target.kind === 'host-disks') await renderHostDisksPage();

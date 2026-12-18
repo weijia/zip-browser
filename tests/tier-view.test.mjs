@@ -6,7 +6,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { composeTierView, layoutModel } from '../web/tier-model.js';
-import { renderTierHtml, tierSidebarHtml, layoutHtml, retireHtml, esc, formatBytes, destPreview } from '../web/tier-view.js';
+import { renderTierHtml, tierSidebarHtml, layoutHtml, retireHtml, retireSummaryHtml, retirePageHtml, retirePageBodyHtml, esc, formatBytes, destPreview } from '../web/tier-view.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(here, '..');
@@ -308,4 +308,72 @@ test('retireHtml：退役文件行带一个跳到 UFS 的入口，参数是 bund
 
   const noId = retireHtml({ redundancy: { retire: [{ ...row, bundleId: '' }], retireDirs: [], retireBlocked: [] } });
   assert.ok(!noId.includes('data-action="tier-open-ufs"'), '没有 bundleId 就定位不到，不画入口');
+});
+
+// 退役明细常有七八千行，摆在分层页首屏里要整张表排版一次。拆成独立页之后，
+// 分层页只留一张摘要卡 + 入口，明细和按钮都在退役页上。
+test('retireSummaryHtml：分层页只留摘要与入口，不再铺行', () => {
+  const view = {
+    redundancy: {
+      retire: [
+        { fileKey: 'vol:a/x/a.apk', tier: 'Cold', letter: 'I', sourceState: 'present', hashOk: true, retirable: true },
+        { fileKey: 'vol:a/x/b.apk', tier: 'Cold', letter: 'I', sourceState: 'present', hashOk: true, retirable: false },
+        { fileKey: 'vol:a/x/e.apk', tier: 'Cold', letter: 'I', sourceState: 'ghost', hashOk: true, retirable: false },
+        { fileKey: 'vol:a/x/c.apk', tier: 'Cold', letter: 'I', hashOk: false, retirable: false },
+      ],
+      retireDirs: [],
+      retireBlocked: [{ fileKey: 'vol:a/x/d.apk', reason: '缺 bundle' }],
+      retireBytes: 4096,
+    },
+  };
+  const html = retireSummaryHtml(view);
+  assert.ok(html.includes('data-action="tier-open-retire"'), '摘要要给去独立页的入口');
+  assert.ok(html.includes('1 个源在、副本没实核'), '卡在哪一头要写在摘要里');
+  assert.ok(html.includes('1 个源盘上已没有'), 'ghost 单独一类');
+  assert.ok(html.includes('1 个缺 hash'), '缺 hash 单独一类');
+  assert.ok(!html.includes('2 个源在、副本没实核'), '能退的那行不能被算成「卡在副本没实核」');
+  assert.ok(html.includes('另有 1 个没进列表'), '没进列表的计数不能丢');
+  assert.ok(!html.includes('data-action="tier-retire-source"'), '摘要里不放单行退役按钮');
+  assert.ok(!html.includes('data-action="tier-open-ufs"'), '摘要里不铺行，也就没有 UFS 入口');
+
+  assert.equal(retireSummaryHtml({ redundancy: {} }), '', '没有候选就整块不出现');
+});
+
+test('retirePageHtml：独立页带工具栏、明细行与空态；正文可单独替换', () => {
+  const row = {
+    fileKey: 'vol:a/x/a.apk',
+    name: 'a.apk',
+    rel: 'x/a.apk',
+    dir: 'x',
+    dirLabel: 'x',
+    bundleId: 'vol:a/x',
+    bundleRel: 'x',
+    tier: 'Cold',
+    letter: 'I',
+    path: 'I:\\ufs\\Cold\\a.apk',
+    absDir: 'I:\\ufs\\Cold',
+    size: 4096,
+    hash: 'sha256:abc',
+    hashOk: true,
+    sourceState: 'present',
+    retirable: true,
+  };
+  const html = retirePageHtml({ generatedAt: Date.now(), redundancy: { retire: [row], retireDirs: [], retireBlocked: [] } });
+  assert.ok(html.includes('id="retireStage"'), '补画要能按 id 找到容器');
+  assert.ok(html.includes('data-action="tier-open-tier"'), '要能回到分层看板');
+  assert.ok(html.includes('data-action="tier-retire-source"'), '退役按钮在独立页上');
+  assert.ok(html.includes('data-action="tier-open-ufs"'), 'UFS 入口也跟着走');
+  assert.ok(html.includes('原版退役'), '标题要写清是哪一页');
+
+  const body = retirePageBodyHtml({ generatedAt: Date.now(), redundancy: { retire: [row], retireDirs: [], retireBlocked: [] } });
+  assert.ok(!body.includes('id="retireStage"'), '正文不重复外层容器');
+  assert.ok(body.includes('data-action="tier-retire-source"'), '正文里仍是那一张退役表');
+
+  const empty = retirePageHtml({ generatedAt: Date.now(), redundancy: {} });
+  assert.ok(empty.includes('现在没有该退役的原版'), '没有候选要有空态，而不是一片空白');
+
+  const notes = retirePageHtml({ generatedAt: Date.now(), redundancy: {}, degraded: ['Copies: 有 4 块盘没盘符', '标签视图读不到'] });
+  assert.ok(notes.includes('核对状态'), '核对类降级要摆在退役页上');
+  assert.ok(notes.includes('有 4 块盘没盘符'), '相关的那条要显示');
+  assert.ok(!notes.includes('标签视图读不到'), '与核对无关的降级留在看板，不搬过来');
 });
