@@ -1199,6 +1199,11 @@ export function retireHtml(view) {
 
   const dirRow = (dir, depth) => {
     const key = String(dir.key);
+    // 目录行也要记父目录：折叠状态是按「祖先这一路有没有折着」算的（tier-dom.js 的
+    // syncDirRows）。少了这个属性，折起父目录只藏住它直属的文件行，子目录还挂在页面上——
+    // 看起来就是「这棵树缩不起来」。
+    const cut = key.lastIndexOf('\\');
+    const parentKey = cut > 0 && known.has(key.slice(0, cut)) ? key.slice(0, cut) : '';
     const label = String(dir.dir || '').split('\\').pop() || String(dir.dir || '');
     const total = Number(dir.total) || 0;
     const retirable = Number(dir.retirable) || 0;
@@ -1215,7 +1220,7 @@ export function retireHtml(view) {
         // 所以不摘目录——摘了就把它们变成父目录没了的碎片。
         ? `<button type="button" class="tier-act" data-action="tier-retire-scope" data-scope-dir="${esc(key)}" data-dir="${esc(String(dir.dir || ''))}" data-letter="${esc(letter)}" data-files="${retirable}" data-total="${total}" data-size="${bytes}" title="把这棵树里现在 ${retirable} 个能退的原版逐个送进回收站（可还原）；另有 ${total - retirable} 个缺 hash / 源盘已没有 / 还没核过的不会被碰，所以腾出来的目录不摘；归档层那几份不动">退役这层可退的 ${retirable} 个</button>`
         : `<span class="tier-blocked" title="这棵树里 ${total} 个文件现在都退不了（缺 hash / 源盘已没有 / 还没核过），展开逐行看看是哪种">${retirable}/${total} 可退役</span>`;
-    return `<tr class="tier-dir-row${depth === 0 ? ' tier-dir-root' : ''}" data-dir-key="${esc(key)}">
+    return `<tr class="tier-dir-row${depth === 0 ? ' tier-dir-root' : ''}" data-dir-key="${esc(key)}" data-parent-key="${esc(parentKey)}">
       <td class="tier-file" title="${esc(String(dir.dir || ''))}" style="padding-left:${8 + depth * 18}px">
         <button type="button" class="tier-dir-toggle collapsed" data-action="tier-dir-toggle" data-dir-key="${esc(key)}"
           data-collapsed="1" aria-expanded="false" title="展开 / 折叠">▾</button>

@@ -1092,6 +1092,13 @@ test('T36 目录级退役的渲染：目录行给整棵按钮，文件行挂在�
   assert.ok(html.includes('data-parent-key="c:\\users\\vivia\\docs\\2019"'), '子目录里的文件挂到子目录');
   assert.ok(html.includes('data-action="tier-retire-source"'), '文件行仍保留逐份退役');
   assert.match(html, /data-dir-key="c:\\users\\vivia\\docs\\2019"/, '子目录也要能折叠');
+  // 折叠是按「祖先这一路有没有折着」算的（tier-dom.js 的 syncDirRows 靠 data-parent-key 往上爬）。
+  // 目录行少了这个属性，折起父目录只藏住直属文件行，子目录还留在页面上——树就缩不起来。
+  assert.match(html, /<tr class="tier-dir-row tier-dir-root" data-dir-key="c:\\users\\vivia\\docs" data-parent-key="">/,
+    '根目录行没有上级，父键留空');
+  assert.match(html, /<tr class="tier-dir-row" data-dir-key="c:\\users\\vivia\\docs\\2019" data-parent-key="c:\\users\\vivia\\docs">/,
+    '子目录行要认得父目录，父目录折起来时它跟着藏');
+
 
   const partial = retireHtml({
     redundancy: {
