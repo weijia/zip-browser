@@ -1294,7 +1294,7 @@ async function runSingleRetireDir(button) {
     return;
   }
   const files = Number(data.files) || rows.length;
-  if (!confirmDestructive(`退役 ${letter}: 上的整棵 ${dir}？\n\n这棵树里 ${files} 个文件分别送进回收站（可还原），腾空的目录一并摘掉；归档层的副本一份不动。`)) return;
+  if (!confirmDestructive(`退役 ${letter}: 上的整棵 ${dir}？\n\n这棵树里 ${files} 个文件送进回收站（可还原）；其中整棵都是要退的子目录，直接以目录为单位送进回收站，剩下的逐个送。归档层的副本一份不动。`)) return;
   button.dataset.running = '1';
   button.disabled = true;
   const label = button.textContent;

@@ -41,6 +41,7 @@ import { streamUfsScan, hashLocalFile } from './ufs-scan.js';
 import { publishFiles } from './ufs-publish.js';
 import { copyInto, copyMany } from './tier-copy.js';
 import { readTierLayout } from './tier-layout.js';
+import { scanSubtree } from './subtree-scan.js';
 import { checkWebdavQuota, checkWebdavCredential, probeWebdav, uploadWebdav } from './webdav-upload.js';
 import {
   createVault,
@@ -285,6 +286,14 @@ async function handleApi(req, res, url) {
     const abs = normalizeLocalPath(url.searchParams.get('path') || '');
     const depth = Number(url.searchParams.get('depth')) || undefined;
     return json(res, 200, await readTierLayout(abs, { maxDepth: depth }));
+  }
+
+  // 删除前的现读核对：这棵目录现在盘上**每个**条目（不跳过 node_modules/.git/软链接）。
+  // 只给「整目录进回收站」做判定用：看不全（软链、读不进的子目录、超上限）就返回 partial，
+  // 前端据此退回逐个文件，不拿评估快照赌删除范围。
+  if (req.method === 'GET' && pathname === '/api/subtree') {
+    const abs = normalizeLocalPath(url.searchParams.get('path') || '');
+    return json(res, 200, await scanSubtree(abs));
   }
 
   // 批量放行真实存在的本机路径：发布时用于恢复「本次会话已打开」授权。

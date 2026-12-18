@@ -23,7 +23,7 @@ import {
   rankDisks,
 } from '../web/tier-placement.js';
 import { normalizeConfig, diffSpec, composeTierView } from '../web/tier-model.js';
-import { runDropCopy, runDropDir, runMigrateCopy, runMigrateDir, copyAbsolutePath, runRetireSource, runRetireDir } from '../web/tier-actions.js';
+import { runDropCopy, runDropDir, runMigrateCopy, runMigrateDir, copyAbsolutePath, runRetireSource, runRetireDir, planDirSweeps } from '../web/tier-actions.js';
 import { copyInto, buildDestPathFromRel } from '../server/tier-copy.js';
 
 const GiB = 1024 ** 3;
@@ -876,4 +876,106 @@ test('runRetireDir：同一路径在清单里重复出现，只送一次', async
   assert.equal(result.trashed, 1);
   const trashes = calls.filter((call) => call.url === '/api/trash');
   assert.deepEqual(trashes[0].body.paths, [`${root}\\a.txt`]);
+});
+
+test('planDirSweeps：整棵都在清单里的目录取最靠上的那几个，混进一个不退的文件就整条路上都不能整棵送', () => {
+  const root = 'C:\\Users\\vivia\\Docs';
+  const files = [
+    `${root}\\a\\x.txt`,
+    `${root}\\a\\y.txt`,
+    `${root}\\a\\deep\\z.txt`,
+    `${root}\\b\\keep.bin`,
+  ];
+  const dirs = [root, `${root}\\a`, `${root}\\a\\deep`, `${root}\\b`];
+  const plan = planDirSweeps({
+    root,
+    files,
+    dirs,
+    retire: [`${root}\\a\\x.txt`, `${root}\\a\\y.txt`, `${root}\\a\\deep\\z.txt`, `${root}\\b\\keep.bin`],
+  });
+  assert.deepEqual(plan.sweeps.map((item) => item.dir), [root], '整棵树都是要退的，就只送根这一棵');
+  assert.equal(plan.sweeps[0].files.length, 4);
+  assert.deepEqual(plan.keep, []);
+
+  const partial = planDirSweeps({
+    root,
+    files,
+    dirs,
+    retire: [`${root}\\a\\x.txt`, `${root}\\a\\y.txt`, `${root}\\a\\deep\\z.txt`],
+  });
+  assert.deepEqual(partial.keep, [`${root}\\b\\keep.bin`], '不退的那个文件留着');
+  assert.deepEqual(partial.sweeps.map((item) => item.dir), [`${root}\\a`], 'b 不能整棵送，a 可以');
+});
+
+test('planDirSweeps：子目录可以整棵送、父目录不行时，只送子目录', () => {
+  const root = 'C:\\Users\\vivia\\Docs';
+  const files = [`${root}\\mixed\\a.txt`, `${root}\\mixed\\sub\\b.txt`];
+  const dirs = [root, `${root}\\mixed`, `${root}\\mixed\\sub`];
+  const plan = planDirSweeps({ root, files, dirs, retire: [`${root}\\mixed\\sub\\b.txt`] });
+  assert.deepEqual(plan.sweeps.map((item) => item.dir), [`${root}\\mixed\\sub`]);
+  assert.deepEqual(plan.keep, [`${root}\\mixed\\a.txt`]);
+});
+
+test('runRetireDir：整棵树都在清单里就整棵目录送进回收站，不再逐个文件送', async () => {
+  const root = 'C:\\Users\\vivia\\Docs';
+  const rows = [
+    { path: `${root}\\a\\x.txt`, retirable: true, hashOk: true },
+    { path: `${root}\\a\\y.txt`, retirable: true, hashOk: true },
+  ];
+  const route = `/api/subtree?path=${encodeURIComponent(root)}`;
+  const { api, calls } = fakeApi({
+    '/api/fs/allow': {},
+    [route]: { path: root, exists: true, partial: false, reasons: [], dirs: ['', 'a'], files: ['a/x.txt', 'a/y.txt'], links: [], others: 0 },
+    '/api/trash': (body) => ({ ok: true, trashed: body.paths.length, results: body.paths.map((p) => ({ path: p, ok: true })) }),
+    '/api/rmdir-empty': { ok: true, removed: [], kept: [] },
+  });
+  const result = await runRetireDir({ dir: root, rows }, { api });
+  assert.equal(result.ok, true);
+  assert.equal(result.swept, 1, '整棵目录算一次');
+  assert.equal(result.trashed, 2);
+  const trashes = calls.filter((call) => call.url === '/api/trash');
+  assert.equal(trashes.length, 1, '只剩一次「把目录送进回收站」');
+  assert.equal(trashes[0].body.dir, 'C:\\Users\\vivia', '从父目录这一层删');
+  assert.deepEqual(trashes[0].body.paths, [root], '送的是目录本身，不是里面的文件');
+  assert.match(result.message, /整棵进回收站/);
+});
+
+test('runRetireDir：父目录里还有一个不退的文件时，只把整棵的子目录送走', async () => {
+  const root = 'C:\\Users\\vivia\\Docs';
+  const rows = [
+    { path: `${root}\\a\\x.txt`, retirable: true, hashOk: true },
+    { path: `${root}\\a\\y.txt`, retirable: true, hashOk: true },
+    { path: `${root}\\memo.txt`, retirable: true, hashOk: true },
+  ];
+  const route = `/api/subtree?path=${encodeURIComponent(root)}`;
+  const { api, calls } = fakeApi({
+    '/api/fs/allow': {},
+    // 盘上多了一个不在清单里的 keep.bin：根目录因此不能整棵送。
+    [route]: { path: root, exists: true, partial: false, reasons: [], dirs: ['', 'a'], files: ['a/x.txt', 'a/y.txt', 'keep.bin', 'memo.txt'], links: [], others: 0 },
+    '/api/trash': (body) => ({ ok: true, trashed: body.paths.length, results: body.paths.map((p) => ({ path: p, ok: true })) }),
+    '/api/rmdir-empty': { ok: true, removed: [], kept: [] },
+  });
+  const result = await runRetireDir({ dir: root, rows }, { api });
+  assert.equal(result.ok, true);
+  const trashes = calls.filter((call) => call.url === '/api/trash');
+  assert.deepEqual(trashes[0].body.paths, [`${root}\\a`], '子目录整棵送');
+  assert.deepEqual(trashes[1].body.paths, [`${root}\\memo.txt`], '根目录里剩下那个仍然逐个送');
+  assert.equal(result.trashed, 3);
+});
+
+test('runRetireDir：现读结果看不全（partial）时不做整目录，退回逐个文件', async () => {
+  const root = 'C:\\Users\\vivia\\Docs';
+  const rows = [{ path: `${root}\\a\\x.txt`, retirable: true, hashOk: true }];
+  const route = `/api/subtree?path=${encodeURIComponent(root)}`;
+  const { api, calls } = fakeApi({
+    '/api/fs/allow': {},
+    [route]: { path: root, exists: true, partial: true, reasons: ['link'], dirs: [''], files: ['a/x.txt'], links: ['a'], others: 0 },
+    '/api/trash': (body) => ({ ok: true, trashed: body.paths.length, results: body.paths.map((p) => ({ path: p, ok: true })) }),
+    '/api/rmdir-empty': { ok: true, removed: [], kept: [] },
+  });
+  const result = await runRetireDir({ dir: root, rows }, { api });
+  assert.equal(result.ok, true);
+  assert.equal(result.swept, 0);
+  const trashes = calls.filter((call) => call.url === '/api/trash');
+  assert.deepEqual(trashes[0].body.paths, [`${root}\\a\\x.txt`], '看不全就老老实实逐个送');
 });
