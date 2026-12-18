@@ -838,8 +838,8 @@ export function planRedundancy({
         const bareHash = (value) => str(value).trim().replace(/^sha256:/i, '').toLowerCase();
         const wantHash = str(spec.hash);
         const copies = perTier.reduce((list, entry) => list.concat(entry.present.filter((item) => item.source !== true)), []);
-        // 「至少一份可核实」：网盘那份只算数不算证据。若所有对得上 hash 的副本都在核不到的盘上，
-        // 删原版就是删掉唯一被证实的实物——宁可把候选列出来但不开按钮（`retirable: false`）。
+        // 「至少一份可核实」：网盘那份只算数不算证据，所以这份标记只用来在行上说清
+        // 「副本是账上的、这次没实核」——它已经不再是开按钮的前提（见下面的 retirable）。
         const verifiedCopies = perTier.reduce(
           (list, entry) => list.concat(
             entry.present.filter((item) => item.source !== true && (entry.verifiedOnly || new Set()).has(str(item.record?.id))),
@@ -849,13 +849,15 @@ export function planRedundancy({
         // 副本记录里的 hash 是复制时和源逐字节比对过的；对得上才敢说「归档的那份就是这个源」。
         const hashOk = Boolean(wantHash) && copies.some((item) => bareHash(item.record?.contentHash) === bareHash(wantHash));
         const hashOkVerified = Boolean(wantHash) && verifiedCopies.some((item) => bareHash(item.record?.contentHash) === bareHash(wantHash));
-        // 这一轮没实核过、但**核得动**的那份（WebDAV 有 HEAD/PROPFIND，蓝奏没有）：把它当作
-        // 「可核实」，否则网盘副本永远只能算账、永远撤不了任何原版。
-        // TODO: 点删除时对这类副本补一次远端 stat，核不到就拒绝——那需要密码库会话，本次未接。
+        // 这一轮没实核过、但**核得动**的那份（WebDAV 有 HEAD/PROPFIND，蓝奏没有）。
         const verifiableCopies = copies.filter((item) => /^webdav$/i.test(str(item.record?.targetKind)));
         const hashOkVerifiable = Boolean(wantHash)
           && verifiableCopies.some((item) => bareHash(item.record?.contentHash) === bareHash(wantHash));
-        const retirable = srcState === 'present' && hashOk && (hashOkVerified || hashOkVerifiable);
+        // 口径（2026-12-18 起）：只认「源本轮实核 + 账上有一份 hash 一致的副本」。
+        // 以前还要求那份副本本轮也实核，结果副本盘一离线，候选就永远停在「不给按钮」——
+        // 而账上 hash 是复制时记下的内容指纹，退役又是送回收站（可还原），
+        // 所以副本按账算，行上标明「只在账上（未实核）」，让人自己决定要不要等插盘。
+        const retirable = srcState === 'present' && hashOk;
         const cut = sourcePath.lastIndexOf('\\');
         const absDir = cut > 2 ? sourcePath.slice(0, cut) : '';
         // 账上这份原版有哪些副本、落在哪层哪块盘、核没核过——行上要直接看见，
@@ -903,6 +905,9 @@ export function planRedundancy({
           hash: wantHash,
           hashOk,
           hashOkVerified,
+          // 副本只在账上：hash 对得上，但这一轮没有一份在盘上核到（也没法远端核）。
+          // 行上要写出来，这是「能不能放心退」的唯一区别。
+          copyLedgerOnly: hashOk && !hashOkVerified && !hashOkVerifiable,
           copyCount: copyFacts.length,
           copies: copyFacts,
           tierState,
@@ -910,9 +915,9 @@ export function planRedundancy({
           retirable,
           reason: !hashOk
             ? 'off-tier-source-no-hash'
-            : !(hashOkVerified || hashOkVerifiable)
-              ? 'off-tier-source-unverified'
-              : srcState === 'present' ? 'off-tier-source' : 'off-tier-source-not-checked',
+            : srcState === 'present'
+              ? 'off-tier-source'
+              : srcState === 'ghost' ? 'off-tier-source-gone' : 'off-tier-source-not-checked',
         });
         if (absDir) {
           for (const node of retireDirChain(sourcePath, str(spec.bundleId), str(spec.rel))) {

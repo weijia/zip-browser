@@ -6,7 +6,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { composeTierView, layoutModel } from '../web/tier-model.js';
-import { renderTierHtml, tierSidebarHtml, layoutHtml, retireHtml, retireSummaryHtml, retirePageHtml, retirePageBodyHtml, esc, formatBytes, destPreview } from '../web/tier-view.js';
+import { renderTierHtml, tierSidebarHtml, layoutHtml, retireHtml, retireSummaryHtml, retirePageHtml, retirePageBodyHtml, retireToolsSubHtml, esc, formatBytes, destPreview } from '../web/tier-view.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(here, '..');
@@ -316,8 +316,9 @@ test('retireSummaryHtml：分层页只留摘要与入口，不再铺行', () => 
   const view = {
     redundancy: {
       retire: [
-        { fileKey: 'vol:a/x/a.apk', tier: 'Cold', letter: 'I', sourceState: 'present', hashOk: true, retirable: true },
-        { fileKey: 'vol:a/x/b.apk', tier: 'Cold', letter: 'I', sourceState: 'present', hashOk: true, retirable: false },
+        { fileKey: 'vol:a/x/a.apk', tier: 'Cold', letter: 'I', sourceState: 'present', hashOk: true, copyLedgerOnly: true, retirable: true },
+        { fileKey: 'vol:a/x/f.apk', tier: 'Cold', letter: 'I', sourceState: 'present', hashOk: true, copyLedgerOnly: false, retirable: true },
+        { fileKey: 'vol:a/x/b.apk', tier: 'Cold', letter: 'I', sourceState: 'unknown', hashOk: true, retirable: false },
         { fileKey: 'vol:a/x/e.apk', tier: 'Cold', letter: 'I', sourceState: 'ghost', hashOk: true, retirable: false },
         { fileKey: 'vol:a/x/c.apk', tier: 'Cold', letter: 'I', hashOk: false, retirable: false },
       ],
@@ -328,10 +329,13 @@ test('retireSummaryHtml：分层页只留摘要与入口，不再铺行', () => 
   };
   const html = retireSummaryHtml(view);
   assert.ok(html.includes('data-action="tier-open-retire"'), '摘要要给去独立页的入口');
-  assert.ok(html.includes('1 个源在、副本没实核'), '卡在哪一头要写在摘要里');
+  assert.ok(html.includes('1 个还没核过'), '没核过源盘的单独一类');
   assert.ok(html.includes('1 个源盘上已没有'), 'ghost 单独一类');
   assert.ok(html.includes('1 个缺 hash'), '缺 hash 单独一类');
-  assert.ok(!html.includes('2 个源在、副本没实核'), '能退的那行不能被算成「卡在副本没实核」');
+  assert.ok(html.includes('其中 1 个副本只在账上'), '副本没实核不再是阻塞原因，但要标出来');
+  assert.ok(!html.includes('源在、副本没实核'), '「副本没实核」已经不当阻塞理由了');
+  assert.ok(!html.includes('2 个还没核过') && !html.includes('2 个源盘上已没有'), '能退的那行不能被算进任何一类');
+  assert.ok(html.includes('2 个可退役'), '两行都能退');
   assert.ok(html.includes('另有 1 个没进列表'), '没进列表的计数不能丢');
   assert.ok(!html.includes('data-action="tier-retire-source"'), '摘要里不放单行退役按钮');
   assert.ok(!html.includes('data-action="tier-open-ufs"'), '摘要里不铺行，也就没有 UFS 入口');
@@ -371,6 +375,11 @@ test('retirePageHtml：独立页带工具栏、明细行与空态；正文可单
 
   const empty = retirePageHtml({ generatedAt: Date.now(), redundancy: {} });
   assert.ok(empty.includes('现在没有该退役的原版'), '没有候选要有空态，而不是一片空白');
+
+  // 工具栏副标题与正文同源：补画时只换正文、不换这行，数字就会一版旧一版新。
+  const sub = retireToolsSubHtml({ generatedAt: Date.now(), redundancy: { retire: [row], retireDirs: [], retireBlocked: [] } });
+  assert.ok(sub.includes('1 个候选') && sub.includes('1 个可退役'), '副标题要报候选与可退');
+  assert.ok(html.includes(`<span class="tier-tools-sub">${sub}</span>`), '整页渲染必须用同一份副标题');
 
   const notes = retirePageHtml({ generatedAt: Date.now(), redundancy: {}, degraded: ['Copies: 有 4 块盘没盘符', '标签视图读不到'] });
   assert.ok(notes.includes('核对状态'), '核对类降级要摆在退役页上');

@@ -54,7 +54,7 @@ import {
   runMigrateDir,
   runReconcileDisk,
 } from './tier-actions.js';
-import { renderTierHtml, tierSidebarHtml, tierBlocks, layoutHtml, renderConfigHtml, configBlocks, configSidebarHtml, esc, when, formatBytes, retireBlockedFilesHtml, retirePageHtml, retirePageBodyHtml, TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH } from './tier-view.js';
+import { renderTierHtml, tierSidebarHtml, tierBlocks, layoutHtml, renderConfigHtml, configBlocks, configSidebarHtml, esc, when, formatBytes, retireBlockedFilesHtml, retirePageHtml, retirePageBodyHtml, retireToolsSubHtml, TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH } from './tier-view.js';
 import { describeMove, describeMoves } from './tier-placement.js';
 import { recordedVolumesFromDoc, filterEditorOptions } from './tier-storage.js';
 import {
@@ -610,18 +610,10 @@ export function initTierDashboard(options = {}) {
       });
       return;
     }
-    const retireReadyButton = event.target?.closest?.('[data-action="tier-retire-ready"]');
-    if (retireReadyButton) {
-      event.preventDefault();
-      runBulkRetireReady(retireReadyButton).catch((error) => {
-        if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
-      });
-      return;
-    }
     const retireScopeButton = event.target?.closest?.('[data-action="tier-retire-scope"]');
     if (retireScopeButton) {
       event.preventDefault();
-      runBulkRetireReady(retireScopeButton).catch((error) => {
+      runScopedRetire(retireScopeButton).catch((error) => {
         if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
       });
       return;
@@ -1318,45 +1310,41 @@ async function runSingleRetireDir(button) {
 }
 
 /**
- * 批量退役：把「现在真能退」的原版一次退完，灰行一律跳过。
+ * 按目录批量退役：只退这棵子树里「现在真能退」的原版，灰行一律跳过。
  *
- * 为什么需要它：目录行上的「退役整棵」要求子树里每个文件都能退，所以像
- * `AllBackup` 这种「一部分能退、一部分缺 hash / 源盘已没有」的树，整棵按钮根本不出，
- * 只能一行一行点。这里跨目录把所有 retirable 的行挑出来，逐个走同一套
- * `runRetireSource`（进回收站、可还原、不动归档层），中途某个失败只记下来，
- * 不打断后面的——顺序执行，串着来才不会把服务端打爆。
+ * 为什么按目录分批、不给一键全量：候选常在七八千个量级（一次几 GiB），
+ * 一次全送进回收站既没法核对，出问题也不好撤；入口只到「一棵子树」这个粒度，
+ * 由人自己决定先退哪一块。逐个走同一套 `runRetireSource`（进回收站、可还原、
+ * 不动归档层），顺序执行，中途某个失败只记下来、不打断后面的。
  *
- * 带 `data-scope-dir` 的按钮（目录行上「退役这层可退的 N 个」）只退这棵子树里的：
  * 判定按目录边界走 `dirInSubtree`，`C:\apps` 不会把 `C:\apps2` 算进来。
  * 子树里还有退不了的留着，所以这条路**不摘目录**——摘了会留下父目录没了的碎片。
  *
  * 只提示一次确认；进度折成一行状态，不刷 N 条。
  */
-async function runBulkRetireReady(button) {
+async function runScopedRetire(button) {
   if (button.dataset.running === '1') return;
   const all = Array.isArray(cache?.redundancy?.retire) ? cache.redundancy.retire : [];
   const scopeDir = String(button.dataset.scopeDir || '').trim();
   const scopeLabel = String(button.dataset.dir || '').trim() || scopeDir;
   const scopeTotal = Number(button.dataset.total) || 0;
+  if (!scopeDir) {
+    if (typeof hooks.status === 'function') hooks.status('这个按钮没带上目录范围，刷新后再点', true);
+    return;
+  }
   // 口径与 retireHtml 里的 ready / tier-actions 的 canRetireRow 一致：只退带按钮的那些。
   const ready = pickRetirable(all, scopeDir);
   if (!ready.length) {
     if (typeof hooks.status === 'function') {
-      hooks.status(scopeDir ? `这棵目录里现在没有可退役的原版（刷新一下再看）` : '现在没有可退役的原版（刷新一下再看）', true);
+      hooks.status('这棵目录里现在没有可退役的原版（刷新一下再看）', true);
     }
     return;
   }
   const bytes = ready.reduce((sum, row) => sum + (Number(row.size) || 0), 0);
   const letters = [...new Set(ready.map((row) => String(row.letter).replace(/:$/, '').toUpperCase()))].sort().join(' / ');
-  const skipped = scopeDir
-    ? Math.max(0, (scopeTotal || ready.length) - ready.length)
-    : all.length - ready.length;
-  const head = scopeDir
-    ? `退役 ${scopeLabel} 这层可退的原版：${ready.length} 个文件 · ${formatBytes(bytes)}，在 ${letters}:。`
-    : `退役全部可退役的原版：${ready.length} 个文件 · ${formatBytes(bytes)}，分布在 ${letters}:。`;
-  const tail = scopeDir
-    ? `\n\n逐个送进回收站（可还原），归档层的副本一份不动、份数不变；这棵树下另有 ${skipped} 个现在退不了，不会被碰，所以腾空的目录也不摘；某一个失败只记下来，不打断后面的，最后汇总报给你。`
-    : `\n\n逐个送进回收站（可还原），归档层的副本一份不动、份数不变；${skipped ? `另有 ${skipped} 个现在点不了的不会被碰；` : ''}某一个失败只记下来，不打断后面的，最后汇总报给你。`;
+  const skipped = Math.max(0, (scopeTotal || ready.length) - ready.length);
+  const head = `退役 ${scopeLabel} 这层可退的原版：${ready.length} 个文件 · ${formatBytes(bytes)}，在 ${letters}:。`;
+  const tail = `\n\n逐个送进回收站（可还原），归档层的副本一份不动、份数不变；这棵树下另有 ${skipped} 个现在退不了，不会被碰，所以腾空的目录也不摘；某一个失败只记下来，不打断后面的，最后汇总报给你。`;
   if (!confirmDestructive(head + tail)) return;
 
   button.dataset.running = '1';
@@ -1393,7 +1381,7 @@ async function runBulkRetireReady(button) {
   }
 
   const okCount = done - failed.length;
-  const where = scopeDir ? `（${scopeLabel}）` : '';
+  const where = `（${scopeLabel}）`;
   const message = failed.length
     ? `已退役 ${okCount}/${ready.length} 个${where}，${failed.length} 个失败（例：${failed[0].name} — ${failed[0].message}）`
     : `已退役 ${ready.length} 个原版${where}（${formatBytes(bytes)}），归档层副本没动`;
@@ -2553,6 +2541,8 @@ function debugDump(view) {
     if (!/[?&]dbg=1/.test(location.search)) return;
     const stage = document.getElementById('stage');
     if (!stage || !view) return;
+    // 补画会再调一次：旧的先摘掉，别让读的人拿到首屏那份（那时还没核过）。
+    document.getElementById('dbg-dump')?.remove();
     const index = lastSnapshot?.copyIndex;
     const hist = {};
     if (index?.byId instanceof Map) {
@@ -2567,6 +2557,11 @@ function debugDump(view) {
     for (const id of probe) tierOf[id] = tierOfDisk(id, cfg) || '(空)';
     const r = view.redundancy || {};
     const first = (r.retire || [])[0];
+    const reasons = {};
+    for (const row of (r.retire || [])) {
+      const key = String(row.reason || '-');
+      reasons[key] = (reasons[key] || 0) + 1;
+    }
     const dump = {
       byIdSize: index?.byId?.size ?? -1,
       records: Object.values(hist).reduce((a, b) => a + b, 0),
@@ -2581,6 +2576,9 @@ function debugDump(view) {
         droppableCopies: r.droppableCopies ?? null,
       },
       firstRetire: first ? { name: first.name, retirable: first.retirable, reason: first.reason } : null,
+      retireReasons: reasons,
+      // 副本「只在账上」的有多少：口径改成只认源实核 + 账上 hash 之后，这是唯一的证据差。
+      retireLedgerOnly: (r.retire || []).filter((row) => row.copyLedgerOnly === true).length,
       degraded: (view.degraded || []).slice(0, 12),
     };
     const pre = document.createElement('pre');
@@ -3185,6 +3183,9 @@ function patchRetireStage(view) {
   if (!box) return false;
   box.innerHTML = retirePageBodyHtml(view);
   for (const table of box.querySelectorAll('.tier-table')) syncDirRows(table);
+  // 工具栏那行的数字跟着正文一起换：补画前是「0 个可退」，不换会一直挂着那版。
+  const sub = stage.querySelector('.tier-tools-sub');
+  if (sub) sub.innerHTML = retireToolsSubHtml(view);
   const sidebar = document.getElementById('sidebar');
   if (sidebar) sidebar.innerHTML = tierSidebarHtml(view);
   return true;

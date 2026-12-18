@@ -897,7 +897,7 @@ test('T34d 源盘上已没有这份：文案带盘符，且不再笼统说「还
   assert.doesNotMatch(html, /还没核源盘/, '「源盘」这个说法太含糊');
 });
 
-test('T34e 源核到了、副本没实核：不能说成「还没核源盘」', () => {
+test('T34e 源核到了、副本没实核：照样给按钮，行上写「只在账上」', () => {
   const letterOf = (diskId) => ({ 'vol:C': 'C', 'vol:D': 'D' })[diskId] || '';
   const diff = diffOf({
     copies: [{ tier: 'Archive', count: 1 }],
@@ -915,10 +915,14 @@ test('T34e 源核到了、副本没实核：不能说成「还没核源盘」', 
   });
   const row = plan.retire[0];
   assert.equal(row.sourceState, 'present', '源确实核到了');
-  assert.equal(row.retirable, false, '副本没实核就不给按钮');
+  assert.equal(row.hashOk, true, '账上那份副本 hash 对得上');
+  assert.equal(row.retirable, true, '口径：源实核 + 账上 hash 一致就能退，副本没实核不再是门槛');
+  assert.equal(row.copyLedgerOnly, true, '副本只在账上，行上要标出来');
 
   const html = retireHtml({ redundancy: plan });
-  assert.match(html, /源在，副本没实核/, '要说清卡在副本那头');
+  assert.match(html, /data-action="tier-retire-source"/, '给按钮');
+  assert.match(html, /只在账上（未实核）/, '证据只有账，就要写在行上');
+  assert.doesNotMatch(html, /源在，副本没实核/, '不再拿「副本没实核」当阻塞理由');
   assert.doesNotMatch(html, /还没核 C: 上这份/, '源明明核到了，不能再说还没核源盘');
 });
 
@@ -950,7 +954,7 @@ test('T34 原版退役的渲染：按钮字段齐全，hash 对不上不给按�
   assert.equal(retireHtml({ redundancy: { retire: [] } }), '', '没有可退役的就不渲染整块');
 });
 
-test('T34b 批量退役：两个以上可退役才出总按钮，只数能退的，灰行不算进去', () => {
+test('T34b 批量退役：按目录分组给入口，不再有一个「退役全部」的全量按钮', () => {
   const ready = (i, size) => ({
     fileKey: `vol:C/d${i}.apk`, name: `d${i}.apk`, rel: `d${i}.apk`, dir: '', dirLabel: 'C:',
     tier: 'Hot', letter: 'C', path: `C:\\codes\\AllBackup\\d${i}.apk`, absDir: 'C:\\codes\\AllBackup',
@@ -961,20 +965,36 @@ test('T34b 批量退役：两个以上可退役才出总按钮，只数能退的
     tier: 'Hot', letter: 'C', path: 'C:\\codes\\AllBackup\\x.apk', absDir: 'C:\\codes\\AllBackup',
     size: 999, hash: '', hashOk: false, sourceState: 'present', retirable: false,
   };
+  const dirs = [
+    { key: 'c:\\codes\\allbackup', dir: 'C:\\codes\\AllBackup', depth: 0, letter: 'C', total: 3, candidates: 3, retirable: 2, bytes: 3072, allRetirable: false },
+    { key: 'c:\\codes\\webdavcache', dir: 'C:\\codes\\WebDavCache', depth: 0, letter: 'C', total: 1, candidates: 1, retirable: 1, bytes: 512, allRetirable: true },
+  ];
   const html = retireHtml({
-    redundancy: { retire: [ready(1, 1024), ready(2, 2048), blocked], retireBytes: 3072 },
+    redundancy: { retire: [ready(1, 1024), ready(2, 2048), blocked], retireDirs: dirs, retireBytes: 3072 },
   });
-  assert.match(html, /data-action="tier-retire-ready"/, '可退役有两个以上就要有一键按钮');
-  assert.match(html, /data-count="2"/, '只数现在真能退的那几个，灰行不算');
-  assert.match(html, /data-size="3072"/, '体积也只算能退的那些');
-  assert.match(html, /退役全部可退役 · 2 个/);
-  assert.match(html, /另外 1 个不能退的不会被它碰（1 个缺 hash）/, '要写清灰行不受影响，并说明卡在哪一头');
+  assert.doesNotMatch(html, /tier-retire-ready/, '全量按钮已经拆掉');
+  assert.doesNotMatch(html, /退役全部可退役/, '不再有「一键退完七八千个」这种入口');
+  assert.match(html, /data-action="tier-retire-scope"/, '批量入口按目录分组');
+  assert.match(html, /data-scope-dir="c:\\codes\\allbackup"/, '入口带的是目录范围');
+  assert.match(html, /data-files="2"/, '只数这一棵里现在真能退的');
+  assert.match(html, /data-total="3"/, '这一棵一共几个也要带上，好算跳过了多少');
+  assert.match(html, /退役「AllBackup」· 2 个/, '按钮上写清是哪一棵、几个');
+  assert.match(html, /退役「WebDavCache」· 1 个/, '别的目录各自一个入口');
+  assert.match(html, /退不了的 1 个不会被碰（1 个缺 hash）/, '要写清灰行不受影响，并说明卡在哪一头');
+  assert.match(html, /不提供一键全量/, '说明为什么没有全量按钮');
   assert.match(html, /data-action="tier-retire-source"/, '逐行按钮还在，不是被批量按钮替换掉');
 
   const single = retireHtml({
-    redundancy: { retire: [ready(1, 1024), blocked], retireBytes: 1024 },
+    redundancy: { retire: [ready(1, 1024), blocked], retireDirs: dirs.slice(0, 1), retireBytes: 1024 },
   });
-  assert.doesNotMatch(single, /tier-retire-ready/, '只剩一个能退时不必给总按钮');
+  assert.ok(!single.includes('tier-bulk'), '只剩一个能退时不给批量入口（目录行上的整棵按钮不算）');
+
+  // 只有一棵树里有可退的：那句「只列最多的 N 棵」就别硬说，直接讲只有这一棵。
+  const oneTree = retireHtml({
+    redundancy: { retire: [ready(1, 1024), ready(2, 2048)], retireDirs: dirs.slice(0, 1), retireBytes: 3072 },
+  });
+  assert.match(oneTree, /只有这一棵树里有可退的/, '单棵树时别写「只列最多的 1 棵」');
+  assert.doesNotMatch(oneTree, /只列可退最多的/, '没有更多树可选时不提截断');
 });
 
 // 目录级退役的公共夹具：一棵 `C:\Users\vivia\Docs` 下的树，每个文件两份 Archive（异地）。
@@ -1257,7 +1277,7 @@ function offlineDiff() {
   return diff;
 }
 
-test('T38 两份副本都在离线盘上：仍算凑够，候选照列，但不给退役按钮', () => {
+test('T38 两份副本都在离线盘上：仍算凑够，候选照列，按账给按钮并标「只在账上」', () => {
   const diff = offlineDiff();
   const existence = new Map([['cp_g', 'unknown'], ['cp_d', 'unknown']]);
   const letterOf = (diskId) => ({ 'vol:C': 'C', 'vol:D': 'D', 'vol:G': 'G' })[diskId] || '';
@@ -1271,8 +1291,9 @@ test('T38 两份副本都在离线盘上：仍算凑够，候选照列，但不�
   assert.equal(plan.retire.length, 1, '凑够了就要进退役区，不能被 unknown 挡回「缺份数」');
   const row = plan.retire[0];
   assert.equal(row.hashOk, true);
-  assert.equal(row.retirable, false, '没核到实物，不给按钮');
-  assert.equal(row.reason, 'off-tier-source-unverified');
+  assert.equal(row.retirable, true, '源实核 + 账上 hash 一致就给按钮（副本盘离线不再是门槛）');
+  assert.equal(row.copyLedgerOnly, true, '两份都只在账上，行上要说清');
+  assert.equal(row.reason, 'off-tier-source');
   assert.equal(plan.droppableCopies, 0, 'unknown 不进可撤集合');
   assert.equal(plan.retireBlocked.length, 0);
 });
