@@ -18,7 +18,7 @@ import { loadStorageMeta } from './storage-meta-store.js';
 import { installPublisherCommand, runPublicPublish, readPublishHistory, readPublishQueue, setPublicTarget, resolveSource as ufsResolveSource, volumeLetters as ufsVolumeLetters } from './ufs-public-publisher.js';
 import { buildQueueTree, buildQueueDestinations, isPublishable, queueRowKey, summarizeQueue, filesFilterOfKeys, targetsFilterOfKeys } from './ufs-publish-queue.js';
 import { initDriveCache } from './drive-cache.js';
-import { initTierDashboard, renderTierDashboard, renderRetirePage, renderLayoutPage, renderConfigPage, renderHostDisksPage } from './tier-dashboard.js';
+import { initTierDashboard, renderTierDashboard, renderRetirePage, renderLayoutPage, renderConfigPage, renderHostDisksPage, leaveTierPages } from './tier-dashboard.js';
 import { initManifestVolumeImport } from './manifest-volume-import.js';
 import { initHostDisksPanel, hostDisksCacheInfo, hostDisksCachedDoc, cacheHostDisksDoc, restoreHostDisksFromCache, writeHostDisksDoc, rememberManualSerial } from './host-disks-panel.js';
 import { loadHostDisksDoc, describeVirtual, describeTreePath, treePath, probeVolumeSources, readHideNoDisk, writeHideNoDisk, invalidateHostDisksDoc, volumeAliasesFor, setLocalVolumeAlias, applyManualDiskSerial, readPendingSerials, addPendingSerial, clearPendingSerial, applyDerivedSerials, attachVolumeAliases, partitionAliasesFor, setLocalPartitionAlias } from './host-disks-browser.js';
@@ -30,6 +30,7 @@ import {
   addHiddenDirName, removeHiddenDirName, resetHiddenDirs,
 } from './hidden-dirs.js';
 import { copyViewState, copyViewIndex, initCopyView, refreshCopyView, setLegacyCopyRefs } from './copy-view.js';
+import { initNetIndex, renderNetIndexPage } from './net-index.js';
 import { remoteTargetForRef } from './copy-ref-convert.js';
 import { readAllCopyRecords, appendCopyRecords, makeBoundCopyRecord, setCopiesSnapshotAdapter } from './copy-store.js';
 import { fileKeyFromSource } from './file-key.js';
@@ -2023,6 +2024,9 @@ function renderCrumbs(target) {
   } else if (target.kind === 'host-disks') {
     parts.push({ label: '分层配置', target: { kind: 'tier-config' } });
     parts.push({ label: '主机磁盘管理' });
+  } else if (target.kind === 'net-index') {
+    // 网盘远端索引是从「此电脑」的网盘卡片点进来的，面包屑留这条来路。
+    parts.push({ label: `网盘 · ${String(target.dir || '')} · 远端索引` });
   } else if (target.kind === 'ufs') {
     parts.push({ label: 'UFS 虚拟网盘', target: { kind: 'ufs', path: UFS_ROOT } });
     const structTarget = parseStructPath(target.path || '');
@@ -2082,6 +2086,7 @@ function renderCrumbs(target) {
     tier: '分层存储',
     'tier-config': '分层配置',
     'host-disks': '主机磁盘管理',
+    'net-index': '网盘远端索引',
   };
   $('mode').textContent = modeLabels[target.kind]
     || ((target.kind === 'ufs' || target.kind === 'ufs-tree') ? 'UFS 虚拟网盘' : (LABELS.mode || '本地磁盘'));
@@ -4542,10 +4547,14 @@ async function renderDrives(seq) {
     const meta = fields.length
       ? fields.map(([key, value]) => `${esc(key)} ${esc(value)}`).join('<br>')
       : '未填写容量信息';
-    const canOpen = Boolean(item.path);
-    return `<div class="drive-card network-storage${canOpen ? '' : ' net-static'}"${canOpen ? ` data-action="drive" data-path="${esc(item.path)}"` : ''} title="${canOpen ? '点击进入该网盘的本地缓存目录' : '登记的网络存储信息'}">
+    // 点卡片进「远端索引」（副本账上的远端目录树）；本地缓存目录仍从卡片上的小按钮进，
+    // 那里才是这台机器上真的缓存下来的内容。
+    const canOpenCache = Boolean(item.path);
+    const canIndex = Boolean(item.dir);
+    return `<div class="drive-card network-storage${canIndex ? '' : ' net-static'}"${canIndex ? ` data-action="net-index" data-dir="${esc(item.dir)}"` : ''} title="${canIndex ? '点击查看这个网盘的远端索引：副本账里记着它上面有哪些文件、摆在什么路径' : '登记的网络存储信息'}">
       <div class="drive-head"><span class="drive-letter net">网</span><span class="drive-name" title="${esc(name)}">${esc(name)}</span><button type="button" class="net-edit dc-mini" data-action="net-drive-edit" data-dir="${esc(item.dir)}" title="编辑这个网盘的信息">编辑</button><button type="button" class="dc-mini" data-action="net-drive-tag" data-dir="${esc(item.dir)}" title="切换 public_target 标签">${publicTargets.has(item.dir) ? '取消 public_target' : '设为 public_target'}</button></div>
       <div class="drive-meta net-meta"><span class="net-type">${esc(item.backend || '未知后端')}</span> #${esc(item.seq)}<br>${meta}${item.hasInfo === false ? '<br><span class="dc-warn">info.json 缺失或损坏</span>' : ''}</div>
+      <div class="drive-actions">${canIndex ? `<button type="button" class="dc-mini" data-action="net-index" data-dir="${esc(item.dir)}" title="按副本账看这个网盘远端的目录结构">远端索引</button>` : ''}${canOpenCache ? `<button type="button" class="dc-mini" data-action="drive" data-path="${esc(item.path)}" data-name="${esc(name)}" title="这台机器上缓存下来的内容目录">本地缓存</button>` : ''}</div>
       ${item.dir ? netDriveTagsHtml(item.dir) : ''}${item.dir ? driveMetaTagsHtml(`net:${item.dir}`, netDriveTagsCache.get(item.dir) || []) : ''}
     </div>`;
   }).join('');
@@ -4596,8 +4605,8 @@ async function renderDrives(seq) {
     ? `<div class="side-title side-sub">网络存储</div>${registered.map((item) => {
       const name = item.label || item.backend || item.dir;
       const nameTip = `${name}（${item.backend || ''}）`;
-      return item.path
-        ? `<div class="side-item net-side-item" data-action="drive" data-path="${esc(item.path)}" title="${esc(nameTip)}"><span class="icon icon-dir"></span>${esc(name)}</div>`
+      return item.dir
+        ? `<div class="side-item net-side-item" data-action="net-index" data-dir="${esc(item.dir)}" title="${esc(`${nameTip} · 点开看远端索引`)}"><span class="icon icon-dir"></span>${esc(name)}</div>`
         : `<div class="side-item net-side-item" title="${esc(nameTip)}">网 ${esc(name)}</div>`;
     }).join('')}`
     : '';
@@ -5700,8 +5709,14 @@ async function openUfsBundleFor(target) {
   navigate({ kind: 'ufs-tree', path: hit.path, q }, false);
 }
 
+// 由 tier-dashboard 接管 stage 的那几页：它们进来时自己设 pageMode，不用外面清。
+const TIER_PAGE_KINDS = new Set(['tier', 'retire', 'tier-config', 'layout', 'host-disks']);
+
 async function render(target) {
   const seq = (renderSeq += 1);
+  // 分层那几页自己会设 pageMode；进别的页就要说一声「stage 不归你了」，
+  // 否则后台核对完成时 patch 失败会整页 paint，把用户正在看的别的页盖成分层页。
+  if (!TIER_PAGE_KINDS.has(target.kind)) leaveTierPages();
   // 导航 / 刷新 / 前进后退后自动收起手机端的菜单与抽屉。
   closeMobileChrome();
   status('正在加载…');
@@ -5713,6 +5728,7 @@ async function render(target) {
     else if (target.kind === 'tags') renderTagView(target);
     else if (target.kind === 'tier') await renderTierDashboard(target);
     else if (target.kind === 'retire') await renderRetirePage(target);
+    else if (target.kind === 'net-index') await renderNetIndexPage(target);
     else if (target.kind === 'tier-config') await renderConfigPage(target);
     else if (target.kind === 'layout') await renderLayoutPage(target);
     else if (target.kind === 'host-disks') await renderHostDisksPage();
@@ -6652,6 +6668,16 @@ document.addEventListener('click', async (event) => {
       await render(current());
     } else if (action === 'drive' || action === 'dir') {
       navigate({ kind: 'dir', path: element.dataset.path });
+    } else if (action === 'net-index') {
+      // 网盘卡片的主入口：远端索引（副本账上的目录树），不是本地缓存目录。
+      const dir = String(element.dataset.dir || '').trim();
+      if (!dir) { status('这张卡片没带上网盘登记名，刷新页面后再点', true); return; }
+      navigate({ kind: 'net-index', dir, path: dir });
+    } else if (action === 'net-index-cache') {
+      const cachePath = element.dataset.path || '';
+      if (cachePath) navigate({ kind: 'dir', path: cachePath });
+    } else if (action === 'net-index-refresh') {
+      await render(current());
     } else if (action === 'crumb') {
       const crumbTarget = crumbTargets[Number(element.dataset.index)];
       if (crumbTarget) navigate(crumbTarget);
@@ -6774,6 +6800,9 @@ initAnnotations({
 
 // 分层存储看板：只读，点顶部「分层」进入；不自带定时器，必须人工刷新。
 initTierDashboard({ navigate, status, api });
+
+// 网盘「远端索引」：拿副本账建远端目录树，不发远程请求。
+initNetIndex({ navigate, status, api });
 
 initManifestSync({
   getSnapshot: () => getAnnotationStore()?.snapshot() || null,

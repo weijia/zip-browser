@@ -3191,6 +3191,11 @@ function patchRetireStage(view) {
   return true;
 }
 
+/** 别的页面接管了 stage：后台核对完成时不要往 stage 上补画别的页的内容。 */
+export function leaveTierPages() {
+  pageMode = 'other';
+}
+
 /** 补画时按当前页面选补画方式；别的页（配置 / 落点 / 主机盘）不参与补画。 */
 function patchCurrentPage(view, names = BLOCK_ORDER) {
   if (pageMode === 'retire') return patchRetireStage(view);

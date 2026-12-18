@@ -130,7 +130,7 @@ input[type="password"] { width: 100%; padding: 8px 10px; }
 .drive-card.drive-low .drive-meta .drive-used { color: #c0503f; }
 .drive-meta { font-size: 11px; color: var(--text-2); }
 .drive-volume { display: inline-block; margin-top: 4px; word-break: break-all; }
-/* 网络存储：只有登记信息、没有本地路径，卡片不可进入 */
+/* 网络存储：点卡片进「远端索引」，本地缓存目录从卡片上的小按钮进 */
 .drive-card.network-storage { border-style: dashed; background: var(--bg-soft); }
 .drive-card.network-storage:hover { border-color: var(--accent); background: #fbfdff; }
 .drive-card.network-storage.net-static { cursor: default; }
@@ -145,6 +145,27 @@ input[type="password"] { width: 100%; padding: 8px 10px; }
 .net-side-item:hover { background: transparent; }
 .net-side-item[data-action] { cursor: pointer; }
 .net-side-item[data-action]:hover { background: var(--bg-soft); }
+/* 网盘卡片上的两个入口：远端索引 / 本地缓存。点按钮不能顺带触发卡片的点击。 */
+.drive-actions { display: flex; gap: 6px; margin-top: 8px; }
+
+/* 网盘「远端索引」：账上记录的远端目录树。用 details 做原生折叠，不需要额外脚本。 */
+.ni-tree { font-size: 13px; }
+.ni-dir { margin: 2px 0 2px 8px; }
+.ni-dir > summary { cursor: pointer; padding: 2px 4px; border-radius: 6px; }
+.ni-dir > summary:hover { background: var(--bg-soft); }
+.ni-dir-name { font-weight: 600; }
+.ni-dir-meta { margin-left: 8px; color: var(--text-3); font-size: 12px; }
+.ni-children { margin-left: 14px; border-left: 1px dashed var(--border); padding-left: 6px; }
+.ni-row { display: flex; align-items: center; gap: 8px; padding: 2px 4px 2px 8px; border-radius: 6px; }
+.ni-row:hover { background: var(--bg-soft); }
+.ni-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ni-size { color: var(--text-3); font-size: 12px; white-space: nowrap; }
+.ni-hash { color: var(--text-3); font: 11px/1.6 ui-monospace, Consolas, monospace; }
+.ni-hash.miss { color: #a15c00; }
+.ni-bound { font-size: 11px; padding: 0 5px; border-radius: 4px; background: var(--accent-soft); color: var(--accent); }
+.ni-verify { font-size: 11px; white-space: nowrap; }
+.ni-verify.ok { color: #0f6e56; }
+.ni-verify.warn { color: #a15c00; }
 
 .file-table { width: 100%; border-collapse: collapse; }
 .file-table th { text-align: left; font-weight: 500; font-size: 11px; color: var(--text-3); padding: 6px 10px; border-bottom: 1px solid var(--border); }
