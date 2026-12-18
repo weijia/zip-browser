@@ -1047,8 +1047,14 @@ export async function runRetireDir({ dir, rows } = {}, { api, status } = {}) {
     if (cut <= 3) continue;
     const parent = abs.slice(0, cut);
     const k = parent.toLowerCase();
-    if (!groups.has(k)) groups.set(k, { dir: parent, paths: [] });
-    groups.get(k).paths.push(abs);
+    if (!groups.has(k)) groups.set(k, { dir: parent, paths: [], seen: new Set() });
+    const group = groups.get(k);
+    // 同一份文件可能在清单里出现多次（多个 bundle 记了同一条源路径）：
+    // 重复送会把「第二次 404」带进来，所以先按路径去重。
+    const pathKey = abs.toLowerCase();
+    if (group.seen.has(pathKey)) continue;
+    group.seen.add(pathKey);
+    group.paths.push(abs);
   }
   if (!groups.size) throw new Error('这些文件没有可用的父目录');
 
@@ -1071,34 +1077,62 @@ export async function runRetireDir({ dir, rows } = {}, { api, status } = {}) {
   };
 
   const done = [];
+  const gone = [];
   for (const group of groups.values()) {
     const rmdirDirs = chainToRoot(group.dir);
     await api('/api/fs/allow', { method: 'POST', body: JSON.stringify({ paths: [group.dir, ...group.paths] }) });
     // 回收站接口一次最多收 10 项（服务端护栏，误勾选时把影响面压到最小）：
-    // 一个目录里常有好几十个文件，整组塞过去会被整片拒掉。这里按 10 个一片送，
-    // 哪片失败就停在哪片，并把已经送走的如实算进 trashed。
-    const landedTotal = () => done.reduce((sum, item) => sum + item.paths.length, 0);
+    // 一个目录里常有好几十个文件，整组塞过去会被整片拒掉。这里按 10 个一片送。
+    //
+    // 清单是「评估那一刻」的快照，里面可能已经有文件被删过 / 挪走了。
+    // 服务端一遇到不存在的路径就整单 404（先全量校验，一个都不删），
+    // 那会让同一片里 9 个还在的文件也被挡住——所以把「文件不存在」的那一个
+    // 挑出来记成跳过，其余重试；跳过不是失败，它本来就已经不用退了。
+    const landedTotal = () => done.reduce((sum, item) => sum + item.landed, 0);
     let landed = 0;
-    for (let index = 0; index < group.paths.length; index += TRASH_BATCH_SIZE) {
-      const chunk = group.paths.slice(index, index + TRASH_BATCH_SIZE);
-      const sliceNo = Math.floor(index / TRASH_BATCH_SIZE) + 1;
+    let pending = [...group.paths];
+    while (pending.length) {
+      const chunk = pending.slice(0, TRASH_BATCH_SIZE);
+      const sliceNo = Math.floor((group.paths.length - pending.length) / TRASH_BATCH_SIZE) + 1;
       let described;
+      let missing = '';
       try {
         const trash = await api('/api/trash', { method: 'POST', body: JSON.stringify({ dir: group.dir, paths: chunk, rmdirDirs }) });
         described = describeTrash(trash, chunk);
       } catch (error) {
-        described = { ok: false, message: error?.message || String(error), results: [] };
+        const text = error?.message || String(error);
+        const found = /文件不存在[：:]\s*(.+)$/.exec(text);
+        if (error?.status === 404 && found) missing = found[1].trim();
+        described = { ok: false, message: text, results: [] };
       }
-      const okRows = Array.isArray(described.results) ? described.results.filter((row) => row?.ok === true).length : 0;
-      landed += okRows;
-      if (!described.ok) {
-        const where = group.paths.length > TRASH_BATCH_SIZE ? `第 ${sliceNo} 片` : '';
+      if (missing) {
+        const key = missing.toLowerCase();
+        const rest = pending.filter((path) => path.toLowerCase() !== key);
+        if (rest.length === pending.length) {
+          // 报了不存在的路径，却不在这一片里：换个理由重试没有意义，直接算失败。
+          missing = '';
+        } else {
+          gone.push(missing);
+          pending = rest;
+          continue;
+        }
+      }
+      const rows = Array.isArray(described.results) ? described.results : [];
+      const okRows = rows.filter((row) => row?.ok === true);
+      const goneRows = rows.filter((row) => row?.ok !== true && /文件不存在/.test(String(row?.error || '')));
+      landed += okRows.length;
+      if (!described.ok && okRows.length + goneRows.length !== chunk.length) {
+        const where = group.paths.length > TRASH_BATCH_SIZE ? `，第 ${sliceNo} 片` : '';
         const message = `退役整棵停在第 ${done.length + 1} 组（${group.dir}${where}）：${described.message}`;
         if (typeof status === 'function') status(message, true);
-        return { ok: false, message, trashed: landedTotal() + landed, removed: 0 };
+        return { ok: false, message, trashed: landedTotal() + landed, skipped: gone.length, removed: 0 };
       }
+      if (goneRows.length) {
+        for (const row of goneRows) gone.push(String(row?.path || ''));
+      }
+      pending = pending.slice(chunk.length);
     }
-    done.push({ ...group, rmdirDirs });
+    done.push({ ...group, landed, rmdirDirs });
   }
 
   // 自底向上：从各组的父目录一路收到这棵树的根，根以上一个都不碰。
@@ -1117,10 +1151,11 @@ export async function runRetireDir({ dir, rows } = {}, { api, status } = {}) {
     }
   }
 
-  const total = done.reduce((sum, item) => sum + item.paths.length, 0);
-  const message = `已退役 ${root} 整棵 ${total} 个文件${removed ? `，顺手摘掉 ${removed} 个空目录` : ''}；归档层那几份没动`;
+  const total = done.reduce((sum, item) => sum + item.landed, 0);
+  const skipped = gone.length;
+  const message = `已退役 ${root} 整棵 ${total} 个文件${skipped ? `，另有 ${skipped} 个评估之后已经不在（跳过）` : ''}${removed ? `，顺手摘掉 ${removed} 个空目录` : ''}；归档层那几份没动`;
   if (typeof status === 'function') status(message);
-  return { ok: true, message, trashed: total, removed };
+  return { ok: true, message, trashed: total, skipped, removed };
 }
 
 /**

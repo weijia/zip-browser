@@ -827,7 +827,53 @@ test('runRetireDir：分片里第二片失败，停在那一片并说出已经�
   assert.equal(bad.ok, false);
   assert.equal(bad.trashed, 10, '第一片已经删掉的要如实算进来');
   assert.match(bad.message, /回收站拒收/);
-  assert.match(bad.message, /第 2 片/, '要说是哪一片停的，不然看不出退到哪儿了');
+  assert.match(bad.message, /，第 2 片/, '要说是哪一片停的，不然看不出退到哪儿了');
   assert.equal(calls.filter((call) => call.url === '/api/trash').length, 2, '失败片之后不再继续');
   assert.ok(!calls.some((call) => call.url === '/api/rmdir-empty'), '没删完就不许清目录');
+});
+
+test('runRetireDir：清单里已经不在的文件跳过，不拖累同一片的其他文件', async () => {
+  const root = 'C:\\Users\\vivia\\Docs';
+  const rows = Array.from({ length: 12 }, (_, i) => ({ path: `${root}\\f${i}.txt`, retirable: true, hashOk: true }));
+  const gone = `${root}\\f3.txt`;
+  const { api, calls } = fakeApi({
+    '/api/fs/allow': {},
+    '/api/trash': (body) => {
+      const hit = body.paths.find((p) => p === gone);
+      if (hit) {
+        const error = new Error(`文件不存在：${hit}`);
+        error.status = 404;
+        throw error;
+      }
+      return { ok: true, trashed: body.paths.length, results: body.paths.map((p) => ({ path: p, ok: true })) };
+    },
+    '/api/rmdir-empty': { ok: true, removed: [root], kept: [] },
+  });
+  const result = await runRetireDir({ dir: root, rows }, { api });
+  assert.equal(result.ok, true, '少一个已经不在的，不该把整棵判失败');
+  assert.equal(result.trashed, 11);
+  assert.equal(result.skipped, 1);
+  assert.match(result.message, /已经不在/);
+  const trashes = calls.filter((call) => call.url === '/api/trash');
+  assert.equal(trashes.filter((call) => call.body.paths.includes(gone)).length, 1, '只有发现它不在的那一次带过它，之后不再送');
+  assert.ok(!trashes.at(-1).body.paths.includes(gone));
+  assert.equal(new Set(trashes.flatMap((call) => call.body.paths).filter((p) => p !== gone)).size, 11, '其余 11 个一个不少');
+});
+
+test('runRetireDir：同一路径在清单里重复出现，只送一次', async () => {
+  const root = 'C:\\Users\\vivia\\Docs';
+  const rows = [
+    { path: `${root}\\a.txt`, retirable: true, hashOk: true },
+    { path: `${root}\\a.txt`, retirable: true, hashOk: true },
+  ];
+  const { api, calls } = fakeApi({
+    '/api/fs/allow': {},
+    '/api/trash': (body) => ({ ok: true, trashed: body.paths.length, results: body.paths.map((p) => ({ path: p, ok: true })) }),
+    '/api/rmdir-empty': { ok: true, removed: [], kept: [] },
+  });
+  const result = await runRetireDir({ dir: root, rows }, { api });
+  assert.equal(result.ok, true);
+  assert.equal(result.trashed, 1);
+  const trashes = calls.filter((call) => call.url === '/api/trash');
+  assert.deepEqual(trashes[0].body.paths, [`${root}\\a.txt`]);
 });
