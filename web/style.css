@@ -1207,6 +1207,20 @@ button.sel-pill:hover { filter: brightness(.92); }
 /* 明细行两个按钮并排，不换行占高度 */
 .tier-btn-row { display: inline-flex; gap: 6px; }
 .tier-blocked { color: var(--text-3); font-size: 11px; border-bottom: 1px dotted currentColor; cursor: help; }
+/* 退役行名后的 UFS 入口：小、轻、贴着文件名，不抢着和「退役」按钮比重量。 */
+.tier-ufs-link {
+  margin-left: 6px;
+  padding: 0 4px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: none;
+  color: var(--text-3);
+  font-size: 10px;
+  line-height: 1.5;
+  cursor: pointer;
+  vertical-align: middle;
+}
+.tier-ufs-link:hover { color: var(--text-1); border-color: currentColor; }
 .tier-hint-inline { color: var(--text-3); font-size: 11px; margin-left: 8px; }
 /* 搬迁行里的绝对路径：太长，单独一行并截断，完整值放 title */
 .tier-path-mini {

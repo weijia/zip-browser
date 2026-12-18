@@ -4225,6 +4225,13 @@ async function renderUfsTree(target) {
     filter: ufsFilterQuery,
     localState: { kind: 'checking', localPath: null },
   };
+  // 从别处（分层页的退役行）跳进来时会带一句过滤词：直接落到那份文件上，
+  // 不用人到过滤框里再敲一遍路径。只是定位，不改任何数据。
+  const incomingFilter = String(target?.q ?? '').trim();
+  if (incomingFilter) {
+    ufsFilterQuery = incomingFilter;
+    ufsTreeView.filter = incomingFilter;
+  }
   // 副本事实：与分层页读同一份账（copies/），按 fileKey 落到每个文件行上。
   // 读不到就保持 null，行上显示「副本 ?」——不能显示 0，那是在断言「一份都没有」。
   const copies = await readCopiesAll({ config: null }).catch(() => null);
@@ -5669,6 +5676,26 @@ function staleRender(seq) {
   return seq !== undefined && seq !== renderSeq;
 }
 
+/**
+ * 从别处（分层页退役行）点进来：那边只有 bundleId，路径要现查。
+ * bundle id 形如 `vol:<volumeId>/<卷内路径>`，对应路径在 UFS 的年份索引里
+ * （`loadUfsBundleIndex` 会话内建一次，新归档的 bundle 会即时登记）。
+ * 查到就换成正常的 ufs-tree 目标、带上过滤词，并替换当前历史条目——
+ * 否则「返回」会先回到这个只做转发的空壳。
+ */
+async function openUfsBundleFor(target) {
+  const id = String(target?.id || '');
+  const q = String(target?.q || '');
+  const fs = await waitUfsFs().catch(() => null);
+  if (!fs) throw new Error(ufsBlockedText('打开 UFS'));
+  const index = await loadUfsBundleIndex(fs).catch(() => null);
+  const hit = index?.get(id);
+  if (!hit?.path) {
+    throw new Error(`UFS 里没有这份 bundle（${id}）：可能还没归档，或年份索引是旧的。去「UFS · 目录树」重新读一次再进来`);
+  }
+  navigate({ kind: 'ufs-tree', path: hit.path, q }, false);
+}
+
 async function render(target) {
   const seq = (renderSeq += 1);
   // 导航 / 刷新 / 前进后退后自动收起手机端的菜单与抽屉。
@@ -5677,6 +5704,7 @@ async function render(target) {
   try {
     if (target.kind === 'drives') await renderDrives(seq);
     else if (target.kind === 'ufs') await renderUfs(target);
+    else if (target.kind === 'ufs-bundle-open') await openUfsBundleFor(target);
     else if (target.kind === 'ufs-tree') await renderUfsTree(target);
     else if (target.kind === 'tags') renderTagView(target);
     else if (target.kind === 'tier') await renderTierDashboard(target);

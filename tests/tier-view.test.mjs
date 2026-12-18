@@ -6,7 +6,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { composeTierView, layoutModel } from '../web/tier-model.js';
-import { renderTierHtml, tierSidebarHtml, layoutHtml, esc, formatBytes, destPreview } from '../web/tier-view.js';
+import { renderTierHtml, tierSidebarHtml, layoutHtml, retireHtml, esc, formatBytes, destPreview } from '../web/tier-view.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(here, '..');
@@ -277,4 +277,35 @@ test('独立页 layoutHtml：有根 / 没根 / 没账本 三种状态各自说�
   assert.ok(html.includes('还没有 K:\\ufs'), '没根的新盘也要有一行，不是整块消失');
   assert.ok(!html.includes('undefined'), '页面上不能出现 undefined');
   assert.ok(!html.includes('NaN'), '页面上不能出现 NaN');
+});
+
+// 退役行的出路不该只有「删」：删之前人往往想先在 UFS 里看一眼这份文件到底几份副本、都在哪块盘。
+// 行上有 bundleId + rel 就直接给个入口；缺任何一个就不给（点了也定位不到，不如不画）。
+test('retireHtml：退役文件行带一个跳到 UFS 的入口，参数是 bundleId + bundle 内相对路径', () => {
+  const row = {
+    fileKey: 'vol:vol-cold/x/a.apk',
+    name: 'a.apk',
+    rel: 'x/a.apk',
+    dir: 'x',
+    dirLabel: 'x',
+    bundleId: 'vol:vol-cold/x',
+    bundleRel: 'x',
+    tier: 'Cold',
+    letter: 'I',
+    path: 'I:\\ufs\\Cold\\2026\\vol_x\\a.apk',
+    absDir: 'I:\\ufs\\Cold\\2026\\vol_x',
+    size: 4096,
+    hash: 'sha256:abc',
+    hashOk: true,
+    sourceState: 'present',
+    retirable: true,
+  };
+  const html = retireHtml({ redundancy: { retire: [row], retireDirs: [], retireBlocked: [] } });
+  assert.ok(html.includes('data-action="tier-open-ufs"'), '每行要有 UFS 入口');
+  assert.ok(html.includes('data-bundle="vol:vol-cold/x"'), '入口要带上 bundleId');
+  assert.ok(html.includes('data-rel="x/a.apk"'), '入口要带上 bundle 内相对路径');
+  assert.ok(html.includes('data-action="tier-retire-source"'), '退役按钮照旧保留');
+
+  const noId = retireHtml({ redundancy: { retire: [{ ...row, bundleId: '' }], retireDirs: [], retireBlocked: [] } });
+  assert.ok(!noId.includes('data-action="tier-open-ufs"'), '没有 bundleId 就定位不到，不画入口');
 });

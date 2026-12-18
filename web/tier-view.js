@@ -1056,8 +1056,14 @@ export function retireHtml(view) {
     const button = can
       ? `<button type="button" class="tier-act" data-action="tier-retire-source" data-file-key="${esc(row.fileKey)}" data-path="${esc(abs)}" data-letter="${esc(letter)}" data-size="${Number(row.size) || 0}" data-hash="${esc(row.hash || '')}" data-name="${esc(row.name)}" title="把 ${esc(abs)} 送进回收站（可还原）；归档层那份不动，份数不会变">退役 ${esc(letter)}: 这份</button>`
       : blockedNote(row);
+    // 删之前先看一眼：这份在 UFS 里登记成几个 bundle 节点、几份 active 副本、都在哪块盘。
+    // 链接只带坐标（bundleId + bundle 内相对路径），UFS 树页自己去查路径和副本账；
+    // 缺 bundleId 就定位不到，宁可不画。
+    const ufsLink = String(row.bundleId || '')
+      ? `<button type="button" class="tier-ufs-link" data-action="tier-open-ufs" data-bundle="${esc(String(row.bundleId))}" data-rel="${esc(String(row.rel || ''))}" title="在 UFS 里看这份：hash、标签、active 副本份数与所在盘">UFS ↗</button>`
+      : '';
     return `<tr data-parent-key="${esc(String(row.absDir || '').toLowerCase())}">
-      <td class="tier-file" title="${esc(abs)}" style="padding-left:${8 + depth * 18}px">${esc(row.name)}<span class="tier-dir-sub">${esc(row.tier)} · ${esc(formatBytes(Number(row.size) || 0))}</span></td>
+      <td class="tier-file" title="${esc(abs)}" style="padding-left:${8 + depth * 18}px">${esc(row.name)}${ufsLink}<span class="tier-dir-sub">${esc(row.tier)} · ${esc(formatBytes(Number(row.size) || 0))}</span></td>
       <td class="num">${esc(formatBytes(Number(row.size) || 0))}</td>
       <td class="mono">${letter ? `${esc(letter)}:` : '—'}<span class="tier-path-mini" title="${esc(abs)}">${esc(abs)}</span></td>
       <td class="mono">${button}</td>

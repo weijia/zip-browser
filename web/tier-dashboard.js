@@ -563,6 +563,20 @@ export function initTierDashboard(options = {}) {
       });
       return;
     }
+    // 退役行 → UFS：这里只递坐标（bundleId + bundle 内相对路径），路径解析和副本账都在 UFS 树页做，
+    // 分层页不再自己扫一遍 UFS。
+    const openUfsButton = event.target?.closest?.('[data-action="tier-open-ufs"]');
+    if (openUfsButton) {
+      event.preventDefault();
+      const bundleId = openUfsButton.dataset.bundle || '';
+      const rel = openUfsButton.dataset.rel || '';
+      if (!bundleId) {
+        if (typeof hooks.status === 'function') hooks.status('这一行没有 bundle 信息，UFS 里定位不到', true);
+        return;
+      }
+      if (typeof hooks.navigate === 'function') hooks.navigate({ kind: 'ufs-bundle-open', id: bundleId, q: rel });
+      return;
+    }
     const retireDirButton = event.target?.closest?.('[data-action="tier-retire-dir"]');
     if (retireDirButton) {
       event.preventDefault();
