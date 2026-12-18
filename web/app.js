@@ -21,7 +21,7 @@ import { initDriveCache } from './drive-cache.js';
 import { initTierDashboard, renderTierDashboard, renderRetirePage, renderLayoutPage, renderConfigPage, renderHostDisksPage, leaveTierPages } from './tier-dashboard.js';
 import { initManifestVolumeImport } from './manifest-volume-import.js';
 import { initHostDisksPanel, hostDisksCacheInfo, hostDisksCachedDoc, cacheHostDisksDoc, restoreHostDisksFromCache, writeHostDisksDoc, rememberManualSerial } from './host-disks-panel.js';
-import { loadHostDisksDoc, describeVirtual, describeTreePath, treePath, probeVolumeSources, readHideNoDisk, writeHideNoDisk, invalidateHostDisksDoc, volumeAliasesFor, setLocalVolumeAlias, applyManualDiskSerial, readPendingSerials, addPendingSerial, clearPendingSerial, applyDerivedSerials, attachVolumeAliases, partitionAliasesFor, setLocalPartitionAlias } from './host-disks-browser.js';
+import { loadHostDisksDoc, describeVirtual, describeTreePath, treePath, volumePath, probeVolumeSources, readHideNoDisk, writeHideNoDisk, invalidateHostDisksDoc, volumeAliasesFor, setLocalVolumeAlias, applyManualDiskSerial, readPendingSerials, addPendingSerial, clearPendingSerial, applyDerivedSerials, attachVolumeAliases, partitionAliasesFor, setLocalPartitionAlias } from './host-disks-browser.js';
 import { createSelectionStore, isDirSelected, isFileSelected, addDirSelection, removeDirSelection, removeFileDirSelection, removePickedFile, selectionPathKey, copyRefsFor } from './manifest-selection.js';
 import {
   hiddenDirPatterns, isHiddenDirName, hiddenDirKind, patternMatches,
@@ -6490,6 +6490,13 @@ document.addEventListener('click', async (event) => {
     event.preventDefault();
     event.stopPropagation();
     await openUfsDirCopies();
+    return;
+  }
+  if (action === 'open-volume') {
+    event.preventDefault();
+    event.stopPropagation();
+    const volumeId = String(element.dataset.volume || '').trim();
+    if (volumeId) navigate({ kind: 'hd', path: volumePath(volumeId) });
     return;
   }
   if (action === 'open-ufs-ref') {

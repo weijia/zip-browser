@@ -518,6 +518,9 @@ button.cr-link { background: none; border: 0; padding: 0; font: inherit; text-al
 .fd-copy-value { font-family: ui-monospace, Consolas, monospace; font-size: 10px; color: var(--text-3); word-break: break-all; margin-top: 2px; }
 .fd-copy-note { font-size: 11px; color: var(--text-2); margin-top: 3px; }
 .fd-copy-place { font-size: 11px; color: #0f6e56; margin-top: 3px; font-weight: 600; }
+/* 认得卷的「存在哪块盘」是个按钮：点了去磁盘管理里那一卷 */
+button.fd-copy-place { display: inline-block; background: none; border: 0; padding: 0; font: inherit; text-align: left; cursor: pointer; }
+button.fd-copy-place:hover { text-decoration: underline; }
 .fd-copy-time { font-size: 10px; color: var(--text-3); white-space: nowrap; }
 
 /* 目录清单（struct）快捷按钮与「在资源管理器打开」 */
