@@ -1096,10 +1096,91 @@ export function retireNotesHtml(view) {
   const lines = (Array.isArray(view?.degraded) ? view.degraded : [])
     .filter((line) => /核对|盘符|退役/.test(String(line)));
   if (!lines.length) return '';
+  const ctx = volumeRefContext(view?.hostInfo, view?.volumeHints);
   return `<div class="tier-block" data-tier-block="retire-notes">
     <div class="tier-block-title">核对状态 <span class="tier-count">${lines.length} 条</span></div>
-    <ul>${lines.map((line) => `<li>${esc(String(line))}</li>`).join('')}</ul>
+    <ul>${lines.map((line) => `<li>${degradeLineHtml(line, ctx)}</li>`).join('')}</ul>
   </div>`;
+}
+
+/**
+ * 「卷号 → 盘符 / 盘号 / SN / 主机」的对照表。
+ *
+ * 两个来源，优先级从高到低：
+ * 1. `hints`：主机磁盘归并文档里的卷级记录（盘符、遥测主机、SN）——没挂在这台机器上的盘，
+ *    只有这里还留着上一次遥测看到的样子；
+ * 2. `hostInfo`：`volumes` 是「盘符 → 卷」（只含此刻挂着的盘），`physicalDisks` 给出盘号与 SN。
+ */
+function volumeRefContext(hostInfo, hints) {
+  const volumes = hostInfo?.volumes && typeof hostInfo.volumes === 'object' ? hostInfo.volumes : {};
+  const byVolume = new Map();
+  const byLetter = new Map();
+  for (const [letter, volumeId] of Object.entries(volumes)) {
+    if (!volumeId) continue;
+    byVolume.set(String(volumeId).toLowerCase(), String(letter).toUpperCase());
+    byLetter.set(String(letter).toUpperCase(), String(volumeId));
+  }
+  const disks = hostInfo?.physicalDisks && typeof hostInfo.physicalDisks === 'object' ? hostInfo.physicalDisks : {};
+  const physOf = new Map();
+  for (const [index, disk] of Object.entries(disks)) {
+    if (!disk || typeof disk !== 'object') continue;
+    const label = `盘#${String(disk.diskNumber ?? index)}`;
+    const serial = String(disk.serial || '').trim();
+    for (const volumeId of Array.isArray(disk.volumeIds) ? disk.volumeIds : []) {
+      if (volumeId) physOf.set(String(volumeId).toLowerCase(), { label, serial });
+    }
+  }
+  const hintOf = hints && typeof hints === 'object' ? hints : {};
+  return { byVolume, byLetter, physOf, hintOf };
+}
+
+/** 一个卷引用：能点进卷页，后面补上「盘符 · 盘#N · SN · 主机」——能查到多少补多少。 */
+function volumeRefHtml(volumeId, raw, ctx) {
+  const key = String(volumeId).toLowerCase();
+  const hint = ctx.hintOf[key] || ctx.hintOf[`vol:${key}`] || null;
+  const mountedLetter = ctx.byVolume.get(key) ? `${ctx.byVolume.get(key)}:` : '';
+  // 归并文档里的盘符是「上次遥测看到的样子」，此刻可能没挂上来——写「文档记 G:」，
+  // 免得和同一句里的「当前没有盘符」看起来自相矛盾。
+  const letterText = hint?.letter ? `文档记 ${hint.letter}` : mountedLetter;
+  const phys = ctx.physOf.get(key) || null;
+  const serial = String(hint?.serial || phys?.serial || '').trim();
+  const host = String(hint?.host || '').trim();
+  // 原文已经是盘符（`G:`）时就不用再补一遍盘符，只补盘号与 SN。
+  const showLetter = !/^[A-Z]:$/.test(raw);
+  const extra = [showLetter ? letterText : '', phys?.label || '', serial ? `SN ${serial}` : '', host ? `主机 ${host}` : '']
+    .filter(Boolean).join(' · ');
+  const title = `在磁盘管理里打开卷 ${volumeId}${extra ? `（${extra}）` : ''}`;
+  return `<button type="button" class="tier-vol-ref" data-action="open-volume" data-volume="${esc(volumeId)}" title="${esc(title)}">${esc(raw)}</button>${extra ? `<span class="tier-vol-ref-sub">（${esc(extra)}）</span>` : ''}`;
+}
+
+/**
+ * 把一行降级语里的卷引用变成按钮。
+ *
+ * 「核对状态」里最常见的一句是「vol:A47A-8033 当前没有盘符，账上 8301 份副本无法核对」：
+ * 只给卷号，看不出是哪块盘，也没法直接跳过去看。这里让 `vol:XXXX` 和盘符 `G:` 都能点，
+ * 并在后面补上能查到的盘符 / 盘号 / SN。
+ */
+function degradeLineHtml(line, ctx) {
+  const text = String(line == null ? '' : line);
+  const out = [];
+  let last = 0;
+  // 卷号（vol:…）或盘符（单个大写字母 + 冒号，后面不跟路径分隔符，免得把 C:\ 也算进来）。
+  const re = /vol:[0-9A-Za-z-]{2,}|(?<![0-9A-Za-z])[A-Z]:(?![\\/])/g;
+  let match = re.exec(text);
+  while (match) {
+    if (match.index > last) out.push(esc(text.slice(last, match.index)));
+    const raw = match[0];
+    if (raw.startsWith('vol:')) {
+      out.push(volumeRefHtml(raw.slice(4), raw, ctx));
+    } else {
+      const volumeId = ctx.byLetter.get(raw.slice(0, 1)) || '';
+      out.push(volumeId ? volumeRefHtml(volumeId, raw, ctx) : esc(raw));
+    }
+    last = re.lastIndex;
+    match = re.exec(text);
+  }
+  out.push(esc(text.slice(last)));
+  return out.join('');
 }
 
 /**

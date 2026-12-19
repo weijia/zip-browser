@@ -5,8 +5,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { composeTierView, layoutModel } from '../web/tier-model.js';
-import { renderTierHtml, tierSidebarHtml, layoutHtml, retireHtml, retireSummaryHtml, retirePageHtml, retirePageBodyHtml, retireToolsSubHtml, esc, formatBytes, destPreview } from '../web/tier-view.js';
+import { composeTierView, layoutModel, volumeHintsFromHostDisksDoc } from '../web/tier-model.js';
+import { renderTierHtml, tierSidebarHtml, layoutHtml, retireHtml, retireSummaryHtml, retirePageHtml, retirePageBodyHtml, retireToolsSubHtml, retireNotesHtml, esc, formatBytes, destPreview } from '../web/tier-view.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(here, '..');
@@ -385,4 +385,69 @@ test('retirePageHtml：独立页带工具栏、明细行与空态；正文可单
   assert.ok(notes.includes('核对状态'), '核对类降级要摆在退役页上');
   assert.ok(notes.includes('有 4 块盘没盘符'), '相关的那条要显示');
   assert.ok(!notes.includes('标签视图读不到'), '与核对无关的降级留在看板，不搬过来');
+});
+
+test('核对状态：卷号能点进卷页，后面补上盘符 / 盘号 / SN', () => {
+  const hostInfo = {
+    volumes: { C: 'HOSTC', G: 'A47A-8033' },
+    physicalDisks: {
+      3: { diskNumber: 3, serial: 'SN-A47A', model: 'SD Reader', volumeIds: ['A47A-8033'] },
+    },
+  };
+  const volumeHints = { '78dd-162c': { host: 'RICHARD' } };
+  const view = {
+    generatedAt: Date.now(),
+    redundancy: {},
+    hostInfo,
+    volumeHints,
+    degraded: [
+      'vol:78DD-162C 当前没有盘符，账上 8246 份副本无法核对',
+      'vol:A47A-8033 当前没有盘符，账上 8301 份副本无法核对',
+      '核对原版是否还在源盘失败：G: 读不进（EACCES）',
+    ],
+  };
+  const html = retireNotesHtml(view);
+  assert.match(html, /data-action="open-volume" data-volume="78DD-162C"/, '认不出盘符的卷也要能点');
+  assert.match(html, /（主机 RICHARD）/, '归并文档里的主机要补上');
+  assert.match(html, /data-action="open-volume" data-volume="A47A-8033"/, '认得出的卷给按钮');
+  assert.match(html, /（G: · 盘#3 · SN SN-A47A）/, '能查到就补上盘符、盘号与 SN');
+  // 盘符来自归并文档（这盘此刻没挂）时要写清是「文档记的」，别和「当前没有盘符」打架。
+  const fromDoc = retireNotesHtml({
+    generatedAt: Date.now(),
+    redundancy: {},
+    hostInfo,
+    volumeHints: { '1efa-b734': { letter: 'I:', host: 'RICHARD' } },
+    degraded: ['vol:1EFA-B734 当前没有盘符，账上 3 份副本无法核对'],
+  });
+  assert.match(fromDoc, /（文档记 I: · 主机 RICHARD）/, '文档来的盘符要标明来源');
+  assert.match(html, /data-volume="A47A-8033" title="在磁盘管理里打开卷 A47A-8033/, 'title 说明点了会去哪');
+  // 源路径 `C:\...` 里的盘符不是「卷引用」，不能被切成按钮。
+  const pathLine = retireNotesHtml({
+    generatedAt: Date.now(), redundancy: {}, hostInfo,
+    degraded: ['核对源盘 C:\\Users\\vivia\\a.txt 失败：文件不存在'],
+  });
+  assert.ok(!pathLine.includes('data-action="open-volume"'), '路径里的 C:\\ 不算卷引用');
+  assert.match(pathLine, /C:\\Users\\vivia\\a\.txt/, '路径原样保留');
+  // 没有 hostInfo 时照样能点进卷页（卷页自己去认盘），但补不出盘符 / 盘号 / SN。
+  const plain = retireNotesHtml({ generatedAt: Date.now(), redundancy: {}, degraded: ['vol:ABCD-1234 当前没有盘符'] });
+  assert.match(plain, /data-action="open-volume" data-volume="ABCD-1234"/, '卷号本身就该能点');
+  assert.ok(!plain.includes('tier-vol-ref-sub'), '查不到盘符 / SN 就不补，更不能编');
+});
+
+test('volumeHintsFromHostDisksDoc：卷级盘符 / 主机 / SN 从归并文档里取，缺的不编', () => {
+  const doc = {
+    volumes: [
+      { volumeId: 'A47A-8033', drive: 'g', telemetry: { hostname: 'RICHARD' } },
+      { volumeId: '78DD-162C', drive: '', telemetry: {} },
+      { volumeId: 'vol:58D0-CCB4', drive: 'H:', manualSerial: 'SN-58D0' },
+    ],
+    hosts: [
+      { hostId: 'richard', disks: [{ serial: 'SN-A47A', volumes: ['A47A-8033'] }] },
+    ],
+  };
+  const hints = volumeHintsFromHostDisksDoc(doc);
+  assert.deepEqual(hints['a47a-8033'], { letter: 'G:', host: 'RICHARD', serial: 'SN-A47A' }, '盘符补冒号、SN 来自归并树');
+  assert.deepEqual(hints['78dd-162c'], undefined, '什么都没有就不留空壳条目');
+  assert.deepEqual(hints['58d0-ccb4'], { letter: 'H:', serial: 'SN-58D0' }, 'vol: 前缀要剥掉再当键');
+  assert.deepEqual(volumeHintsFromHostDisksDoc(null), {}, '文档读不到就是空表');
 });

@@ -26,7 +26,7 @@ import { hostDisksPageModel, renderHostDisksPageHtml, hostDisksPageSidebar, disk
 import { createDeviceRegistryStore } from './device-registry-store.js';
 import { openVolumeMarkerDialog } from './volume-marker-view.js';
 import { collectMarkerUsage } from './volume-marker-usage.js';
-import { composeTierView, resolveNodeTags, matrixModel, subtreeGroups, layoutModel, volumeAbsolutePath, tierOfDisk } from './tier-model.js';
+import { composeTierView, resolveNodeTags, matrixModel, subtreeGroups, layoutModel, volumeAbsolutePath, tierOfDisk, volumeHintsFromHostDisksDoc } from './tier-model.js';
 import { fileKeyFromSource } from './file-key.js';
 import {
   runCopyAction,
@@ -2285,6 +2285,16 @@ async function loadSnapshot({ configOverride = null, probes = true } = {}) {
 
   lastHostInfo = hostInfo;
   lastRawConfig = rawConfig;
+  // 「核对状态」里那些卷号要能说清是哪块盘：没挂上来的盘 hostInfo 里没有盘符，
+  // 但主机磁盘归并文档里还留着上一次遥测看到的盘符 / 主机 / SN。读不到就是 null，
+  // 渲染层只出按钮、不补信息，绝不按卷号猜。
+  let hintsOfVolumes = null;
+  try {
+    const hostDisks = await loadHostDisksDoc();
+    hintsOfVolumes = volumeHintsFromHostDisksDoc(hostDisks?.doc) || null;
+  } catch {
+    hintsOfVolumes = null;
+  }
   // 落点结构最后读：它依赖 hostInfo 的「卷 → 盘符」才知道每块层盘的根路径。
   const layouts = await loadTierLayouts({ rawConfig, hostInfo });
   degraded.push(...layouts.degraded);
@@ -2315,7 +2325,7 @@ async function loadSnapshot({ configOverride = null, probes = true } = {}) {
     // 探完再回头补一次——见 `startBackgroundProbes`。
     degraded.push(PROBE_PENDING_NOTE);
   }
-  return { rawConfig, files, bundles, copyIndex, shards, hostInfo, netDrives, identity, degraded, layoutByLetter: layouts.byLetter, redundancyExistence, sourceExistence, probesDone: probes };
+  return { rawConfig, files, bundles, copyIndex, shards, hostInfo, netDrives, identity, degraded, layoutByLetter: layouts.byLetter, redundancyExistence, sourceExistence, volumeHints: hintsOfVolumes, probesDone: probes };
 }
 
 /**

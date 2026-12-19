@@ -523,6 +523,11 @@ button.fd-copy-place { display: inline-block; background: none; border: 0; paddi
 button.fd-copy-place:hover { text-decoration: underline; }
 .fd-copy-time { font-size: 10px; color: var(--text-3); white-space: nowrap; }
 
+/* 「核对状态」里的卷引用：点了去磁盘管理里那一卷；后面补的盘符 / 盘号 / SN 用弱色 */
+button.tier-vol-ref { border: 0; background: none; padding: 0; font: inherit; color: inherit; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 2px; }
+button.tier-vol-ref:hover { text-decoration: underline; }
+.tier-vol-ref-sub { color: var(--text-3); }
+
 /* 目录清单（struct）快捷按钮与「在资源管理器打开」 */
 .dl-add { margin-left: 6px; font-size: 11px; line-height: 1.4; padding: 1px 7px; color: #0f6e56; background: #e1f5ee; border: 1px solid #bfe6d8; border-radius: 99px; cursor: pointer; vertical-align: middle; }
 .dl-add:hover { background: #cdeee2; }
