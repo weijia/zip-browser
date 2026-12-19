@@ -18,7 +18,7 @@ import { loadStorageMeta } from './storage-meta-store.js';
 import { installPublisherCommand, runPublicPublish, readPublishHistory, readPublishQueue, setPublicTarget, resolveSource as ufsResolveSource, volumeLetters as ufsVolumeLetters } from './ufs-public-publisher.js';
 import { buildQueueTree, buildQueueDestinations, isPublishable, queueRowKey, summarizeQueue, filesFilterOfKeys, targetsFilterOfKeys } from './ufs-publish-queue.js';
 import { initDriveCache } from './drive-cache.js';
-import { initTierDashboard, renderTierDashboard, renderRetirePage, renderLayoutPage, renderConfigPage, renderHostDisksPage, leaveTierPages } from './tier-dashboard.js';
+import { initTierDashboard, renderTierDashboard, renderRetirePage, renderLayoutPage, renderConfigPage, renderHostDisksPage, renderDisksPage, leaveTierPages } from './tier-dashboard.js';
 import { initManifestVolumeImport } from './manifest-volume-import.js';
 import { initHostDisksPanel, hostDisksCacheInfo, hostDisksCachedDoc, cacheHostDisksDoc, restoreHostDisksFromCache, writeHostDisksDoc, rememberManualSerial } from './host-disks-panel.js';
 import { loadHostDisksDoc, describeVirtual, describeTreePath, treePath, volumePath, probeVolumeSources, readHideNoDisk, writeHideNoDisk, invalidateHostDisksDoc, volumeAliasesFor, setLocalVolumeAlias, applyManualDiskSerial, readPendingSerials, addPendingSerial, clearPendingSerial, applyDerivedSerials, attachVolumeAliases, partitionAliasesFor, setLocalPartitionAlias } from './host-disks-browser.js';
@@ -2024,6 +2024,11 @@ function renderCrumbs(target) {
   } else if (target.kind === 'host-disks') {
     parts.push({ label: '分层配置', target: { kind: 'tier-config' } });
     parts.push({ label: '主机磁盘管理' });
+  } else if (target.kind === 'hd-disks') {
+    // 磁盘页是从主机磁盘管理里拆出来的：面包屑留着这条来路，点一下就能回去对照。
+    parts.push({ label: '分层配置', target: { kind: 'tier-config' } });
+    parts.push({ label: '主机磁盘管理', target: { kind: 'host-disks' } });
+    parts.push({ label: '磁盘' });
   } else if (target.kind === 'net-index') {
     // 网盘远端索引是从「此电脑」的网盘卡片点进来的，面包屑留这条来路。
     parts.push({ label: `网盘 · ${String(target.dir || '')} · 远端索引` });
@@ -2086,6 +2091,7 @@ function renderCrumbs(target) {
     tier: '分层存储',
     'tier-config': '分层配置',
     'host-disks': '主机磁盘管理',
+    'hd-disks': '磁盘',
     'net-index': '网盘远端索引',
   };
   $('mode').textContent = modeLabels[target.kind]
@@ -4614,7 +4620,8 @@ async function renderDrives(seq) {
     <div class="side-item" data-action="ufs" data-path="/ufs"><span class="icon icon-dir"></span>UFS 虚拟网盘</div>
     <div class="side-item" data-action="layout" data-path=""><span class="icon icon-dir"></span>分层落点（盘上结构）</div>
     <div class="side-item" data-action="tier-config" data-path=""><span class="icon icon-dir"></span>分层配置（规则与层位）</div>
-    <div class="side-item" data-action="host-disks" data-path=""><span class="icon icon-dir"></span>主机磁盘管理（盘 / 卷 / 别名）</div>`;
+    <div class="side-item" data-action="host-disks" data-path=""><span class="icon icon-dir"></span>主机磁盘管理（盘 / 卷 / 别名）</div>
+    <div class="side-item" data-action="hd-disks" data-path=""><span class="icon icon-dir"></span>磁盘（按盘看卷）</div>`;
   const taggedCount = tagEntries(getAnnotationStore()?.snapshot() || { tags: {}, paths: {} }).length;
   const tagSidebar = `<div class="side-title side-sub">标签</div><div class="side-item" data-action="tags-view"><span class="icon icon-dir"></span>标签视图${taggedCount ? ` <span class="anno-count">${taggedCount}</span>` : ''}</div>`;
   sidebar.innerHTML = `<div class="side-title">${esc(sidebarRoot)}</div>${localSidebar}${networkSidebar}${hdSidebar}${tagSidebar}`;
@@ -5710,7 +5717,7 @@ async function openUfsBundleFor(target) {
 }
 
 // 由 tier-dashboard 接管 stage 的那几页：它们进来时自己设 pageMode，不用外面清。
-const TIER_PAGE_KINDS = new Set(['tier', 'retire', 'tier-config', 'layout', 'host-disks']);
+const TIER_PAGE_KINDS = new Set(['tier', 'retire', 'tier-config', 'layout', 'host-disks', 'hd-disks']);
 
 async function render(target) {
   const seq = (renderSeq += 1);
@@ -5732,6 +5739,7 @@ async function render(target) {
     else if (target.kind === 'tier-config') await renderConfigPage(target);
     else if (target.kind === 'layout') await renderLayoutPage(target);
     else if (target.kind === 'host-disks') await renderHostDisksPage();
+    else if (target.kind === 'hd-disks') await renderDisksPage();
     else if (target.kind === 'hd') await renderHostDisks(target);
     else if (target.kind === 'dir') await renderDir(target.path, seq);
     else if (target.kind === 'zip') renderZip(target);
@@ -6158,6 +6166,10 @@ document.addEventListener('click', async (event) => {
   }
   if (action === 'host-disks') {
     navigate({ kind: 'host-disks' });
+    return;
+  }
+  if (action === 'hd-disks') {
+    navigate({ kind: 'hd-disks' });
     return;
   }
   if (action === 'ufs') {

@@ -18,11 +18,11 @@ import { readNetDriveTags, readVolumeTags } from './tags-sharded.js';
 import { readCopyRecordsFromGroups, buildCopyIndex, deleteCopyShard, readCopyShardInventory, TIER_ROOT_DIRNAME } from './copy-store.js';
 import { readCopiesAll } from './copies-lookup.js';
 import { hostDisksCachedDoc, openHostDisksPanel } from './host-disks-panel.js';
-import { loadHostDisksDoc, volumeAliasesFor } from './host-disks-browser.js';
+import { loadHostDisksDoc, volumeAliasesFor, volumePath } from './host-disks-browser.js';
 import { loadLiveHostDisks } from './host-disks-live.js';
 import { loadStorageMeta, saveStorageMeta, parseTags } from './storage-meta-store.js';
 import { loadVolumeDiskMap, saveVolumeDiskMap } from './volume-disk-map-store.js';
-import { hostDisksPageModel, renderHostDisksPageHtml, hostDisksPageSidebar, diskAssignEntryOf, HOST_DISKS_FOLD_KEY, readFoldState, serializeFoldState, HOST_DISKS_PIN_KEY, readPinState, serializePinState, togglePin } from './host-disks-page.js';
+import { hostDisksPageModel, renderHostDisksPageHtml, hostDisksPageSidebar, diskAssignEntryOf, HOST_DISKS_FOLD_KEY, readFoldState, serializeFoldState, HOST_DISKS_PIN_KEY, readPinState, serializePinState, togglePin, diskBoardModel, renderDisksPageHtml, disksPageSidebar, readDisksViewMode, serializeDisksViewMode, HOST_DISKS_DISKS_VIEW_KEY } from './host-disks-page.js';
 import { createDeviceRegistryStore } from './device-registry-store.js';
 import { openVolumeMarkerDialog } from './volume-marker-view.js';
 import { collectMarkerUsage } from './volume-marker-usage.js';
@@ -119,6 +119,27 @@ let hostDisksFold = null;
 let hostDisksPin = null;
 // 「所有存储」的过滤：只影响看，留在模块里，切页回来还是刚才那个过滤。
 const hostDisksStoreFilter = { text: '', tag: '' };
+// 这一轮该往哪个页面画：'overview' 主机磁盘管理概览 / 'disks' 磁盘独立页。
+// 面板上的保存、钉住这些动作改完都只调 paintHostDisksPage，靠这个值决定画哪一张。
+let hostDisksPaintMode = 'overview';
+// 磁盘页的视角：盘带 / 列表（本机 localStorage）、只看本机 / 只看离线（本次会话）。
+let disksViewMode = null;
+const disksFilter = { local: false, offline: false };
+
+function disksViewModeState() {
+  if (!disksViewMode) {
+    let raw = '';
+    try { raw = localStorage.getItem(HOST_DISKS_DISKS_VIEW_KEY) || ''; } catch { raw = ''; }
+    disksViewMode = readDisksViewMode(raw);
+  }
+  return disksViewMode;
+}
+
+function rememberDisksViewMode(mode) {
+  disksViewMode = readDisksViewMode(mode);
+  try { localStorage.setItem(HOST_DISKS_DISKS_VIEW_KEY, serializeDisksViewMode(disksViewMode)); } catch { /* 存不了就只记在本次会话 */ }
+  return disksViewMode;
+}
 
 function hostDisksPinState() {
   if (!hostDisksPin) {
@@ -433,6 +454,46 @@ export function initTierDashboard(options = {}) {
       if (typeof hooks.navigate === 'function') hooks.navigate({ kind: 'hd', path: '' });
       return;
     }
+    // 磁盘这一层独立成页：从概览进去（路由 kind hd-disks）。
+    const openDisks = event.target?.closest?.('[data-action="hd-open-disks"]');
+    if (openDisks) {
+      event.preventDefault();
+      if (typeof hooks.navigate === 'function') hooks.navigate({ kind: 'hd-disks' });
+      return;
+    }
+    // 磁盘页的两种画法：盘带 / 列表。只换画法，不重读数据。
+    const disksView = event.target?.closest?.('[data-action="hd-disks-view"]');
+    if (disksView) {
+      event.preventDefault();
+      rememberDisksViewMode(disksView.dataset.mode || 'band');
+      if (hostDisksPageView) paintHostDisksPage(hostDisksPageView);
+      return;
+    }
+    // 只看本机 / 只看离线：筛的是已读到的卡，读数据那一步不动。
+    const disksFilterBtn = event.target?.closest?.('[data-action="hd-disks-filter"]');
+    if (disksFilterBtn) {
+      event.preventDefault();
+      const which = disksFilterBtn.dataset.filter === 'offline' ? 'offline' : 'local';
+      disksFilter[which] = !disksFilter[which];
+      if (hostDisksPageView) paintHostDisksPage(hostDisksPageView);
+      if (typeof hooks.status === 'function') {
+        const on = [disksFilter.local ? '只看本机' : '', disksFilter.offline ? '只看离线' : ''].filter(Boolean);
+        hooks.status(on.length ? `磁盘只显示：${on.join(' + ')}` : '磁盘显示全部盘');
+      }
+      return;
+    }
+    // 盘带上的段 / 卷表里的卷 ID：直接进那个卷的页。
+    const openVolume = event.target?.closest?.('[data-action="hdb-open-volume"]');
+    if (openVolume) {
+      event.preventDefault();
+      const id = openVolume.dataset.volumeId || '';
+      if (!id) {
+        if (typeof hooks.status === 'function') hooks.status('这一段没有卷 ID：记录里只有盘符，打不开卷页', true);
+        return;
+      }
+      if (typeof hooks.navigate === 'function') hooks.navigate({ kind: 'hd', path: volumePath(id) });
+      return;
+    }
     const panelOpen = event.target?.closest?.('[data-action="hd-open-panel"]');
     if (panelOpen) {
       event.preventDefault();
@@ -444,7 +505,9 @@ export function initTierDashboard(options = {}) {
     const hostDisksRefresh = event.target?.closest?.('[data-action="hd-page-refresh"]');
     if (hostDisksRefresh) {
       event.preventDefault();
-      renderHostDisksPage({ force: true }).catch((error) => {
+      // 两页共用同一次读取：刷新重跑当前这一页，不是永远刷概览。
+      const refreshPage = pageMode === 'hd-disks' ? renderDisksPage : renderHostDisksPage;
+      refreshPage({ force: true }).catch((error) => {
         if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
       });
       return;
@@ -2955,6 +3018,12 @@ function rebuildHostDisksPage() {
 }
 
 function paintHostDisksPage(view) {
+  // 同一个 view 有两个画法：概览（所有块）与磁盘独立页（盘带 / 列表）。
+  // 保存标签、钉住这些动作只调这一个函数，靠 hostDisksPaintMode 决定画哪一张。
+  if (hostDisksPaintMode === 'disks') {
+    paintDisksPage(view);
+    return;
+  }
   const stage = document.getElementById('stage');
   if (!stage) return;
   const sidebar = document.getElementById('sidebar');
@@ -2965,6 +3034,21 @@ function paintHostDisksPage(view) {
   // 过滤是第一人称状态，重画后按原样再套一次，不然一保存标签就全放出来了。
   applyHostDisksStoreFilter();
   // 与看板/配置页同一条规矩：工具条 + 单个 .stage-scroll，必须进 list-mode 才有受限高度。
+  stage.classList.add('list-mode');
+}
+
+/** 磁盘独立页：盘带上没有折叠块，重画就是整页换一遍（盘带 / 列表两种画法都在 render 里选）。 */
+function paintDisksPage(view) {
+  const stage = document.getElementById('stage');
+  if (!stage) return;
+  const board = diskBoardModel(view, { localOnly: disksFilter.local, offlineOnly: disksFilter.offline });
+  const sidebar = document.getElementById('sidebar');
+  if (sidebar) sidebar.innerHTML = disksPageSidebar(board);
+  stage.innerHTML = renderDisksPageHtml(view, {
+    mode: disksViewModeState(),
+    localOnly: disksFilter.local,
+    offlineOnly: disksFilter.offline,
+  });
   stage.classList.add('list-mode');
 }
 
@@ -3009,6 +3093,7 @@ async function loadHostDisksSharedTags(doc, netDrives = []) {
  */
 export async function renderHostDisksPage({ force = false } = {}) {
   pageMode = 'host-disks';
+  hostDisksPaintMode = 'overview';
   const stage = document.getElementById('stage');
   const previous = hostDisksPageView;
   if (previous) paintHostDisksPage(previous);
@@ -3017,6 +3102,53 @@ export async function renderHostDisksPage({ force = false } = {}) {
       <div class="stage-scroll tier-scroll"><div class="tier-block"><p class="tier-note">打开这一页时直接读 RemoteStorage 上的设备上报（<span class="mono">ufs-nodes/</span>），现场归并显示，不写回数据组。</p></div></div>`;
     stage.classList.add('list-mode');
   }
+  const view = await loadHostDisksPageView({ force });
+  hostDisksPageView = view;
+  paintHostDisksPage(view);
+  if (typeof hooks.status === 'function') {
+    const netText = view.stats.netdrives ? ` / 网盘 ${view.stats.netdrives} 个` : '';
+    hooks.status(view.doc
+      ? `就绪 · 只读浏览（${view.stats.hosts} 主机 / ${view.stats.disks} 盘 / ${view.stats.volumes} 卷${netText}）`
+      : `没有读到主机磁盘记录${view.stats.netdrives ? `（网盘 ${view.stats.netdrives} 个仍可看）` : ''}`, !view.doc);
+  }
+}
+
+/**
+ * 磁盘独立页（`kind: 'hd-disks'`）：把「一块盘里有哪些卷、各占多少」画在盘上。
+ *
+ * 与概览页共用同一份事实（同一次读取、同一个 view），只是换一种画法：
+ * 读数据这件事没有第二套写法，改标签 / 钉住这些动作也只走同一条链。
+ */
+export async function renderDisksPage({ force = false } = {}) {
+  pageMode = 'hd-disks';
+  hostDisksPaintMode = 'disks';
+  const stage = document.getElementById('stage');
+  const previous = hostDisksPageView;
+  if (previous) paintHostDisksPage(previous);
+  if (!previous && stage) {
+    stage.innerHTML = `<div class="stage-tools tier-tools"><span class="tier-tools-title">磁盘</span><span class="tier-tools-sub">正在读设备上报…</span></div>
+      <div class="stage-scroll tier-scroll"><div class="tier-block"><p class="tier-note">这一页与「主机磁盘管理」共用同一次读取：盘来自 <span class="mono">ufs-nodes/</span> 的设备上报，卷来自清单与遥测。</p></div></div>`;
+    stage.classList.add('list-mode');
+  }
+  const view = await loadHostDisksPageView({ force });
+  hostDisksPageView = view;
+  paintHostDisksPage(view);
+  if (typeof hooks.status === 'function') {
+    const board = diskBoardModel(view, { localOnly: disksFilter.local, offlineOnly: disksFilter.offline });
+    const total = board.totals;
+    hooks.status(view.doc
+      ? `就绪 · 只读浏览（${total.disks} 块盘 / ${total.volumes} 卷${board.unassigned.length ? ` / ${board.unassigned.length} 个卷没归盘` : ''}）`
+      : `没有读到主机磁盘记录`, !view.doc);
+  }
+}
+
+/**
+ * 读一次主机磁盘页要用到的全部事实 → 一个 view。
+ *
+ * 概览页与磁盘页都走这里：同一次读取、同一份 view，两页只是画法不同。
+ * 读不到的东西只往 notes 里记一句，不让整页空白。
+ */
+async function loadHostDisksPageView({ force = false } = {}) {
   const notes = [];
   // 刚打开页面时组可能还在连：等够，别把「还没连上」显示成「没有记录」。
   await waitDataGroupReady();
@@ -3100,20 +3232,12 @@ export async function renderHostDisksPage({ force = false } = {}) {
     ufsStats,
     copyStats,
   };
-  const view = hostDisksPageModel({
+  return hostDisksPageModel({
     ...hostDisksModelInputs,
     storageMeta: hostDisksStorageMeta,
     diskMap: hostDisksDiskMap,
     pins: hostDisksPinState(),
   });
-  hostDisksPageView = view;
-  paintHostDisksPage(view);
-  if (typeof hooks.status === 'function') {
-    const netText = view.stats.netdrives ? ` / 网盘 ${view.stats.netdrives} 个` : '';
-    hooks.status(view.doc
-      ? `就绪 · 只读浏览（${view.stats.hosts} 主机 / ${view.stats.disks} 盘 / ${view.stats.volumes} 卷${netText}）`
-      : `没有读到主机磁盘记录${view.stats.netdrives ? `（网盘 ${view.stats.netdrives} 个仍可看）` : ''}`, !view.doc);
-  }
 }
 
 /** 用一份「事实 + 配置」算出整页视图。改规则时换掉配置、复用事实。 */

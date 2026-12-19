@@ -10,6 +10,7 @@ import path from 'node:path';
 import {
   hostDisksPageModel,
   renderHostDisksPageHtml,
+  renderDisksPageHtml,
   diskAssignEntryOf,
   hostDisksPageSidebar,
   parseQuotaSize,
@@ -150,9 +151,10 @@ test('有盘符的分区 / 卷也要露出卷 ID：行内一个 chip，详情与
   // 详情面板：卷 / 分区都有「卷 ID」这一项
   assert.match(html, /<dt>卷 ID<\/dt><dd>A401-6B8F<\/dd>/);
   assert.match(html, /<dt>卷 ID<\/dt><dd>BBBB-2222<\/dd>/);
-  // 磁盘详情一次列出「盘符 → 卷 ID」
-  assert.ok(html.includes('C: → A401-6B8F'));
-  assert.ok(html.includes('X: → BBBB-2222'));
+  // 磁盘详情一次列出「盘符 → 卷 ID」——这段现在在磁盘独立页的盘卡上。
+  const disksHtml = renderDisksPageHtml(view);
+  assert.ok(disksHtml.includes('C: → A401-6B8F'));
+  assert.ok(disksHtml.includes('X: → BBBB-2222'));
 
   // 没有盘符、label 已经是「卷 <ID 前 10 位>」的卷不重复贴 chip（ID 仍在详情里）
   assert.equal(view.orphans[0].volumeId, 'ZZZZ-9999');
@@ -272,11 +274,12 @@ test('quotaTextOf：没填就不写，填了就按原文拼', () => {
 test('折叠：块都是 details，缺省展开，记住哪块收起', () => {
   const view = hostDisksPageModel({ doc: doc(), hostInfo: hostInfo(), netDrives: netDrives() });
   const html = renderHostDisksPageHtml(view);
-  for (const name of ['stats', 'storages', 'disks', 'hosts', 'netdrives', 'aliases', 'tree', 'files', 'notes']) {
+  // 磁盘那一层已经挪到独立页（kind hd-disks），概览页的九块变成八块。
+  for (const name of ['stats', 'storages', 'hosts', 'netdrives', 'aliases', 'tree', 'files', 'notes']) {
     assert.match(html, new RegExp(`data-hd-fold="${name}"`), `每一块都要能折叠：${name}`);
   }
-  assert.equal((html.match(/<details[^>]*data-hd-fold/g) || []).length, 9, '九块各一个 details');
-  assert.equal((html.match(/ data-hd-fold="[^"]+" open>/g) || []).length, 9, '缺省全展开');
+  assert.equal((html.match(/<details[^>]*data-hd-fold/g) || []).length, 8, '八块各一个 details');
+  assert.equal((html.match(/ data-hd-fold="[^"]+" open>/g) || []).length, 8, '缺省全展开');
 
   view.folded = { ...HOST_DISKS_FOLD_DEFAULT, notes: true, hosts: true };
   const folded = renderHostDisksPageHtml(view);
@@ -526,11 +529,11 @@ test('磁盘层单独成块：盘身份是 SN，容量按分区合计，盘符�
   assert.equal(laptop.partitionsCount, 1, '盘上分区计数');
   assert.equal(laptop.sizeBytes, 475 * 1024 ** 3, '容量按分区合计');
   assert.equal(laptop.percent, 8, '剩余比例按盘上分区合计算');
+  assert.equal(laptop.segments.length, 1, '盘上每个分区 / 卷都收成一段，给磁盘页的盘带用');
 
   const html = renderHostDisksPageHtml(view);
-  assert.match(html, /data-hd-block="disks"/, '磁盘要有独立一块');
-  assert.match(html, /盘标识（SN）/, '页面上要说明盘身份是 SN');
-  assert.match(html, /SN001/, '块里要列出每块盘');
+  assert.doesNotMatch(html, /data-hd-block="disks"/, '磁盘这一层已经挪到独立页，概览页不再摊一遍');
+  assert.match(html, /data-action="hd-open-disks"/, '概览页留一个进磁盘页的入口');
 });
 
 test('没遥测的清单卷（OpenList 这类）：来源只写自己的 struct 分片，不冒充 ufs-nodes', () => {
@@ -764,7 +767,7 @@ test('磁盘也能打标签写笔记：按 SN 挂到盘上，不挂在卷上', (
   assert.equal(disk.metaKey, 'disk:SN001');
   assert.deepEqual(disk.tags, ['系统盘', '不能动']);
   assert.equal(disk.note, '换盘前先备份');
-  const html = renderHostDisksPageHtml(view);
+  const html = renderDisksPageHtml(view);
   assert.match(html, /系统盘/, '磁盘卡上要显示标签');
   assert.match(html, /换盘前先备份/, '磁盘卡上要显示笔记');
   assert.match(html, /data-hd-meta-key="disk:SN001"/, '磁盘要有自己的就地编辑器');

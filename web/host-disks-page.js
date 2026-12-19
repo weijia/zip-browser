@@ -275,8 +275,23 @@ export function sortPinnedRows(rows) {
   return [...pinned, ...rest];
 }
 
-/** 页面上的块顺序：概览 / 所有存储 / 磁盘 / 主机 / 网盘 / 别名 / 按树看 / 读到的文件 / 从哪来。 */
-export const HOST_DISKS_PAGE_BLOCKS = ['stats', 'storages', 'disks', 'hosts', 'netdrives', 'aliases', 'tree', 'files', 'notes'];
+/**
+ * 「磁盘」独立页的视图模式：盘带（一块盘一张卡 + 卷按容量分段）/ 列表（一行一块盘）。
+ * 跟折叠、钉住一样只记本机浏览器；认不出来的值一律回到默认盘带，不留一个空白页。
+ */
+export const HOST_DISKS_DISKS_VIEW_KEY = 'zb:host-disks-disks-view';
+
+export function readDisksViewMode(raw) {
+  return String(raw ?? '') === 'list' ? 'list' : 'band';
+}
+
+export function serializeDisksViewMode(mode) {
+  return readDisksViewMode(mode);
+}
+
+/** 页面上的块顺序：概览 / 所有存储 / 主机 / 网盘 / 别名 / 按树看 / 读到的文件 / 从哪来。
+ *  磁盘那一层已经独立成页（`kind: 'hd-disks'`，入口 `hd-open-disks`），不再在概览页里摊一遍。 */
+export const HOST_DISKS_PAGE_BLOCKS = ['stats', 'storages', 'hosts', 'netdrives', 'aliases', 'tree', 'files', 'notes'];
 
 const lower = (value) => String(value ?? '').trim().toLowerCase();
 const bareVol = (value) => String(value ?? '').replace(/^vol:/, '').trim();
@@ -285,6 +300,48 @@ const bareVol = (value) => String(value ?? '').replace(/^vol:/, '').trim();
 function driveKeyOf(value) {
   const match = /^\s*([A-Za-z])(?::)?\s*$/.exec(String(value ?? '').trim());
   return match ? `${match[1].toLowerCase()}:` : '';
+}
+
+/**
+ * 「盘#N」里的 N：只从记录里真有的东西读——设备 ID（`\\.\PHYSICALDRIVE0`）或记录字段。
+ * 读不出来就返回 null，页面上只写「盘」，不按顺序编一个号（编出来的号在另一台机器上就不对了）。
+ */
+export function diskNumberOf(disk) {
+  const raw = String(disk?.deviceId || disk?.raw?.DeviceID || disk?.raw?.deviceId || '');
+  const match = /PHYSICALDRIVE(\d+)/i.exec(raw);
+  if (match) return Number(match[1]);
+  for (const value of [disk?.diskNumber, disk?.raw?.diskNumber, disk?.raw?.Number, disk?.raw?.number]) {
+    const num = Number(value);
+    if (Number.isInteger(num) && num >= 0) return num;
+  }
+  return null;
+}
+
+/** 盘上的一段：分区或卷。两种记录都收成同一种形状，渲染层不用再分叉。 */
+function diskSegmentOf(row, kind) {
+  const drive = String(kind === 'partition' ? (row.deviceId || row.drive || '') : (row.drive || '')).trim();
+  const alias = String(row.alias || '').trim();
+  const name = String(kind === 'partition' ? (row.name || '') : (row.volumeName || '')).trim();
+  const sizeBytes = Number(row.sizeBytes) || 0;
+  const percent = row.percent === null || row.percent === undefined ? null : Number(row.percent);
+  // 容量本身没读到的时候，那个百分比只是「已用 0%」推出来的假象，不给它当成比例用。
+  const usablePercent = sizeBytes > 0 && Number.isFinite(percent) ? percent : null;
+  return {
+    kind,
+    drive,
+    volumeId: String(row.volumeId || '').trim(),
+    alias,
+    name,
+    label: alias || name || drive || (row.volumeId ? `卷 ${String(row.volumeId).slice(0, 10)}` : '未命名'),
+    sizeBytes,
+    freeBytes: Number(row.freeBytes) || 0,
+    percent: usablePercent,
+    band: row.band || freeBand(usablePercent),
+    offline: Boolean(row.offline),
+    lastSeenAt: String(row.lastSeenAt || ''),
+    ufs: row.ufs || null,
+    copies: row.copies || null,
+  };
 }
 
 /**
@@ -886,6 +943,12 @@ export function hostDisksPageModel({
         ...disk.partitions.map((part) => ({ drive: part.deviceId || part.driveKey || '', volumeId: part.volumeId || '' })),
         ...disk.volumes.map((row) => ({ drive: row.drive || '', volumeId: row.volumeId || '' })),
       ].filter((item) => item.drive || item.volumeId),
+      // 盘带按「块」画：分区与卷各成一段，被分区占掉的那块空间不会重复成段。
+      segments: [
+        ...disk.partitions.map((part) => diskSegmentOf(part, 'partition')),
+        ...disk.volumes.map((row) => diskSegmentOf(row, 'volume')),
+      ],
+      diskNumber: diskNumberOf(disk),
       label: disk.serial || disk.model || disk.diskId || disk.deviceId || '未命名磁盘',
       volumeName: disk.model,
       manual: Boolean(disk.manual),
@@ -1597,22 +1660,11 @@ function storageMetaHtml(row) {
     </div>`;
 }
 
-/** 磁盘这一层：一块物理盘一行，身份是 SN；盘上的分区 / 卷只作为计数，不再各占一行。
- *  和「所有存储」分开的好处是：一块盘换盘符、挂多个卷时，盘本身还在原处，不会被卷行拆成几条。 */
-function diskSpec(view) {
-  const rows = Array.isArray(view.disks) ? view.disks : [];
-  if (!rows.length) {
-    return {
-      title: '磁盘',
-      hint: '0 块',
-      body: '<p class="tier-note">这次没读到物理盘记录（`ufs-nodes` 里的主机明细或 SMART 记录）。先在完整面板里读一次本机磁盘，或确认同步组的 RS 凭据能读 <code>ufs-nodes/</code>。</p>',
-    };
-  }
-  const localCount = rows.filter((row) => row.local).length;
-  const bits = [`${rows.length} 块`];
-  if (localCount) bits.push(`本机 ${localCount}`);
-  const diskExtra = (row) => [
+/** 一块盘的身份字段：详情面板里「为什么是这块盘」的全部依据。 */
+function diskExtra(row) {
+  return [
     ['盘标识（SN）', row.serial || '记录里没写'],
+    ['盘号', row.diskNumber === null || row.diskNumber === undefined ? '记录里没写' : `盘#${row.diskNumber}`],
     ['盘 ID', row.diskId || '记录里没写'],
     ['设备 ID', row.deviceId || '记录里没写'],
     ['所属主机', row.hostname || '记录里没写'],
@@ -1631,22 +1683,254 @@ function diskSpec(view) {
     ['这块盘的来历', row.manual ? `人工指定（${VOLUME_DISK_MAP_PATH}）` : '遥测 / 清单记录'],
     ...(row.ufs ? [['UFS 快照', `${row.ufs.bundles} 份 · ${Number(row.ufs.files) || 0} 文件 · ${formatBytes(Number(row.ufs.sizeBytes) || 0)}`]] : []),
   ];
-  const ordered = sortPinnedRows(rows);
-  const body = `${pinNoteHtml(ordered)}<div class="hd-store-list hd-disks-list">${ordered.map((row) => {
-    const bit = [row.model, row.hostname, capacityText(row), `${row.partitionsCount} 分区`, row.volumesCount ? `${row.volumesCount} 卷` : '', row.temperature ? `${row.temperature}` : '', row.health ? `SMART ${row.health}` : '', ufsSummaryText(row.ufs), copyAggText(row.copies)]
-      .filter(Boolean).join(' · ');
-    return `<div class="hd-store-wrap" data-hd-store>
+}
+
+/** 一块盘的标题行：盘号（有就写）+ SN + 手建 / 本机 / 离线这些身份标签。 */
+function diskHeadTags(card) {
+  const bits = [];
+  if (card.manual) bits.push('<span class="hd-tag">手建</span>');
+  else bits.push('<span class="hd-tag">磁盘</span>');
+  if (card.local) bits.push('<span class="hd-row-local">本机</span>');
+  if (card.offline) {
+    bits.push('<span class="hd-tag off" title="这块盘这次采集没出现（拔了 / 盘转不起来）：记录保留，容量是最后一次读到的值，不计入合计">离线</span>');
+  } else if (card.offlineCount) {
+    bits.push(`<span class="hd-tag off" title="盘上有 ${card.offlineCount} 个卷这次没出现，那几段的容量不计入合计">离线卷 ${card.offlineCount}</span>`);
+  }
+  return bits.join('');
+}
+
+/**
+ * 「磁盘」页的一张盘卡（盘带视图）：盘头 + 盘带 + 卷表。
+ *
+ * 盘带只画真的记到的卷：每段宽度按容量占比，占不满整条带子就留白——
+ * 记录里没有那一截的信息，就不编一个「未分配」段出来。
+ */
+function diskBandCardHtml(view, card) {
+  const headMeta = [
+    card.model,
+    card.hostname,
+    card.sizeBytes ? `剩 ${formatBytes(card.freeBytes)} / ${formatBytes(card.sizeBytes)}` : '',
+    card.interfaceType,
+    card.health ? `SMART ${card.health}` : '',
+    card.temperature ? `${card.temperature}` : '',
+    ufsSummaryText(card.ufs),
+    copyAggText(card.copies),
+  ].filter(Boolean).join(' · ');
+  const segments = card.segments.length
+    ? card.segments.map((seg) => {
+      const used = seg.percent === null || !seg.sizeBytes ? null : Math.max(0, Math.min(100, 100 - seg.percent));
+      // 容量读不到时不拿「剩 100%」冒充：那只是记录里没写容量，不是这块空间空着。
+      const pctText = !seg.sizeBytes ? '容量未知' : (seg.percent === null ? '占比未知' : `剩 ${seg.percent}%`);
+      return `<button type="button" class="hdb-seg hdb-seg-${esc(seg.tone)}" style="flex:${Math.max(seg.share, 0.06).toFixed(4)} 1 0"
+          data-action="hdb-open-volume" data-volume-id="${esc(seg.volumeId)}" data-hdb-label="${esc(seg.label)}"
+          ${seg.volumeId ? '' : 'disabled'}
+          title="${esc([seg.drive, seg.label, seg.volumeId ? `卷 ID ${seg.volumeId}` : '没有卷 ID（打不开卷页）', pctText, seg.offline ? '离线' : ''].filter(Boolean).join(' · '))}">
+          <span class="hdb-seg-top"><b>${esc(seg.drive || seg.label)}</b><span class="hdb-seg-pct">${esc(pctText)}</span></span>
+          <span class="hdb-seg-size">${seg.sizeBytes ? formatBytes(seg.sizeBytes) : '容量未知'}</span>
+          <span class="hdb-seg-id">${esc(seg.volumeId || seg.label)}</span>
+          <span class="hdb-seg-bar">${used === null ? '' : `<i style="width:${used}%"></i>`}</span>
+        </button>`;
+    }).join('')
+    : '<span class="hdb-empty-band">这块盘上没有卷 / 分区记录</span>';
+  const rows = card.segments.map((seg) => {
+    const drive = seg.drive ? `<b class="hdb-vol">${esc(seg.drive)}</b>` : '<span class="hdb-vol">（无盘符）</span>';
+    const idCell = seg.volumeId
+      ? `<button type="button" class="hdb-volid" data-action="hdb-open-volume" data-volume-id="${esc(seg.volumeId)}" data-hdb-label="${esc(seg.label)}" title="打开卷页">${esc(seg.volumeId)}</button>`
+      : '<span class="hdb-volid-plain">记录里没写</span>';
+    return `<tr${seg.offline ? ' class="hdb-row-off"' : ''}>
+        <td><span class="hdb-vol-cell">${drive}${seg.offline ? '<span class="hd-tag off">离线</span>' : ''}</span></td>
+        <td>${seg.alias ? esc(seg.alias) : '<span class="hdb-volid-plain">—</span>'}</td>
+        <td>${idCell}</td>
+        <td>${seg.sizeBytes ? formatBytes(seg.sizeBytes) : '容量未知'}</td>
+        <td>${seg.offline ? '离线' : (seg.sizeBytes ? formatBytes(seg.freeBytes) : '—')}</td>
+        <td title="${esc(seg.ufs ? ufsSummaryText(seg.ufs) : '')}">${seg.ufs ? esc(ufsSummaryText(seg.ufs)) : '—'}</td>
+        <td title="${esc(seg.copies ? copySummaryText(seg.copies) : '')}">${seg.copies ? esc(copySummaryText(seg.copies)) : '—'}</td>
+      </tr>`;
+  }).join('');
+  return `<div class="hd-store-wrap hdb-wrap" data-hd-store data-hdb-disk="${esc(card.serial || card.label || '')}">
+      <section class="hdb-card hd-band-${card.band}">
+        <div class="hdb-head">
+          <span class="hdb-num">${esc(card.title)}</span>
+          <b class="hdb-sn">${esc(card.serial || card.label || '未命名磁盘')}</b>
+          ${diskHeadTags(card)}
+          <span class="hdb-meta">${esc(headMeta)}</span>
+          ${pctHtml(card.percent, card.band)}
+          ${pinButtonHtml(card, `磁盘 ${card.serial || card.label || '未命名'}`)}
+        </div>
+        <div class="hdb-band">${segments}</div>
+        ${card.segments.length ? `<table class="hdb-table">
+          <thead><tr><th>卷</th><th>别名</th><th>卷 ID</th><th>容量</th><th>剩余</th><th>UFS 快照</th><th>副本</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>` : ''}
+      </section>
+      ${storageMetaHtml(card)}
+      ${detailHtml(view, card, diskExtra(card), card.hostRaw)}
+    </div>`;
+}
+
+/** 一块盘一行（列表视图）：和原来概览页里的磁盘块同一套写法，只是换成独立页。 */
+function diskListCardHtml(view, row) {
+  const bit = [row.model, row.hostname, capacityText(row), `${row.partitionsCount} 分区`, row.volumesCount ? `${row.volumesCount} 卷` : '', row.temperature ? `${row.temperature}` : '', row.health ? `SMART ${row.health}` : '', ufsSummaryText(row.ufs), copyAggText(row.copies)]
+    .filter(Boolean).join(' · ');
+  const title = row.diskNumber === null || row.diskNumber === undefined ? '盘' : `盘#${row.diskNumber}`;
+  return `<div class="hd-store-wrap" data-hd-store>
       <div class="hd-disk-card hd-band-${row.band}">
-        <div class="hd-disk-title">${pinButtonHtml(row, `磁盘 ${row.serial || row.label || '未命名'}`)}<b class="hd-sn">${esc(row.serial || row.label)}</b><span class="hd-tag">${row.manual ? '手建' : '磁盘'}</span>${row.local ? '<span class="hd-row-local">本机</span>' : ''}${row.offline ? '<span class="hd-tag off" title="这块盘这次采集没出现（拔了 / 盘转不起来）：记录保留，容量是最后一次读到的值，不计入合计">离线</span>' : (row.offlineCount ? `<span class="hd-tag off" title="盘上有 ${row.offlineCount} 个卷这次没出现，容量不计入合计">离线卷 ${row.offlineCount}</span>` : '')}${pctHtml(row.percent, row.band)}</div>
+        <div class="hd-disk-title">${pinButtonHtml(row, `磁盘 ${row.serial || row.label || '未命名'}`)}<span class="hdb-num">${esc(title)}</span><b class="hd-sn">${esc(row.serial || row.label)}</b>${diskHeadTags(row)}${pctHtml(row.percent, row.band)}</div>
         <div class="hd-disk-meta">${esc(bit)}</div>
       </div>
       ${storageMetaHtml(row)}
       ${detailHtml(view, row, diskExtra(row), row.hostRaw)}
     </div>`;
-  }).join('')}</div>
-    <p class="tier-note">一块盘一个身份（SN）：盘符 <code>C:</code> / <code>Z:</code> 是卷的挂载名，换台机器、换个盘符都不影响这块盘。
-    点任意一行展开详情，能看到它挂在哪台主机、这块盘上报的全部字段与具体来源文件。</p>`;
-  return { title: '磁盘', hint: bits.join(' · '), body };
+}
+
+const SEG_TONE = { ok: 'ok', warn: 'warn', low: 'full' };
+
+/**
+ * 磁盘页的纯模型：一块盘 → 一张卡（含盘带分段），外加「没归到具体磁盘的卷」。
+ *
+ * 段宽按「这块盘上已知卷的容量合计」算，不按盘的总容量算：
+ * 记录里没写到的容量就是没有记录，画成一段空白会让人以为那是可用的空闲空间。
+ */
+export function diskBoardModel(view, { localOnly = false, offlineOnly = false } = {}) {
+  const disks = Array.isArray(view?.disks) ? view.disks : [];
+  const cards = disks.map((disk) => {
+    const segments = (Array.isArray(disk.segments) ? disk.segments : [])
+      .filter((seg) => seg && (seg.drive || seg.volumeId || Number(seg.sizeBytes) > 0))
+      .map((seg) => ({ ...seg, tone: seg.offline ? 'off' : (SEG_TONE[seg.band] || 'unknown') }));
+    const knownBytes = segments.reduce((sum, seg) => sum + Math.max(0, Number(seg.sizeBytes) || 0), 0);
+    const shareOf = (seg) => (knownBytes > 0
+      ? Math.max(0, Number(seg.sizeBytes) || 0) / knownBytes
+      : 1 / Math.max(segments.length, 1));
+    const diskNumber = disk.diskNumber === null || disk.diskNumber === undefined ? null : Number(disk.diskNumber);
+    return {
+      ...disk,
+      key: disk.metaKey || `disk:${disk.serial || disk.label || ''}`,
+      metaKey: disk.metaKey || '',
+      diskNumber,
+      title: diskNumber === null ? '盘' : `盘#${diskNumber}`,
+      label: disk.serial || disk.label || '未命名磁盘',
+      knownBytes,
+      segments: segments.map((seg) => ({ ...seg, share: shareOf(seg) })),
+      rows: segments,
+    };
+  });
+  const cards2 = cards.filter((card) => {
+    if (localOnly && !card.local) return false;
+    if (offlineOnly && !card.offline && !card.segments.some((seg) => seg.offline)) return false;
+    return true;
+  });
+  // 没有卷 ID 的段（例如只报了盘符、没对上卷记录）不参与「哪些卷已经在盘上」的判断。
+  const onDisk = new Set(cards.flatMap((card) => card.segments.map((seg) => lower(seg.volumeId))).filter(Boolean));
+  const unassigned = (Array.isArray(view?.storages) ? view.storages : [])
+    .filter((row) => row.kind === 'volume' && !row.disk && (!row.volumeId || !onDisk.has(lower(row.volumeId))))
+    .map((row) => ({
+      volumeId: String(row.volumeId || '').trim(),
+      drive: String(row.drive || '').trim(),
+      label: row.label || String(row.volumeId || ''),
+      alias: String(row.alias || '').trim(),
+      copies: row.copies || null,
+      ufs: row.ufs || null,
+      ufsOnly: Boolean(row.ufsOnly),
+      copiesOnly: Boolean(row.copiesOnly),
+    }));
+  const totals = {
+    disks: cards2.length,
+    local: cards2.filter((card) => card.local).length,
+    volumes: cards2.reduce((sum, card) => sum + card.segments.length, 0),
+    sizeBytes: cards2.reduce((sum, card) => sum + (Number(card.sizeBytes) || 0), 0),
+    freeBytes: cards2.reduce((sum, card) => sum + (Number(card.freeBytes) || 0), 0),
+  };
+  return { cards: cards2, allCards: cards, unassigned, totals };
+}
+
+function disksToolsHtml(view, board, { mode, localOnly, offlineOnly }) {
+  const total = board.totals;
+  const bits = [`${total.disks} 块`];
+  if (total.local) bits.push(`本机 ${total.local}`);
+  if (total.volumes) bits.push(`${total.volumes} 卷`);
+  if (total.sizeBytes) bits.push(`剩 ${formatBytes(total.freeBytes)} / ${formatBytes(total.sizeBytes)}`);
+  const sub = view?.doc
+    ? bits.join(' · ')
+    : (view?.error || '没有读到主机磁盘文档');
+  const viewBtn = (value, text) => `<button type="button" class="tv-mini${mode === value ? ' on' : ''}" data-action="hd-disks-view" data-mode="${value}" aria-pressed="${mode === value ? 'true' : 'false'}">${text}</button>`;
+  const filterBtn = (value, text, active) => `<button type="button" class="tv-mini${active ? ' on' : ''}" data-action="hd-disks-filter" data-filter="${value}" aria-pressed="${active ? 'true' : 'false'}">${text}</button>`;
+  return `<div class="stage-tools tier-tools">
+      <span class="tier-tools-title">磁盘</span>
+      <span class="tier-tools-sub">${esc(sub)}</span>
+      <span class="hdb-switch" role="group" aria-label="视图">${viewBtn('band', '盘带')}${viewBtn('list', '列表')}</span>
+      ${filterBtn('local', '只看本机', localOnly)}
+      ${filterBtn('offline', '只看离线', offlineOnly)}
+      <button type="button" class="tv-mini" data-action="hd-page-refresh" title="重新读设备上报与数据组文档">重新读取</button>
+      <button type="button" class="tv-mini" data-action="hd-open-panel" title="打开原来的管理面板：识别 SN、改别名、写回数据组">完整面板</button>
+    </div>`;
+}
+
+function diskUnassignedHtml(board) {
+  if (!board.unassigned.length) return '';
+  const chips = board.unassigned.map((row) => {
+    const head = row.drive || row.alias || row.label || (row.volumeId ? `卷 ${row.volumeId.slice(0, 10)}` : '未命名');
+    const tail = [
+      row.drive ? row.alias : '',
+      row.volumeId && row.volumeId !== head && !head.includes(row.volumeId) ? row.volumeId : '',
+      copySummaryText(row.copies),
+      row.ufsOnly ? '仅 UFS' : '',
+      row.copiesOnly ? '仅副本' : '',
+    ].filter(Boolean).join(' · ');
+    return row.volumeId
+      ? `<button type="button" class="hdb-chip" data-action="hdb-open-volume" data-volume-id="${esc(row.volumeId)}" data-hdb-label="${esc(row.label)}" title="打开卷页 ${esc(row.volumeId)}">
+          <b>${esc(head)}</b><span>${esc(tail)}</span></button>`
+      : `<span class="hdb-chip plain"><b>${esc(head)}</b><span>${esc(tail)}</span></span>`;
+  }).join('');
+  return `<div class="hdb-unassigned">
+      <div class="hdb-unassigned-title">没归到具体磁盘的卷（${board.unassigned.length}）</div>
+      <div class="hdb-chips">${chips}</div>
+      <p class="tier-note">这些卷在记录里有，但没挂到任何一块盘上（盘没上报、卷是新插的，或者还没归盘）。
+      它们不进任何盘卡：要归盘，去「主机磁盘管理 → 所有存储」那行上「指定磁盘」。</p>
+    </div>`;
+}
+
+/**
+ * 「磁盘」独立页（`kind: 'hd-disks'`）：把磁盘这一层从概览里挪出来，按盘看卷。
+ *
+ * 两种画法同一份事实：盘带（一块盘一张卡，卷按容量分段）与列表（一行一块盘）。
+ * 标签 / 笔记 / 别名 / 离线 / 手建都在卡上，跟其它存储共用 storage-meta 那一本账。
+ */
+export function renderDisksPageHtml(view, { mode = 'band', localOnly = false, offlineOnly = false } = {}) {
+  const board = diskBoardModel(view, { localOnly, offlineOnly });
+  const tools = disksToolsHtml(view, board, { mode, localOnly, offlineOnly });
+  const hasDisks = board.allCards.length > 0;
+  let body = '';
+  if (!hasDisks) {
+    body = `<div class="tier-block"><p class="tier-note">${view?.doc
+      ? '记录里还没有物理盘：先在完整面板里读一次本机磁盘，或确认同步组的 RS 凭据能读 <code>ufs-nodes/</code>。'
+      : esc(view?.error || '没有读到主机磁盘文档')}</p>
+      <p class="tier-note"><button type="button" class="tv-mini" data-action="hd-open-panel">打开完整面板</button></p></div>`;
+  } else if (!board.cards.length) {
+    body = `<div class="tier-block"><p class="tier-note">当前筛选条件下没有盘：${localOnly ? '「只看本机」' : ''}${localOnly && offlineOnly ? ' 与 ' : ''}${offlineOnly ? '「只看离线」' : ''} 把它们都挡掉了，关掉其中一个再看。</p></div>`;
+  } else if (mode === 'list') {
+    const ordered = sortPinnedRows(board.cards);
+    body = `${pinNoteHtml(ordered)}<div class="hd-store-list hd-disks-list">${ordered.map((card) => diskListCardHtml(view, card)).join('')}</div>`;
+  } else {
+    const ordered = sortPinnedRows(board.cards);
+    body = `${pinNoteHtml(ordered)}<div class="hdb-list">${ordered.map((card) => diskBandCardHtml(view, card)).join('')}</div>`;
+  }
+  const foot = `<p class="tier-note">一块盘一个身份（SN）：盘符 <code>C:</code> / <code>Z:</code> 只是卷的挂载名，换台机器、换个盘符都不影响这块盘。
+    盘带上每一段就是一个卷 / 分区，宽度按这块盘上已知卷的容量占比，点段进卷页；记录里没有卷的那部分容量不画成段，也不当成可用空间。
+    标签与笔记存在数据组的 <code>host-disks/storage-meta.json</code>；卷 / 分区的别名在完整面板里改，改完这里刷新就能看到。</p>`;
+  return `${tools}<div class="stage-scroll tier-scroll">${body}${diskUnassignedHtml(board)}${foot}</div>`;
+}
+
+/** 磁盘页的侧栏：报盘 / 卷 / 容量的合计，以及在这台机器上没归盘的卷数。 */
+export function disksPageSidebar(board) {
+  const total = (board && board.totals) || { disks: 0, local: 0, volumes: 0, sizeBytes: 0, freeBytes: 0 };
+  const unassigned = Array.isArray(board?.unassigned) ? board.unassigned.length : 0;
+  return `<div class="side-title">磁盘</div>
+    <div class="side-empty">${esc(`${total.disks} 块盘 · ${total.volumes} 卷`)}</div>
+    <div class="side-empty">${esc(total.sizeBytes ? `剩 ${formatBytes(total.freeBytes)} / ${formatBytes(total.sizeBytes)}` : '容量没读到')}</div>
+    ${total.local ? `<div class="side-empty">本机 ${total.local} 块</div>` : ''}
+    <div class="side-empty">${esc(unassigned ? `${unassigned} 个卷没归到盘` : '卷都归到了盘')}</div>
+    <div class="side-item" data-action="host-disks"><span class="icon icon-dir"></span>主机磁盘管理（概览）</div>
+    <div class="side-item" data-action="layout"><span class="icon icon-dir"></span>分层落点</div>`;
 }
 
 /**
@@ -1931,7 +2215,6 @@ export function hostDisksPageBlocks(view) {
   const specs = [
     { name: 'stats', ...statsSpec(view) },
     { name: 'storages', ...storagesSpec(view) },
-    { name: 'disks', ...diskSpec(view) },
     { name: 'hosts', ...hostsSpec(view) },
     { name: 'netdrives', ...netdrivesSpec(view) },
     { name: 'aliases', ...aliasSpec(view) },
@@ -1981,6 +2264,7 @@ export function renderHostDisksPageHtml(view) {
   const tools = `<div class="stage-tools tier-tools">
       <span class="tier-tools-title">主机磁盘管理</span>
       <span class="tier-tools-sub">${esc(subBits.join(' · '))}</span>
+      <button type="button" class="tv-mini" data-action="hd-open-disks" title="磁盘这一层已经独立成页：一块盘一张卡，盘上每个卷按容量画成一段">磁盘（按盘看卷）</button>
       <button type="button" class="tv-mini" data-action="hd-page-refresh" title="重新读数据组里的 host-disks 文档与网盘登记">重新读取</button>
       <button type="button" class="tv-mini" data-action="hd-open-panel" title="打开原来的管理面板：识别 SN、改别名、写回数据组">打开完整面板</button>
     </div>`;

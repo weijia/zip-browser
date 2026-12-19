@@ -1597,7 +1597,7 @@ button.sel-pill:hover { filter: brightness(.92); }
 
 /* 磁盘这一层单独成块：一块盘一张卡，SN 是主标题，容量与计数压在一行说明里。
    和卷行分开，盘符变化不会把盘拆成多行。 */
-.hd-disks-list { grid-template-columns: 1fr; }
+.hd-disks-list { grid-template-columns: 1fr; align-items: start; }
 @media (min-width: 760px) { .hd-disks-list { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .hd-disk-card {
   border: 1px solid var(--line); border-left: 3px solid var(--line);
@@ -1664,4 +1664,98 @@ button.sel-pill:hover { filter: brightness(.92); }
 .hd-file { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; padding: 0 0 1px; color: var(--text-3); }
 .hd-file code { color: var(--text-1); overflow-wrap: anywhere; }
 .hd-file span { font-size: 10px; }
+
+/* ---- 磁盘独立页（kind: hd-disks）：一块盘一张卡，盘上每个卷按容量占一段 ---- */
+.hdb-switch { display: inline-flex; gap: 0; }
+.hdb-switch .tv-mini { border-radius: 0; margin-left: -1px; }
+.hdb-switch .tv-mini:first-child { border-radius: 6px 0 0 6px; margin-left: 0; }
+.hdb-switch .tv-mini:last-child { border-radius: 0 6px 6px 0; }
+.tv-mini.on { background: var(--accent-soft); border-color: #b9d4ee; color: var(--accent); font-weight: 600; }
+
+.hdb-list { display: flex; flex-direction: column; gap: 10px; }
+.hdb-wrap { cursor: pointer; }
+.hdb-card { border: 1px solid var(--line); border-left: 3px solid var(--line); border-radius: 8px; background: #fff; padding: 8px 10px; min-width: 0; }
+.hdb-card.hd-band-ok { border-left-color: #1a7f4b; }
+.hdb-card.hd-band-warn { border-left-color: #b26a00; }
+.hdb-card.hd-band-low { border-left-color: var(--danger); }
+.hdb-card.hd-band-unknown { border-left-color: var(--text-3); }
+
+/* 盘头两行：第一行是身份（盘号 / SN / 标签 / 水位 / 钉住），第二行才是型号 · 主机 · 容量这些描述。
+   一块盘的信息量比一行能放下的多，宁可换行，也不要把 SN 截成半截。 */
+.hdb-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.hdb-num { font-family: ui-monospace, Consolas, monospace; font-size: 11px; font-weight: 650; color: var(--text-2); white-space: nowrap; }
+.hdb-sn { font-size: 12px; color: var(--text-1); white-space: nowrap; max-width: 60vw; overflow: hidden; text-overflow: ellipsis; }
+.hdb-head .hdb-meta { order: 9; flex: 1 1 100%; font-size: 11px; color: var(--text-3); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hdb-head .hd-pct { white-space: nowrap; margin-left: auto; }
+.hdb-head .hd-pin { flex: 0 0 auto; }
+.hdb-head .hd-tag,
+.hdb-head .hd-row-local { flex: 0 0 auto; white-space: nowrap; }
+
+/* 盘带：每段宽度按容量占比（flex-grow 由渲染层写死），占不满就留白。 */
+.hdb-band { display: flex; gap: 4px; margin: 8px 0 6px; min-height: 62px; }
+.hdb-seg {
+  display: flex; flex-direction: column; gap: 2px; justify-content: space-between;
+  min-width: 84px; padding: 5px 7px; border-radius: 6px; cursor: pointer; text-align: left;
+  background: var(--accent-soft); border: 1px solid #b9d4ee; color: #123f63;
+  font: inherit; overflow: hidden; transition: transform .12s ease, box-shadow .12s ease;
+}
+.hdb-seg:hover { transform: translateY(-1px); box-shadow: 0 2px 8px rgba(24, 95, 165, .18); }
+.hdb-seg:disabled { cursor: default; opacity: .8; }
+.hdb-seg-top { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; min-width: 0; }
+.hdb-seg-top b { font-size: 13px; font-family: ui-monospace, Consolas, monospace; white-space: nowrap; }
+.hdb-seg-pct { font-size: 10px; color: #3b6486; white-space: nowrap; }
+.hdb-seg-size { font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hdb-seg-id { font-size: 10px; font-family: ui-monospace, Consolas, monospace; color: #4b6f8c; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hdb-seg-bar { display: block; height: 4px; border-radius: 999px; background: #d7e6f4; overflow: hidden; }
+.hdb-seg-bar i { display: block; height: 100%; background: #185fa5; }
+.hdb-seg-warn { background: #fdf1e0; border-color: #e8c48d; color: #6b4400; }
+.hdb-seg-warn .hdb-seg-pct { color: #8a5a00; }
+.hdb-seg-warn .hdb-seg-id { color: #8a5a00; }
+.hdb-seg-warn .hdb-seg-bar { background: #f2ddba; }
+.hdb-seg-warn .hdb-seg-bar i { background: #b26a00; }
+.hdb-seg-full { background: #fdeceb; border-color: #f0b4ae; color: #7a1a12; }
+.hdb-seg-full .hdb-seg-pct,
+.hdb-seg-full .hdb-seg-id { color: #a02a1f; }
+.hdb-seg-full .hdb-seg-bar { background: #f6cdc9; }
+.hdb-seg-full .hdb-seg-bar i { background: var(--danger); }
+.hdb-seg-off { background: #f4f5f7; border-style: dashed; border-color: var(--line); color: var(--text-3); }
+.hdb-seg-off .hdb-seg-pct,
+.hdb-seg-off .hdb-seg-id { color: var(--text-3); }
+.hdb-seg-off .hdb-seg-bar { background: #e6e8ec; }
+.hdb-seg-unknown { background: var(--bg-soft); border-color: var(--line); color: var(--text-2); }
+.hdb-empty-band { font-size: 11px; color: var(--text-3); padding: 18px 8px; }
+
+/* 卷表：盘带上每一段的明细；别名是卷 / 分区的别名，卷 ID 能点进卷页。 */
+.hdb-table { width: 100%; border-collapse: collapse; font-size: 11px; table-layout: fixed; }
+.hdb-table th { text-align: left; color: var(--text-3); font-weight: 500; padding: 3px 6px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.hdb-table td { padding: 3px 6px; border-bottom: 1px dashed var(--line); vertical-align: baseline; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hdb-table tr:last-child td { border-bottom: none; }
+.hdb-table th:nth-child(1), .hdb-table td:nth-child(1) { width: 92px; }
+.hdb-table th:nth-child(2), .hdb-table td:nth-child(2) { width: 18%; }
+.hdb-table th:nth-child(4), .hdb-table td:nth-child(4),
+.hdb-table th:nth-child(5), .hdb-table td:nth-child(5) { width: 92px; }
+.hdb-row-off td { color: var(--text-3); }
+.hdb-vol-cell { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+.hdb-vol-cell .hd-tag { flex: 0 0 auto; white-space: nowrap; }
+.hdb-vol { font-family: ui-monospace, Consolas, monospace; }
+.hdb-volid { border: none; background: none; padding: 0; font: inherit; font-family: ui-monospace, Consolas, monospace; color: var(--accent); cursor: pointer; }
+.hdb-volid:hover { text-decoration: underline; }
+.hdb-volid-plain { color: var(--text-3); }
+
+/* 没归到具体磁盘的卷：不进任何盘卡，单独一小块 chips。 */
+.hdb-unassigned { margin-top: 10px; border: 1px dashed var(--line); border-radius: 8px; padding: 8px 10px; background: var(--bg-soft); }
+.hdb-unassigned-title { font-size: 11px; font-weight: 600; color: var(--text-2); margin-bottom: 6px; }
+.hdb-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.hdb-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 3px 9px; border: 1px solid var(--line); border-radius: 999px; background: #fff; font-size: 11px; color: var(--text-1); cursor: pointer; }
+.hdb-chip:hover { border-color: #b9d4ee; background: var(--accent-soft); }
+.hdb-chip.plain { cursor: default; }
+.hdb-chip b { font-family: ui-monospace, Consolas, monospace; white-space: nowrap; }
+.hdb-chip span { color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+@media (max-width: 720px) {
+  .hdb-head { flex-wrap: wrap; }
+  .hdb-sn { max-width: 45vw; }
+  .hdb-table th:nth-child(6), .hdb-table td:nth-child(6),
+  .hdb-table th:nth-child(7), .hdb-table td:nth-child(7) { display: none; }
+}
 

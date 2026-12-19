@@ -49,6 +49,8 @@ export function compactTarget(target) {
   if (target.kind === 'net-index') return { k: 'net-index', p: target.dir || '' };
   if (target.kind === 'tier-config') return { k: 'tier-config' };
   if (target.kind === 'host-disks') return { k: 'host-disks' };
+  // 磁盘独立页（盘带 / 列表是页内视角，不进 hash：刷新后按本机记着的那个画法来）。
+  if (target.kind === 'hd-disks') return { k: 'hd-disks' };
   if (target.kind === 'layout') return { k: 'layout', p: '/' };
   if (target.kind === 'ufs-tree') return { k: 'ufs-tree', p: target.path || '' };
   if (target.kind === 'dir') return { k: 'dir', p: target.path };
@@ -115,6 +117,7 @@ export function localTargetFromCompact(snap) {
   }
   if (snap.k === 'tier-config') return { kind: 'tier-config' };
   if (snap.k === 'host-disks') return { kind: 'host-disks' };
+  if (snap.k === 'hd-disks') return { kind: 'hd-disks' };
   if (snap.k === 'layout') return { kind: 'layout', path: '/' };
   if (snap.k === 'ufs-tree' && typeof snap.p === 'string' && snap.p) {
     return { kind: 'ufs-tree', path: snap.p };
