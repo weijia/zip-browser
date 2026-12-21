@@ -23,7 +23,7 @@ import { loadLiveHostDisks } from './host-disks-live.js';
 import { loadStorageMeta, saveStorageMeta, parseTags } from './storage-meta-store.js';
 import { loadVolumeDiskMap, saveVolumeDiskMap } from './volume-disk-map-store.js';
 import { hostDisksPageModel, renderHostDisksPageHtml, hostDisksPageSidebar, diskAssignEntryOf, HOST_DISKS_FOLD_KEY, readFoldState, serializeFoldState, HOST_DISKS_PIN_KEY, readPinState, serializePinState, togglePin, diskBoardModel, renderDisksPageHtml, disksPageSidebar, readDisksViewMode, serializeDisksViewMode, HOST_DISKS_DISKS_VIEW_KEY } from './host-disks-page.js';
-import { createDeviceRegistryStore } from './device-registry-store.js';
+import { createDeviceRegistryStore, localMountsFromRegistry } from './device-registry-store.js';
 import { openVolumeMarkerDialog } from './volume-marker-view.js';
 import { collectMarkerUsage } from './volume-marker-usage.js';
 import { composeTierView, resolveNodeTags, matrixModel, subtreeGroups, layoutModel, volumeAbsolutePath, tierOfDisk, volumeHintsFromHostDisksDoc } from './tier-model.js';
@@ -2311,12 +2311,32 @@ async function loadSnapshot({ configOverride = null, probes = true } = {}) {
       degraded.push(`取 /api/drives 失败：${error?.message || error}（网盘的容量与名称不参与这次评估）`);
     }
   }
+  // 身份注册表：谁是谁、哪块盘属于哪台机。读合并后的全部分片，只读不写。
+  // 先读它，下面 /api/hostinfo 不可用时才有「本机盘符」的第二来源。
+  let identity = null;
+  if (fs) {
+    try {
+      const store = createDeviceRegistryStore({ readFs: () => getDataGroupFs() });
+      const loaded = await store.init();
+      identity = loaded?.data || null;
+      if (!(identity?.devices || []).length) {
+        degraded.push('身份注册表还是空的：主机与盘的归属暂时只能靠本机遥测推断，跑一次主机磁盘面板即可自动登记');
+      }
+    } catch (error) {
+      degraded.push(`读身份注册表失败：${error?.message || error}`);
+    }
+  }
+
   if (!hostInfo) {
     const cached = hostDisksCachedDoc();
     const doc = cached?.doc;
-    if (doc?.localHost?.volumes) {
-      const volumes = { ...doc.localHost.volumes };
-      const byId = new Map((doc.volumes || []).map((volume) => [volume.volumeId, volume]));
+    const backupHost = String(doc?.localHost?.host || '');
+    // 先用注册表算本机盘符：它按主机分片，不会被别的机器的写回覆盖；
+    // 文档里的 localHost 是单例槽（谁最后写回就是谁），只能当最后兜底。
+    const fromRegistry = backupHost ? localMountsFromRegistry(identity, backupHost) : null;
+    const volumes = fromRegistry?.volumes || (doc?.localHost?.volumes ? { ...doc.localHost.volumes } : null);
+    if (volumes) {
+      const byId = new Map((doc?.volumes || []).map((volume) => [volume.volumeId, volume]));
       const volumeUsage = {};
       for (const [letter, volumeId] of Object.entries(volumes)) {
         const telemetry = byId.get(volumeId)?.telemetry || {};
@@ -2329,23 +2349,12 @@ async function loadSnapshot({ configOverride = null, probes = true } = {}) {
           freeBytes: Number.isFinite(freeGB) ? freeGB * 1024 ** 3 : 0,
         };
       }
-      hostInfo = { volumes, volumeUsage, source: '主机磁盘面板缓存' };
-      degraded.push(`/api/hostinfo 不可用，水位与在线状态取自 ${when(cached.at)} 的面板缓存`);
-    }
-  }
-
-  // 身份注册表：谁是谁、哪块盘属于哪台机。读合并后的全部分片，只读不写。
-  let identity = null;
-  if (fs) {
-    try {
-      const store = createDeviceRegistryStore({ readFs: () => getDataGroupFs() });
-      const loaded = await store.init();
-      identity = loaded?.data || null;
-      if (!(identity?.devices || []).length) {
-        degraded.push('身份注册表还是空的：主机与盘的归属暂时只能靠本机遥测推断，跑一次主机磁盘面板即可自动登记');
-      }
-    } catch (error) {
-      degraded.push(`读身份注册表失败：${error?.message || error}`);
+      hostInfo = {
+        volumes,
+        volumeUsage,
+        source: fromRegistry ? `身份注册表（${backupHost}）` : '主机磁盘面板缓存',
+      };
+      degraded.push(`/api/hostinfo 不可用，水位与在线状态取自 ${when(cached.at)} 的${fromRegistry ? '身份注册表 + 面板缓存' : '面板缓存'}`);
     }
   }
 

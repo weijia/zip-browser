@@ -147,7 +147,7 @@ export function normalizeUfsNodes(raws) {
       serial,
       uuid: smart ? asString(smart.uuid) : null,
       model: smart ? asString(smart.model) : (pm ? asString(pm.Model) : null),
-      capacity: smart ? asString(smart.capacity) : (pm ? `${pm.SizeGB} GB` : null),
+      capacity: smart ? asString(smart.capacity) : (pm && asNumber(pm.SizeGB) != null ? `${pm.SizeGB} GB` : null),
       interfaceType: smart ? asString(smart.interface) : (pm ? asString(pm.InterfaceType) : null),
       temperature: smart ? asNumber(smart.temperature) : null,
       health: smart ? asString(smart.health) : null,
@@ -166,33 +166,35 @@ export function normalizeUfsNodes(raws) {
     };
   };
 
+  /**
+   * 本机的盘视图：先按「明细里的物理盘」铺底，再用「SN 完全相同」的 SMART **补充**属性。
+   *
+   * 注意这里不再按 `smart.host_uuid === uuid` 取 SMART：SMART 的 `host_uuid` 来自
+   * home_cloud 的 uuid 空间，与明细的 `device_uuid` 不是同一个 id（见
+   * my-data/docs/formats/host-disk-info-format.md §3.6）。按它相等去挂，结果是
+   * 每份 SMART 各自变成一台「没有心跳、没有明细」的幽灵主机，而真主机那侧永远没有
+   * 健康/温度。剩下的 SMART（SN 与 WMI 写法不同、或那台机本次没有明细）由
+   * host-disk-merge 的 attachSmartDisks() 用注册表里的磁盘别名去认，认不出来才算独立主机。
+   */
   const buildDiskViews = (uuid, detail) => {
     const views = [];
-    for (const d of disks.values()) {
-      if (asString(d.host_uuid) === uuid) {
-        const s = asString(d.serial);
-        if (s) views.push(buildDiskView(s, d, detail));
-      }
-    }
-    if (detail && Array.isArray(detail.physical_disks)) {
-      for (const p of detail.physical_disks) {
-        const s = asString(p.SerialNumber);
-        if (!s || views.some((v) => v.serial === s)) continue;
-        views.push(buildDiskView(s, undefined, detail));
-      }
+    for (const p of (Array.isArray(detail?.physical_disks) ? detail.physical_disks : [])) {
+      const s = asString(p.SerialNumber);
+      if (!s || views.some((v) => v.serial === s)) continue;
+      // 只有 SN 一字不差时才附加 SMART；写法不同的（NVMe 的 EUI64 vs 厂商串）留给
+      // merge 按注册表别名认，避免这里按 uuid 猜归属。
+      views.push(buildDiskView(s, disks.get(s), detail));
     }
     return views;
   };
 
-  // 主机来源只有心跳 / 主机明细 / SMART 磁盘三种；node-control 对象本身
-  // 不产生主机（它不在下面的集合里），因此不能再按 uuid 去过滤——
-  // 同一个设备常同时有 {uuid}_disks.json(detail) 和 {uuid}.json(node-control)，
-  // 按 uuid 排除会把真主机连同磁盘一起抹掉。
+  // 主机来源只有心跳 / 节点控制 / 主机明细；**SMART 文件不产生主机**。
+  // SMART 的 host_uuid 是 home_cloud 的 uuid 空间，与明细的 device_uuid 不同源，
+  // 拿它造主机只会造出「有盘没主机信息」的幽灵主机（§3.6 实测）。
   const hostUuids = new Set([
     ...heartbeats.keys(),
     ...controlStatus.keys(),
     ...details.keys(),
-    ...[...disks.values()].map((d) => asString(d.host_uuid)).filter(Boolean),
   ]);
 
   const hosts = [];
@@ -220,7 +222,30 @@ export function normalizeUfsNodes(raws) {
     if (a.online !== b.online) return a.online ? -1 : 1;
     return (b.lastAccessMs || 0) - (a.lastAccessMs || 0);
   });
-  return { hosts, controlCount: controls.length };
+
+  // 没被任何主机的物理盘「按 SN 一字不差」认领的 SMART，单独交出去：
+  // 归属只能由 merge 用注册表的磁盘别名 + 主机别名判断，不能在这里按 host_uuid 猜。
+  const claimed = new Set();
+  for (const h of hosts) for (const d of h.disks) if (d.hasSmart && d.serial) claimed.add(d.serial);
+  const smartDisks = [];
+  for (const [serial, raw] of disks) {
+    if (claimed.has(serial)) continue;
+    smartDisks.push({
+      serial,
+      diskUuid: asString(raw.uuid),
+      hostUuid: asString(raw.host_uuid),
+      hostName: asString(raw.host_name),
+      model: asString(raw.model),
+      capacity: asString(raw.capacity),
+      interfaceType: asString(raw.interface),
+      firmware: asString(raw.firmware),
+      temperature: asNumber(raw.temperature),
+      health: asString(raw.health),
+      lastAccess: asString(raw.last_access),
+    });
+  }
+
+  return { hosts, controlCount: controls.length, smartDisks };
 }
 
 /**

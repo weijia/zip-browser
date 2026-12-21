@@ -93,6 +93,97 @@ export function upsertVolumeMapping(registry, input) {
   return base;
 }
 
+/**
+ * 纯函数：把「本机现在挂了哪些卷、每个卷是哪个盘符」登记进身份注册表。
+ *
+ * 这是 `host-disks.v2.json` 里 `localHost` 单例槽的正解：文档是多机共写的，那个槽只能
+ * 记住最后一个写回的人，换台机器读就会把别人的盘符当成自己的；注册表按主机分片，
+ * 本机只写自己那片，天然不互覆。
+ *
+ * 只补不删：盘符是位置性标识，这次没挂到不代表以前的信息错了（拔掉 U 盘不该抹掉卷身份）。
+ * 冲突一律不抛——采集到的东西不该因为人工映射挡路而整批丢掉，撞车的字段跳过即可。
+ */
+export function upsertLocalMounts(registry, input = {}) {
+  const base = sanitizeRegistry(registry) || emptyRegistry();
+  const hostname = asString(input.hostname);
+  const deviceUuid = asString(input.deviceUuid);
+  const hostnames = [...new Set([hostname, ...(Array.isArray(input.hostnames) ? input.hostnames : [])]
+    .map(asString).filter(Boolean))];
+  const volumes = Array.isArray(input.volumes) ? input.volumes : [];
+  if (!hostname && !deviceUuid) return base;
+
+  // 主机标识：注册表里已经有它的别名就沿用那条规范 id，否则用 device_uuid 新建。
+  let canonicalHost = null;
+  if (deviceUuid) {
+    for (const d of base.devices) {
+      if (d.type !== 'host') continue;
+      if (d.id.toLowerCase() === deviceUuid.toLowerCase()
+        || d.aliases.some((a) => a.kind === 'deviceUuid' && String(a.value).toLowerCase() === deviceUuid.toLowerCase())) {
+        canonicalHost = d.id;
+        break;
+      }
+    }
+  }
+  if (!canonicalHost) canonicalHost = deviceUuid || hostname;
+
+  const now = new Date().toISOString();
+  let host = base.devices.find((d) => d.type === 'host' && d.id.toLowerCase() === String(canonicalHost).toLowerCase());
+  if (!host) {
+    host = { id: canonicalHost, type: 'host', primaryName: asString(input.hostLabel) || hostname || canonicalHost, aliases: [], updatedAt: now };
+    base.devices.push(host);
+  }
+  if (!host.primaryName || host.primaryName === host.id) host.primaryName = asString(input.hostLabel) || hostname || host.id;
+  if (deviceUuid && !host.aliases.some((a) => a.kind === 'deviceUuid' && String(a.value).toLowerCase() === deviceUuid.toLowerCase())) {
+    host.aliases.push({ value: deviceUuid, kind: 'deviceUuid', source: 'collect' });
+  }
+  for (const name of hostnames) {
+    if (!host.aliases.some((a) => a.kind === 'hostname' && String(a.value).toLowerCase() === name.toLowerCase())) {
+      host.aliases.push({ value: name, kind: 'hostname', source: 'collect' });
+    }
+  }
+  const linkHosts = new Set([...(Array.isArray(host.links?.hostnames) ? host.links.hostnames : []), ...hostnames]);
+  host.links = { ...(host.links || {}), hostnames: [...linkHosts] };
+  host.updatedAt = now;
+
+  for (const v of volumes) {
+    const volumeId = asString(v?.volumeId);
+    if (!volumeId) continue;
+    let vol = base.devices.find((d) => d.type === 'volume' && d.id === volumeId);
+    if (!vol) {
+      vol = { id: volumeId, type: 'volume', primaryName: asString(v.primaryName) || volumeId, aliases: [], updatedAt: now };
+      base.devices.push(vol);
+    }
+    const put = (kind, value, source = 'collect') => {
+      const val = asString(value);
+      if (!val) return;
+      const hit = vol.aliases.find((a) => a.kind === kind);
+      // 盘符是位置性信息，以本次采集为准；身份型（serial/deviceUuid）只补不改。
+      if (!hit) vol.aliases.push({ value: val, kind, source });
+      else if (kind === 'driveLetter') { hit.value = val; hit.source = source; }
+    };
+    put('volumeId', volumeId, 'collect');
+    put('driveLetter', asString(v.driveLetter) || v.drive);
+    put('deviceUuid', deviceUuid);
+    put('serial', asString(v.serial) || v.diskSerial);
+    // 主机名可以有很多个（RICHARD / surface pro5 / …），是别名不是位置字段，逐个追加而不是覆盖。
+    for (const name of hostnames) {
+      if (!vol.aliases.some((a) => a.kind === 'hostname' && String(a.value).toLowerCase() === name.toLowerCase())) {
+        vol.aliases.push({ value: name, kind: 'hostname', source: 'collect' });
+      }
+    }
+    const diskIds = new Set([...(Array.isArray(vol.links?.diskIds) ? vol.links.diskIds : []), ...(Array.isArray(v.diskIds) ? v.diskIds : [])].map(asString).filter(Boolean));
+    vol.links = {
+      ...(vol.links || {}),
+      ...(diskIds.size ? { diskIds: [...diskIds] } : {}),
+      hostnames: [...new Set([...(Array.isArray(vol.links?.hostnames) ? vol.links.hostnames : []), ...hostnames])],
+    };
+    vol.updatedAt = now;
+  }
+
+  base.updatedAt = now;
+  return base;
+}
+
 /** 纯函数：删除一条映射；若实体除 volumeId 外无 alias，则整条删除。 */
 export function removeVolumeMapping(registry, volumeId) {
   const base = sanitizeRegistry(registry) || emptyRegistry();
@@ -680,6 +771,13 @@ export function createDeviceRegistryStore({ storage, repoFactory, readFs, flush:
     if (onChange) onChange(snapshot());
     return snapshot();
   }
+  /** 登记本机当前挂载（主机 + 盘符 → volumeId），替代 host-disks 文档里的 localHost 单例槽。 */
+  function upsertMounts(input) {
+    data = upsertLocalMounts(data, input);
+    persist(data);
+    if (onChange) onChange(snapshot());
+    return snapshot();
+  }
   function flush() {
     if (fileMode) {
       writeChain = writeChain.then(() => writeFileData(data), () => writeFileData(data));
@@ -693,7 +791,7 @@ export function createDeviceRegistryStore({ storage, repoFactory, readFs, flush:
 
   return {
     init, snapshot, upsert, remove, upsertHost, removeHost, upsertDisk, removeDisk,
-    upsertDiskIdentity: upsertDiskFull, flush, reload, setHostContext, shardPath,
+    upsertDiskIdentity: upsertDiskFull, upsertMounts, flush, reload, setHostContext, shardPath,
     get backend() { return backend; },
     get data() { return data; },
     get hostContext() { return { ...ctx, volumeIds: [...ctx.volumeIds] }; },

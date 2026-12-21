@@ -139,6 +139,139 @@ export function applyHostAliases(hosts, hostAliases) {
 }
 
 /**
+ * 纯函数：认领「没有宿主的 SMART」——SMART 文件自己不能决定挂在哪台机、哪块盘上。
+ *
+ * 三个来源的标识不是同一套（详见 my-data/docs/formats/host-disk-info-format.md §3.6）：
+ * SMART 的 `host_uuid` 是 home_cloud 的 uuid、`serial` 常是厂商串；明细的 `device_uuid`
+ * 是 daemon/zip-browser 的 uuid、`SerialNumber` 在 NVMe 上是 EUI64。相等比较一定错，
+ * 所以这里只按注册表里的别名认：
+ *
+ *  1. 这块盘已经是某台机的盘（规范标识或任一 aliasIds 命中）→ 只补属性，不新建盘；
+ *  2. `host_uuid` 是某台机的别名（hostAliases 指向一台已在列表里的主机）→ 作为新盘挂上去；
+ *  3. 都不认识 → 用 SMART 自带的 `host_name` 建一台「只有 SMART」的主机（有名字，
+ *     不是「(无名)」），并把 host_uuid 记作它的 uuid，下次注册表补了别名就会并过去。
+ *
+ * 返回 { hosts, attached, hostsAdded, leftovers }：leftovers 是连 host_name 都没有、
+ * 无法落地的 SMART 数量，只用于诊断。
+ */
+export function attachSmartDisks(hosts, smartDisks = [], { diskAliases, hostAliases, hostLabel } = {}) {
+  const list = Array.isArray(hosts) ? hosts : [];
+  const pool = Array.isArray(smartDisks) ? smartDisks : [];
+  if (!pool.length) return { hosts: list, attached: 0, hostsAdded: 0, leftovers: 0 };
+  const dIdx = diskAliases instanceof Map ? diskAliases : new Map();
+  const hIdx = hostAliases instanceof Map ? hostAliases : new Map();
+  const canonDisk = (v) => {
+    const s = asString(v);
+    if (!s) return null;
+    return dIdx.get(s.toLowerCase()) || s;
+  };
+  const canonHost = (v) => {
+    const s = asString(v);
+    if (!s) return null;
+    return hIdx.get(s.toLowerCase()) || s;
+  };
+
+  // 已有盘索引：规范标识 + serial + uuid + 全部 aliasIds 都能命中同一块盘。
+  const byDisk = new Map();
+  const indexDisk = (host, disk) => {
+    for (const k of [disk.diskId, disk.serial, disk.uuid, ...(Array.isArray(disk.aliasIds) ? disk.aliasIds : [])]) {
+      const s = asString(k);
+      if (s) byDisk.set(s.toLowerCase(), { host, disk });
+    }
+    const c = canonDisk(disk.diskId || disk.serial || disk.uuid);
+    if (c) byDisk.set(c.toLowerCase(), { host, disk });
+  };
+  for (const h of list) for (const d of (Array.isArray(h.disks) ? h.disks : [])) indexDisk(h, d);
+
+  const freshDisk = (smart) => ({
+    serial: smart.serial,
+    uuid: smart.diskUuid || null,
+    model: smart.model || null,
+    capacity: smart.capacity || null,
+    interfaceType: smart.interfaceType || null,
+    temperature: smart.temperature ?? null,
+    health: smart.health || null,
+    firmware: smart.firmware || null,
+    deviceId: null,
+    mediaType: null,
+    partitions: null,
+    status: null,
+    online: true,
+    lastSeenAt: null,
+    offlineSince: null,
+    logicalDisks: [],
+    hasSmart: true,
+    hasDetail: false,
+  });
+
+  let attached = 0;
+  let hostsAdded = 0;
+  let leftovers = 0;
+  for (const smart of pool) {
+    const serial = asString(smart?.serial);
+    if (!serial) continue;
+    const canonical = canonDisk(serial) || canonDisk(smart.diskUuid) || serial;
+    const hit = byDisk.get(String(canonical).toLowerCase())
+      || byDisk.get(serial.toLowerCase())
+      || (smart.diskUuid ? byDisk.get(String(smart.diskUuid).toLowerCase()) : null);
+    if (hit) {
+      const d = hit.disk;
+      // SMART 的取值优先（它就是健康/温度的唯一来源），没有的字段保持不动。
+      d.model = d.model || smart.model || null;
+      d.capacity = d.capacity || smart.capacity || null;
+      d.interfaceType = d.interfaceType || smart.interfaceType || null;
+      d.firmware = d.firmware || smart.firmware || null;
+      d.health = smart.health || d.health || null;
+      if (smart.temperature != null) d.temperature = smart.temperature;
+      d.uuid = d.uuid || smart.diskUuid || null;
+      d.hasSmart = true;
+      const ids = new Set([...(Array.isArray(d.aliasIds) ? d.aliasIds : []), serial, smart.diskUuid, d.diskId].map(asString).filter(Boolean));
+      d.aliasIds = [...ids];
+      attached += 1;
+      continue;
+    }
+
+    const hostKey = canonHost(smart.hostUuid);
+    let host = hostKey
+      ? list.find((h) => [h.uuid, ...(Array.isArray(h.aliasUuids) ? h.aliasUuids : [])]
+        .map((v) => String(v || '').toLowerCase()).includes(String(hostKey).toLowerCase()))
+      : null;
+    if (!host) {
+      const displayName = (hostKey && typeof hostLabel === 'function' ? hostLabel(hostKey) : null)
+        || smart.hostName || hostKey || null;
+      if (!hostKey && !displayName) { leftovers += 1; continue; }
+      // 「只有 SMART」的主机：有名字就先叫这个名字，没有名字也至少不叫 (无名)。
+      host = {
+        uuid: hostKey || null,
+        name: displayName,
+        hostname: null,
+        platform: null,
+        platformVersion: null,
+        machine: null,
+        serialNumber: null,
+        localIp: null,
+        lastAccessMs: null,
+        online: null,
+        hasDetail: false,
+        smartOnly: true,
+        disks: [],
+      };
+      list.push(host);
+      hostsAdded += 1;
+    }
+    if (!Array.isArray(host.disks)) host.disks = [];
+    const disk = freshDisk(smart);
+    disk.diskId = canonical;
+    disk.aliasIds = [...new Set([serial, smart.diskUuid, canonical].map(asString).filter(Boolean))];
+    host.disks.push(disk);
+    indexDisk(host, disk);
+    attached += 1;
+  }
+
+  return { hosts: list, attached, hostsAdded, leftovers };
+}
+
+/**
  * 纯函数：按「别名标识 → 规范磁盘标识」索引把同一主机内的磁盘视图归并。
  * 别名的 value 可能是 SN 也可能是磁盘 UUID（SMART 的 uuid），索引里两者都是键。
  * 归并后每块盘带 diskId（规范标识）与 aliasIds（被归并进来的全部标识），
@@ -214,11 +347,19 @@ export function applyDiskAliases(hosts, diskAliases) {
  * @param {Map|Array} [mappingIndex] mappingBySerial() 的 SN 索引
  * @param {Map} [hostAliases] hostAliasIndex() 的「别名 UUID→规范 UUID」索引
  * @param {Map} [diskAliases] diskAliasIndex() 的「别名标识→规范磁盘标识」索引
- * @param {Object} [localHost] /api/hostinfo 的 { host, volumes }（本机卷 ID 记录）
+ * @param {Object} [localHost] /api/hostinfo 的 { host, volumes }（本机卷 ID 记录），
+ *   也可以由 device-indexes.localMountsFromRegistry() 从身份注册表里算出来（多机共写文档时更可信）
+ * @param {Object} [extra] { smartDisks, hostLabel } —— normalizeUfsNodes().smartDisks 与
+ *   「规范主机 uuid → 显示名」查询函数，用来认领没有宿主的 SMART
  * @returns {{ rows: Array, candidates: Array, stats: Object, local: Object|null }}
  */
-export function mergeHostsWithVolumes(hosts, volumes, mappingIndex, hostAliases, diskAliases, localHost) {
-  const aliasedHosts = applyDiskAliases(applyHostAliases(Array.isArray(hosts) ? hosts : [], hostAliases), diskAliases);
+export function mergeHostsWithVolumes(hosts, volumes, mappingIndex, hostAliases, diskAliases, localHost, extra = {}) {
+  const smart = attachSmartDisks(
+    applyHostAliases(Array.isArray(hosts) ? hosts : [], hostAliases),
+    extra?.smartDisks,
+    { diskAliases, hostAliases, hostLabel: extra?.hostLabel },
+  );
+  const aliasedHosts = applyDiskAliases(smart.hosts, diskAliases);
   const local = normalizeLocalHost(localHost);
   const hostList = [...aliasedHosts];
 
@@ -472,6 +613,12 @@ export function mergeHostsWithVolumes(hosts, volumes, mappingIndex, hostAliases,
       localVolumes: local ? local.byDrive.size : 0,
       localMatched,
       localOnly,
+      // SMART 认领结果：attached 是被补上健康/温度的盘（含新挂到主机的），
+      // smartHosts 是「靠 SMART 才存在」的主机数（没有明细/心跳，只有盘），
+      // smartLeftovers 是连主机名都没有、只能丢弃的 SMART 条数。
+      smartAttached: smart.attached,
+      smartHosts: smart.hostsAdded,
+      smartLeftovers: smart.leftovers,
     },
   };
 }

@@ -8,6 +8,7 @@ import { mergeHostsWithVolumes, buildHostDiskDocument, buildHostTree } from './h
 import {
   createDeviceRegistryStore, mappingBySerial, listVolumeMappings,
   hostAliasIndex, listHostAliases, diskAliasIndex, listDiskAliases, listDiskIdentities,
+  hostLabelIndex, localMountsFromRegistry,
 } from './device-registry-store.js';
 import { autoRegisterLocalIdentity } from './device-autoregister.js';
 import { invalidateHostDisksDoc, readHostDisksFrom, readHideNoDisk, writeHideNoDisk, HOST_DISKS_V2_PATH, HOST_DISKS_MIRROR_PATH, attachVolumeAliases } from './host-disks-browser.js';
@@ -528,6 +529,11 @@ async function uploadTelemetry() {
         <div class="hd-unassigned">${esc(back.last_updated || '')}</div>`;
     }
     setStatus(`已上报遥测 /${res.path} · ${phys} 盘 / ${logs} 卷${offlineNote}（未写同步组数据组）`, true);
+    // 上报成功顺手把本机「盘符 → volumeId」登记进身份注册表：以后别的页面靠注册表认本机，
+    // 不再依赖 host-disks 文档里那个会被别的机器覆盖的 localHost 单例槽。
+    try { await registerLocalMounts(); } catch (err) {
+      setTelemetryError(`遥测已写入，但本机挂载登记进身份注册表失败：${err?.message || err}`);
+    }
     render();
     await reload({ force: true });
   } catch (err) {
@@ -729,14 +735,29 @@ function setView(view) {
 /** 重新归并（不重新拉 RS）：映射变化后调用。即使尚无归并数据也要刷新映射列表。 */
 function recompute() {
   if (!currentMerge || !volumesCache.length) { renderMappings(); return; }
-  const hosts = normalizeUfsNodes(currentRaw).hosts;
+  const { hosts, smartDisks } = normalizeUfsNodes(currentRaw);
   const index = mappingBySerial(registry.data);
   const aliases = hostAliasIndex(registry.data);
   const diskAliases = diskAliasIndex(registry.data);
-  currentMerge = mergeHostsWithVolumes(hosts, volumesCache, index, aliases, diskAliases, localHostInfo);
+  currentMerge = mergeHostsWithVolumes(hosts, volumesCache, index, aliases, diskAliases, localHostFor(), { smartDisks, hostLabel: labelOfHost() });
   currentTree = buildHostTree(currentMerge);
   currentDoc = buildHostDiskDocument(currentMerge, 'zip-browser');
   render();
+}
+
+/**
+ * 本机卷身份的取法：先注册表（本机自己那片，多机不会互覆），再 /api/hostinfo 兜底。
+ * 面板第一次打开时注册表里可能还没登记，那就先用实时读数；写回时会把这份登记进注册表。
+ */
+function localHostFor() {
+  return localMountsFromRegistry(registry.data, registry.hostContext?.hostname
+    || localIdentity.hostname || localHostInfo?.host) || localHostInfo;
+}
+
+/** 规范主机 uuid → 注册表里的显示名（SMART 认领后主机不该显示成一串 uuid）。 */
+function labelOfHost() {
+  const labels = hostLabelIndex(registry.data);
+  return (id) => labels.get(String(id || '').toLowerCase()) || null;
 }
 
 async function reload({ force = false } = {}) {
@@ -761,12 +782,12 @@ async function reload({ force = false } = {}) {
     const seenText = seen ? ` · 遥测读取于 ${Math.max(0, Math.round(seen.ageMs / 1000))} 秒前` : '';
     setStatus(`读到 ${raws.length} 份遥测记录，正在读取清单卷…`);
     currentRaw = raws;
-    const { hosts } = normalizeUfsNodes(raws);
+    const { hosts, smartDisks } = normalizeUfsNodes(raws);
     volumesCache = await loadVolumes();
     const index = mappingBySerial(registry.data);
     const aliases = hostAliasIndex(registry.data);
     const diskAliases = diskAliasIndex(registry.data);
-    currentMerge = mergeHostsWithVolumes(hosts, volumesCache, index, aliases, diskAliases, localHostInfo);
+    currentMerge = mergeHostsWithVolumes(hosts, volumesCache, index, aliases, diskAliases, localHostFor(), { smartDisks, hostLabel: labelOfHost() });
     currentTree = buildHostTree(currentMerge);
     currentDoc = buildHostDiskDocument(currentMerge, 'zip-browser');
     render();
@@ -1210,6 +1231,37 @@ export async function restoreHostDisksFromCache() {
   };
 }
 
+/**
+ * 把本机当前的「盘符 → volumeId」登记进身份注册表（本机自己那片）。
+ *
+ * 这是 host-disks 文档 `localHost` 单例槽的正解：文档谁最后写谁覆盖，注册表按主机分片。
+ * 失败不阻断写回——身份登记是「让下次归并更准」，不是写回的前置条件。
+ */
+async function registerLocalMounts() {
+  const hostname = registry.hostContext?.hostname || localIdentity.hostname || localHostInfo?.host || '';
+  const entries = Object.entries(localHostInfo?.volumes || {});
+  if (!hostname && !localIdentity.uuid) return { registered: 0 };
+  const volumes = entries.map(([letter, volumeId]) => {
+    const row = volumesCache.find((v) => v.volumeId === volumeId);
+    const serial = row?.manualSerial || row?.serial || '';
+    return {
+      volumeId: String(volumeId),
+      driveLetter: String(letter).toUpperCase(),
+      // 盘的身份键是 DeviceID；里面那些 USBSTOR\…\0000 之类的设备路径不是 SN，别塞进别名。
+      serial: /[\\&]/.test(serial) ? null : (serial || null),
+      primaryName: row?.volumeId || null,
+    };
+  });
+  registry.upsertMounts({
+    hostname,
+    hostLabel: localIdentity.name || hostname,
+    deviceUuid: localIdentity.uuid || null,
+    volumes,
+  });
+  await registry.flush();
+  return { registered: volumes.length };
+}
+
 async function writeBack() {
   if (!currentDoc) { setError('请先读取并归并数据'); return; }
   setError('');
@@ -1218,7 +1270,14 @@ async function writeBack() {
   setStatus('正在写回数据组…');
   try {
     const { overwritten } = await writeDocToGroup(currentDoc);
-    setStatus(`已写回 /${HOST_DISK_PATH} · ${currentDoc.stats.volumes} 卷 / ${currentDoc.hosts.length} 主机 · 读回校验通过${overwritten ? '（已覆盖同名文件）' : ''}`, true);
+    let mountNote = '';
+    try {
+      const { registered } = await registerLocalMounts();
+      if (registered) mountNote = ` · 本机 ${registered} 个盘符已登记进身份注册表`;
+    } catch (err) {
+      mountNote = ` · 本机挂载登记失败：${err?.message || err}`;
+    }
+    setStatus(`已写回 /${HOST_DISK_PATH} · ${currentDoc.stats.volumes} 卷 / ${currentDoc.hosts.length} 主机 · 读回校验通过${overwritten ? '（已覆盖同名文件）' : ''}${mountNote}`, true);
   } catch (err) {
     const msg = err?.message || String(err);
     setError(isExistsError(err)
