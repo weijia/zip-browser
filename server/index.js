@@ -26,7 +26,7 @@ import {
 import { handleContent } from './content.js';
 import { handleThumb } from './thumb.js';
 import { getVersionInfo } from './version.js';
-import { getHostInfo } from './hostinfo.js';
+import { getHostInfo, getMachineId, getTelemetryPayload, readLocalIdentity, warmDiskTable, writeLocalIdentity } from './hostinfo.js';
 import { applyMarkerChange, markerPreflight } from './volume-marker-api.js';
 import { trashPaths, rmdirEmptyDirs } from './trash-service.js';
 import {
@@ -35,12 +35,14 @@ import {
   importEntries as importDriveEntries,
 } from './drive-cache.js';
 import { openInExplorer } from './explorer-service.js';
+import { readSnapshot, writeSnapshot, SNAPSHOT_MAX_BYTES } from './shard-snapshot-store.js';
 import { scanPaths, listTreeLevel, readMtimes } from './manifest-scan.js';
 import { startScanJob, scanJobStatus, cancelScanJob, streamScanJob } from './scan-jobs.js';
 import { streamUfsScan, hashLocalFile } from './ufs-scan.js';
 import { publishFiles } from './ufs-publish.js';
 import { copyInto, copyMany } from './tier-copy.js';
 import { readTierLayout } from './tier-layout.js';
+import { scanSubtree } from './subtree-scan.js';
 import { checkWebdavQuota, checkWebdavCredential, probeWebdav, uploadWebdav } from './webdav-upload.js';
 import {
   createVault,
@@ -209,6 +211,32 @@ async function handleApi(req, res, url) {
     return json(res, 200, await getHostInfo());
   }
 
+  // 本机上报遥测的身份（uuid / device_name）：本机专属，存 server/data/local-identity.json，
+  // 不进同步组——uuid 是「这台机器是谁」，写进数据组会被别的机器覆盖。
+  if (req.method === 'GET' && pathname === '/api/local-identity') {
+    return json(res, 200, { ...readLocalIdentity(), machineId: getMachineId(), hostname: os.hostname() });
+  }
+  if (req.method === 'POST' && pathname === '/api/local-identity') {
+    const body = await readJson(req);
+    try {
+      return json(res, 200, writeLocalIdentity({ uuid: body?.uuid, name: body?.name }));
+    } catch (err) {
+      return json(res, 400, { error: err?.message || String(err) });
+    }
+  }
+  // 遥测文档：字段与 cpp-daemon reporter 一致，前端拿到后直接 PUT 到 ufs-nodes/{uuid}_disks.json。
+  if (req.method === 'GET' && pathname === '/api/hostinfo/telemetry') {
+    const stored = readLocalIdentity();
+    const uuid = url.searchParams.get('uuid') || stored.uuid;
+    const name = url.searchParams.get('name') || stored.name;
+    if (!uuid) return json(res, 400, { error: '缺少 uuid（先保存本机身份，避免和已有遥测变成两台主机）' });
+    try {
+      return json(res, 200, await getTelemetryPayload({ uuid, name }));
+    } catch (err) {
+      return json(res, 500, { error: err?.message || String(err) });
+    }
+  }
+
   // 卷身份标记：preflight 只读（身份现状 + 候选标记 + 为什么某个位置写不进），
   // 写走 POST，必须 confirm:true。读路径永不补写——标记属于「盘是谁」，
   // 顺手生成会把一块有历史的盘改到一个新身份上，旧标签全部失配。
@@ -242,6 +270,14 @@ async function handleApi(req, res, url) {
     const abs = normalizeLocalPath(url.searchParams.get('path') || '');
     const depth = Number(url.searchParams.get('depth')) || undefined;
     return json(res, 200, await readTierLayout(abs, { maxDepth: depth }));
+  }
+
+  // 删除前的现读核对：这棵目录现在盘上**每个**条目（不跳过 node_modules/.git/软链接）。
+  // 只给「整目录进回收站」做判定用：看不全（软链、读不进的子目录、超上限）就返回 partial，
+  // 前端据此退回逐个文件，不拿评估快照赌删除范围。
+  if (req.method === 'GET' && pathname === '/api/subtree') {
+    const abs = normalizeLocalPath(url.searchParams.get('path') || '');
+    return json(res, 200, await scanSubtree(abs));
   }
 
   // 批量放行真实存在的本机路径：发布时用于恢复「本次会话已打开」授权。
@@ -290,6 +326,23 @@ async function handleApi(req, res, url) {
     const { codesRoot, cacheRoot } = await ensureCacheRoot();
     const result = await importDriveEntries(cacheRoot, body.entries);
     return json(res, 200, { codesRoot, cacheRoot, ...result });
+  }
+
+  // 分片快照：页面重载后只读新增片，靠的就是这一对读写。
+  // 快照只是本机加速用的派生数据，读不到一律当没有；写失败也只影响速度，不影响正确性。
+  if (req.method === 'GET' && pathname === '/api/shard-cache') {
+    const { cacheRoot } = await ensureCacheRoot();
+    const root = path.join(cacheRoot, 'shard-snapshots');
+    return json(res, 200, { value: await readSnapshot(root, url.searchParams.get('key') || '') });
+  }
+  if (req.method === 'POST' && pathname === '/api/shard-cache') {
+    // 上限按快照的真实量级给（最大目标 8301 条 / 约 4 MiB），不能用 readJson 默认的 64 KiB。
+    const body = await readJson(req, SNAPSHOT_MAX_BYTES);
+    const { cacheRoot } = await ensureCacheRoot();
+    const root = path.join(cacheRoot, 'shard-snapshots');
+    if (!body?.key) return json(res, 400, { error: '缺少 key' });
+    const result = await writeSnapshot(root, body.key, body.value);
+    return json(res, 200, { ok: true, path: result.path });
   }
 
   // 清单生成：物理扫描只在用户显式点「重新扫描并生成」时触发。
@@ -570,6 +623,10 @@ function lanUrls() {
 }
 
 server.listen(PORT, HOST, async () => {
+  // 预热：盘表（PowerShell 约 2.6 秒）与卷身份（每盘一次 vol）都提前在后台查好，
+  // 首个页面请求的 /api/hostinfo 直接命中缓存，不再等子进程。
+  warmDiskTable();
+  void getHostInfo().catch(() => {});
   const info = await getVersionInfo().catch(() => null);
   const label = info ? ` v${info.version} (${info.sha})` : '';
   const local = HOST === '127.0.0.1' || HOST === '::1' || HOST === 'localhost';

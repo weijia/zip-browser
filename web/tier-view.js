@@ -1004,6 +1004,186 @@ export function redundancyHtml(view) {
 }
 
 /**
+ * 退役区的账：候选有多少、各自卡在哪一头、能点的有几个。
+ *
+ * 摘要页和独立页都从这里取数，避免两处各算一遍、算出两个数字。
+ */
+function retireStats(view) {
+  const plan = view?.redundancy || {};
+  const rows = Array.isArray(plan.retire) ? plan.retire : [];
+  const blockedRows = Array.isArray(plan.retireBlocked) ? plan.retireBlocked : [];
+  const ready = rows.filter((row) => row.retirable === true || (row.retirable == null && row.hashOk));
+  // 只统计「退不了的那些」：能退的行本来就该走按钮，混进「卡在哪一头」会把数字说糊。
+  const readySet = new Set(ready);
+  const blocked = { noHash: 0, ghost: 0, unchecked: 0 };
+  for (const row of rows) {
+    if (readySet.has(row)) continue;
+    const state = String(row.sourceState || '');
+    if (row.hashOk === false) blocked.noHash += 1;
+    else if (state === 'ghost') blocked.ghost += 1;
+    else blocked.unchecked += 1;
+  }
+  // 能退、但副本只在账上（这一轮没一份实核到）：这不是阻塞，只是要让人知道证据层级。
+  const ledgerOnly = ready.filter((row) => row.copyLedgerOnly === true
+    || (row.copyLedgerOnly == null && (row.copies || []).length > 0 && (row.copies || []).every((copy) => copy.verified !== true))).length;
+  return { plan, rows, blockedRows, ready, blocked, ledgerOnly, bytes: Number(plan.retireBytes) || 0 };
+}
+
+/** 一层层数拼成一句话：「3 源盘上已没有 · 12 还没核过 · 1 缺 hash」。 */
+function retireBlockedText(blocked) {
+  const parts = [];
+  if (blocked.ghost) parts.push(`${blocked.ghost} 个源盘上已没有`);
+  if (blocked.unchecked) parts.push(`${blocked.unchecked} 个还没核过`);
+  if (blocked.noHash) parts.push(`${blocked.noHash} 个缺 hash`);
+  return parts.join(' · ');
+}
+
+/**
+ * 分层页上只放摘要：明细（常是七八千行）搬到独立页，首屏不再为它排版。
+ *
+ * 挪走的直接收益是首屏少渲染整张退役表；摘要留着，是为了还能一眼看到
+ * 「有多少个、卡在哪一头」，而不是把这块彻底藏起来。
+ */
+export function retireSummaryHtml(view) {
+  const { rows, blockedRows, ready, blocked, ledgerOnly, bytes } = retireStats(view);
+  if (!rows.length && !blockedRows.length) return '';
+  const detail = retireBlockedText(blocked);
+  return `<div class="tier-block" data-tier-block="retire">
+    <div class="tier-block-title">原版该退役 <span class="tier-count">${ready.length} 个可退役${detail ? ` · ${esc(detail)}` : ''}${blockedRows.length ? ` · 另有 ${blockedRows.length} 个没进列表` : ''}${ready.length ? ` · ${esc(formatBytes(bytes))}` : ''}${ledgerOnly ? ` · ${ledgerOnly === ready.length ? '副本都只在账上' : `其中 ${ledgerOnly} 个副本只在账上`}` : ''}</span></div>
+    <p class="tier-note">明细在单独页面：<button type="button" class="tv-mini" data-action="tier-open-retire" title="打开「原版退役」：每行的账上副本、落在哪块盘、哪些副本还没实核、以及退役按钮">打开「原版退役」</button>
+    <span class="tier-dir-sub">这一步只把源文件送进回收站（可还原），不搬、不复制、不改副本记录。</span></p>
+  </div>`;
+}
+
+/**
+ * 退役页的块内容（不含工具栏与外层滚动容器）：补画时只换这一段。
+ */
+export function retirePageBodyHtml(view) {
+  return view?.missingConfig
+    ? missingConfigHtml(view)
+    : `${retireHtml(view) || `<div class="tier-block"><p class="tier-note">现在没有该退役的原版：规则要的层上份数都还没凑够，或者原版所在层本身就是规则要的。</p></div>`}
+      ${retireNotesHtml(view)}`;
+}
+
+/**
+ * 退役页工具栏的副标题：候选 / 可退 / 副本只在账上 / 没进列表。
+ *
+ * 整页渲染和补画共用这一处，否则补画完正文已经是「7,887 可退」、工具栏还停在
+ * 首屏那版「0 个可退」，两个数字并排挂着反而更难判断。
+ */
+export function retireToolsSubHtml(view) {
+  const { rows, blockedRows, ready, ledgerOnly } = retireStats(view);
+  return `${view?.missingConfig ? '缺配置' : `评估于 ${esc(when(view?.generatedAt))}`}${rows.length ? ` · ${rows.length} 个候选` : ''}${ready.length ? ` · ${ready.length} 个可退役` : ''}${ledgerOnly ? ` · ${ledgerOnly === ready.length ? '副本都只在账上' : `其中 ${ledgerOnly} 个副本只在账上`}` : ''}${blockedRows.length ? ` · ${blockedRows.length} 个没进列表` : ''}`;
+}
+
+/**
+ * 「原版退役」独立页：工具栏 + 退役块 + 与核对有关的降级提示。
+ *
+ * 只读：这里不发任何写请求，按钮的写操作仍走 tier-actions 的退役流程。
+ */
+export function retirePageHtml(view) {
+  return `<div class="stage-tools tier-tools">
+      <span class="tier-tools-title">原版退役</span>
+      <span class="tier-tools-sub">${retireToolsSubHtml(view)}</span>
+      <button type="button" class="tv-mini" data-action="tier-open-tier" title="回到分层存储看板">分层存储</button>
+      <button type="button" class="tv-mini" data-action="tier-refresh">重新评估</button>
+    </div>
+    <div class="stage-scroll tier-scroll" id="retireStage">${retirePageBodyHtml(view)}</div>`;
+}
+
+/** 只挑与「核源盘 / 核副本」有关的降级语：别的告警在分层页看就够。 */
+export function retireNotesHtml(view) {
+  const lines = (Array.isArray(view?.degraded) ? view.degraded : [])
+    .filter((line) => /核对|盘符|退役/.test(String(line)));
+  if (!lines.length) return '';
+  const ctx = volumeRefContext(view?.hostInfo, view?.volumeHints);
+  return `<div class="tier-block" data-tier-block="retire-notes">
+    <div class="tier-block-title">核对状态 <span class="tier-count">${lines.length} 条</span></div>
+    <ul>${lines.map((line) => `<li>${degradeLineHtml(line, ctx)}</li>`).join('')}</ul>
+  </div>`;
+}
+
+/**
+ * 「卷号 → 盘符 / 盘号 / SN / 主机」的对照表。
+ *
+ * 两个来源，优先级从高到低：
+ * 1. `hints`：主机磁盘归并文档里的卷级记录（盘符、遥测主机、SN）——没挂在这台机器上的盘，
+ *    只有这里还留着上一次遥测看到的样子；
+ * 2. `hostInfo`：`volumes` 是「盘符 → 卷」（只含此刻挂着的盘），`physicalDisks` 给出盘号与 SN。
+ */
+function volumeRefContext(hostInfo, hints) {
+  const volumes = hostInfo?.volumes && typeof hostInfo.volumes === 'object' ? hostInfo.volumes : {};
+  const byVolume = new Map();
+  const byLetter = new Map();
+  for (const [letter, volumeId] of Object.entries(volumes)) {
+    if (!volumeId) continue;
+    byVolume.set(String(volumeId).toLowerCase(), String(letter).toUpperCase());
+    byLetter.set(String(letter).toUpperCase(), String(volumeId));
+  }
+  const disks = hostInfo?.physicalDisks && typeof hostInfo.physicalDisks === 'object' ? hostInfo.physicalDisks : {};
+  const physOf = new Map();
+  for (const [index, disk] of Object.entries(disks)) {
+    if (!disk || typeof disk !== 'object') continue;
+    const label = `盘#${String(disk.diskNumber ?? index)}`;
+    const serial = String(disk.serial || '').trim();
+    for (const volumeId of Array.isArray(disk.volumeIds) ? disk.volumeIds : []) {
+      if (volumeId) physOf.set(String(volumeId).toLowerCase(), { label, serial });
+    }
+  }
+  const hintOf = hints && typeof hints === 'object' ? hints : {};
+  return { byVolume, byLetter, physOf, hintOf };
+}
+
+/** 一个卷引用：能点进卷页，后面补上「盘符 · 盘#N · SN · 主机」——能查到多少补多少。 */
+function volumeRefHtml(volumeId, raw, ctx) {
+  const key = String(volumeId).toLowerCase();
+  const hint = ctx.hintOf[key] || ctx.hintOf[`vol:${key}`] || null;
+  const mountedLetter = ctx.byVolume.get(key) ? `${ctx.byVolume.get(key)}:` : '';
+  // 归并文档里的盘符是「上次遥测看到的样子」，此刻可能没挂上来——写「文档记 G:」，
+  // 免得和同一句里的「当前没有盘符」看起来自相矛盾。
+  const letterText = hint?.letter ? `文档记 ${hint.letter}` : mountedLetter;
+  const phys = ctx.physOf.get(key) || null;
+  const serial = String(hint?.serial || phys?.serial || '').trim();
+  const host = String(hint?.host || '').trim();
+  // 原文已经是盘符（`G:`）时就不用再补一遍盘符，只补盘号与 SN。
+  const showLetter = !/^[A-Z]:$/.test(raw);
+  const extra = [showLetter ? letterText : '', phys?.label || '', serial ? `SN ${serial}` : '', host ? `主机 ${host}` : '']
+    .filter(Boolean).join(' · ');
+  const title = `在磁盘管理里打开卷 ${volumeId}${extra ? `（${extra}）` : ''}`;
+  return `<button type="button" class="tier-vol-ref" data-action="open-volume" data-volume="${esc(volumeId)}" title="${esc(title)}">${esc(raw)}</button>${extra ? `<span class="tier-vol-ref-sub">（${esc(extra)}）</span>` : ''}`;
+}
+
+/**
+ * 把一行降级语里的卷引用变成按钮。
+ *
+ * 「核对状态」里最常见的一句是「vol:A47A-8033 当前没有盘符，账上 8301 份副本无法核对」：
+ * 只给卷号，看不出是哪块盘，也没法直接跳过去看。这里让 `vol:XXXX` 和盘符 `G:` 都能点，
+ * 并在后面补上能查到的盘符 / 盘号 / SN。
+ */
+function degradeLineHtml(line, ctx) {
+  const text = String(line == null ? '' : line);
+  const out = [];
+  let last = 0;
+  // 卷号（vol:…）或盘符（单个大写字母 + 冒号，后面不跟路径分隔符，免得把 C:\ 也算进来）。
+  const re = /vol:[0-9A-Za-z-]{2,}|(?<![0-9A-Za-z])[A-Z]:(?![\\/])/g;
+  let match = re.exec(text);
+  while (match) {
+    if (match.index > last) out.push(esc(text.slice(last, match.index)));
+    const raw = match[0];
+    if (raw.startsWith('vol:')) {
+      out.push(volumeRefHtml(raw.slice(4), raw, ctx));
+    } else {
+      const volumeId = ctx.byLetter.get(raw.slice(0, 1)) || '';
+      out.push(volumeId ? volumeRefHtml(volumeId, raw, ctx) : esc(raw));
+    }
+    last = re.lastIndex;
+    match = re.exec(text);
+  }
+  out.push(esc(text.slice(last)));
+  return out.join('');
+}
+
+/**
  * 原版该退役：标签要的是别的层，原版所在层规则一份都不要，而要求层已经全部达标。
  *
  * 它不是副本，所以份数判定里既不算超额也不给撤——但它确实占着源盘的空间，
@@ -1012,17 +1192,27 @@ export function redundancyHtml(view) {
 export function retireHtml(view) {
   const plan = view?.redundancy || {};
   const rows = Array.isArray(plan.retire) ? plan.retire : [];
-  if (!rows.length) return '';
+  const blockedRows = Array.isArray(plan.retireBlocked) ? plan.retireBlocked : [];
+  if (!rows.length && !blockedRows.length) return '';
   const ready = rows.filter((row) => row.retirable === true || (row.retirable == null && row.hashOk));
   const dirs = Array.isArray(plan.retireDirs) ? plan.retireDirs : [];
   const blockedNote = (row) => {
+    const letter = String(row.letter || '');
+    const where = letter ? `${letter}:` : '源盘';
     if (row.hashOk === false) {
       return `<span class="tier-blocked" title="bundle 或副本记录里没有可比的 hash，无法确认归档里那份和源是同一内容——不给按钮，先去重新扫描">缺 hash，先扫一遍</span>`;
     }
-    if (String(row.sourceState || '') === 'ghost') {
-      return `<span class="tier-blocked" title="按源相对路径去 ${esc(String(row.letter || ''))}: 上找，父目录在、文件不在——源可能已经被你删了或挪走了，不用再退役">源盘上已没有这份</span>`;
+    const state = String(row.sourceState || '');
+    if (state === 'ghost') {
+      return `<span class="tier-blocked" title="按源相对路径去 ${esc(where)} 上找，父目录在、文件不在——源可能已经被你删了或挪走了，不用再退役">${esc(where)} 上已没有这份</span>`;
     }
-    return `<span class="tier-blocked" title="还没核过源盘上这份在不在（页面刚打开或核对失败）；核对过一次才给按钮">还没核源盘</span>`;
+    // 源核到了、但账上那份副本没有可比的 hash：这已经不是「等盘插上」，是账缺证据。
+    if (state === 'present') {
+      return `<span class="tier-blocked" title="源文件在 ${esc(where)} 上核到了，但账上找不到一份 hash 对得上的副本——先去重新扫描，别凭份数删">源在，账上没有对得上的副本</span>`;
+    }
+    // 「源盘」= 这份文件自己所在的那块盘（不是副本落的目标盘）。说清楚是哪一块，
+    // 不然 7,890 个「还没核源盘」看不出到底在等哪块盘。
+    return `<span class="tier-blocked" title="还没核过 ${esc(where)} 上这份在不在（源盘 = 这份文件自己所在的盘，不是副本落的目标盘）；核对一次才给按钮，核不到不给">还没核 ${esc(where)} 上这份</span>`;
   };
 
   // 目录 → 直属文件；目录 → 子目录。目录认绝对路径（小写），父级由路径前缀决定：
@@ -1055,8 +1245,33 @@ export function retireHtml(view) {
     const button = can
       ? `<button type="button" class="tier-act" data-action="tier-retire-source" data-file-key="${esc(row.fileKey)}" data-path="${esc(abs)}" data-letter="${esc(letter)}" data-size="${Number(row.size) || 0}" data-hash="${esc(row.hash || '')}" data-name="${esc(row.name)}" title="把 ${esc(abs)} 送进回收站（可还原）；归档层那份不动，份数不会变">退役 ${esc(letter)}: 这份</button>`
       : blockedNote(row);
+    // 删之前先看一眼：这份在 UFS 里登记成几个 bundle 节点、几份 active 副本、都在哪块盘。
+    // 链接只带坐标（bundleId + bundle 内相对路径），UFS 树页自己去查路径和副本账；
+    // 缺 bundleId 就定位不到，宁可不画。
+    const ufsLink = String(row.bundleId || '')
+      ? `<button type="button" class="tier-ufs-link" data-action="tier-open-ufs" data-bundle="${esc(String(row.bundleId))}" data-rel="${esc(String(row.rel || ''))}" title="在 UFS 里看这份：hash、标签、active 副本份数与所在盘">UFS ↗</button>`
+      : '';
+    // 账上副本与层达标都摊在行上：说明「为什么能退役」，也说明「那些副本在哪块盘」。
+    const copies = Array.isArray(row.copies) ? row.copies : [];
+    const unverifiedCopies = copies.filter((copy) => copy.verified !== true).length;
+    // 盘离线时没有盘符，只能拿卷号：`vol:78DD-162C` 太长，去掉前缀给短名。
+    const diskWord = (copy) => {
+      const letter = String(copy.letter || '');
+      if (letter) return `${letter}:`;
+      const id = String(copy.diskId || '').replace(/^vol:/i, '');
+      return id ? (id.length > 12 ? `${id.slice(0, 8)}…` : id) : '?';
+    };
+    const copyNote = copies.length
+      ? ` · 副本 ${copies.length}（${copies.map(diskWord).join(' ')}）${unverifiedCopies === copies.length
+        ? ' · 只在账上（未实核）'
+        : unverifiedCopies ? ` · 未实核 ${unverifiedCopies}` : ''}`
+      : ' · 副本 0';
+    const state = Array.isArray(row.tierState) ? row.tierState.filter((one) => Number(one.want) > 0 || Number(one.have) > 0) : [];
+    const stateNote = state.length
+      ? ` · ${state.map((one) => `${String(one.tier)} ${Number(one.have) || 0}/${Number(one.want) || 0}`).join(' · ')}`
+      : '';
     return `<tr data-parent-key="${esc(String(row.absDir || '').toLowerCase())}">
-      <td class="tier-file" title="${esc(abs)}" style="padding-left:${8 + depth * 18}px">${esc(row.name)}<span class="tier-dir-sub">${esc(row.tier)} · ${esc(formatBytes(Number(row.size) || 0))}</span></td>
+      <td class="tier-file" title="${esc(abs)}" style="padding-left:${8 + depth * 18}px">${esc(row.name)}${ufsLink}<span class="tier-dir-sub">${esc(row.tier)} · ${esc(formatBytes(Number(row.size) || 0))}${esc(copyNote)}${esc(stateNote)}</span></td>
       <td class="num">${esc(formatBytes(Number(row.size) || 0))}</td>
       <td class="mono">${letter ? `${esc(letter)}:` : '—'}<span class="tier-path-mini" title="${esc(abs)}">${esc(abs)}</span></td>
       <td class="mono">${button}</td>
@@ -1065,6 +1280,11 @@ export function retireHtml(view) {
 
   const dirRow = (dir, depth) => {
     const key = String(dir.key);
+    // 目录行也要记父目录：折叠状态是按「祖先这一路有没有折着」算的（tier-dom.js 的
+    // syncDirRows）。少了这个属性，折起父目录只藏住它直属的文件行，子目录还挂在页面上——
+    // 看起来就是「这棵树缩不起来」。
+    const cut = key.lastIndexOf('\\');
+    const parentKey = cut > 0 && known.has(key.slice(0, cut)) ? key.slice(0, cut) : '';
     const label = String(dir.dir || '').split('\\').pop() || String(dir.dir || '');
     const total = Number(dir.total) || 0;
     const retirable = Number(dir.retirable) || 0;
@@ -1077,11 +1297,11 @@ export function retireHtml(view) {
     const action = whole
       ? `<button type="button" class="tier-act" data-action="tier-retire-dir" data-dir="${esc(String(dir.dir || ''))}" data-dir-key="${esc(key)}" data-letter="${esc(letter)}" data-files="${total}" data-size="${bytes}" title="把这棵树里 ${total} 个文件全部退役（分别送进回收站，任一失败就停），再把腾空的目录自底向上摘掉；归档层那几份不动">退役整棵 · ${total} 个文件</button>`
       : retirable > 0
-        // 只退子树里能退的那几个：剩下的（缺 hash / 源盘已没有 / 没核过）原地留着，
+        // 只退子树里能退的那几个：剩下的（缺 hash / 源盘已没有 / 还没核过）原地留着，
         // 所以不摘目录——摘了就把它们变成父目录没了的碎片。
-        ? `<button type="button" class="tier-act" data-action="tier-retire-scope" data-scope-dir="${esc(key)}" data-dir="${esc(String(dir.dir || ''))}" data-letter="${esc(letter)}" data-files="${retirable}" data-total="${total}" data-size="${bytes}" title="把这棵树里现在 ${retirable} 个能退的原版逐个送进回收站（可还原）；另有 ${total - retirable} 个缺 hash / 源盘已没有 / 没核过的不会被碰，所以腾出来的目录不摘；归档层那几份不动">退役这层可退的 ${retirable} 个</button>`
+        ? `<button type="button" class="tier-act" data-action="tier-retire-scope" data-scope-dir="${esc(key)}" data-dir="${esc(String(dir.dir || ''))}" data-letter="${esc(letter)}" data-files="${retirable}" data-total="${total}" data-size="${bytes}" title="把这棵树里现在 ${retirable} 个能退的原版逐个送进回收站（可还原）；另有 ${total - retirable} 个缺 hash / 源盘已没有 / 还没核过的不会被碰，所以腾出来的目录不摘；归档层那几份不动">退役这层可退的 ${retirable} 个</button>`
         : `<span class="tier-blocked" title="这棵树里 ${total} 个文件现在都退不了（缺 hash / 源盘已没有 / 还没核过），展开逐行看看是哪种">${retirable}/${total} 可退役</span>`;
-    return `<tr class="tier-dir-row${depth === 0 ? ' tier-dir-root' : ''}" data-dir-key="${esc(key)}">
+    return `<tr class="tier-dir-row${depth === 0 ? ' tier-dir-root' : ''}" data-dir-key="${esc(key)}" data-parent-key="${esc(parentKey)}">
       <td class="tier-file" title="${esc(String(dir.dir || ''))}" style="padding-left:${8 + depth * 18}px">
         <button type="button" class="tier-dir-toggle collapsed" data-action="tier-dir-toggle" data-dir-key="${esc(key)}"
           data-collapsed="1" aria-expanded="false" title="展开 / 折叠">▾</button>
@@ -1112,32 +1332,231 @@ export function retireHtml(view) {
     if (!covered.has(String(row.absDir || '').toLowerCase())) body.push(fileRow(row, 0));
   }
 
-  // 批量退役：只吃「现在真能退」的那批，碰都不碰灰行。
-  // 目录行上的「整棵」要求子树里每个文件都能退，所以在「一部分能退、一部分不能」的树里
-  // 一个整棵按钮都没有——只能一行行点。这个按钮就是给这种情况用的：跨目录把所有
-  // retirable 的挑出来一起退，灰行原样留着。
+  // 批量退役：按目录分批，不给「一键全量」。
+  // 这一区的候选动辄七八千个文件，一次全送进回收站既没法核对也没法撤回得干净；
+  // 所以入口只到「一棵子树 / 一个目录」这个粒度，由人自己决定先退哪一块。
   const readyBytes = ready.reduce((sum, row) => sum + (Number(row.size) || 0), 0);
   const blockedCount = rows.length - ready.length;
-  const bulkBar = ready.length >= 2
+  // 一次算出「退不了的卡在哪一头」，标题与批量条共用，别各算一遍算出两个数字。
+  const blockedText = blockedCount ? retireBlockedText(retireStats(view).blocked) : '';
+  const rootReady = roots
+    .map((dir) => ({
+      key: String(dir.key),
+      dir: String(dir.dir || ''),
+      letter: String(dir.letter || ''),
+      retirable: Number(dir.retirable) || 0,
+      total: Number(dir.total) || 0,
+      bytes: Number(dir.bytes) || 0,
+    }))
+    .filter((dir) => dir.retirable > 0)
+    .sort((a, b) => b.retirable - a.retirable);
+  const scopeButton = (dir) => `<button type="button" class="tier-act" data-action="tier-retire-scope"
+        data-scope-dir="${esc(dir.key)}" data-dir="${esc(dir.dir)}" data-letter="${esc(dir.letter)}"
+        data-files="${dir.retirable}" data-total="${dir.total}" data-size="${dir.bytes}"
+        title="把这棵树里现在 ${dir.retirable} 个能退的原版逐个送进回收站（可还原）；另有 ${dir.total - dir.retirable} 个退不了的不会被碰，腾空的目录不摘">退役「${esc(dir.dir.split('\\').pop() || dir.dir)}」· ${dir.retirable} 个 · ${esc(formatBytes(dir.bytes))}</button>`;
+  const restDirs = rootReady.slice(6);
+  const restFiles = restDirs.reduce((sum, dir) => sum + dir.retirable, 0);
+  const scopeIntro = rootReady.length === 1
+    ? '按目录分批：只有这一棵树里有可退的'
+    : `按目录分批：这里只列可退最多的 ${Math.min(rootReady.length, 6)} 棵${restDirs.length ? `，另外 ${restDirs.length} 个目录共 ${restFiles} 个可退的在下面的树里` : ''}`;
+  const bulkBar = ready.length >= 2 && rootReady.length
     ? `<p class="tier-note tier-bulk">
-      <button type="button" class="tier-act" data-action="tier-retire-ready" data-count="${ready.length}" data-size="${readyBytes}"
-        title="把这 ${ready.length} 个可退役的原版逐个送进回收站（可还原）；某一个失败不影响其它，最后汇总报出来">退役全部可退役 · ${ready.length} 个 · ${esc(formatBytes(readyBytes))}</button>
-      <span class="tier-dir-sub">只含现在真能退的（有 hash、源盘上还在、核过）；${blockedCount ? `另外 ${blockedCount} 个点不了的不会被它碰` : '没有点不了的'}</span>
+      ${rootReady.slice(0, 6).map(scopeButton).join('\n      ')}
+      <span class="tier-dir-sub">${scopeIntro}；${blockedCount ? `退不了的 ${blockedCount} 个不会被碰（${esc(blockedText)}）` : '没有退不了的'}。不提供一键全量：${ready.length} 个文件一次送回收站没法核对。</span>
     </p>`
-    : '';
+    : ready.length >= 2
+      ? `<p class="tier-note tier-bulk"><span class="tier-dir-sub">可退 ${ready.length} 个 · ${esc(formatBytes(readyBytes))}，但没有目录信息可以分批，只能在下面逐行点。</span></p>`
+      : '';
 
   return `<div class="tier-block" data-tier-block="retire">
-    <div class="tier-block-title">原版该退役 <span class="tier-count">${ready.length} 个可退役${rows.length > ready.length ? ` · ${rows.length - ready.length} 个还点不了` : ''} · ${esc(formatBytes(Number(plan.retireBytes) || 0))}</span></div>
+    <div class="tier-block-title">原版该退役 <span class="tier-count">${ready.length} 个可退役${rows.length > ready.length ? ` · ${esc(blockedText)}` : ''}${blockedRows.length ? ` · 另有 ${blockedRows.length} 个没进列表` : ''} · ${esc(formatBytes(Number(plan.retireBytes) || 0))}</span></div>
     ${bulkBar}
-    <p class="tier-note">这些文件<b>标签要的是别的层</b>（例如 <code>Archive×2</code>），要求层已经<b>全部达标、且异地满足</b>——所以源盘上的原版是一份<b>错层</b>的实体：<b>删掉它，归档层的份数一份都不会少</b>。
-    退役 = 把源文件送进<b>回收站</b>（可还原），不复制、不搬、不改副本记录；只有 bundle 里记了 hash、且与副本记录的 hash 对得上的才给按钮。
-    <b>整棵</b>按钮只在这棵树里每个文件都能退时才出现，点完会把腾空的目录一并摘掉。</p>
+    ${rows.length ? `<p class="tier-note">这些文件<b>标签要的是别的层</b>（例如 <code>Archive×2</code>），要求层已经<b>全部达标、且异地满足</b>——所以源盘上的原版是一份<b>错层</b>的实体：<b>删掉它，归档层的份数一份都不会少</b>。
+    行上写的是账：<b>副本 N（落在哪块盘）</b>、<b>每层现几份 / 要几份</b>。给按钮要两个条件：<b>源盘上这份刚才列目录时确实还在</b>（本轮实核）、<b>账上有一份 hash 和它一致的副本</b>。
+    副本<b>本轮有没有在盘上核到</b>不再是门槛——副本盘离线时核不到，行上写「只在账上（未实核）」；那种行仍给按钮，依据是账、不是盘面，想等盘面复核就插上盘重新评估。
+    退役 = 把源文件送进<b>回收站</b>（可还原），不复制、不搬、不改副本记录；bundle 里没记 hash 的仍然不给按钮。
+    批量入口<b>只到目录粒度</b>（见上），不提供一键全量；<b>整棵</b>按钮只在这棵树里每个文件都能退时才出现，点完会把腾空的目录一并摘掉。</p>
     <div class="tier-table-wrap"><table class="tier-table">
       <thead><tr><th>目录 / 文件</th><th class="num">体积</th><th>原版在哪</th><th>操作</th></tr></thead>
+      <tbody>${body.join('')}</tbody>
+    </table></div>` : ''}
+    ${blockedSection(blockedRows, plan)}
+  </div>`;
+}
+
+/** 原版该退役的六道闸门：把「没进列表」的原因摊开，不然页面上只剩「看不到」。 */
+const RETIRE_BLOCKED_TEXT = {
+  'bundle-incomplete-or-no-hash': ['缺 hash，没法判达标', 'bundle 不完整或这个文件没 hash，整条进不了达标判定——先去 UFS 里把 hash 补齐'],
+  'layers-not-met': ['要求层还没凑够', '规则要的那几层还有缺口，原版现在删不得'],
+  'no-requirement': ['规则没对它提层要求', '命中的是索引类规则（例如 keep:index-only），不谈副本数'],
+  'no-letter': ['算不出原版在哪块盘', '卷没登记到任何一层，盘符也就无从取'],
+  'no-source-path': ['拼不出原版路径', '规则里没有 sourcePath，核不了源文件'],
+  'no-source-item': ['没认出原版在哪', '有副本记录，但原版不在任何登记了层的盘上'],
+};
+
+/** 目录行上的短原因名：一行要放三四种原因，长名字塞不下。 */
+const RETIRE_BLOCKED_SHORT = {
+  'bundle-incomplete-or-no-hash': '缺 hash',
+  'layers-not-met': '要求层没凑够',
+  'no-requirement': '规则没提要求',
+  'no-letter': '算不出盘符',
+  'no-source-path': '拼不出路径',
+  'no-source-item': '认不出原版',
+};
+
+function blockedReasonSummary(byReason) {
+  return Object.entries(byReason || {})
+    .sort((a, b) => b[1] - a[1])
+    .map(([reason, count]) => `${RETIRE_BLOCKED_SHORT[reason] || reason} ${count}`)
+    .join(' · ');
+}
+
+/** 单个文件「卡在哪」的明细：层级缺口写清要几份、现几份，再有规则路径可对照。 */
+function blockedRowDetail(row) {
+  const parts = [];
+  if (String(row.reason) === 'layers-not-met') {
+    // 有 tierState 就按层全摊（含「别的层现几份」），否则退回只报缺口。
+    const states = Array.isArray(row.tierState) && row.tierState.length
+      ? row.tierState
+      : (Array.isArray(row.unmet) ? row.unmet : []);
+    for (const state of states) {
+      const want = Number(state.want) || 0;
+      const have = Number(state.have) || 0;
+      const offsite = state.offsite === true ? '（含异地）' : '';
+      // 算进份数、但这次没能实核的那几份要说出来：不然「现 2 份」会让人以为盘上的实物都点过了，
+      // 而「现 0 份」又正是这几份被漏算时的样子。
+      const unverified = Number(state.unverified) || 0;
+      const unverifiedNote = unverified > 0 ? `（其中 ${unverified} 份盘上没核到）` : '';
+      // 该层不要求份数、却有实物：写成「不要求、现几份」，别让人以为「要 0 份」是个缺口。
+      parts.push(want > 0
+        ? `${esc(String(state.tier || '?'))} 要 ${want} 份、现 ${have} 份${offsite}${unverifiedNote}`
+        : `${esc(String(state.tier || '?'))} 不要求、现 ${have} 份${unverifiedNote}`);
+    }
+  }
+  // 账上有副本、却没算进份数：不说这一句，用户只会觉得「我明明有两份」。
+  if (Number(row.offTierCopies) > 0) {
+    const disks = (Array.isArray(row.offTierDisks) ? row.offTierDisks : [])
+      .map((letter) => `${esc(String(letter))}:`)
+      .join('、');
+    parts.push(`另有 ${Number(row.offTierCopies)} 份副本记在 ${disks || '没有盘符的目标'} 上，${disks ? '这几块盘' : '那个目标'}没登记进任何层，所以不算份数`);
+  }
+  if (row.tier) parts.push(`原版在 ${esc(String(row.tier))}`);
+  if (row.letter) parts.push(`${esc(String(row.letter))}:`);
+  const rules = Array.isArray(row.rulePath) ? row.rulePath.filter(Boolean) : [];
+  if (rules.length) parts.push(esc(rules.join(' · ')));
+  return parts.join(' · ');
+}
+
+/**
+ * 一个目录下的「没进列表」文件行。
+ *
+ * 单独导出：目录行先只算这几十行，文件行等用户点开那一个目录才生成——
+ * 上千条 blocked 一次铺进 DOM，既慢又没人看得下去。
+ */
+export function retireBlockedFilesHtml(rows, parentKey) {
+  const key = esc(String(parentKey || ''));
+  return (Array.isArray(rows) ? rows : []).map((row) => {
+    const abs = String(row.path || '');
+    const letter = String(row.letter || '');
+    const size = Number(row.size) || 0;
+    const [title] = RETIRE_BLOCKED_TEXT[String(row.reason)] || [String(row.reason || '')];
+    return `<tr data-parent-key="${key}">
+      <td class="tier-file" title="${esc(abs)}" style="padding-left:32px">${esc(String(row.name || row.rel || row.fileKey || '?'))}<span class="tier-dir-sub">${esc(String(row.tier || '未登记层'))} · ${esc(formatBytes(size))}</span></td>
+      <td class="num">${esc(formatBytes(size))}</td>
+      <td class="mono">${letter ? `${esc(letter)}:` : '—'}<span class="tier-path-mini" title="${esc(abs)}">${esc(abs)}</span></td>
+      <td class="tier-reason"><span class="tier-blocked">${esc(title)}</span> ${blockedRowDetail(row)}</td>
+    </tr>`;
+  }).join('');
+}
+
+function blockedSection(rows, plan) {
+  if (!Array.isArray(rows) || !rows.length) return '';
+  const stays = Number(plan?.retireSourceStays) || 0;
+  const head = `<p class="tier-note">下面这些<b>本该按「原版该退役」处理、却没进上表</b>：判定链上有一条没过。${stays ? `另有 ${stays} 个原版本来就在需要它的那一层，不属退役范围。` : ''}</p>`;
+  const dirs = Array.isArray(plan?.retireBlockedDirs) ? plan.retireBlockedDirs : [];
+
+  // 没有目录聚合（旧快照 / 手工拼的 view）时退回平铺，块不能因为缺一个字段就整块消失。
+  if (!dirs.length) {
+    const groups = new Map();
+    for (const row of rows) {
+      const key = String(row.reason || 'unknown');
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(row);
+    }
+    const blocks = [...groups.entries()]
+      .sort((a, b) => b[1].length - a[1].length)
+      .map(([reason, list]) => {
+        const [title, hint] = RETIRE_BLOCKED_TEXT[reason] || [reason, ''];
+        const shown = list.slice(0, 200);
+        const more = list.length - shown.length;
+        return `<details class="tier-note"${rows.length <= 8 ? ' open' : ''}>
+        <summary><b>${esc(title)}</b> · ${list.length} 个${hint ? ` <span class="tier-dir-sub">${esc(hint)}</span>` : ''}</summary>
+        <ul>${shown.map((row) => `<li>${esc(String(row.name || row.rel || row.fileKey || '?'))} <span class="tier-dir-sub">${blockedRowDetail(row)}</span></li>`).join('')}
+        ${more > 0 ? `<li class="tier-dir-sub">…还有 ${more} 个没列出来</li>` : ''}</ul>
+      </details>`;
+      })
+      .join('');
+    return `<div class="tier-retire-blocked">${head}${blocks}</div>`;
+  }
+
+  // 目录树：和「原版该退役」那张表一个样子（目录行 + 缩进的文件行），
+  // 但文件行这里先不生成，点开目录才取。
+  const known = new Set(dirs.map((dir) => String(dir.key)));
+  const children = new Map();
+  const roots = [];
+  for (const dir of dirs) {
+    const key = String(dir.key);
+    const cut = String(dir.dir).lastIndexOf('\\');
+    const parentKey = cut > 0 ? `b:${String(dir.dir).slice(0, cut).toLowerCase()}` : '';
+    if (parentKey && known.has(parentKey)) {
+      if (!children.has(parentKey)) children.set(parentKey, []);
+      children.get(parentKey).push(dir);
+    } else {
+      roots.push(dir);
+    }
+  }
+
+  const dirRow = (dir, depth) => {
+    const key = String(dir.key);
+    const abs = String(dir.dir || '');
+    const label = abs ? abs.split('\\').pop() : '(认不出目录)';
+    const total = Number(dir.total) || 0;
+    const bytes = Number(dir.bytes) || 0;
+    const letter = String(dir.letter || '');
+    const reasons = blockedReasonSummary(dir.byReason);
+    const cut = abs.lastIndexOf('\\');
+    const candidate = cut > 0 ? `b:${abs.slice(0, cut).toLowerCase()}` : '';
+    const parentKey = known.has(candidate) ? candidate : '';
+    return `<tr class="tier-dir-row" data-dir-key="${esc(key)}" data-parent-key="${esc(parentKey)}">
+      <td class="tier-file" title="${esc(abs)}" style="padding-left:${8 + depth * 18}px">
+        <button type="button" class="tier-dir-toggle collapsed" data-action="tier-retire-blocked-toggle"
+          data-dir-key="${esc(key)}" data-blocked-dir="${esc(abs)}" data-collapsed="1" aria-expanded="false"
+          title="点开才把这些文件逐个算出来（不一次铺满整页）">▾</button>
+        <b>${esc(label)}</b>
+        <span class="tier-dir-meta">${total} 个 · ${esc(formatBytes(bytes))}</span>
+      </td>
+      <td class="num">${esc(formatBytes(bytes))}</td>
+      <td class="mono">${letter ? `${esc(letter)}:` : '—'}</td>
+      <td class="tier-reason">${esc(reasons || '—')}<span class="tier-dir-sub">点开看每个文件</span></td>
+    </tr>`;
+  };
+
+  const body = [];
+  const walk = (dir, depth) => {
+    body.push(dirRow(dir, depth));
+    for (const child of children.get(String(dir.key)) || []) walk(child, depth + 1);
+  };
+  for (const dir of roots) walk(dir, 0);
+
+  return `<div class="tier-retire-blocked">
+    ${head}
+    <div class="tier-table-wrap"><table class="tier-table">
+      <thead><tr><th>目录 / 文件</th><th class="num">体积</th><th>原版在哪</th><th>为什么没进列表</th></tr></thead>
       <tbody>${body.join('')}</tbody>
     </table></div>
   </div>`;
 }
+
 
 
 /**
@@ -1708,7 +2127,7 @@ export function renderTierHtml(view) {
     <div class="stage-scroll tier-scroll">
       ${view.missingConfig ? '' : cardsHtml(view)}
       ${fleetHtml(view)}
-      ${view.missingConfig ? missingConfigHtml(view) : `${alertsHtml(view)}${groupsHtml(view)}${rebalanceHtml(view)}${redundancyHtml(view)}${retireHtml(view)}${reconcileHtml(view)}${layoutSummaryHtml(view)}${queueHtml(view)}${devicesHtml(view)}`}
+      ${view.missingConfig ? missingConfigHtml(view) : `${alertsHtml(view)}${groupsHtml(view)}${rebalanceHtml(view)}${redundancyHtml(view)}${retireSummaryHtml(view)}${reconcileHtml(view)}${layoutSummaryHtml(view)}${queueHtml(view)}${devicesHtml(view)}`}
       ${configSummaryHtml(view)}
     </div>`;
 }
@@ -1727,7 +2146,7 @@ export function tierBlocks(view) {
     groups: view.missingConfig ? '' : groupsHtml(view),
     rebalance: view.missingConfig ? '' : rebalanceHtml(view),
     redundancy: view.missingConfig ? '' : redundancyHtml(view),
-    retire: view.missingConfig ? '' : retireHtml(view),
+    retire: view.missingConfig ? '' : retireSummaryHtml(view),
     reconcile: view.missingConfig ? '' : reconcileHtml(view),
     layout: view.missingConfig ? '' : layoutSummaryHtml(view),
     queue: view.missingConfig ? '' : queueHtml(view),

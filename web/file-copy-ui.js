@@ -4,7 +4,7 @@
 
 import { copyRefsFor } from './manifest-selection.js';
 import { COPY_LIVE_STATUS, hostPathForFileKey, isBoundCopy, normalizeRel } from './copy-store.js';
-import { fileKeyForNode } from './tier-model.js';
+import { fileKeyFromSource } from './file-key.js';
 import { parseUfsRef } from './ufs-copy-model.js';
 
 function esc(value) {
@@ -138,7 +138,7 @@ export function ufsCopyFactBadgeHtml({ index = null, meta = null, node = null, l
   if (!index) {
     return '<span class="ufs-copy-fact unknown" title="副本账没读到：数据同步组未就绪，或 copies/ 读取失败">副本 ?</span>';
   }
-  const key = fileKeyForNode(meta, node.rel);
+  const key = fileKeyFromSource(meta?.source || {}, node.rel);
   const own = (key && index.byFileKey?.get?.(key)) || [];
   // 远端坐标 → 谁把这份快照认成了自己的副本（绑定）。
   const remoteKey = remote?.targetId && remote?.remotePath
@@ -283,7 +283,14 @@ export function copyRefsHtml(refs = [], { hostInfo = null } = {}) {
     // UFS 引用是快照，不占本机盘；其余引用能认出卷 / 盘符就把「存在哪块盘」写出来。
     const place = ufs ? null : copyPlaceOf(value, hostInfo);
     const placeText = copyPlaceText(place);
-    const placeHtml = placeText ? `<div class="fd-copy-place">${esc(placeText)}</div>` : '';
+    // 认出是哪个卷的，就把这行做成按钮：点了进磁盘管理里那一卷（卷页里还有「只读结构」）。
+    // 认不出卷（只有绝对路径、或路径里没有卷信息）时仍然只是文本，不猜一个卷出来。
+    const placeHtml = placeText
+      ? (place?.volumeId
+        ? `<button type="button" class="fd-copy-place cr-vol-link" data-action="open-volume"
+            data-volume="${esc(place.volumeId)}" title="在磁盘管理里打开卷 ${esc(place.volumeId)}">${esc(placeText)}</button>`
+        : `<div class="fd-copy-place">${esc(placeText)}</div>`)
+      : '';
     const note = ref?.note ? `<div class="fd-copy-note">${esc(ref.note)}</div>` : '';
     const at = Number(ref?.addedAt) || 0;
     const date = at ? new Date(at) : null;

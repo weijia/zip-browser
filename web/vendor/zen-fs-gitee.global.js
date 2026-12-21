@@ -19368,7 +19368,7 @@ var ZenFSGitee = (() => {
         if (!isDir) {
           const oldSha = this.shaCache.get(path);
           this.shaCache.set(path, item.sha);
-          shaUpdates.push([path, item.sha]);
+          if (oldSha !== item.sha) shaUpdates.push([path, item.sha]);
           if (oldSha && oldSha !== item.sha) {
             this.contentCache.delete(path);
             this._deleteContent(path);

@@ -377,6 +377,20 @@ export async function readBundleMeta(fs, path) {
   }
 }
 
+/**
+ * 原样读 / 写 bundle 文本。
+ * 补 hash 这种「改几行再整份写回」的动作不能经 normalizeBundleNode：那会把 hashPending
+ * 之类的派生字段写进文件，读端再读就跟原格式不一样了。
+ */
+export async function readBundleText(fs, path) {
+  return await readText(io(fs), path);
+}
+
+export async function writeBundleText(fs, path, text) {
+  await io(fs).writeFile(path, text);
+  return path;
+}
+
 export async function readBundle(fs, path) {
   const text = await readText(io(fs), path);
   const lines = String(text || '').split(/\r?\n/);
@@ -404,13 +418,29 @@ export async function readBundle(fs, path) {
   return { meta, nodes, broken, path };
 }
 
-export async function listBundles(fs, year) {
+/**
+ * 列一个年份目录下的 bundle。
+ *
+ * `full: true` 时**只读一遍文件**：整份读进来同时拿到 meta 与 nodes，调用方不用再
+ * `readBundle` 一次。默认仍只读文件头（列清单的地方不需要 nodes）。实测 cold 路径下
+ * 每次读约 200 ms，116 份 bundle 少读一遍就是二十多秒。
+ */
+export async function listBundles(fs, year, { full = false } = {}) {
   const names = await readDir(fs, `${UFS_ROOT}/${year}`);
   const files = names.map(String).filter((name) => /^ufs-.*\.jsonl$/i.test(name)).sort();
   const bundles = [];
   let broken = 0;
   for (const name of files) {
     const path = `${UFS_ROOT}/${year}/${name}`;
+    if (full) {
+      const read = await readBundle(fs, path);
+      if (read?.meta) {
+        bundles.push({ ...read.meta, bundlePath: path, nodes: read.nodes, brokenNodes: read.broken });
+      } else {
+        broken += 1;
+      }
+      continue;
+    }
     const meta = await readBundleMeta(fs, path);
     if (meta) bundles.push({ ...meta, bundlePath: path });
     else broken += 1;

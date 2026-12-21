@@ -19,6 +19,7 @@ import {
 } from './tier-placement.js';
 import { parseQuotaSize } from './tier-storage.js';
 import { isNetRef, netDirOf } from './storage-ref.js';
+import { fileKeyFromSource } from './file-key.js';
 
 export { capacityOf, placementPolicy, planRebalance, planRedundancy };
 
@@ -319,8 +320,54 @@ export function physicalDiskOf(hostInfo) {
   return map;
 }
 
-export function disksOfTier(tierId, config) {
-  return config?.tierById?.get(str(tierId))?.disks || [];
+/**
+ * 主机磁盘归并文档 → 「卷号 → 盘符 / 主机 / SN」。
+ *
+ * 退役页的「核对状态」只有卷号（`vol:A47A-8033`），那几块盘当下没挂上来，
+ * `/api/hostinfo` 里自然没有盘符。归并文档里还留着上一次遥测看到的盘符、主机与 SN，
+ * 拿它把「哪块盘」说清楚；查不到就留空，不猜。
+ *
+ * 键是小写裸卷号（去掉 `vol:` 前缀），值形如 `{ letter: 'G:', host: 'RICHARD', serial: '' }`。
+ */
+export function volumeHintsFromHostDisksDoc(doc) {
+  const out = {};
+  const put = (volumeId, hint) => {
+    const key = str(volumeId).trim().toLowerCase().replace(/^vol:/, '');
+    if (!key) return;
+    const next = { ...(out[key] || {}) };
+    for (const [field, value] of Object.entries(hint || {})) {
+      const text = str(value).trim();
+      if (text) next[field] = text;
+    }
+    if (Object.keys(next).length) out[key] = next;
+  };
+  // 1) 卷自身：盘符、遥测主机、手工 / 遥测带的 SN。
+  for (const volume of asArray(doc?.volumes)) {
+    const id = volume?.volumeId;
+    if (!id) continue;
+    const tel = volume.telemetry || {};
+    const letter = str(volume.drive).trim().toUpperCase().replace(/:$/, '');
+    put(id, {
+      letter: letter ? `${letter}:` : '',
+      host: tel.hostname || tel.deviceName || volume.sourceHost || '',
+      serial: volume.manualSerial || tel.serial || '',
+    });
+  }
+  // 2) 归并树：卷挂在哪块盘下，那块盘的 serial 就是它的 SN。
+  for (const host of asArray(doc?.hosts)) {
+    for (const disk of asArray(host?.disks)) {
+      const serial = str(disk?.serial).trim();
+      if (!serial) continue;
+      for (const volume of asArray(disk?.volumes)) {
+        const id = typeof volume === 'string' ? volume : volume?.volumeId;
+        if (id) put(id, { serial });
+      }
+    }
+  }
+  return out;
+}
+
+export function disksOfTier(tierId, config) {  return config?.tierById?.get(str(tierId))?.disks || [];
 }
 
 /** 介质信任：显式 trusted 才 trusted，其余（含所有 net: 目标）一律 untrusted。 */
@@ -370,19 +417,9 @@ export function copyTargetsOfConfig(rawConfig) {
   return [...out];
 }
 
-/** bundle 源 + 节点 rel → fileKey（与 copy-store.volumeFileKey 同规则，此处独立实现以保持纯函数）。 */
+/** bundle 源 + 节点 rel → fileKey。实现只有 file-key.js 的 fileKeyFromSource 一处。 */
 export function fileKeyForNode(meta, rel, hostId = 'pc') {
-  const source = meta?.source || {};
-  const clean = str(rel).replace(/^\/+/, '');
-  if (source.kind === 'volume' && source.volumeId) {
-    const base = str(source.rel).replace(/^\/+|\/+$/g, '');
-    return `vol:${source.volumeId}/${base ? `${base}/` : ''}${clean}`.replace(/\/+$/, '');
-  }
-  if (source.kind === 'local' && source.path) {
-    const base = str(source.path).replace(/[\\/]+$/, '');
-    return `local:${hostId}:${base}${clean ? `/${clean}` : ''}`;
-  }
-  return '';
+  return fileKeyFromSource(meta?.source || {}, rel, hostId);
 }
 
 /**
@@ -852,6 +889,10 @@ export function composeTierView(input = {}) {
   }
   const view = dashboardView({ config, diffs, hostInfo: input.hostInfo, netCapacity, netLabels, copyIndex: index, generatedAt: input.generatedAt, fleet, layoutByLetter: input.layoutByLetter, redundancyExistence: input.redundancyExistence, sourceExistence: input.sourceExistence });
   view.degraded = [...new Set([...degraded, ...view.degraded])];
+  // 渲染层要用它把「vol:XXXX」翻成盘符 / 盘号 / SN（核对状态那一段的卷引用要能点）。
+  view.hostInfo = input.hostInfo || null;
+  // 没挂在这台机器上的盘，hostInfo 里没有盘符；主机磁盘归并文档里有，按卷号备一份。
+  view.volumeHints = input.volumeHints || null;
   view.bundles = bundles;
   view.configErrors = config.errors;
   view.fleet = fleet;

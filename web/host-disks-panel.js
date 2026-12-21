@@ -1,8 +1,9 @@
 // 「主机磁盘」面板 UI 层：读 RS 遥测 → 读清单卷 → 读手工 SN 映射 → 归并 → 三视图展示 → 写回。
-import { getConnectedFs, getRsCredentials, getActiveDataGroup, fetchLocalHostInfo, getDataGroupFs } from './manifest-sync.js';
+import { getConnectedFs, getRsCredentials, getActiveDataGroup, fetchLocalHostInfo, getDataGroupFs, fetchLocalIdentity, saveLocalIdentity, fetchTelemetryPayload } from './manifest-sync.js';
 const getManifestFs = getConnectedFs;
 import { collectVolumes } from './manifest-volume-import.js';
-import { fetchUfsNodesRaw, normalizeUfsNodes, getLastReadDiagnostic, getUfsCacheInfo } from './ufs-nodes-reader.js';
+import { fetchUfsNodesRaw, normalizeUfsNodes, getLastReadDiagnostic, getUfsCacheInfo, putUfsNodeFile } from './ufs-nodes-reader.js';
+import { mergeTelemetryKeepingOffline, countOffline } from './telemetry-offline.js';
 import { mergeHostsWithVolumes, buildHostDiskDocument, buildHostTree } from './host-disk-merge.js';
 import {
   createDeviceRegistryStore, mappingBySerial, listVolumeMappings,
@@ -116,6 +117,9 @@ function rowCard(r) {
   })();
   // 本机读到的卷 ID 与清单 volumeId 不一致时单独标出来：两个都是同一块盘的身份，不能丢。
   const localId = r.localVolumeId && r.localVolumeId !== r.volumeId ? `本机卷 ID ${r.localVolumeId}` : null;
+  const offlineTag = t && t.online === false
+    ? `<span class="hd-tag off" title="遥测里标了离线：这次采集没看到它，记录与最后容量保留${t.lastSeenAt ? `（最后读到 ${esc(t.lastSeenAt)}）` : ''}">离线</span>`
+    : '';
   const meta = t
     ? [t.hostname || t.deviceName, t.serial ? `SN ${t.serial}` : null,
        t.volumeName, t.sizeGB != null ? `容量 ${t.sizeGB} GB` : null,
@@ -129,7 +133,7 @@ function rowCard(r) {
       : (r.manualSerial ? `映射 SN ${esc(r.manualSerial)} · （遥测无记录）` : '（遥测无匹配记录）'));
   const key = foldKey('vol', r.volumeId);
   return `<details class="hd-item hd-fold" ${foldAttrs(key)}>
-    <summary class="hd-item-title"><code>${esc(r.volumeId)}</code>${r.drive ? ` · <span class="mv-drive">${esc(r.drive)}</span>` : ''} ${badge}</summary>
+    <summary class="hd-item-title"><code>${esc(r.volumeId)}</code>${r.drive ? ` · <span class="mv-drive">${esc(r.drive)}</span>` : ''} ${badge}${offlineTag}</summary>
     <div class="hd-item-meta">${meta}</div>
   </details>`;
 }
@@ -353,11 +357,193 @@ function renderDiskAliases() {
 }
 
 /**
+ * 本机遥测身份：uuid 决定「这台机器在页面上是不是同一条主机」。
+ * 存服务端 server/data/local-identity.json（本机专属，不进同步组）；
+ * 输入框只是编辑副本，保存/上报时才落盘。
+ */
+let localIdentity = { uuid: '', name: '', machineId: '', hostname: '' };
+let telemetryBusy = false;
+
+function setTelemetryError(text) {
+  const el = $('hdTelemetryError');
+  if (el) el.textContent = text ? String(text) : '';
+}
+
+/** 遥测里本机那条主机：按主机名匹配，与归并里打 local 标记的口径一致。 */
+function telemetryLocalHost() {
+  const key = String(localIdentity.hostname || localHostInfo?.host || '').toLowerCase();
+  if (!key || !currentRaw.length) return null;
+  const { hosts } = normalizeUfsNodes(currentRaw);
+  return hosts.find((h) => [h.hostname, h.name]
+    .some((n) => String(n || '').toLowerCase() === key)) || null;
+}
+
+function renderTelemetry() {
+  const box = $('hdTelemetryIdentity');
+  if (!box) return;
+  const host = telemetryLocalHost();
+  const saved = String(localIdentity.uuid || '');
+  const telemetryRead = currentRaw.length > 0;
+  const sameAsSaved = saved && host?.uuid && saved.toLowerCase() === String(host.uuid).toLowerCase();
+  const verdict = !saved
+    ? (!telemetryRead ? '未设置；也没读到遥测（先连同步组，再点「按主机名对齐遥测」）'
+      : (host?.uuid ? `未设置；遥测里本机是 ${host.uuid}，点「按主机名对齐遥测」` : '未设置，且遥测里没有这台主机'))
+    : (!telemetryRead
+      ? `已存 ${saved}；当前没读到遥测，无法预校验（上报会覆盖同名这条）`
+      : (!host?.uuid
+        ? '遥测里没找到本机：上报会新建一条主机'
+        : (sameAsSaved ? '与遥测一致：上报会更新同一条主机' : `不一致：上报会多出一台主机（遥测里是 ${host.uuid}）`)));
+  const rows = [
+    ['本机主机名', localIdentity.hostname ? esc(localIdentity.hostname) : '—'],
+    ['已存本机 UUID', saved ? `<code>${esc(saved)}</code>` : '<span class="dc-warn">未设置</span>'],
+    ['已存机器名', localIdentity.name ? esc(localIdentity.name) : '—'],
+    ['MachineGuid', localIdentity.machineId ? `<code>${esc(localIdentity.machineId)}</code>` : '—'],
+    ['遥测里本机那条', host?.uuid ? `<code>${esc(host.uuid)}</code> · ${esc(host.name || host.hostname || '')}` : '<span class="dc-warn">没读到（未连 RS，或遥测里没有这台）</span>'],
+    ['结论', sameAsSaved || !saved ? esc(verdict) : `<span class="dc-warn">${esc(verdict)}</span>`],
+  ];
+  box.innerHTML = rows.map(([k, v]) => `<div class="hd-unassigned">${esc(k)} · ${v}</div>`).join('');
+}
+
+function fillTelemetryInputs({ uuid = '', name = '' } = {}) {
+  const uid = $('hdTelemetryUuid');
+  const nm = $('hdTelemetryName');
+  if (uid && uuid) uid.value = uuid;
+  if (nm && name) nm.value = name;
+}
+
+async function loadLocalIdentity({ prefill = false } = {}) {
+  try {
+    localIdentity = await fetchLocalIdentity();
+  } catch (err) {
+    // 页面刚起时服务可能还没就绪：隔一拍重试一次，再失败才提示。
+    await new Promise((r) => setTimeout(r, 800));
+    try {
+      localIdentity = await fetchLocalIdentity();
+    } catch (err2) {
+      setTelemetryError(`读取本机身份失败：${err2?.message || err2}`);
+      return;
+    }
+  }
+  if (!localIdentity.hostname) localIdentity.hostname = localHostInfo?.host || '';
+  if (prefill) {
+    const host = telemetryLocalHost();
+    fillTelemetryInputs({
+      uuid: localIdentity.uuid || host?.uuid || '',
+      name: localIdentity.name || host?.name || localIdentity.hostname || '',
+    });
+  }
+  renderTelemetry();
+}
+
+/** 按主机名到遥测里找本机那条，把它的 device_uuid / device_name 对齐过来（并落本机文件）。 */
+async function alignIdentityFromTelemetry() {
+  setTelemetryError('');
+  const creds = getRsCredentials();
+  if (!creds) { setTelemetryError('未找到 RemoteStorage 凭据：请先在「同步收藏」面板连接一个含 RemoteStorage 后端的同步组'); return; }
+  try {
+    const raws = await fetchUfsNodesRaw(creds, {});
+    currentRaw = raws;
+    const host = telemetryLocalHost();
+    if (!host?.uuid) {
+      setTelemetryError(`遥测里没找到主机名是 ${localIdentity.hostname || localHostInfo?.host || '（未知）'} 的主机，无法对齐；请确认这台机已经上报过遥测`);
+      render();
+      return;
+    }
+    const name = host.name || host.hostname || '';
+    localIdentity = await saveLocalIdentity({ uuid: host.uuid, name });
+    localIdentity.hostname = localIdentity.hostname || host.hostname || '';
+    fillTelemetryInputs({ uuid: host.uuid, name });
+    setStatus(`已对齐遥测身份：${host.uuid}${name ? ` · ${name}` : ''}`, true);
+    render();
+  } catch (err) {
+    setTelemetryError(`对齐失败：${err?.message || err}`);
+  }
+}
+
+async function saveIdentityFromInputs() {
+  setTelemetryError('');
+  const uuid = String($('hdTelemetryUuid')?.value || '').trim();
+  const name = String($('hdTelemetryName')?.value || '').trim();
+  try {
+    localIdentity = await saveLocalIdentity({ uuid, name });
+    setStatus(`已保存本机身份：${localIdentity.uuid}${localIdentity.name ? ` · ${localIdentity.name}` : ''}（本机文件，不进同步组）`, true);
+    render();
+  } catch (err) {
+    setTelemetryError(`保存失败：${err?.message || err}`);
+  }
+}
+
+/**
+ * 上报本机遥测：生成 reporter 同款文档 → PUT ufs-nodes/{uuid}_disks.json → 读回校验。
+ * 只有点这一个按钮才写；不写同步组数据组（ufs-nodes/ 在 RS 账户根）。
+ */
+async function uploadTelemetry() {
+  if (telemetryBusy) return;
+  setTelemetryError('');
+  const uuid = String($('hdTelemetryUuid')?.value || '').trim();
+  const name = String($('hdTelemetryName')?.value || '').trim();
+  const btn = $('hdTelemetryUpload');
+  if (!uuid) { setTelemetryError('先填本机 UUID（或点「按主机名对齐遥测」）'); return; }
+  telemetryBusy = true;
+  if (btn) btn.disabled = true;
+  setStatus('正在上报遥测…');
+  try {
+    const creds = getRsCredentials();
+    if (!creds) throw new Error('未找到 RemoteStorage 凭据：请先在「同步收藏」面板连接一个含 RemoteStorage 后端的同步组');
+    // 身份不一致时宁可停下：写进去就是多一台主机，页面上的卷会被拆到两条下面。
+    if (currentRaw.length) {
+      const host = telemetryLocalHost();
+      if (host?.uuid && String(host.uuid).toLowerCase() !== uuid.toLowerCase()) {
+        throw new Error(`遥测里本机是 ${host.uuid}，与当前 UUID ${uuid} 不一致——直接上报会多出一台主机。先点「按主机名对齐遥测」，或把 UUID 改回 ${host.uuid}`);
+      }
+    }
+    if (uuid !== localIdentity.uuid || name !== String(localIdentity.name || '')) {
+      localIdentity = await saveLocalIdentity({ uuid, name });
+    }
+    const payload = await fetchTelemetryPayload({ uuid, name });
+    // 本次没采到的盘/卷不能就这么被覆盖掉：沿用上一份里同 uuid 的文档，把缺的条目
+    // 标成 Online:false 保留下来，容量留「最后一次读到」的值。见 web/telemetry-offline.js。
+    const previous = (Array.isArray(currentRaw) ? currentRaw : [])
+      .find((doc) => String(doc?.host_info?.device_uuid || '').toLowerCase() === uuid.toLowerCase()) || null;
+    const merged = mergeTelemetryKeepingOffline(previous, payload);
+    if (merged.uuidMismatch) throw new Error('上一份遥测的 device_uuid 与当前 UUID 不一致，拒绝合并覆盖（会串主机）');
+    const fileName = `${uuid}_disks.json`;
+    const res = await putUfsNodeFile(creds, fileName, merged.doc);
+    let back = null;
+    try { back = JSON.parse(res.text); } catch { /* 读回解析失败在下面报 */ }
+    if (!back) throw new Error(`已写入 ${res.path}，但读回内容不是合法 JSON`);
+    const phys = back.physical_disks?.length || 0;
+    const logs = back.logical_disks?.length || 0;
+    const maps = back.disk_partition_mappings?.length || 0;
+    if (back.host_info?.device_uuid !== uuid) {
+      throw new Error(`读回校验失败：文件里的 device_uuid 是 ${back.host_info?.device_uuid}，不是 ${uuid}`);
+    }
+    const box = $('hdTelemetryResult');
+    const offline = countOffline(back);
+    const offlineNote = (offline.disks + offline.volumes)
+      ? ` · 离线保留 ${offline.disks} 盘 / ${offline.volumes} 卷` : '';
+    if (box) {
+      box.innerHTML = `<div class="hd-unassigned">已写入 <code>/${esc(res.path)}</code> · ${phys} 盘 / ${logs} 卷 / ${maps} 条映射 · ${res.bytes} 字节${esc(offlineNote)}</div>
+        <div class="hd-unassigned">读回一致：device_uuid <code>${esc(back.host_info.device_uuid)}</code> · ${esc(back.host_info.device_name || '')} @ ${esc(back.host_info.hostname || '')}</div>
+        <div class="hd-unassigned">${esc(back.last_updated || '')}</div>`;
+    }
+    setStatus(`已上报遥测 /${res.path} · ${phys} 盘 / ${logs} 卷${offlineNote}（未写同步组数据组）`, true);
+    render();
+    await reload({ force: true });
+  } catch (err) {
+    setTelemetryError(`上报失败：${err?.message || err}`);
+    setStatus('上报失败', false);
+  } finally {
+    telemetryBusy = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
+/**
  * 纯函数：把本机实时探测与 RS 遥测合成「主机 → 磁盘 SN」分组。
  * 本机一栏走 /api/hostinfo 的 physicalDisks（按盘号归并，一块盘一条）；
  * 其余主机走遥测上报；与本机同名的遥测主机跳过，避免本机出现两次。
- */
-export function collectDiskSerialGroups(localInfo, hosts) {
+ */export function collectDiskSerialGroups(localInfo, hosts) {
   const fmtGB = (bytes) => {
     const n = Number(bytes);
     if (!Number.isFinite(n) || n <= 0) return null;
@@ -525,13 +711,14 @@ function render() {
   renderMappings();
   renderHostAliases();
   renderDiskAliases();
+  renderTelemetry();
 }
 
 function setView(view) {
   currentView = view;
   const views = {
     volumes: 'Volumes', hosts: 'Hosts', diskserials: 'DiskSerials', mappings: 'Mappings',
-    hostaliases: 'HostAliases', diskaliases: 'DiskAliases',
+    hostaliases: 'HostAliases', diskaliases: 'DiskAliases', telemetry: 'Telemetry',
   };
   for (const [v, suffix] of Object.entries(views)) {
     $(`hdView${suffix}`)?.classList.toggle('hidden', v !== view);
@@ -1068,6 +1255,8 @@ function open() {
   const foldBtn = $('hdFoldAll');
   if (foldBtn) foldBtn.textContent = collapsedKeys.size ? '全部展开' : '全部折叠';
   setError('');
+  // 本机上报身份（uuid/机器名）只在本机文件里，打开面板时读一次并预填输入框。
+  void loadLocalIdentity({ prefill: true });
   void reload();
 }
 function close() { $('hostDiskModal')?.classList.add('hidden'); }
@@ -1150,13 +1339,16 @@ export function initHostDisksPanel({ status } = {}) {
   $('hdCollectSerial')?.addEventListener('click', () => void collectLocalSerials());
   $('hdMapSerial')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') void addMapping(); });
   $('hdMapVolume')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') void addMapping(); });
-  for (const view of ['volumes', 'hosts', 'diskserials', 'mappings', 'hostaliases', 'diskaliases']) {
+  for (const view of ['volumes', 'hosts', 'diskserials', 'mappings', 'hostaliases', 'diskaliases', 'telemetry']) {
     const id = {
       volumes: 'Volumes', hosts: 'Hosts', diskserials: 'DiskSerials', mappings: 'Mappings',
-      hostaliases: 'HostAliases', diskaliases: 'DiskAliases',
+      hostaliases: 'HostAliases', diskaliases: 'DiskAliases', telemetry: 'Telemetry',
     }[view];
     $(`hdTab${id}`)?.addEventListener('click', () => setView(view));
   }
+  $('hdTelemetryAlign')?.addEventListener('click', () => void alignIdentityFromTelemetry());
+  $('hdTelemetrySave')?.addEventListener('click', () => void saveIdentityFromInputs());
+  $('hdTelemetryUpload')?.addEventListener('click', () => void uploadTelemetry());
   $('hdHostAliasAdd')?.addEventListener('click', () => void addHostAlias());
   $('hdHostAliasUuid')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') void addHostAlias(); });
   $('hdHostAliasList')?.addEventListener('click', (e) => {

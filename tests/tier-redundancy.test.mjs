@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 
 import { planRedundancy } from '../web/tier-placement.js';
 import { diffSpec, spreadActionGroups } from '../web/tier-model.js';
-import { redundancyHtml, renderTierHtml, retireHtml } from '../web/tier-view.js';
+import { redundancyHtml, renderTierHtml, retireHtml, retireBlockedFilesHtml } from '../web/tier-view.js';
 
 function record(id, diskId, remotePath, extra = {}) {
   return { id, status: 'active', targetId: diskId, remotePath, size: 100, verifiedAt: 0, contentHash: 'sha256:x', ...extra };
@@ -846,6 +846,86 @@ test('T33 原版退役：原版落在规则不要的层、要求层已达标 →
   assert.equal(bad.retireFiles, 0, '缺证据不算可退役');
 });
 
+test('T34c 退役行带账上副本：份数、盘符、层达标都画出来，说清在等哪块盘', () => {
+  const letterOf = (diskId) => ({ 'vol:C': 'C', 'vol:D': 'D', 'vol:F': 'F' })[diskId] || '';
+  const diff = diffOf({
+    copies: [{ tier: 'Archive', count: 2, offsite: true }],
+    placed: [
+      placedOfSource('vol:C'),
+      { tier: 'Archive', diskId: 'vol:D', record: record('cp_d', 'vol:D', 'Archive/2026/vol_C/a.txt', { contentHash: 'sha256:aaa' }) },
+      { tier: 'Archive', diskId: 'vol:F', record: record('cp_f', 'vol:F', 'Archive/2026/vol_C/a.txt', { contentHash: 'sha256:aaa' }) },
+    ],
+  });
+  diff.spec.hash = 'sha256:aaa';
+  diff.spec.sourcePath = 'C:\\Users\\vivia\\a.txt';
+  const plan = planRedundancy({
+    diffs: [diff],
+    existence: allPresent(diff),
+    sourceExistence: new Map([['vol:C/a.txt', 'unknown']]),
+    physicalKeyOf: phys,
+    letterOf,
+  });
+  const row = plan.retire[0];
+  assert.equal(row.copyCount, 2, '行上要能直接说「副本 2」');
+  assert.deepEqual(row.copies.map((copy) => copy.letter), ['D', 'F'], '副本落在哪两块盘要列出来');
+  assert.ok(row.copies.every((copy) => copy.verified === true), '实核过的要标出来');
+  assert.equal(row.tierState.find((one) => one.tier === 'Archive').have, 2, '要求层实有几份要算进来');
+
+  const html = retireHtml({ redundancy: plan });
+  assert.match(html, /副本 2（D: F:）/, '份数与盘符画在行上，不用点进去才看得见');
+  assert.match(html, /Archive 2\/2/, '要求层「现几份 / 要几份」也要摊出来');
+  assert.match(html, /还没核 C: 上这份/, 'unknown 要说清核的是哪块盘');
+});
+
+test('T34d 源盘上已没有这份：文案带盘符，且不再笼统说「还点不了」', () => {
+  const letterOf = (diskId) => ({ 'vol:C': 'C' })[diskId] || '';
+  const diff = diffOf({
+    copies: [{ tier: 'Archive', count: 1 }],
+    placed: [placedOfSource('vol:C'), { tier: 'Archive', diskId: 'vol:D', record: record('cp_d', 'vol:D', 'Archive/2026/vol_C/a.txt', { contentHash: 'sha256:aaa' }) }],
+  });
+  diff.spec.hash = 'sha256:aaa';
+  diff.spec.sourcePath = 'C:\\Users\\vivia\\a.txt';
+  const plan = planRedundancy({
+    diffs: [diff],
+    existence: allPresent(diff),
+    sourceExistence: new Map([['vol:C/a.txt', 'ghost']]),
+    physicalKeyOf: phys,
+    letterOf,
+  });
+  const html = retireHtml({ redundancy: plan });
+  assert.match(html, /C: 上已没有这份/, '要说清是哪块盘上没了');
+  assert.doesNotMatch(html, /还没核源盘/, '「源盘」这个说法太含糊');
+});
+
+test('T34e 源核到了、副本没实核：照样给按钮，行上写「只在账上」', () => {
+  const letterOf = (diskId) => ({ 'vol:C': 'C', 'vol:D': 'D' })[diskId] || '';
+  const diff = diffOf({
+    copies: [{ tier: 'Archive', count: 1 }],
+    placed: [placedOfSource('vol:C'), { tier: 'Archive', diskId: 'vol:D', record: record('cp_d', 'vol:D', 'Archive/2026/vol_C/a.txt', { contentHash: 'sha256:aaa' }) }],
+  });
+  diff.spec.hash = 'sha256:aaa';
+  diff.spec.sourcePath = 'C:\\Users\\vivia\\a.txt';
+  const plan = planRedundancy({
+    diffs: [diff],
+    // 副本那份没实核（盘离线）：existence 里没有 cp_d，于是 verifiedOnly 为空。
+    existence: new Map(),
+    sourceExistence: new Map([['vol:C/a.txt', 'present']]),
+    physicalKeyOf: phys,
+    letterOf,
+  });
+  const row = plan.retire[0];
+  assert.equal(row.sourceState, 'present', '源确实核到了');
+  assert.equal(row.hashOk, true, '账上那份副本 hash 对得上');
+  assert.equal(row.retirable, true, '口径：源实核 + 账上 hash 一致就能退，副本没实核不再是门槛');
+  assert.equal(row.copyLedgerOnly, true, '副本只在账上，行上要标出来');
+
+  const html = retireHtml({ redundancy: plan });
+  assert.match(html, /data-action="tier-retire-source"/, '给按钮');
+  assert.match(html, /只在账上（未实核）/, '证据只有账，就要写在行上');
+  assert.doesNotMatch(html, /源在，副本没实核/, '不再拿「副本没实核」当阻塞理由');
+  assert.doesNotMatch(html, /还没核 C: 上这份/, '源明明核到了，不能再说还没核源盘');
+});
+
 test('T34 原版退役的渲染：按钮字段齐全，hash 对不上不给按钮', () => {
   const html = retireHtml({
     redundancy: {
@@ -874,7 +954,7 @@ test('T34 原版退役的渲染：按钮字段齐全，hash 对不上不给按�
   assert.equal(retireHtml({ redundancy: { retire: [] } }), '', '没有可退役的就不渲染整块');
 });
 
-test('T34b 批量退役：两个以上可退役才出总按钮，只数能退的，灰行不算进去', () => {
+test('T34b 批量退役：按目录分组给入口，不再有一个「退役全部」的全量按钮', () => {
   const ready = (i, size) => ({
     fileKey: `vol:C/d${i}.apk`, name: `d${i}.apk`, rel: `d${i}.apk`, dir: '', dirLabel: 'C:',
     tier: 'Hot', letter: 'C', path: `C:\\codes\\AllBackup\\d${i}.apk`, absDir: 'C:\\codes\\AllBackup',
@@ -885,20 +965,36 @@ test('T34b 批量退役：两个以上可退役才出总按钮，只数能退的
     tier: 'Hot', letter: 'C', path: 'C:\\codes\\AllBackup\\x.apk', absDir: 'C:\\codes\\AllBackup',
     size: 999, hash: '', hashOk: false, sourceState: 'present', retirable: false,
   };
+  const dirs = [
+    { key: 'c:\\codes\\allbackup', dir: 'C:\\codes\\AllBackup', depth: 0, letter: 'C', total: 3, candidates: 3, retirable: 2, bytes: 3072, allRetirable: false },
+    { key: 'c:\\codes\\webdavcache', dir: 'C:\\codes\\WebDavCache', depth: 0, letter: 'C', total: 1, candidates: 1, retirable: 1, bytes: 512, allRetirable: true },
+  ];
   const html = retireHtml({
-    redundancy: { retire: [ready(1, 1024), ready(2, 2048), blocked], retireBytes: 3072 },
+    redundancy: { retire: [ready(1, 1024), ready(2, 2048), blocked], retireDirs: dirs, retireBytes: 3072 },
   });
-  assert.match(html, /data-action="tier-retire-ready"/, '可退役有两个以上就要有一键按钮');
-  assert.match(html, /data-count="2"/, '只数现在真能退的那几个，灰行不算');
-  assert.match(html, /data-size="3072"/, '体积也只算能退的那些');
-  assert.match(html, /退役全部可退役 · 2 个/);
-  assert.match(html, /另外 1 个点不了的不会被它碰/, '要写清灰行不受影响');
+  assert.doesNotMatch(html, /tier-retire-ready/, '全量按钮已经拆掉');
+  assert.doesNotMatch(html, /退役全部可退役/, '不再有「一键退完七八千个」这种入口');
+  assert.match(html, /data-action="tier-retire-scope"/, '批量入口按目录分组');
+  assert.match(html, /data-scope-dir="c:\\codes\\allbackup"/, '入口带的是目录范围');
+  assert.match(html, /data-files="2"/, '只数这一棵里现在真能退的');
+  assert.match(html, /data-total="3"/, '这一棵一共几个也要带上，好算跳过了多少');
+  assert.match(html, /退役「AllBackup」· 2 个/, '按钮上写清是哪一棵、几个');
+  assert.match(html, /退役「WebDavCache」· 1 个/, '别的目录各自一个入口');
+  assert.match(html, /退不了的 1 个不会被碰（1 个缺 hash）/, '要写清灰行不受影响，并说明卡在哪一头');
+  assert.match(html, /不提供一键全量/, '说明为什么没有全量按钮');
   assert.match(html, /data-action="tier-retire-source"/, '逐行按钮还在，不是被批量按钮替换掉');
 
   const single = retireHtml({
-    redundancy: { retire: [ready(1, 1024), blocked], retireBytes: 1024 },
+    redundancy: { retire: [ready(1, 1024), blocked], retireDirs: dirs.slice(0, 1), retireBytes: 1024 },
   });
-  assert.doesNotMatch(single, /tier-retire-ready/, '只剩一个能退时不必给总按钮');
+  assert.ok(!single.includes('tier-bulk'), '只剩一个能退时不给批量入口（目录行上的整棵按钮不算）');
+
+  // 只有一棵树里有可退的：那句「只列最多的 N 棵」就别硬说，直接讲只有这一棵。
+  const oneTree = retireHtml({
+    redundancy: { retire: [ready(1, 1024), ready(2, 2048)], retireDirs: dirs.slice(0, 1), retireBytes: 3072 },
+  });
+  assert.match(oneTree, /只有这一棵树里有可退的/, '单棵树时别写「只列最多的 1 棵」');
+  assert.doesNotMatch(oneTree, /只列可退最多的/, '没有更多树可选时不提截断');
 });
 
 // 目录级退役的公共夹具：一棵 `C:\Users\vivia\Docs` 下的树，每个文件两份 Archive（异地）。
@@ -996,6 +1092,13 @@ test('T36 目录级退役的渲染：目录行给整棵按钮，文件行挂在�
   assert.ok(html.includes('data-parent-key="c:\\users\\vivia\\docs\\2019"'), '子目录里的文件挂到子目录');
   assert.ok(html.includes('data-action="tier-retire-source"'), '文件行仍保留逐份退役');
   assert.match(html, /data-dir-key="c:\\users\\vivia\\docs\\2019"/, '子目录也要能折叠');
+  // 折叠是按「祖先这一路有没有折着」算的（tier-dom.js 的 syncDirRows 靠 data-parent-key 往上爬）。
+  // 目录行少了这个属性，折起父目录只藏住直属文件行，子目录还留在页面上——树就缩不起来。
+  assert.match(html, /<tr class="tier-dir-row tier-dir-root" data-dir-key="c:\\users\\vivia\\docs" data-parent-key="">/,
+    '根目录行没有上级，父键留空');
+  assert.match(html, /<tr class="tier-dir-row" data-dir-key="c:\\users\\vivia\\docs\\2019" data-parent-key="c:\\users\\vivia\\docs">/,
+    '子目录行要认得父目录，父目录折起来时它跟着藏');
+
 
   const partial = retireHtml({
     redundancy: {
@@ -1024,4 +1127,224 @@ test('T36 目录级退役的渲染：目录行给整棵按钮，文件行挂在�
   assert.match(partial, /data-scope-dir="c:\\users\\vivia\\docs"/, '范围键是规范化后的绝对路径');
   assert.match(partial, /退役这层可退的 1 个/);
   assert.doesNotMatch(partial, /tier-retire-scope[^>]*data-action="tier-retire-dir"/, '两个入口不会同时挂在同一行');
+});
+
+test('T29 原版所在层 want=0、但要求层没凑够：不出退役行，但要指明卡在哪一层', () => {
+  const diff = diffOf({
+    copies: [{ tier: 'Archive', count: 2, offsite: true }],
+    placed: [
+      placedOfSource(),
+      { tier: 'Archive', diskId: 'vol:I', record: record('cp_i', 'vol:I', 'Archive/2026/vol_C/a.txt') },
+    ],
+  });
+  const plan = planRedundancy({ diffs: [diff], existence: allPresent(diff), physicalKeyOf: phys });
+  assert.equal(plan.retire.length, 0, 'Archive 只有 1 份，够不上 2 份，原版不许撤');
+  assert.equal(plan.retireBlocked.length, 1, '但必须记进 blocked，不许静默消失');
+  const row = plan.retireBlocked[0];
+  assert.equal(row.reason, 'layers-not-met');
+  assert.deepEqual(row.unmet.map((miss) => [miss.tier, miss.want, miss.have]), [['Archive', 2, 1]]);
+  assert.equal(plan.retireBlockedByReason['layers-not-met'], 1);
+});
+
+test('T30 缺 hash 的 bundle 不判达标，但要说明「为什么没出现」', () => {
+  const diff = { ...diffOf({ copies: [{ tier: 'Archive', count: 1 }], placed: [placedOfSource()] }), status: 'insufficient' };
+  const plan = planRedundancy({ diffs: [diff], existence: allPresent(diff), physicalKeyOf: phys });
+  assert.equal(plan.retire.length, 0);
+  assert.equal(plan.retireBlocked[0].reason, 'bundle-incomplete-or-no-hash');
+});
+
+test('T31 原版本来就在需要它的层：只计数，不进 blocked', () => {
+  const diff = diffOf({ copies: [{ tier: 'Hot', count: 1 }, { tier: 'Cold', count: 1 }], placed: [placedOfSource()] });
+  const plan = planRedundancy({ diffs: [diff], existence: allPresent(diff), physicalKeyOf: phys });
+  assert.equal(plan.retire.length, 0);
+  assert.equal(plan.retireBlocked.length, 0, '正常文件的噪音不许灌进 blocked');
+  assert.equal(plan.retireSourceStays, 1);
+});
+
+test('T32 渲染：retire 为空但 blocked 非空，块不能整块消失', () => {
+  const html = retireHtml({
+    redundancy: {
+      retire: [],
+      retireDirs: [],
+      retireBytes: 0,
+      retireBlocked: [
+        { fileKey: 'k1', name: 'AllBackup.apk', rel: 'AllBackup.apk', reason: 'layers-not-met', tier: 'Hot', letter: 'C', unmet: [{ tier: 'Archive', want: 2, have: 1, offsite: true }], rulePath: ['alias:archive→use:rare', 'base:normal.rare'] },
+        { fileKey: 'k2', name: 'b.apk', rel: 'b.apk', reason: 'bundle-incomplete-or-no-hash', tier: 'Hot', size: 10 },
+      ],
+      retireBlockedByReason: { 'layers-not-met': 1, 'bundle-incomplete-or-no-hash': 1 },
+      retireSourceStays: 7,
+    },
+  });
+  assert.notEqual(html, '', '全是 blocked 时也要出块');
+  assert.match(html, /data-tier-block="retire"/);
+  assert.match(html, /0 个可退役/);
+  assert.match(html, /另有 2 个没进列表/);
+  assert.match(html, /要求层还没凑够/);
+  assert.match(html, /Archive 要 2 份、现 1 份（含异地）/);
+  assert.match(html, /缺 hash，没法判达标/);
+  assert.match(html, /另有 7 个原版本来就在需要它的那一层/);
+  assert.doesNotMatch(html, /tier-table/, '没有可退役行就不出空表');
+});
+
+test('T33 「没进列表」按目录收拢：目录行先出，文件行等点开才算', () => {
+  const diff = diffOf({
+    fileKey: 'vol:C/AllBackup/a.apk',
+    rel: 'a.apk',
+    copies: [{ tier: 'Archive', count: 2, offsite: true }],
+    placed: [placedOfSource()],
+    status: 'satisfied',
+  });
+  diff.spec.bundleId = 'vol:C/AllBackup';
+  diff.spec.sourcePath = 'C:\\Users\\vivia\\AllBackup\\a.apk';
+  const plan = planRedundancy({ diffs: [diff], existence: allPresent(diff), physicalKeyOf: phys });
+  assert.equal(plan.retire.length, 0);
+  assert.equal(plan.retireBlocked.length, 1);
+  assert.equal(plan.retireBlocked[0].absDir, 'C:\\Users\\vivia\\AllBackup', '文件行要带父目录，点开时按它筛');
+  assert.equal(plan.retireBlockedDirs.length, 1, '目录聚合只有这一条');
+  const dir = plan.retireBlockedDirs[0];
+  assert.equal(dir.key, 'b:c:\\users\\vivia\\allbackup');
+  assert.equal(dir.total, 1);
+  assert.equal(dir.byReason['layers-not-met'], 1);
+
+  const html = retireHtml({
+    redundancy: { retire: [], retireDirs: [], retireBytes: 0, retireBlocked: plan.retireBlocked, retireBlockedDirs: plan.retireBlockedDirs },
+  });
+  assert.match(html, /data-action="tier-retire-blocked-toggle"/, '目录行给可点开的折叠按钮');
+  assert.match(html, /data-blocked-dir="C:\\Users\\vivia\\AllBackup"/);
+  assert.match(html, /要求层没凑够 1/, '目录行写清原因分布');
+  assert.doesNotMatch(html, /a\.apk<\/td>/, '文件行不预先铺进 DOM');
+
+  const rowsHtml = retireBlockedFilesHtml(plan.retireBlocked, dir.key);
+  assert.match(rowsHtml, /data-parent-key="b:c:\\users\\vivia\\allbackup"/);
+  assert.match(rowsHtml, /a\.apk/);
+  assert.match(rowsHtml, /Archive 要 2 份、现 0 份（含异地）/);
+});
+
+test('T34 副本在账上、却没算进任何层：要说清「那两份在 D: F:，但没登记层」', () => {
+  const diff = diffOf({
+    fileKey: 'vol:C/pic/a.jpg',
+    rel: 'a.jpg',
+    copies: [{ tier: 'Archive', count: 2, offsite: true }],
+    placed: [placedOfSource()],
+  });
+  diff.spec.bundleId = 'vol:C/pic';
+  diff.spec.sourcePath = 'C:\\Users\\vivia\\pic\\a.jpg';
+  diff.offTier = [
+    { diskId: 'vol:D', letter: 'D', size: 100, record: record('cp_d', 'vol:D', 'Archive/2026/a.jpg') },
+    { diskId: 'vol:F', letter: 'F', size: 100, record: record('cp_f', 'vol:F', 'Archive/2026/a.jpg') },
+  ];
+  const letterOf = (id) => ({ 'vol:D': 'D', 'vol:F': 'F' })[id] || '';
+  const plan = planRedundancy({ diffs: [diff], existence: allPresent(diff), physicalKeyOf: phys, letterOf });
+  assert.equal(plan.retire.length, 0);
+  const row = plan.retireBlocked[0];
+  assert.equal(row.reason, 'layers-not-met');
+  assert.equal(row.offTierCopies, 2, '账上那两份副本要数出来');
+  assert.deepEqual(row.offTierDisks, ['D', 'F']);
+  assert.ok(row.tierState.some((state) => state.tier === 'Archive' && state.want === 2 && state.have === 0), 'Archive 要 2、现 0 必须在 tierState 里');
+
+  const html = retireBlockedFilesHtml([row], 'b:c:\\users\\vivia\\pic');
+  assert.match(html, /Archive 要 2 份、现 0 份（含异地）/);
+  assert.match(html, /另有 2 份副本记在 D:、F: 上，这几块盘没登记进任何层，所以不算份数/);
+});
+
+test('T34b 别的层已经有份数：tierState 要把「Cold 现 2 份」也写出来', () => {
+  const diff = diffOf({
+    fileKey: 'vol:C/pic/b.jpg',
+    rel: 'b.jpg',
+    copies: [{ tier: 'Archive', count: 2, offsite: true }],
+    placed: [
+      placedOfSource(),
+      { tier: 'Cold', diskId: 'vol:D', record: record('cp_d', 'vol:D', 'Cold/2026/b.jpg') },
+      { tier: 'Cold', diskId: 'vol:F', record: record('cp_f', 'vol:F', 'Cold/2026/b.jpg') },
+    ],
+  });
+  diff.spec.bundleId = 'vol:C/pic';
+  diff.spec.sourcePath = 'C:\\Users\\vivia\\pic\\b.jpg';
+  const plan = planRedundancy({ diffs: [diff], existence: allPresent(diff), physicalKeyOf: phys });
+  const row = plan.retireBlocked[0];
+  assert.equal(row.offTierCopies, 0, '这两份有层，不算层外');
+  const html = retireBlockedFilesHtml([row], 'b:c:\\users\\vivia\\pic');
+  assert.match(html, /Archive 要 2 份、现 0 份（含异地）/);
+  assert.match(html, /Cold 不要求、现 2 份/, '副本被算在 Cold 上，必须写出来');
+});
+
+// 盘离线读不到容量时，probeCopyExistence 一律返回 unknown——那不是「没有」，只是这回没核到。
+// 把它当 0 份，就会出现「明明有两份副本，退役区却说现 0 份」：份数必须先认出账上的实物。
+function offlineDiff() {
+  const diff = diffOf({
+    copies: [{ tier: 'Archive', count: 2, offsite: true }],
+    placed: [
+      placedOfSource(),
+      { tier: 'Archive', diskId: 'vol:G', record: record('cp_g', 'vol:G', 'Archive/2026/vol_C/a.txt') },
+      { tier: 'Archive', diskId: 'vol:D', record: record('cp_d', 'vol:D', 'Archive/2026/vol_C/a.txt') },
+    ],
+  });
+  diff.spec.hash = 'sha256:x';
+  diff.spec.sourcePath = 'C:\\Users\\vivia\\a.txt';
+  return diff;
+}
+
+test('T38 两份副本都在离线盘上：仍算凑够，候选照列，按账给按钮并标「只在账上」', () => {
+  const diff = offlineDiff();
+  const existence = new Map([['cp_g', 'unknown'], ['cp_d', 'unknown']]);
+  const letterOf = (diskId) => ({ 'vol:C': 'C', 'vol:D': 'D', 'vol:G': 'G' })[diskId] || '';
+  const plan = planRedundancy({
+    diffs: [diff],
+    existence,
+    sourceExistence: new Map([['vol:C/a.txt', 'present']]),
+    physicalKeyOf: phys,
+    letterOf,
+  });
+  assert.equal(plan.retire.length, 1, '凑够了就要进退役区，不能被 unknown 挡回「缺份数」');
+  const row = plan.retire[0];
+  assert.equal(row.hashOk, true);
+  assert.equal(row.retirable, true, '源实核 + 账上 hash 一致就给按钮（副本盘离线不再是门槛）');
+  assert.equal(row.copyLedgerOnly, true, '两份都只在账上，行上要说清');
+  assert.equal(row.reason, 'off-tier-source');
+  assert.equal(plan.droppableCopies, 0, 'unknown 不进可撤集合');
+  assert.equal(plan.retireBlocked.length, 0);
+});
+
+test('T39 只有一份在离线盘上：算 1 份并说清「其中 1 份盘上没核到」', () => {
+  const diff = diffOf({
+    copies: [{ tier: 'Archive', count: 2, offsite: true }],
+    placed: [
+      placedOfSource(),
+      { tier: 'Archive', diskId: 'vol:D', record: record('cp_d', 'vol:D', 'Archive/2026/vol_C/a.txt') },
+    ],
+  });
+  diff.spec.hash = 'sha256:x';
+  const plan = planRedundancy({
+    diffs: [diff],
+    existence: new Map([['cp_d', 'unknown']]),
+    physicalKeyOf: phys,
+  });
+  const row = plan.retireBlocked[0];
+  assert.equal(row.reason, 'layers-not-met', '还差 1 份，确实进不了退役');
+  const archive = row.tierState.find((state) => state.tier === 'Archive');
+  assert.equal(archive.have, 1, '账上那份要算进份数');
+  assert.equal(archive.unverified, 1);
+  assert.equal(archive.want, 2);
+  const html = retireBlockedFilesHtml([row], 'b:c:\\users\\vivia');
+  assert.match(html, /Archive 要 2 份、现 1 份（含异地）（其中 1 份盘上没核到）/);
+});
+
+test('T40 账上有、盘上确实没了（ghost）：不算份数', () => {
+  const diff = diffOf({
+    copies: [{ tier: 'Archive', count: 2, offsite: true }],
+    placed: [
+      placedOfSource(),
+      { tier: 'Archive', diskId: 'vol:D', record: record('cp_d', 'vol:D', 'Archive/2026/vol_C/a.txt') },
+    ],
+  });
+  diff.spec.hash = 'sha256:x';
+  const plan = planRedundancy({
+    diffs: [diff],
+    existence: new Map([['cp_d', 'ghost']]),
+    physicalKeyOf: phys,
+  });
+  assert.equal(plan.retire.length, 0);
+  const archive = plan.retireBlocked[0].tierState.find((state) => state.tier === 'Archive');
+  assert.equal(archive.have, 0, 'ghost 是「真的没了」，不能算份数');
+  assert.equal(archive.unverified, 0);
 });

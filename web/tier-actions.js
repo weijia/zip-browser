@@ -1027,30 +1027,180 @@ export function pickRetirable(rows, root = '') {
 }
 
 /**
+ * 整目录送回收站的判定（纯函数，不碰文件系统）。
+ *
+ * 输入是「刚现读的盘上内容」（`files` / `dirs`，绝对路径）和「这次要退的文件」（`retire`）。
+ * 一个目录能整棵送，条件是它下面**现在**每一个文件都在 `retire` 里；只要有一个不在
+ * （评估之后新进来的、本来就没副本的、被跳过没看的），这个目录连同它的所有祖先都不能整棵送——
+ * 整棵删会把它一起删掉。
+ *
+ * 只取最靠上的那几个：祖先已经整棵送了，就不必再单独列后代。
+ * 返回 `sweeps: [{ dir, files }]`（每个目录带它下面的文件）和 `keep`（还得逐个送的文件）。
+ * 空目录不在这里处理，仍交给 `/api/rmdir-empty`。
+ */
+export function planDirSweeps({ root, files = [], dirs = [], retire = [] } = {}) {
+  const norm = (value) => String(value || '').replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+  const rootKey = norm(root);
+  const list = Array.isArray(files) ? files.map(String) : [];
+  if (!rootKey) return { sweeps: [], keep: list };
+
+  const retireSet = new Set((Array.isArray(retire) ? retire : []).map(norm));
+  const dirByKey = new Map();
+  for (const dir of dirs) dirByKey.set(norm(dir), String(dir));
+  if (!dirByKey.has(rootKey)) dirByKey.set(rootKey, String(root));
+
+  // 从某个目录一路往上，收到 root（含 root）；不在 root 下面的目录直接不算。
+  const chainOf = (start) => {
+    const out = [];
+    let cur = String(start);
+    for (let guard = 0; cur && guard < 64; guard += 1) {
+      const key = norm(cur);
+      if (key !== rootKey && !key.startsWith(`${rootKey}\\`)) break;
+      out.push(cur);
+      if (key === rootKey) break;
+      const cut = cur.lastIndexOf('\\');
+      if (cut <= 0) break;
+      cur = cur.slice(0, cut);
+    }
+    return out;
+  };
+
+  const stats = new Map();
+  for (const file of list) {
+    const cut = file.lastIndexOf('\\');
+    const chain = cut > 0 ? chainOf(file.slice(0, cut)) : [];
+    if (!chain.length) continue;
+    const inRetire = retireSet.has(norm(file));
+    for (const dir of chain) {
+      const key = norm(dir);
+      if (!stats.has(key)) stats.set(key, { total: 0, covered: 0 });
+      const row = stats.get(key);
+      row.total += 1;
+      if (inRetire) row.covered += 1;
+    }
+  }
+
+  const covered = [...stats.entries()]
+    .filter(([, row]) => row.total > 0 && row.total === row.covered)
+    .map(([key]) => dirByKey.get(key) || key)
+    .sort((a, b) => a.split('\\').length - b.split('\\').length);
+
+  const picked = [];
+  for (const dir of covered) {
+    const key = norm(dir);
+    if (picked.some((hit) => key === norm(hit) || key.startsWith(`${norm(hit)}\\`))) continue;
+    picked.push(dir);
+  }
+
+  const under = (file, dirKey) => norm(file).startsWith(`${dirKey}\\`);
+  const sweeps = picked.map((dir) => ({ dir, files: list.filter((file) => under(file, norm(dir))) }));
+  const keep = list.filter((file) => !picked.some((dir) => under(file, norm(dir))));
+  return { sweeps, keep };
+}
+
+/**
  * 退役整棵目录：把子树里每个可退役的文件送进回收站，再把腾空的目录自底向上摘掉。
  *
  * 只在这棵树里**每个**文件都能退时按钮才出现（判定在 `planRedundancy` 的 `retireDirs`），
  * 所以这里不再挑三拣四：传进来的 `rows` 就是这棵树的全部文件。
  * 一组（同一父目录）失败就停在那组并报出来——不能把半个目录删掉还说成功。
  * 清目录复用 `/api/rmdir-empty`：服务端只认「刚被这次删除腾空的那棵树」，不是通用删目录口子。
+ *
+ * 整目录送：先 `/api/subtree` 现读一遍这棵树，`planDirSweeps` 只有「现在的每个文件都在
+ * 清单里」才把那个目录整个送进回收站（一次请求、可整棵还原），否则退回逐个文件。
+ * 读不到 / 看不全（软链、读不进的子目录、超过上限）一律不整棵送——不拿快照赌删除范围。
  */
-export async function runRetireDir({ dir, rows } = {}, { api, status } = {}) {
+export async function runRetireDir({ dir, rows } = {}, deps = {}) {
+  return runRetireTree({ root: String(dir || ''), rows, removeDirs: true, keepGoing: false }, deps);
+}
+
+/**
+ * 按范围退役（「退役这层可退的 N 个」）：删法和 `runRetireDir` 同一条路——
+ * 先现读子树、整棵都在清单里的目录整棵送，剩下的逐片送。
+ *
+ * 两处不同，都是这条路的语义决定的：
+ * 1. 不摘目录：子树里还有退不了的文件，摘了就把它们变成父目录没了的碎片；
+ * 2. 失败不打断：某一个目录失败只记下来，继续送后面的，最后汇总报。
+ */
+export async function runRetireScope({ root, rows } = {}, deps = {}) {
+  return runRetireTree({ root: String(root || ''), rows, removeDirs: false, keepGoing: true }, deps);
+}
+
+/**
+ * 退役一棵树的执行体：整棵优先、逐片兜底。
+ *
+ * `removeDirs` 决定删完要不要摘空壳目录；`keepGoing` 决定某一组失败是停下还是记账继续。
+ */
+export async function runRetireTree({ root: rootInput, rows, removeDirs = true, keepGoing = false } = {}, { api, status } = {}) {
   if (typeof api !== 'function') throw new Error('缺少 api 通道，无法执行');
-  const root = String(dir || '');
+  const root = String(rootInput || '');
   const list = (Array.isArray(rows) ? rows : []).filter((row) => row?.path && canRetireRow(row));
   if (!root || !list.length) throw new Error('这棵目录没有可退役的文件');
 
+  // 1) 现读这棵树，决定哪些目录可以整棵送。
+  //    根未必在本会话里打开过（退役页是评估出来的路径），先放行一次，`/api/subtree` 才读得到。
+  try {
+    await api('/api/fs/allow', { method: 'POST', body: JSON.stringify({ paths: [root] }) });
+  } catch {
+    // 放行失败照旧去读；读不到也只是退回逐个送，不影响正确性。
+  }
+  let plan = { sweeps: [], keep: [] };
+  try {
+    const scan = await api(`/api/subtree?path=${encodeURIComponent(root)}`);
+    if (scan?.exists && !scan.partial) {
+      const absOf = (rel) => (rel ? `${root}\\${String(rel).replace(/\//g, '\\')}` : root);
+      plan = planDirSweeps({
+        root,
+        files: (scan.files || []).map(absOf),
+        dirs: (scan.dirs || []).map(absOf),
+        retire: list.map((row) => String(row.path)),
+      });
+    }
+  } catch {
+    // 服务端没这个口子、或这棵树当前没放行：按老路子逐个送，不影响正确性。
+  }
+
+  const normPath = (value) => String(value || '').toLowerCase();
+  const sweptFiles = new Set();
+
+  // 2) 整棵目录直接进回收站；送不成的，那批文件留在 `rest` 里逐个送。
+  const swept = [];
+  for (const item of plan.sweeps) {
+    const parent = item.dir.slice(0, item.dir.lastIndexOf('\\'));
+    if (!parent) continue;
+    try {
+      await api('/api/fs/allow', { method: 'POST', body: JSON.stringify({ paths: [parent, item.dir] }) });
+      const trash = await api('/api/trash', { method: 'POST', body: JSON.stringify({ dir: parent, paths: [item.dir] }) });
+      const described = describeTrash(trash, [item.dir]);
+      if (!described.ok) throw new Error(described.message);
+      swept.push({ dir: item.dir, files: item.files.length });
+      for (const file of item.files) sweptFiles.add(normPath(file));
+    } catch {
+      // 有文件被占用、或整棵被拒：这一棵退回逐个送，不在这里判死。
+    }
+  }
+
+  const rest = list.filter((row) => !sweptFiles.has(normPath(row.path)));
+  const sweptCount = swept.reduce((sum, item) => sum + item.files, 0);
+
+  // 3) 剩下的逐个（同一父目录按 10 个一片）送。
   const groups = new Map();
-  for (const row of list) {
+  for (const row of rest) {
     const abs = String(row.path);
     const cut = abs.lastIndexOf('\\');
     if (cut <= 3) continue;
     const parent = abs.slice(0, cut);
     const k = parent.toLowerCase();
-    if (!groups.has(k)) groups.set(k, { dir: parent, paths: [] });
-    groups.get(k).paths.push(abs);
+    if (!groups.has(k)) groups.set(k, { dir: parent, paths: [], seen: new Set() });
+    const group = groups.get(k);
+    // 同一份文件可能在清单里出现多次（多个 bundle 记了同一条源路径）：
+    // 重复送会把「第二次 404」带进来，所以先按路径去重。
+    const pathKey = abs.toLowerCase();
+    if (group.seen.has(pathKey)) continue;
+    group.seen.add(pathKey);
+    group.paths.push(abs);
   }
-  if (!groups.size) throw new Error('这些文件没有可用的父目录');
+  if (rest.length && !groups.size) throw new Error('这些文件没有可用的父目录');
 
   // 组目录 → 这棵树的根：这一段链就是「这组删完之后可能要清的空壳」，
   // 随 trash 一起报备给服务端，`rmdir-empty` 才认它们；根以上一个都不碰。
@@ -1071,27 +1221,85 @@ export async function runRetireDir({ dir, rows } = {}, { api, status } = {}) {
   };
 
   const done = [];
+  const gone = [];
+  const failures = [];
   for (const group of groups.values()) {
     const rmdirDirs = chainToRoot(group.dir);
     await api('/api/fs/allow', { method: 'POST', body: JSON.stringify({ paths: [group.dir, ...group.paths] }) });
-    const trash = await api('/api/trash', { method: 'POST', body: JSON.stringify({ dir: group.dir, paths: group.paths, rmdirDirs }) });
-    const described = describeTrash(trash, group.paths);
-    if (!described.ok) {
-      const message = `退役整棵停在第 ${done.length + 1} 组（${group.dir}）：${described.message}`;
-      if (typeof status === 'function') status(message, true);
-      return { ok: false, message, trashed: done.reduce((sum, item) => sum + item.paths.length, 0), removed: 0 };
+    // 回收站接口一次最多收 10 项（服务端护栏，误勾选时把影响面压到最小）：
+    // 一个目录里常有好几十个文件，整组塞过去会被整片拒掉。这里按 10 个一片送。
+    //
+    // 清单是「评估那一刻」的快照，里面可能已经有文件被删过 / 挪走了。
+    // 服务端一遇到不存在的路径就整单 404（先全量校验，一个都不删），
+    // 那会让同一片里 9 个还在的文件也被挡住——所以把「文件不存在」的那一个
+    // 挑出来记成跳过，其余重试；跳过不是失败，它本来就已经不用退了。
+    const landedTotal = () => done.reduce((sum, item) => sum + item.landed, 0);
+    let landed = 0;
+    let pending = [...group.paths];
+    while (pending.length) {
+      const chunk = pending.slice(0, TRASH_BATCH_SIZE);
+      const sliceNo = Math.floor((group.paths.length - pending.length) / TRASH_BATCH_SIZE) + 1;
+      let described;
+      let missing = '';
+      try {
+        const trash = await api('/api/trash', { method: 'POST', body: JSON.stringify({ dir: group.dir, paths: chunk, rmdirDirs }) });
+        described = describeTrash(trash, chunk);
+      } catch (error) {
+        const text = error?.message || String(error);
+        const found = /文件不存在[：:]\s*(.+)$/.exec(text);
+        if (error?.status === 404 && found) missing = found[1].trim();
+        described = { ok: false, message: text, results: [] };
+      }
+      if (missing) {
+        const key = missing.toLowerCase();
+        const rest = pending.filter((path) => path.toLowerCase() !== key);
+        if (rest.length === pending.length) {
+          // 报了不存在的路径，却不在这一片里：换个理由重试没有意义，直接算失败。
+          missing = '';
+        } else {
+          gone.push(missing);
+          pending = rest;
+          continue;
+        }
+      }
+      const rows = Array.isArray(described.results) ? described.results : [];
+      const okRows = rows.filter((row) => row?.ok === true);
+      const goneRows = rows.filter((row) => row?.ok !== true && /文件不存在/.test(String(row?.error || '')));
+      landed += okRows.length;
+      if (!described.ok && okRows.length + goneRows.length !== chunk.length) {
+        const where = group.paths.length > TRASH_BATCH_SIZE ? `，第 ${sliceNo} 片` : '';
+        if (keepGoing) {
+          // 范围退役：这一片失败只记账，接着送后面的组——这条路要的是「能退的都退掉」，
+          // 一片失败不该把后面几十个能干的一起挡住。
+          failures.push(`${group.dir}${where}：${described.message}`);
+          break;
+        }
+        const message = `退役整棵停在第 ${done.length + 1} 组（${group.dir}${where}）：${described.message}`;
+        if (typeof status === 'function') status(message, true);
+        return { ok: false, message, trashed: landedTotal() + landed + sweptCount, skipped: gone.length, removed: 0, swept: swept.length };
+      }
+      if (goneRows.length) {
+        for (const row of goneRows) gone.push(String(row?.path || ''));
+      }
+      pending = pending.slice(chunk.length);
     }
-    done.push({ ...group, rmdirDirs });
+    done.push({ ...group, landed, rmdirDirs });
   }
 
   // 自底向上：从各组的父目录一路收到这棵树的根，根以上一个都不碰。
+  // 整棵送掉的目录也要把它的父目录链路带上——那一棵走了之后父目录可能就空了。
   const dirs = new Set();
   for (const group of done) {
     for (const item of group.rmdirDirs) dirs.add(item);
   }
+  for (const item of swept) {
+    const parent = item.dir.slice(0, item.dir.lastIndexOf('\\'));
+    for (const dir of chainToRoot(parent)) dirs.add(dir);
+  }
   const ordered = [...dirs].sort((a, b) => b.split('\\').length - a.split('\\').length);
   let removed = 0;
-  if (ordered.length) {
+  // 范围退役不摘目录：子树里还留着退不了的文件，摘了就是「父目录没了」的碎片。
+  if (removeDirs && ordered.length) {
     try {
       const out = await api('/api/rmdir-empty', { method: 'POST', body: JSON.stringify({ paths: ordered }) });
       removed = Array.isArray(out?.removed) ? out.removed.length : 0;
@@ -1100,10 +1308,17 @@ export async function runRetireDir({ dir, rows } = {}, { api, status } = {}) {
     }
   }
 
-  const total = done.reduce((sum, item) => sum + item.paths.length, 0);
-  const message = `已退役 ${root} 整棵 ${total} 个文件${removed ? `，顺手摘掉 ${removed} 个空目录` : ''}；归档层那几份没动`;
+  const total = done.reduce((sum, item) => sum + item.landed, 0) + sweptCount;
+  const skipped = gone.length;
+  const sweepNote = swept.length ? `，其中 ${swept.length} 个目录整棵进回收站` : '';
+  if (keepGoing) {
+    const message = `已退役 ${root} 里现在能退的 ${total} 个文件${sweepNote}${skipped ? `，另有 ${skipped} 个评估之后已经不在（跳过）` : ''}${failures.length ? `，${failures.length} 片失败（${failures[0]}）` : ''}；腾空的目录不摘（这棵树下还有退不了的），归档层那几份没动`;
+    if (typeof status === 'function') status(message, failures.length > 0);
+    return { ok: failures.length === 0, message, trashed: total, skipped, removed: 0, swept: swept.length, failed: failures.length };
+  }
+  const message = `已退役 ${root} 整棵 ${total} 个文件${sweepNote}${skipped ? `，另有 ${skipped} 个评估之后已经不在（跳过）` : ''}${removed ? `，顺手摘掉 ${removed} 个空目录` : ''}；归档层那几份没动`;
   if (typeof status === 'function') status(message);
-  return { ok: true, message, trashed: total, removed };
+  return { ok: true, message, trashed: total, skipped, removed, swept: swept.length };
 }
 
 /**

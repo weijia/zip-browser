@@ -6,8 +6,11 @@
 //
 // 分工：tier-model 负责算（纯函数），tier-view 负责拼 HTML（纯字符串），本文件只负责取数与挂载。
 
-import { getDataGroupFs, getConnectedFs, waitForDataGroupFs } from './manifest-sync.js';
+import { getDataGroupFs, getConnectedFs, waitForDataGroupFs, whenSyncIdle, whenMainThreadCalm } from './manifest-sync.js';
+import { nextConnectRefreshAction } from './connect-refresh-policy.js';
 import { listBundleYears, listBundles, readBundle } from './ufs-store.js';
+import { runWithLimit } from './sharded-store.js';
+import { groupSourceProbes, PROBE_CONCURRENCY, PROBE_TIMEOUT_MS } from './probe-plan.js';
 import { loadUfsVolumeStats } from './ufs-volume-stats.js';
 import { collectVolumeCopyStats } from './copies-volume-stats.js';
 import { readUfsTags } from './tags-sharded.js';
@@ -15,15 +18,16 @@ import { readNetDriveTags, readVolumeTags } from './tags-sharded.js';
 import { readCopyRecordsFromGroups, buildCopyIndex, deleteCopyShard, readCopyShardInventory, TIER_ROOT_DIRNAME } from './copy-store.js';
 import { readCopiesAll } from './copies-lookup.js';
 import { hostDisksCachedDoc, openHostDisksPanel } from './host-disks-panel.js';
-import { loadHostDisksDoc, volumeAliasesFor } from './host-disks-browser.js';
+import { loadHostDisksDoc, volumeAliasesFor, volumePath } from './host-disks-browser.js';
 import { loadLiveHostDisks } from './host-disks-live.js';
 import { loadStorageMeta, saveStorageMeta, parseTags } from './storage-meta-store.js';
 import { loadVolumeDiskMap, saveVolumeDiskMap } from './volume-disk-map-store.js';
-import { hostDisksPageModel, renderHostDisksPageHtml, hostDisksPageSidebar, diskAssignEntryOf, HOST_DISKS_FOLD_KEY, readFoldState, serializeFoldState, HOST_DISKS_PIN_KEY, readPinState, serializePinState, togglePin } from './host-disks-page.js';
+import { hostDisksPageModel, renderHostDisksPageHtml, hostDisksPageSidebar, diskAssignEntryOf, HOST_DISKS_FOLD_KEY, readFoldState, serializeFoldState, HOST_DISKS_PIN_KEY, readPinState, serializePinState, togglePin, diskBoardModel, renderDisksPageHtml, disksPageSidebar, readDisksViewMode, serializeDisksViewMode, HOST_DISKS_DISKS_VIEW_KEY } from './host-disks-page.js';
 import { createDeviceRegistryStore } from './device-registry-store.js';
 import { openVolumeMarkerDialog } from './volume-marker-view.js';
 import { collectMarkerUsage } from './volume-marker-usage.js';
-import { composeTierView, resolveNodeTags, fileKeyForNode, matrixModel, subtreeGroups, layoutModel, volumeAbsolutePath, tierOfDisk } from './tier-model.js';
+import { composeTierView, resolveNodeTags, matrixModel, subtreeGroups, layoutModel, volumeAbsolutePath, tierOfDisk, volumeHintsFromHostDisksDoc } from './tier-model.js';
+import { fileKeyFromSource } from './file-key.js';
 import {
   runCopyAction,
   runCopyGroup,
@@ -44,13 +48,14 @@ import {
   runDropCopy,
   runRetireSource,
   runRetireDir,
+  runRetireScope,
   pickRetirable,
   runDropDisk,
   runRebalanceDisk,
   runMigrateDir,
   runReconcileDisk,
 } from './tier-actions.js';
-import { renderTierHtml, tierSidebarHtml, tierBlocks, layoutHtml, renderConfigHtml, configBlocks, configSidebarHtml, esc, when, formatBytes, TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH } from './tier-view.js';
+import { renderTierHtml, tierSidebarHtml, tierBlocks, layoutHtml, renderConfigHtml, configBlocks, configSidebarHtml, esc, when, formatBytes, retireBlockedFilesHtml, retirePageHtml, retirePageBodyHtml, retireToolsSubHtml, TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH } from './tier-view.js';
 import { describeMove, describeMoves } from './tier-placement.js';
 import { recordedVolumesFromDoc, filterEditorOptions } from './tier-storage.js';
 import {
@@ -63,6 +68,13 @@ import {
 } from './tier-dom.js';
 
 const CONFIG_FALLBACKS = [TIER_CONFIG_PATH, TIER_CONFIG_LEGACY_PATH];
+
+/**
+ * 首屏时先挂这句话。两段核对都做完要把它摘掉——以前它永不消失，
+ * 于是「正在后台核对」和「根本核不动」在界面上长得一模一样。
+ */
+const PROBE_PENDING_NOTE = '副本 / 原版是否还在盘上，正在后台核对：核对完这两块会给按钮';
+
 
 let hooks = {};
 let cache = null;
@@ -110,6 +122,27 @@ let hostDisksFold = null;
 let hostDisksPin = null;
 // 「所有存储」的过滤：只影响看，留在模块里，切页回来还是刚才那个过滤。
 const hostDisksStoreFilter = { text: '', tag: '' };
+// 这一轮该往哪个页面画：'overview' 主机磁盘管理概览 / 'disks' 磁盘独立页。
+// 面板上的保存、钉住这些动作改完都只调 paintHostDisksPage，靠这个值决定画哪一张。
+let hostDisksPaintMode = 'overview';
+// 磁盘页的视角：盘带 / 列表（本机 localStorage）、只看本机 / 只看离线（本次会话）。
+let disksViewMode = null;
+const disksFilter = { local: false, offline: false };
+
+function disksViewModeState() {
+  if (!disksViewMode) {
+    let raw = '';
+    try { raw = localStorage.getItem(HOST_DISKS_DISKS_VIEW_KEY) || ''; } catch { raw = ''; }
+    disksViewMode = readDisksViewMode(raw);
+  }
+  return disksViewMode;
+}
+
+function rememberDisksViewMode(mode) {
+  disksViewMode = readDisksViewMode(mode);
+  try { localStorage.setItem(HOST_DISKS_DISKS_VIEW_KEY, serializeDisksViewMode(disksViewMode)); } catch { /* 存不了就只记在本次会话 */ }
+  return disksViewMode;
+}
 
 function hostDisksPinState() {
   if (!hostDisksPin) {
@@ -176,6 +209,9 @@ export function initTierDashboard(options = {}) {
   hooks = options;
   document.getElementById('tierBtn')?.addEventListener('click', () => {
     if (typeof hooks.navigate === 'function') hooks.navigate({ kind: 'tier', path: '/' });
+  });
+  document.getElementById('retireBtn')?.addEventListener('click', () => {
+    if (typeof hooks.navigate === 'function') hooks.navigate({ kind: 'retire', path: '/' });
   });
   // 折叠是 <details> 自己的事，不重绘整页；监听用捕获，因为 toggle 不冒泡。
   document.addEventListener('toggle', (event) => {
@@ -421,6 +457,46 @@ export function initTierDashboard(options = {}) {
       if (typeof hooks.navigate === 'function') hooks.navigate({ kind: 'hd', path: '' });
       return;
     }
+    // 磁盘这一层独立成页：从概览进去（路由 kind hd-disks）。
+    const openDisks = event.target?.closest?.('[data-action="hd-open-disks"]');
+    if (openDisks) {
+      event.preventDefault();
+      if (typeof hooks.navigate === 'function') hooks.navigate({ kind: 'hd-disks' });
+      return;
+    }
+    // 磁盘页的两种画法：盘带 / 列表。只换画法，不重读数据。
+    const disksView = event.target?.closest?.('[data-action="hd-disks-view"]');
+    if (disksView) {
+      event.preventDefault();
+      rememberDisksViewMode(disksView.dataset.mode || 'band');
+      if (hostDisksPageView) paintHostDisksPage(hostDisksPageView);
+      return;
+    }
+    // 只看本机 / 只看离线：筛的是已读到的卡，读数据那一步不动。
+    const disksFilterBtn = event.target?.closest?.('[data-action="hd-disks-filter"]');
+    if (disksFilterBtn) {
+      event.preventDefault();
+      const which = disksFilterBtn.dataset.filter === 'offline' ? 'offline' : 'local';
+      disksFilter[which] = !disksFilter[which];
+      if (hostDisksPageView) paintHostDisksPage(hostDisksPageView);
+      if (typeof hooks.status === 'function') {
+        const on = [disksFilter.local ? '只看本机' : '', disksFilter.offline ? '只看离线' : ''].filter(Boolean);
+        hooks.status(on.length ? `磁盘只显示：${on.join(' + ')}` : '磁盘显示全部盘');
+      }
+      return;
+    }
+    // 盘带上的段 / 卷表里的卷 ID：直接进那个卷的页。
+    const openVolume = event.target?.closest?.('[data-action="hdb-open-volume"]');
+    if (openVolume) {
+      event.preventDefault();
+      const id = openVolume.dataset.volumeId || '';
+      if (!id) {
+        if (typeof hooks.status === 'function') hooks.status('这一段没有卷 ID：记录里只有盘符，打不开卷页', true);
+        return;
+      }
+      if (typeof hooks.navigate === 'function') hooks.navigate({ kind: 'hd', path: volumePath(id) });
+      return;
+    }
     const panelOpen = event.target?.closest?.('[data-action="hd-open-panel"]');
     if (panelOpen) {
       event.preventDefault();
@@ -432,7 +508,9 @@ export function initTierDashboard(options = {}) {
     const hostDisksRefresh = event.target?.closest?.('[data-action="hd-page-refresh"]');
     if (hostDisksRefresh) {
       event.preventDefault();
-      renderHostDisksPage({ force: true }).catch((error) => {
+      // 两页共用同一次读取：刷新重跑当前这一页，不是永远刷概览。
+      const refreshPage = pageMode === 'hd-disks' ? renderDisksPage : renderHostDisksPage;
+      refreshPage({ force: true }).catch((error) => {
         if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
       });
       return;
@@ -460,6 +538,13 @@ export function initTierDashboard(options = {}) {
     if (dirToggle) {
       event.preventDefault();
       toggleDirRow(dirToggle);
+      return;
+    }
+    // 「没进列表」的目录：文件行不预先铺进 DOM，点开这一下才算、才插。
+    const blockedToggle = event.target?.closest?.('[data-action="tier-retire-blocked-toggle"]');
+    if (blockedToggle) {
+      event.preventDefault();
+      toggleBlockedDirRow(blockedToggle);
       return;
     }
     const dirAll = event.target?.closest?.('[data-action="tier-dir-all"]');
@@ -556,6 +641,34 @@ export function initTierDashboard(options = {}) {
       });
       return;
     }
+    // 退役明细搬到独立页了：摘要卡上的入口只做导航，取数与核对都还是这一套模块。
+    const openRetire = event.target?.closest?.('[data-action="tier-open-retire"]');
+    if (openRetire) {
+      event.preventDefault();
+      if (typeof hooks.navigate === 'function') hooks.navigate({ kind: 'retire', path: '/' });
+      return;
+    }
+    // 退役页回看板。
+    const openTier = event.target?.closest?.('[data-action="tier-open-tier"]');
+    if (openTier) {
+      event.preventDefault();
+      if (typeof hooks.navigate === 'function') hooks.navigate({ kind: 'tier', path: '/' });
+      return;
+    }
+    // 退役行 → UFS：这里只递坐标（bundleId + bundle 内相对路径），路径解析和副本账都在 UFS 树页做，
+    // 分层页不再自己扫一遍 UFS。
+    const openUfsButton = event.target?.closest?.('[data-action="tier-open-ufs"]');
+    if (openUfsButton) {
+      event.preventDefault();
+      const bundleId = openUfsButton.dataset.bundle || '';
+      const rel = openUfsButton.dataset.rel || '';
+      if (!bundleId) {
+        if (typeof hooks.status === 'function') hooks.status('这一行没有 bundle 信息，UFS 里定位不到', true);
+        return;
+      }
+      if (typeof hooks.navigate === 'function') hooks.navigate({ kind: 'ufs-bundle-open', id: bundleId, q: rel });
+      return;
+    }
     const retireDirButton = event.target?.closest?.('[data-action="tier-retire-dir"]');
     if (retireDirButton) {
       event.preventDefault();
@@ -564,18 +677,10 @@ export function initTierDashboard(options = {}) {
       });
       return;
     }
-    const retireReadyButton = event.target?.closest?.('[data-action="tier-retire-ready"]');
-    if (retireReadyButton) {
-      event.preventDefault();
-      runBulkRetireReady(retireReadyButton).catch((error) => {
-        if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
-      });
-      return;
-    }
     const retireScopeButton = event.target?.closest?.('[data-action="tier-retire-scope"]');
     if (retireScopeButton) {
       event.preventDefault();
-      runBulkRetireReady(retireScopeButton).catch((error) => {
+      runScopedRetire(retireScopeButton).catch((error) => {
         if (typeof hooks.status === 'function') hooks.status(error?.message || String(error), true);
       });
       return;
@@ -758,6 +863,31 @@ function toggleDirRow(button) {
 /** 折叠状态按路径记（详见 tier-dom.js）：规则一改行序全变，序号对不上，路径能对上。 */
 function syncDirRows(table) {
   applyDirRows(table, dirState);
+}
+
+/**
+ * 「没进列表」的目录行：第一次点开才把这一目录下的文件行算出来插进表里。
+ *
+ * 上千条 blocked 一次算完再铺进 DOM，既拖慢首屏也没人看得下去；目录行只有几十条，
+ * 先让人看见「哪几个目录、各卡在什么原因」，具体是哪些文件等他点。
+ */
+function toggleBlockedDirRow(button) {
+  const key = button.dataset.dirKey;
+  const dir = String(button.dataset.blockedDir || '');
+  const table = button.closest('table');
+  if (!key || !table) return;
+  const collapsed = button.dataset.collapsed === '1';
+  if (collapsed && button.dataset.loaded !== '1') {
+    const all = Array.isArray(cache?.redundancy?.retireBlocked) ? cache.redundancy.retireBlocked : [];
+    const want = dir.toLowerCase();
+    const rows = all.filter((row) => String(row.absDir || '').toLowerCase() === want);
+    const html = retireBlockedFilesHtml(rows, key);
+    const tr = button.closest('tr');
+    if (html && tr) tr.insertAdjacentHTML('afterend', html);
+    button.dataset.loaded = '1';
+  }
+  dirState.set(key, !collapsed);
+  syncDirRows(table);
 }
 
 /**
@@ -1231,7 +1361,7 @@ async function runSingleRetireDir(button) {
     return;
   }
   const files = Number(data.files) || rows.length;
-  if (!confirmDestructive(`退役 ${letter}: 上的整棵 ${dir}？\n\n这棵树里 ${files} 个文件分别送进回收站（可还原），腾空的目录一并摘掉；归档层的副本一份不动。`)) return;
+  if (!confirmDestructive(`退役 ${letter}: 上的整棵 ${dir}？\n\n这棵树里 ${files} 个文件送进回收站（可还原）；其中整棵都是要退的子目录，直接以目录为单位送进回收站，剩下的逐个送。归档层的副本一份不动。`)) return;
   button.dataset.running = '1';
   button.disabled = true;
   const label = button.textContent;
@@ -1247,87 +1377,60 @@ async function runSingleRetireDir(button) {
 }
 
 /**
- * 批量退役：把「现在真能退」的原版一次退完，灰行一律跳过。
+ * 按目录批量退役：只退这棵子树里「现在真能退」的原版，灰行一律跳过。
  *
- * 为什么需要它：目录行上的「退役整棵」要求子树里每个文件都能退，所以像
- * `AllBackup` 这种「一部分能退、一部分缺 hash / 源盘已没有」的树，整棵按钮根本不出，
- * 只能一行一行点。这里跨目录把所有 retirable 的行挑出来，逐个走同一套
- * `runRetireSource`（进回收站、可还原、不动归档层），中途某个失败只记下来，
- * 不打断后面的——顺序执行，串着来才不会把服务端打爆。
+ * 为什么按目录分批、不给一键全量：候选常在七八千个量级（一次几 GiB），
+ * 一次全送进回收站既没法核对，出问题也不好撤；入口只到「一棵子树」这个粒度，
+ * 由人自己决定先退哪一块。
  *
- * 带 `data-scope-dir` 的按钮（目录行上「退役这层可退的 N 个」）只退这棵子树里的：
+ * 删法交给 `runRetireScope`，和「退役整棵」同一条路：先现读子树，整棵都在清单里的
+ * 目录一次送进回收站，剩下的按 10 个一片送——不是一个文件一次请求。
+ * 某一组失败只记下来、不打断后面的。
+ *
  * 判定按目录边界走 `dirInSubtree`，`C:\apps` 不会把 `C:\apps2` 算进来。
  * 子树里还有退不了的留着，所以这条路**不摘目录**——摘了会留下父目录没了的碎片。
  *
  * 只提示一次确认；进度折成一行状态，不刷 N 条。
  */
-async function runBulkRetireReady(button) {
+async function runScopedRetire(button) {
   if (button.dataset.running === '1') return;
   const all = Array.isArray(cache?.redundancy?.retire) ? cache.redundancy.retire : [];
   const scopeDir = String(button.dataset.scopeDir || '').trim();
   const scopeLabel = String(button.dataset.dir || '').trim() || scopeDir;
   const scopeTotal = Number(button.dataset.total) || 0;
+  if (!scopeDir) {
+    if (typeof hooks.status === 'function') hooks.status('这个按钮没带上目录范围，刷新后再点', true);
+    return;
+  }
   // 口径与 retireHtml 里的 ready / tier-actions 的 canRetireRow 一致：只退带按钮的那些。
   const ready = pickRetirable(all, scopeDir);
   if (!ready.length) {
     if (typeof hooks.status === 'function') {
-      hooks.status(scopeDir ? `这棵目录里现在没有可退役的原版（刷新一下再看）` : '现在没有可退役的原版（刷新一下再看）', true);
+      hooks.status('这棵目录里现在没有可退役的原版（刷新一下再看）', true);
     }
     return;
   }
   const bytes = ready.reduce((sum, row) => sum + (Number(row.size) || 0), 0);
   const letters = [...new Set(ready.map((row) => String(row.letter).replace(/:$/, '').toUpperCase()))].sort().join(' / ');
-  const skipped = scopeDir
-    ? Math.max(0, (scopeTotal || ready.length) - ready.length)
-    : all.length - ready.length;
-  const head = scopeDir
-    ? `退役 ${scopeLabel} 这层可退的原版：${ready.length} 个文件 · ${formatBytes(bytes)}，在 ${letters}:。`
-    : `退役全部可退役的原版：${ready.length} 个文件 · ${formatBytes(bytes)}，分布在 ${letters}:。`;
-  const tail = scopeDir
-    ? `\n\n逐个送进回收站（可还原），归档层的副本一份不动、份数不变；这棵树下另有 ${skipped} 个现在退不了，不会被碰，所以腾空的目录也不摘；某一个失败只记下来，不打断后面的，最后汇总报给你。`
-    : `\n\n逐个送进回收站（可还原），归档层的副本一份不动、份数不变；${skipped ? `另有 ${skipped} 个现在点不了的不会被碰；` : ''}某一个失败只记下来，不打断后面的，最后汇总报给你。`;
+  const skipped = Math.max(0, (scopeTotal || ready.length) - ready.length);
+  const head = `退役 ${scopeLabel} 这层可退的原版：${ready.length} 个文件 · ${formatBytes(bytes)}，在 ${letters}:。`;
+  const tail = `\n\n送进回收站（可还原）：这棵树下整棵都是要退的子目录，直接以目录为单位整棵送；剩下的按 10 个一片送。归档层的副本一份不动、份数不变；这棵树下另有 ${skipped} 个现在退不了，不会被碰，所以腾空的目录也不摘；某一组失败只记下来，不打断后面的，最后汇总报给你。`;
   if (!confirmDestructive(head + tail)) return;
 
   button.dataset.running = '1';
   button.disabled = true;
   const label = button.textContent;
-  const failed = [];
-  let done = 0;
+  let result;
   try {
-    for (const row of ready) {
-      const item = {
-        fileKey: row.fileKey || '',
-        path: String(row.path || ''),
-        letter: String(row.letter || '').replace(/:$/, '').toUpperCase(),
-        size: Number(row.size) || 0,
-        hash: row.hash || '',
-        name: row.name || '',
-      };
-      try {
-        const result = await runRetireSource({ item }, { api: hooks.api });
-        if (result?.ok !== true) failed.push({ name: item.name || item.path, message: result?.message || '失败' });
-      } catch (error) {
-        failed.push({ name: item.name || item.path, message: error?.message || String(error) });
-      }
-      done += 1;
-      if (typeof hooks.status === 'function' && (done % 5 === 0 || done === ready.length)) {
-        hooks.status(`退役中 ${done}/${ready.length} · 失败 ${failed.length}`);
-      }
-      button.textContent = `退役中 ${done}/${ready.length}…`;
-    }
+    result = await runRetireScope({ root: scopeDir, rows: ready }, { api: hooks.api, status: hooks.status });
   } finally {
     button.dataset.running = '';
     button.disabled = false;
     button.textContent = label;
   }
 
-  const okCount = done - failed.length;
-  const where = scopeDir ? `（${scopeLabel}）` : '';
-  const message = failed.length
-    ? `已退役 ${okCount}/${ready.length} 个${where}，${failed.length} 个失败（例：${failed[0].name} — ${failed[0].message}）`
-    : `已退役 ${ready.length} 个原版${where}（${formatBytes(bytes)}），归档层副本没动`;
-  if (typeof hooks.status === 'function') hooks.status(message, failed.length > 0);
-  await refreshInPlace({ rereadFacts: true, message, bad: failed.length > 0 });
+  const message = result?.message || `已退役 ${scopeLabel} 里能退的原版`;
+  await refreshInPlace({ rereadFacts: true, message, bad: result?.ok === false });
 }
 
 async function runSingleDropCopy(button) {
@@ -1849,12 +1952,18 @@ async function readRawConfigBestEffort(degraded = []) {
  * 盘没挂载、目录读不到、条目对不上大小，一律 `unknown`——绝不把「读不到」当成「文件没了」，
  * 那会让冗余判断去删一份其实还在的副本。
  */
-async function probeCopyExistence(records, hostInfo, { maxDirs = 300 } = {}) {
+async function probeCopyExistence(records, hostInfo, { maxDirs = 300, degraded = null } = {}) {
   const existence = new Map();
   const letterByVolume = new Map();
   for (const [letter, volumeId] of Object.entries(hostInfo?.volumes || {})) {
     if (volumeId) letterByVolume.set(String(volumeId).replace(/^vol:/i, '').toLowerCase(), letter);
   }
+  // 盘不在就别去 list：读不到容量的卷（没插上 / 没就绪 / 盘符是残留）上面那些副本
+  // 一律「不知道」，一次 `/api/list` 都不发——那几百次必然失败的请求只会拖慢首屏，
+  // 换不来任何信息。没有容量数据可参照时退回老做法（照常核），不误伤。
+  const usage = hostInfo?.volumeUsage && typeof hostInfo.volumeUsage === 'object' ? hostInfo.volumeUsage : null;
+  const usageKnown = Boolean(usage && Object.keys(usage).length > 0);
+  const skipped = new Set();
   const groups = new Map();
   const roots = new Set();
   for (const record of records) {
@@ -1872,6 +1981,11 @@ async function probeCopyExistence(records, hostInfo, { maxDirs = 300 } = {}) {
       else existence.set(record.id, 'unknown');
       continue;
     }
+    if (usageKnown && !usage[letter]) {
+      skipped.add(letter);
+      existence.set(record.id, 'unknown');
+      continue;
+    }
     const abs = `${letter}:\\${TIER_ROOT_DIRNAME}\\${String(record.remotePath).replace(/\//g, '\\')}`;
     const cut = abs.lastIndexOf('\\');
     const dir = cut > 3 ? abs.slice(0, cut) : abs;
@@ -1879,6 +1993,9 @@ async function probeCopyExistence(records, hostInfo, { maxDirs = 300 } = {}) {
     if (!groups.has(key)) groups.set(key, { dir, items: [] });
     groups.get(key).items.push({ id: record.id, name: abs.slice(cut + 1), size: record.size });
     roots.add(`${letter}:\\${TIER_ROOT_DIRNAME}`);
+  }
+  if (skipped.size && Array.isArray(degraded)) {
+    degraded.push(`这些盘这次没读到容量（多半没插上 / 没就绪）：${[...skipped].sort().map((letter) => `${letter}:`).join('、')}——它们上面的副本没有核，一律按「不知道」处理`);
   }
   if (!groups.size) return existence;
   try {
@@ -1888,14 +2005,18 @@ async function probeCopyExistence(records, hostInfo, { maxDirs = 300 } = {}) {
   }
   const dirs = [...groups.values()].slice(0, maxDirs);
   const listing = new Map();
-  await Promise.allSettled(dirs.map(async (group) => {
+  // 同源核对一样：有限并发 + 单次超时。17,226 条副本记录摊出来的目录一次全打出去，
+  // 只要有一条不返回，这一段就永远不结束——退役按钮也跟着永远不出现。
+  await runWithLimit(dirs, async (group) => {
     try {
-      const res = await hooks.api(`/api/list?path=${encodeURIComponent(group.dir)}`);
+      const res = await hooks.api(`/api/list?path=${encodeURIComponent(group.dir)}`, {
+        signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+      });
       listing.set(group.dir.toLowerCase(), Array.isArray(res?.items) ? res.items : null);
     } catch {
       listing.set(group.dir.toLowerCase(), null);
     }
-  }));
+  }, PROBE_CONCURRENCY);
   for (const group of dirs) {
     const items = listing.get(group.dir.toLowerCase());
     for (const item of group.items) {
@@ -1926,39 +2047,30 @@ async function probeCopyExistence(records, hostInfo, { maxDirs = 300 } = {}) {
  * 而且真需要判断的只有「要求层已达标、原版落在规则不要的层」这一小撮。
  * 按父目录分组、一个目录只 list 一次；读不到一律 unknown，绝不当成「文件没了」。
  */
-async function probeSourceExistence(rows, { maxDirs = 300 } = {}) {
+async function probeSourceExistence(rows, { maxDirs = Infinity, phase = '' } = {}) {
   const existence = new Map();
-  const groups = new Map();
-  for (const row of Array.isArray(rows) ? rows : []) {
-    const key = String(row?.fileKey || '');
-    if (!key) continue;
-    const abs = String(row?.path || '');
-    const cut = abs.lastIndexOf('\\');
-    if (!abs || cut <= 2) {
-      existence.set(key, 'unknown');
-      continue;
-    }
-    const dir = abs.slice(0, cut);
-    const groupKey = dir.toLowerCase();
-    if (!groups.has(groupKey)) groups.set(groupKey, { dir, items: [] });
-    groups.get(groupKey).items.push({ id: key, name: abs.slice(cut + 1), size: row.size });
-  }
-  if (!groups.size) return existence;
-  const dirs = [...groups.values()].slice(0, maxDirs);
+  const { dirs, unprobeable } = groupSourceProbes(rows, { maxDirs });
+  // 切不出父目录的（`C:\`、空路径）核不了，按「不知道」；不能当成「没了」。
+  for (const key of unprobeable) existence.set(key, 'unknown');
+  if (!dirs.length) return existence;
   try {
     await hooks.api('/api/fs/allow', { method: 'POST', body: JSON.stringify({ paths: dirs.map((group) => group.dir) }) });
   } catch {
     // 放行失败下面会逐目录报错，全部落 unknown，不动任何判断。
   }
   const listing = new Map();
-  await Promise.allSettled(dirs.map(async (group) => {
+  // 有限并发 + 单次超时：任何一个目录挂住，也只是这一条变 unknown，
+  // 不会让整段核对永不返回（那样退役按钮就永远是「还没核」）。
+  await runWithLimit(dirs, async (group) => {
     try {
-      const res = await hooks.api(`/api/list?path=${encodeURIComponent(group.dir)}`);
+      const res = await hooks.api(`/api/list?path=${encodeURIComponent(group.dir)}`, {
+        signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+      });
       listing.set(group.dir.toLowerCase(), Array.isArray(res?.items) ? res.items : null);
     } catch {
       listing.set(group.dir.toLowerCase(), null);
     }
-  }));
+  }, PROBE_CONCURRENCY);
   for (const group of dirs) {
     const items = listing.get(group.dir.toLowerCase());
     for (const item of group.items) {
@@ -1975,6 +2087,17 @@ async function probeSourceExistence(rows, { maxDirs = 300 } = {}) {
       existence.set(item.id, sizeOk ? 'present' : 'unknown');
     }
   }
+  // 这一轮到底探了多少、几种结论各多少：没有这行，出了「全都还没核」只能靠猜。
+  const tally = { present: 0, ghost: 0, unknown: 0 };
+  for (const value of existence.values()) tally[value] = (tally[value] || 0) + 1;
+  note('zb:tier:source-probe', {
+    phase,
+    rows: Array.isArray(rows) ? rows.length : 0,
+    dirs: dirs.length,
+    unprobeable: unprobeable.length,
+    failedDirs: dirs.filter((group) => listing.get(group.dir.toLowerCase()) === null).length,
+    ...tally,
+  });
   return existence;
 }
 
@@ -1987,6 +2110,40 @@ async function probeSourceExistence(rows, { maxDirs = 300 } = {}) {
  * 而且第一次评估之后不会再自己重算。这里按 4/4/8/12/16 秒多等几轮，
  * 一旦就绪立刻往下走；实在等不到才降级（届时的告警会说是「未就绪」而不是「没有配置」）。
  */
+/**
+ * ufs 扫描的并发窗口。
+ *
+ * 每个 bundle = 一次整份读 + 一次 tags 读；串行 116 份在冷路径上要一百多秒。
+ * 取 4 而不是 6：tags 读自己还会走分片 store（内部也是 6 并发），两层相乘会同时
+ * 打出 24 个请求，本地 IndexedDB 上反而更慢。
+ */
+const UFS_READ_LIMIT = 4;
+
+/**
+ * 计时探针：只打 `performance.mark`，不改任何行为。
+ *
+ * 用途：页面到底把时间花在哪一段（等数据组 / 扫 ufs / 读副本 / 取主机信息），
+ * 只有分段 mark 能回答；在控制台或工具里读
+ * `performance.getEntriesByName('zb:tier:…')` 即可。
+ * 计时 API 不可用时静默跳过，不影响主流程。
+ */
+function mark(name) {
+  try {
+    performance.mark(name);
+  } catch {
+    /* 计时不可用（极老环境）时忽略 */
+  }
+}
+
+/** 带明细的探针：detail 会挂在 `performance.getEntriesByName(name)[0].detail`。 */
+function note(name, detail) {
+  try {
+    performance.mark(name, { detail });
+  } catch {
+    /* 同上 */
+  }
+}
+
 async function waitDataGroupReady({ totalMs = 44000 } = {}) {
   const ready = () => Boolean(getConnectedFs()?.fp && getDataGroupFs());
   if (ready()) return true;
@@ -1999,11 +2156,13 @@ async function waitDataGroupReady({ totalMs = 44000 } = {}) {
   return ready();
 }
 
-async function loadSnapshot({ configOverride = null } = {}) {
+async function loadSnapshot({ configOverride = null, probes = true } = {}) {
   const degraded = [];
+  mark('zb:tier:load-start');
   // 与「分层配置」「主机磁盘」两页对齐：刚打开时数据组可能还在连，不等够就会
   // 把「还没连上」画成「缺配置」，整份视图（含冗余/退役）都按空数据算出来。
   await waitDataGroupReady();
+  mark('zb:tier:group-ready');
   const connected = getConnectedFs();
   const fs = getDataGroupFs();
 
@@ -2019,28 +2178,52 @@ async function loadSnapshot({ configOverride = null } = {}) {
 
   const files = [];
   const bundles = [];
+  let yearCount = 0;
+  let bundleCount = 0;
+  // 分段计时：只统计，不改流程。用来回答「ufs 这段到底耗在哪一步」。
+  const ufsCost = { listYears: 0, listBundles: 0, readHead: 0, readBundle: 0, readTags: 0 };
+  const lap = (key, t0) => {
+    ufsCost[key] += Date.now() - t0;
+  };
   if (!fs) {
     degraded.push('数据同步组文件系统未就绪，读不到 ufs 快照');
   } else {
     try {
-      for (const row of await listBundleYears(fs)) {
-        const listed = await listBundles(fs, row.year);
-        for (const bundle of listed.bundles || []) {
-          const read = await readBundle(fs, bundle.bundlePath).catch(() => null);
-          if (!read?.meta) {
-            degraded.push(`bundle 读不出来：${bundle.bundlePath || bundle.id}`);
-            continue;
+      let t = Date.now();
+      const years = await listBundleYears(fs);
+      lap('listYears', t);
+      for (const row of years) {
+        yearCount += 1;
+        t = Date.now();
+        // `full: true`：整份只读一遍就同时拿到 meta 与 nodes，不再「先读头、再整读」。
+        const listed = await listBundles(fs, row.year, { full: true });
+        lap('listBundles', t);
+        // 一个 bundle 一次读 + 一次 tags 读，串行跑 116 份是两位数分钟级的来源。
+        // 用固定窗口并发（与 copies 分片读同一个实现），结果按 bundle 顺序摊平，
+        // 保证 files/bundles 的输出顺序与串行版一致。
+        const perBundle = await runWithLimit(listed.bundles || [], async (bundle) => {
+          let read = null;
+          if (Array.isArray(bundle.nodes)) {
+            read = { meta: bundle, nodes: bundle.nodes };
+          } else {
+            const started = Date.now();
+            read = await readBundle(fs, bundle.bundlePath).catch(() => null);
+            lap('readBundle', started);
           }
+          if (!read?.meta) return null;
+          const tagsStarted = Date.now();
           const tags = connected?.fp ? await readUfsTags(connected, read.meta.id).catch(() => new Map()) : new Map();
+          lap('readTags', tagsStarted);
+          const rows = [];
           let count = 0;
           for (const node of read.nodes || []) {
             if (node?.type !== 'file') continue;
             count += 1;
             const rel = String(node.rel || '');
-            const fileKey = fileKeyForNode(read.meta, rel);
+            const fileKey = fileKeyFromSource(read.meta?.source || {}, rel);
             if (!fileKey) continue;
             const hash = String(node.hash || '');
-            files.push({
+            rows.push({
               fileKey,
               name: rel.split('/').pop() || rel,
               size: Number(node.size) || 0,
@@ -2056,7 +2239,20 @@ async function loadSnapshot({ configOverride = null } = {}) {
               tags: resolveNodeTags(rel, tags),
             });
           }
-          bundles.push({ id: read.meta.id, files: count, partial: read.meta?.summary?.partial === true });
+          return {
+            rows,
+            bundle: { id: read.meta.id, files: count, partial: read.meta?.summary?.partial === true },
+          };
+        }, UFS_READ_LIMIT);
+        for (const entry of perBundle) {
+          if (!entry) {
+            bundleCount += 1;
+            degraded.push('bundle 读不出来（已跳过）');
+            continue;
+          }
+          bundleCount += 1;
+          for (const row of entry.rows) files.push(row);
+          bundles.push(entry.bundle);
         }
       }
     } catch (error) {
@@ -2064,6 +2260,8 @@ async function loadSnapshot({ configOverride = null } = {}) {
     }
   }
 
+  note('zb:tier:ufs-detail', { years: yearCount, bundles: bundleCount, files: files.length, cost: ufsCost });
+  mark('zb:tier:ufs-done');
   let copyIndex = null;
   let shards = null;
   // 完全没连上数据组时保持 null（视图会显示「副本事实缺失」），
@@ -2083,14 +2281,21 @@ async function loadSnapshot({ configOverride = null } = {}) {
     } catch (error) {
       degraded.push(`读副本记录失败：${error?.message || error}`);
     }
+    mark('zb:tier:copies-records-done');
     // 分片清单：只用来指出「整片都被后来的一片取代」的旧账，不参与份数计算。
     try {
       shards = await readCopyShardInventory(connected);
     } catch (error) {
       degraded.push(`读账分片清单失败：${error?.message || error}（旧账清理这一块先不显示）`);
     }
+    mark('zb:tier:copies-shards-done');
   }
 
+  note('zb:tier:copies-detail', {
+    records: copyIndex?.byId instanceof Map ? copyIndex.byId.size : null,
+    sources: Array.isArray(copyIndex?.sources) ? copyIndex.sources.length : null,
+  });
+  mark('zb:tier:copies-done');
   let hostInfo = null;
   let netDrives = [];
   if (typeof hooks.api === 'function') {
@@ -2146,14 +2351,24 @@ async function loadSnapshot({ configOverride = null } = {}) {
 
   lastHostInfo = hostInfo;
   lastRawConfig = rawConfig;
+  // 「核对状态」里那些卷号要能说清是哪块盘：没挂上来的盘 hostInfo 里没有盘符，
+  // 但主机磁盘归并文档里还留着上一次遥测看到的盘符 / 主机 / SN。读不到就是 null，
+  // 渲染层只出按钮、不补信息，绝不按卷号猜。
+  let hintsOfVolumes = null;
+  try {
+    const hostDisks = await loadHostDisksDoc();
+    hintsOfVolumes = volumeHintsFromHostDisksDoc(hostDisks?.doc) || null;
+  } catch {
+    hintsOfVolumes = null;
+  }
   // 落点结构最后读：它依赖 hostInfo 的「卷 → 盘符」才知道每块层盘的根路径。
   const layouts = await loadTierLayouts({ rawConfig, hostInfo });
   degraded.push(...layouts.degraded);
   // 冗余副本要先知道「这一份到底还在不在盘上」，否则账上多一份就会去撤一份真的。
   let redundancyExistence = null;
-  if (copyIndex?.byId instanceof Map) {
+  if (probes && copyIndex?.byId instanceof Map) {
     try {
-      redundancyExistence = await probeCopyExistence([...copyIndex.byId.values()], hostInfo);
+      redundancyExistence = await probeCopyExistence([...copyIndex.byId.values()], hostInfo, { degraded });
     } catch (error) {
       degraded.push(`核对副本是否还在盘上失败：${error?.message || error}（冗余判断只算账面，不给撤）`);
     }
@@ -2162,29 +2377,32 @@ async function loadSnapshot({ configOverride = null } = {}) {
   // 只核候选——先按账面算一遍，拿到「错层原版」那几条的源绝对路径，再去盘上逐个核；
   // 全部 800+ 文件的父目录都 list 一遍又慢又会把服务压住，真需要判断的只有这一小撮。
   let sourceExistence = null;
-  try {
-    const preview = buildView({ rawConfig, files, bundles, copyIndex, shards, hostInfo, netDrives, identity, degraded, layoutByLetter: layouts.byLetter, redundancyExistence, sourceExistence: null });
-    const candidates = preview.redundancy?.retire || [];
-    if (candidates.length) sourceExistence = await probeSourceExistence(candidates);
-  } catch (error) {
-    degraded.push(`核对原版是否还在源盘失败：${error?.message || error}（原版一律按未知处理，不给退役）`);
+  if (probes) {
+    try {
+      const preview = buildView({ rawConfig, files, bundles, copyIndex, shards, hostInfo, netDrives, identity, degraded, layoutByLetter: layouts.byLetter, redundancyExistence, sourceExistence: null });
+      const candidates = preview.redundancy?.retire || [];
+      if (candidates.length) sourceExistence = await probeSourceExistence(candidates, { phase: 'load' });
+    } catch (error) {
+      degraded.push(`核对原版是否还在源盘失败：${error?.message || error}（原版一律按未知处理，不给退役）`);
+    }
+  } else {
+    // 首屏不等这两轮逐目录 list：800+ 文件的账要走几百次 `/api/list`，
+    // 盘一多就是十几秒。页面先按「还没核过」画出来（口径就是「不给按钮」），
+    // 探完再回头补一次——见 `startBackgroundProbes`。
+    degraded.push(PROBE_PENDING_NOTE);
   }
-  return { rawConfig, files, bundles, copyIndex, shards, hostInfo, netDrives, identity, degraded, layoutByLetter: layouts.byLetter, redundancyExistence, sourceExistence };
+  return { rawConfig, files, bundles, copyIndex, shards, hostInfo, netDrives, identity, degraded, layoutByLetter: layouts.byLetter, redundancyExistence, sourceExistence, volumeHints: hintsOfVolumes, probesDone: probes };
 }
 
-export async function renderTierDashboard(options = {}) {
-  pageMode = 'tier';
-  const stage = document.getElementById('stage');
-  if (cache) {
-    paint(cache);
-    return;
-  }
-  if (stage) {
-    stage.innerHTML = `<div class="stage-tools tier-tools"><span class="tier-tools-title">分层存储</span><span class="tier-tools-sub">正在读取同步组…</span></div>
-      <div class="stage-scroll tier-scroll"><div class="tier-block"><p class="tier-note">正在读 ufs 快照、标签、副本记录与主机遥测。</p></div></div>`;
-  }
+/**
+ * 分层看板与「原版退役」页共用同一份事实：谁先打开谁读，另一页进来自动命中缓存。
+ *
+ * 退役页的数据跟看板完全一样（同一份快照、同一套探测），只是只画退役块；
+ * 单独拆出来是为了不让七八千行退役明细挤在分层页首屏里排版。
+ */
+async function ensureTierView(options = {}) {
   if (!loading) {
-    loading = loadSnapshot({ configOverride: options.rawConfig })
+    loading = loadSnapshot({ configOverride: options.rawConfig, probes: false })
       .then((snapshot) => {
         lastSnapshot = snapshot;
         return buildView(snapshot);
@@ -2197,7 +2415,175 @@ export async function renderTierDashboard(options = {}) {
         loading = null;
       });
   }
-  paint(await loading);
+  return loading;
+}
+
+export async function renderTierDashboard(options = {}) {
+  pageMode = 'tier';
+  mark('zb:tier:render-call');
+  const stage = document.getElementById('stage');
+  if (cache) {
+    paintPage(cache);
+    return;
+  }
+  if (stage) {
+    stage.innerHTML = `<div class="stage-tools tier-tools"><span class="tier-tools-title">分层存储</span><span class="tier-tools-sub">正在读取同步组…</span></div>
+      <div class="stage-scroll tier-scroll"><div class="tier-block"><p class="tier-note">正在读 ufs 快照、标签、副本记录与主机遥测。
+      数据同步组还没连上时，这里最多等 44 秒（连接慢通常是这个原因）；连上后自动往下走。
+      <b>副本 / 原版是否还在盘上</b>要逐个目录核，这几百次核对放到页面出来之后后台做——所以先看到的「不给按钮」是正常的，核完会自己补上。</p></div></div>`;
+  }
+  const view = await ensureTierView(options);
+  mark('zb:tier:view-done');
+  paintPage(view);
+  // 首屏画完了，这时才允许旧命名 `.x.version` 侧车迁移开工：它要逐目录
+  // stat 本地整棵树，而 StoreFS 的每次 stat 都是 readwrite 事务，放在首屏
+  // 之前会跟取数挤同一条提交通道（实测多花 1.4 s）。
+  startSidecarMigration();
+  // 逐目录核对副本与原版在不在盘上，是最慢的一段（几百次 `/api/list`）：
+  // 先让页面用「还没核过」的口径画出来，核对完再补一次，只换变了的块。
+  void startBackgroundProbes();
+  return view;
+}
+
+/**
+ * 「原版退役」独立页。
+ *
+ * 事实与看板同源（ensureTierView 命中同一份 cache），只画退役块；后台核对
+ * 完成后也只换这一块，不整页重画。侧栏沿用看板的分级摘要，用户能对照着看。
+ */
+export async function renderRetirePage(options = {}) {
+  pageMode = 'retire';
+  mark('zb:tier:render-call');
+  const stage = document.getElementById('stage');
+  if (cache) {
+    paintPage(cache);
+    void startBackgroundProbes();
+    return cache;
+  }
+  if (stage) {
+    stage.innerHTML = `<div class="stage-tools tier-tools"><span class="tier-tools-title">原版退役</span><span class="tier-tools-sub">正在读取同步组…</span></div>
+      <div class="stage-scroll tier-scroll"><div class="tier-block"><p class="tier-note">退役页和分层看板读的是同一份快照，所以从看板过来通常立刻就有内容；
+      第一次直接进这一页时，要先把 ufs 快照、标签、副本记录与主机遥测读一遍（数据组没连上最多等 44 秒）。
+      读完之后<b>原版是否还在盘上</b>还要逐个目录核，核完自己补上按钮。</p></div></div>`;
+  }
+  const view = await ensureTierView(options);
+  mark('zb:tier:view-done');
+  paintPage(view);
+  void startBackgroundProbes();
+  return view;
+}
+
+/** 让 zen-fs-config-ui 把挂起的旧命名侧车迁移摊到空闲时间上跑。 */
+function startSidecarMigration() {
+  const api = globalThis.ZenFSConfigUI
+    || (typeof window !== 'undefined' ? window.ZenFSConfigUI : null);
+  try {
+    const run = api?.startDeferredVersionMigration?.();
+    if (!run) return;
+    // 诊断用：迁移是后台活，跑没跑完、报了什么错，得能在控制台/探针里看见。
+    globalThis.__zbMigration = { started: true, steps: 0, finished: null, error: null };
+    run.done.then((r) => {
+      globalThis.__zbMigration = { started: true, steps: r.steps, finished: r.finished, error: null };
+    }).catch((err) => {
+      globalThis.__zbMigration = { started: true, steps: 0, finished: false, error: String(err && err.message || err) };
+    });
+  } catch (err) {
+    globalThis.__zbMigration = { started: false, error: String(err && err.message || err) };
+  }
+}
+
+/**
+ * 后台把「副本 / 原版在不在盘上」核一遍，补进快照后重画。
+ *
+ * 两段分开跑，各自完成各自补画：
+ * - 第一段只核原版（退役按钮等这一段）。以前它排在 1.7 万条副本核对后面，
+ *   副本那段一慢，退役区就永远是「还没核源盘」。
+ * - 第二段核副本（冗余副本能不能撤）。
+ * 两段都结束后摘掉首屏那句「正在后台核对」，不再让它冒充永远在跑。
+ */
+let probing = null;
+async function startBackgroundProbes() {
+  let snapshot = lastSnapshot;
+  if (probing || !snapshot || snapshot.probesDone) return;
+  if (!(snapshot.copyIndex?.byId instanceof Map)) return;
+
+  const publish = () => {
+    lastSnapshot = snapshot;
+    try {
+      cache = buildView(snapshot);
+    } catch (error) {
+      // 算不出来就别假装补画成功：把错写进探针，页面保持上一版。
+      note('zb:tier:publish', { stage: 'buildView', error: String(error?.message || error) });
+      throw error;
+    }
+    // 只换变了的块：整页重画会把滚动位置和刚点开的目录一起丢掉。
+    let patched = null;
+    try {
+      patched = patchCurrentPage(cache);
+    } catch (error) {
+      note('zb:tier:publish', { stage: 'patch', error: String(error?.message || error) });
+      patched = false;
+    }
+    // 补画的这一刻，「行上到底变成什么状态」要能查：不然后台核完没变，只能猜。
+    const states = {};
+    for (const row of cache?.redundancy?.retire || []) {
+      const key = String(row.sourceState || '-');
+      states[key] = (states[key] || 0) + 1;
+    }
+    note('zb:tier:publish', { stage: 'done', rows: (cache?.redundancy?.retire || []).length, states, patched, probesDone: snapshot.probesDone === true });
+    if (!patched) paint(cache);
+  };
+  // 注意别叫 `note`：那会和模块级「带明细的探针」重名，把回写降级提示的调用吞掉。
+  const addNote = (text) => {
+    snapshot = { ...snapshot, degraded: [...(snapshot.degraded || []).filter((line) => line !== text), text] };
+  };
+
+  probing = (async () => {
+    // 先等主线程安静：首屏刚过时同步高峰还在跑，这一串 list 挤在浏览器那 6 条连接
+    // 后面排队，排队时间照样算进单次超时——实测这样几乎全被掐成「还没核」。
+    try {
+      await whenMainThreadCalm({ calmMs: 1200, timeoutMs: 60000 });
+    } catch {
+      // 等不到就照常开跑，最坏也就是这一轮多点 unknown。
+    }
+
+    // 第一段：原版。候选取自账面（副本状态还没核也照样能算出错层的那一撮）。
+    try {
+      const preview = buildView({ ...snapshot, sourceExistence: null });
+      const candidates = preview.redundancy?.retire || [];
+      if (candidates.length) {
+        snapshot = { ...snapshot, sourceExistence: await probeSourceExistence(candidates, { phase: 'background' }) };
+        publish();
+      }
+    } catch {
+      snapshot = { ...snapshot, sourceExistence: null };
+      addNote('核对原版失败：这次没核成，原版那块仍按「不知道」显示');
+      publish();
+    }
+
+    // 第二段：副本。同样等主线程安静再打，理由同上。
+    try {
+      await whenMainThreadCalm({ calmMs: 1200, timeoutMs: 60000 });
+    } catch {
+      // 同上：等不到就照常跑。
+    }
+    try {
+      const notes = [];
+      const exists = await probeCopyExistence([...snapshot.copyIndex.byId.values()], snapshot.hostInfo, { degraded: notes });
+      snapshot = { ...snapshot, redundancyExistence: exists };
+      if (notes.length) snapshot = { ...snapshot, degraded: [...(snapshot.degraded || []), ...notes] };
+    } catch {
+      addNote('核对副本失败：这次没核成，副本那块仍按「不知道」显示');
+    }
+
+    // 收尾：两段都过了，那句「正在后台核对」就不该再挂着。
+    snapshot = {
+      ...snapshot,
+      degraded: (snapshot.degraded || []).filter((line) => line !== PROBE_PENDING_NOTE),
+      probesDone: true,
+    };
+    publish();
+  })().finally(() => { probing = null; });
 }
 
 /**
@@ -2209,6 +2595,8 @@ function debugDump(view) {
     if (!/[?&]dbg=1/.test(location.search)) return;
     const stage = document.getElementById('stage');
     if (!stage || !view) return;
+    // 补画会再调一次：旧的先摘掉，别让读的人拿到首屏那份（那时还没核过）。
+    document.getElementById('dbg-dump')?.remove();
     const index = lastSnapshot?.copyIndex;
     const hist = {};
     if (index?.byId instanceof Map) {
@@ -2223,6 +2611,11 @@ function debugDump(view) {
     for (const id of probe) tierOf[id] = tierOfDisk(id, cfg) || '(空)';
     const r = view.redundancy || {};
     const first = (r.retire || [])[0];
+    const reasons = {};
+    for (const row of (r.retire || [])) {
+      const key = String(row.reason || '-');
+      reasons[key] = (reasons[key] || 0) + 1;
+    }
     const dump = {
       byIdSize: index?.byId?.size ?? -1,
       records: Object.values(hist).reduce((a, b) => a + b, 0),
@@ -2237,6 +2630,9 @@ function debugDump(view) {
         droppableCopies: r.droppableCopies ?? null,
       },
       firstRetire: first ? { name: first.name, retirable: first.retirable, reason: first.reason } : null,
+      retireReasons: reasons,
+      // 副本「只在账上」的有多少：口径改成只认源实核 + 账上 hash 之后，这是唯一的证据差。
+      retireLedgerOnly: (r.retire || []).filter((row) => row.copyLedgerOnly === true).length,
       degraded: (view.degraded || []).slice(0, 12),
     };
     const pre = document.createElement('pre');
@@ -2625,6 +3021,12 @@ function rebuildHostDisksPage() {
 }
 
 function paintHostDisksPage(view) {
+  // 同一个 view 有两个画法：概览（所有块）与磁盘独立页（盘带 / 列表）。
+  // 保存标签、钉住这些动作只调这一个函数，靠 hostDisksPaintMode 决定画哪一张。
+  if (hostDisksPaintMode === 'disks') {
+    paintDisksPage(view);
+    return;
+  }
   const stage = document.getElementById('stage');
   if (!stage) return;
   const sidebar = document.getElementById('sidebar');
@@ -2635,6 +3037,21 @@ function paintHostDisksPage(view) {
   // 过滤是第一人称状态，重画后按原样再套一次，不然一保存标签就全放出来了。
   applyHostDisksStoreFilter();
   // 与看板/配置页同一条规矩：工具条 + 单个 .stage-scroll，必须进 list-mode 才有受限高度。
+  stage.classList.add('list-mode');
+}
+
+/** 磁盘独立页：盘带上没有折叠块，重画就是整页换一遍（盘带 / 列表两种画法都在 render 里选）。 */
+function paintDisksPage(view) {
+  const stage = document.getElementById('stage');
+  if (!stage) return;
+  const board = diskBoardModel(view, { localOnly: disksFilter.local, offlineOnly: disksFilter.offline });
+  const sidebar = document.getElementById('sidebar');
+  if (sidebar) sidebar.innerHTML = disksPageSidebar(board);
+  stage.innerHTML = renderDisksPageHtml(view, {
+    mode: disksViewModeState(),
+    localOnly: disksFilter.local,
+    offlineOnly: disksFilter.offline,
+  });
   stage.classList.add('list-mode');
 }
 
@@ -2679,6 +3096,7 @@ async function loadHostDisksSharedTags(doc, netDrives = []) {
  */
 export async function renderHostDisksPage({ force = false } = {}) {
   pageMode = 'host-disks';
+  hostDisksPaintMode = 'overview';
   const stage = document.getElementById('stage');
   const previous = hostDisksPageView;
   if (previous) paintHostDisksPage(previous);
@@ -2687,6 +3105,53 @@ export async function renderHostDisksPage({ force = false } = {}) {
       <div class="stage-scroll tier-scroll"><div class="tier-block"><p class="tier-note">打开这一页时直接读 RemoteStorage 上的设备上报（<span class="mono">ufs-nodes/</span>），现场归并显示，不写回数据组。</p></div></div>`;
     stage.classList.add('list-mode');
   }
+  const view = await loadHostDisksPageView({ force });
+  hostDisksPageView = view;
+  paintHostDisksPage(view);
+  if (typeof hooks.status === 'function') {
+    const netText = view.stats.netdrives ? ` / 网盘 ${view.stats.netdrives} 个` : '';
+    hooks.status(view.doc
+      ? `就绪 · 只读浏览（${view.stats.hosts} 主机 / ${view.stats.disks} 盘 / ${view.stats.volumes} 卷${netText}）`
+      : `没有读到主机磁盘记录${view.stats.netdrives ? `（网盘 ${view.stats.netdrives} 个仍可看）` : ''}`, !view.doc);
+  }
+}
+
+/**
+ * 磁盘独立页（`kind: 'hd-disks'`）：把「一块盘里有哪些卷、各占多少」画在盘上。
+ *
+ * 与概览页共用同一份事实（同一次读取、同一个 view），只是换一种画法：
+ * 读数据这件事没有第二套写法，改标签 / 钉住这些动作也只走同一条链。
+ */
+export async function renderDisksPage({ force = false } = {}) {
+  pageMode = 'hd-disks';
+  hostDisksPaintMode = 'disks';
+  const stage = document.getElementById('stage');
+  const previous = hostDisksPageView;
+  if (previous) paintHostDisksPage(previous);
+  if (!previous && stage) {
+    stage.innerHTML = `<div class="stage-tools tier-tools"><span class="tier-tools-title">磁盘</span><span class="tier-tools-sub">正在读设备上报…</span></div>
+      <div class="stage-scroll tier-scroll"><div class="tier-block"><p class="tier-note">这一页与「主机磁盘管理」共用同一次读取：盘来自 <span class="mono">ufs-nodes/</span> 的设备上报，卷来自清单与遥测。</p></div></div>`;
+    stage.classList.add('list-mode');
+  }
+  const view = await loadHostDisksPageView({ force });
+  hostDisksPageView = view;
+  paintHostDisksPage(view);
+  if (typeof hooks.status === 'function') {
+    const board = diskBoardModel(view, { localOnly: disksFilter.local, offlineOnly: disksFilter.offline });
+    const total = board.totals;
+    hooks.status(view.doc
+      ? `就绪 · 只读浏览（${total.disks} 块盘 / ${total.volumes} 卷${board.unassigned.length ? ` / ${board.unassigned.length} 个卷没归盘` : ''}）`
+      : `没有读到主机磁盘记录`, !view.doc);
+  }
+}
+
+/**
+ * 读一次主机磁盘页要用到的全部事实 → 一个 view。
+ *
+ * 概览页与磁盘页都走这里：同一次读取、同一份 view，两页只是画法不同。
+ * 读不到的东西只往 notes 里记一句，不让整页空白。
+ */
+async function loadHostDisksPageView({ force = false } = {}) {
   const notes = [];
   // 刚打开页面时组可能还在连：等够，别把「还没连上」显示成「没有记录」。
   await waitDataGroupReady();
@@ -2770,20 +3235,12 @@ export async function renderHostDisksPage({ force = false } = {}) {
     ufsStats,
     copyStats,
   };
-  const view = hostDisksPageModel({
+  return hostDisksPageModel({
     ...hostDisksModelInputs,
     storageMeta: hostDisksStorageMeta,
     diskMap: hostDisksDiskMap,
     pins: hostDisksPinState(),
   });
-  hostDisksPageView = view;
-  paintHostDisksPage(view);
-  if (typeof hooks.status === 'function') {
-    const netText = view.stats.netdrives ? ` / 网盘 ${view.stats.netdrives} 个` : '';
-    hooks.status(view.doc
-      ? `就绪 · 只读浏览（${view.stats.hosts} 主机 / ${view.stats.disks} 盘 / ${view.stats.volumes} 卷${netText}）`
-      : `没有读到主机磁盘记录${view.stats.netdrives ? `（网盘 ${view.stats.netdrives} 个仍可看）` : ''}`, !view.doc);
-  }
 }
 
 /** 用一份「事实 + 配置」算出整页视图。改规则时换掉配置、复用事实。 */
@@ -2803,6 +3260,62 @@ function buildView(snapshot) {
   // 分片清单只给「清旧账」用，不参与份数计算。
   view.shards = snapshot.shards || null;
   return view;
+}
+
+/** 按当前页面决定画哪一张：分层看板整页，退役页只画退役块。 */
+function paintPage(view) {
+  if (pageMode === 'retire') {
+    paintRetirePage(view);
+    return;
+  }
+  paint(view);
+}
+
+/**
+ * 退役页：工具栏 + 退役块 + 侧栏摘要。
+ *
+ * 这一页刻意不套 renderTierHtml——它不该顺带把告警、组树、队列那十几块
+ * 一起画出来（那正是当初拖慢首屏的部分）。
+ */
+function paintRetirePage(view) {
+  const stage = document.getElementById('stage');
+  if (!stage) return;
+  const sidebar = document.getElementById('sidebar');
+  if (sidebar) sidebar.innerHTML = tierSidebarHtml(view);
+  stage.innerHTML = retirePageHtml(view);
+  stage.classList.add('list-mode');
+  for (const table of stage.querySelectorAll('.tier-table')) syncDirRows(table);
+  debugDump(view);
+}
+
+/**
+ * 只换退役页里那一块：核对完补画时不能整页重来，否则滚动位置和刚展开的目录都会丢。
+ * 返回 false 表示页面上没有可替换的容器（还没画过），调用方退回整页 paint。
+ */
+function patchRetireStage(view) {
+  const stage = document.getElementById('stage');
+  const box = stage?.querySelector('#retireStage');
+  if (!box) return false;
+  box.innerHTML = retirePageBodyHtml(view);
+  for (const table of box.querySelectorAll('.tier-table')) syncDirRows(table);
+  // 工具栏那行的数字跟着正文一起换：补画前是「0 个可退」，不换会一直挂着那版。
+  const sub = stage.querySelector('.tier-tools-sub');
+  if (sub) sub.innerHTML = retireToolsSubHtml(view);
+  const sidebar = document.getElementById('sidebar');
+  if (sidebar) sidebar.innerHTML = tierSidebarHtml(view);
+  return true;
+}
+
+/** 别的页面接管了 stage：后台核对完成时不要往 stage 上补画别的页的内容。 */
+export function leaveTierPages() {
+  pageMode = 'other';
+}
+
+/** 补画时按当前页面选补画方式；别的页（配置 / 落点 / 主机盘）不参与补画。 */
+function patchCurrentPage(view, names = BLOCK_ORDER) {
+  if (pageMode === 'retire') return patchRetireStage(view);
+  if (pageMode === 'tier') return patchStage(view, names);
+  return true;
 }
 
 function paint(view) {
@@ -2898,8 +3411,8 @@ async function refreshInPlace({ config = null, message = '', bad = false, reread
   const view = buildView(snapshot);
   lastSnapshot = snapshot;
   cache = view;
-  if (!patchStage(view)) {
-    paint(view);
+  if (!patchCurrentPage(view)) {
+    paintPage(view);
   }
   if (message) {
     if (typeof hooks.status === 'function') hooks.status(message, bad === true);
@@ -2925,6 +3438,49 @@ export function clearTierPageMode() {
 // 主机页首屏可能已经按「还没 fs」画完，所以这里等它到了再整页重读一次。
 // 分层页同理：它整页都读自数据组，不重读就会一直停在「缺配置 / 同步组还没连上」——
 // 而「缺配置」看起来像真的没有配置，实际只是这一页画在连上之前。
+/**
+ * 连上远端之后补一次重读。
+ *
+ * 首屏是在「纯本地组」上画完的（那时 connected 还是 false），远端连好之后事实
+ * 确实要重读一次。但连上那一刻两头都在忙：我们这边的导出一启动，zen-fs-config
+ * 也立刻跑一轮镜像，gitee 客户端的大 JSON 处理会按住主线程 6 秒（实测一帧 6.1 s）。
+ * 这时候重读，每个 IndexedDB 请求都排在后面——实测 `listBundles(full)` 从 232 ms
+ * 涨到 10,838 ms、`readTags` 从 2.6 s 涨到 22.9 s，整页从 5.1 s 变 16 s。
+ *
+ * 所以两道闸：先等我们自己的引擎空闲，再等主线程安静一会儿。都超时也照读，
+ * 宁可慢一次也不把旧事实一直摆着。
+ */
+let connectRefresh = null;
+let connectRefreshAttempts = 0;
+let connectRefreshAt = 0;
+function refreshAfterConnect() {
+  if (connectRefresh) return connectRefresh;
+  const action = nextConnectRefreshAction({
+    viewConnected: cache?.connected === true,
+    attempts: connectRefreshAttempts,
+    sinceLastMs: connectRefreshAt ? Date.now() - connectRefreshAt : Number.POSITIVE_INFINITY,
+  });
+  if (action !== 'refresh') return null;
+  connectRefreshAttempts += 1;
+  connectRefreshAt = Date.now();
+  connectRefresh = (async () => {
+    try {
+      await whenSyncIdle({ timeoutMs: 180000 });
+      await whenMainThreadCalm({ calmMs: 1500, timeoutMs: 120000 });
+      if (pageMode !== 'tier' && pageMode !== 'retire') return;
+      const here = pageMode;
+      cache = null;
+      if (here === 'retire') await renderRetirePage({ kind: 'retire', path: '/refresh' });
+      else await renderTierDashboard({ kind: 'tier', path: '/refresh' });
+    } catch {
+      /* 重读失败就保持当前画面；下一次事件按准入规则再试 */
+    } finally {
+      connectRefresh = null;
+    }
+  })();
+  return connectRefresh;
+}
+
 if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
   window.addEventListener('zb:host-disks-change', () => {
     if (pageMode === 'host-disks') {
@@ -2935,13 +3491,13 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
     // 正在算的时候不再叠一次：syncAll 会回写 struct/host-disks，事件一串一串来。
     if (loading) return;
     const staleOffline = pageMode === 'tier' ? cache?.connected !== true
+      : pageMode === 'retire' ? cache?.connected !== true
       : pageMode === 'config' ? configPageView?.connected !== true
       : pageMode === 'layout' ? true
       : false;
     if (!staleOffline) return;
-    if (pageMode === 'tier') {
-      cache = null;
-      void renderTierDashboard({ kind: 'tier', path: '/' }).catch(() => {});
+    if (pageMode === 'tier' || pageMode === 'retire') {
+      void refreshAfterConnect();
     } else if (pageMode === 'config') {
       configPageView = null;
       void renderConfigPage().catch(() => {});

@@ -15,6 +15,7 @@ import {
   normalizeHash,
 } from './copy-store.js';
 import { hostRelativePath } from './manifest-export.js';
+import { fileKeyFromBundleId } from './file-key.js';
 
 /** v2 items[] 与 v1 results{} 里，哪些 action 应该落成副本记录。 */
 const ACTION_STATUS = {
@@ -72,14 +73,10 @@ function legacyParts(key) {
 
 /**
  * 从 bundleId + rel 反推标准 fileKey。bundleId 形如 vol:<id>/<base> 或 local:<host>:<abs>。
- * 与 volumeFileKey(source, rel) 的拼法一致：base + '/' + rel。
+ * 实现只有 file-key.js 的 fileKeyFromBundleId 一处，这里保留老名字给既有调用点。
  */
 export function fileKeyFromBundle(bundleId, rel) {
-  const cleanRel = String(rel || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-  const cleanBundle = String(bundleId || '').replace(/\\/g, '/').replace(/\/+$/, '');
-  if (!cleanBundle) return '';
-  if (!cleanRel) return cleanBundle;
-  return `${cleanBundle}/${cleanRel}`;
+  return fileKeyFromBundleId(bundleId, rel);
 }
 
 /**

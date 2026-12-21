@@ -244,11 +244,31 @@ test('文件详情：卷上的副本显示「存在 D: · 盘 SN」，UFS 快照
     { id: 'cp_2', kind: 'ufs', value: '/ufs/2026/ufs-1-a.jsonl/a.jpg', label: 'UFS 快照', note: '', addedAt: 0, hash: 'abc' },
   ];
   const html = copyRefsHtml(refs, { hostInfo });
-  assert.match(html, /class="fd-copy-place">存在 D: · 盘 S4EVNX0R123456/);
+  assert.match(html, /class="fd-copy-place cr-vol-link"[\s\S]*?存在 D: · 盘 S4EVNX0R123456/);
   // 没有 hostinfo 时不写盘（不猜），仍然列出这条副本
   const bare = copyRefsHtml([refs[0]]);
   assert.match(bare, /vol:A47A-8033\/Archive\/2026\/a\.jpg/);
   assert.match(bare, /存在卷 A47A-8033/);
   // UFS 快照不占本机盘，不打位置行
   assert.equal((html.match(/fd-copy-place/g) || []).length, 1);
+});
+
+test('文件详情：认得出卷的那行是按钮，带卷 ID 能点到卷页', () => {
+  const html = copyRefsHtml([
+    { id: 'cp_1', kind: 'path', value: 'vol:A47A-8033/Archive/2026/a.jpg', label: '卷 D:', addedAt: 0 },
+  ], { hostInfo });
+  assert.match(html, /data-action="open-volume"/);
+  assert.match(html, /data-volume="A47A-8033"/);
+  assert.match(html, /<button type="button" class="fd-copy-place cr-vol-link"/);
+
+  // 只有盘符、不知道卷：仍然是文本，不乱猜一个卷出来
+  const byLetter = copyRefsHtml([
+    { id: 'cp_2', kind: 'path', value: 'D:\\Archive\\2026\\a.jpg', label: 'D:', addedAt: 0 },
+  ], { volumes: {}, disks: {} });
+  assert.ok(!byLetter.includes('open-volume'));
+  assert.match(byLetter, /存在卷 D|存在 D:/);
+
+  // 连盘符卷都认不出来的远端路径：不打位置行
+  const remote = copyRefsHtml([{ id: 'cp_3', kind: 'path', value: 'app_data/copy/a.jpg', label: '远端路径', addedAt: 0 }], { hostInfo });
+  assert.ok(!remote.includes('fd-copy-place'));
 });

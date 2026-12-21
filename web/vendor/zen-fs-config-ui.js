@@ -52,7 +52,7 @@ var ZenFSConfigUI = (() => {
     }
   });
 
-  // node_modules/zen-fs-config/dist/chunk-R76BWKIR.mjs
+  // node_modules/zen-fs-config/dist/chunk-NMP5MWVU.mjs
   function idbFactory() {
     return globalThis.indexedDB ?? null;
   }
@@ -128,14 +128,33 @@ var ZenFSConfigUI = (() => {
     if (!root || root.t !== "d") os.put(dirRec(Date.now()), "/");
     await txDone(tx);
   }
+  async function recordChanges(os, rawPaths, limit) {
+    const paths = rawPaths.map((p) => p.length > 1 && p.endsWith("/") ? p.slice(0, -1) : p);
+    if (paths.length === 0) return;
+    const rec = await reqP(os.get(CHANGELOG_KEY));
+    let rev = rec?.rev ?? 0;
+    let baseRev = rec?.baseRev ?? 0;
+    const byPath = /* @__PURE__ */ new Map();
+    for (const [r, p] of rec?.log ?? []) byPath.set(p, r);
+    for (const p of paths) {
+      rev += 1;
+      byPath.set(p, rev);
+    }
+    let log9 = Array.from(byPath.entries()).map(([p, r]) => [r, p]).sort((a, b) => a[0] - b[0]);
+    while (log9.length > limit) {
+      const [droppedRev] = log9.shift();
+      baseRev = droppedRev;
+    }
+    os.put({ t: "c", rev, baseRev, log: log9 }, CHANGELOG_KEY);
+  }
   async function openPathDb(name) {
     const fs = new IdbPathFS(name);
     await fs.ready();
     return fs;
   }
-  var PATH_STORE, S_IFDIR, S_IFREG, DIR_MODE, FILE_MODE, UPPER, IdbPathFS;
-  var init_chunk_R76BWKIR = __esm({
-    "node_modules/zen-fs-config/dist/chunk-R76BWKIR.mjs"() {
+  var PATH_STORE, S_IFDIR, S_IFREG, DIR_MODE, FILE_MODE, UPPER, META, CHANGELOG_KEY, AUX_PREFIX, DEFAULT_CHANGE_LOG_LIMIT, IdbPathFS;
+  var init_chunk_NMP5MWVU = __esm({
+    "node_modules/zen-fs-config/dist/chunk-NMP5MWVU.mjs"() {
       "use strict";
       PATH_STORE = "path";
       S_IFDIR = 16384;
@@ -143,12 +162,17 @@ var ZenFSConfigUI = (() => {
       DIR_MODE = S_IFDIR | 493;
       FILE_MODE = S_IFREG | 420;
       UPPER = "\uFFFF";
+      META = "\0";
+      CHANGELOG_KEY = `${META}chg`;
+      AUX_PREFIX = `${META}aux:`;
+      DEFAULT_CHANGE_LOG_LIMIT = 4e3;
       IdbPathFS = class {
         constructor(name = "zen-fs-path") {
           __publicField(this, "name");
           __publicField(this, "_db", null);
           __publicField(this, "_opening", null);
           __publicField(this, "_changeCb", null);
+          __publicField(this, "_changeLogLimit", DEFAULT_CHANGE_LOG_LIMIT);
           this.name = name;
         }
         /**
@@ -268,6 +292,69 @@ var ZenFSConfigUI = (() => {
             return false;
           }
         }
+        // -- 变更登记（给同步引擎用的增量信号）----------------------------------
+        /** 当前版本号。只在真正写数据时前进。 */
+        async getRev() {
+          const db = await this.db();
+          const tx = db.transaction(PATH_STORE, "readonly");
+          const rec = await reqP(tx.objectStore(PATH_STORE).get(CHANGELOG_KEY));
+          return rec?.rev ?? 0;
+        }
+        /**
+         * 「我上次看到 rev=N，之后改了哪些路径？」
+         *
+         * 调用方据此只对这些路径重新 stat，而不是把整棵树重扫一遍。
+         * 游标比 `baseRev` 还旧时返回 `truncated: true`，调用方应退回全量扫描。
+         */
+        async readChangesSince(rev) {
+          const db = await this.db();
+          const tx = db.transaction(PATH_STORE, "readonly");
+          const rec = await reqP(tx.objectStore(PATH_STORE).get(CHANGELOG_KEY));
+          const current = rec?.rev ?? 0;
+          const wanted = Number.isFinite(rev) ? rev : 0;
+          if (wanted >= current) return { rev: current, paths: [], truncated: false };
+          const baseRev = rec?.baseRev ?? 0;
+          const paths = (rec?.log ?? []).filter(([r]) => r > wanted).map(([, p]) => p);
+          return { rev: current, paths, truncated: wanted < baseRev };
+        }
+        /** 调整变更日志上限（主要给测试与诊断用）。 */
+        async setChangeLogLimit(limit) {
+          const n = Math.max(1, Math.floor(Number(limit) || 1));
+          this._changeLogLimit = n;
+          const db = await this.db();
+          const tx = db.transaction(PATH_STORE, "readwrite");
+          const os = tx.objectStore(PATH_STORE);
+          const rec = await reqP(os.get(CHANGELOG_KEY));
+          if (!rec) {
+            await txDone(tx);
+            return;
+          }
+          let baseRev = rec.baseRev;
+          const log9 = rec.log.slice();
+          while (log9.length > n) {
+            const [droppedRev] = log9.shift();
+            baseRev = droppedRev;
+          }
+          os.put({ t: "c", rev: rec.rev, baseRev, log: log9 }, CHANGELOG_KEY);
+          await txDone(tx);
+        }
+        /**
+         * 读同步缓存（快照等）。
+         *
+         * 与数据同库但独立键空间：不参与 readdir，不推进 rev，不进变更日志。
+         */
+        async readAux(key) {
+          const db = await this.db();
+          const tx = db.transaction(PATH_STORE, "readonly");
+          const rec = await reqP(tx.objectStore(PATH_STORE).get(AUX_PREFIX + key));
+          return rec && rec.t === "a" ? rec.value : null;
+        }
+        async writeAux(key, value) {
+          const db = await this.db();
+          const tx = db.transaction(PATH_STORE, "readwrite");
+          tx.objectStore(PATH_STORE).put({ t: "a", value }, AUX_PREFIX + key);
+          await txDone(tx);
+        }
         // -- 写 -----------------------------------------------------------------
         async writeFile(path, data, options) {
           const bytes = toBytes(data);
@@ -279,6 +366,7 @@ var ZenFSConfigUI = (() => {
           if (dir && dir.t === "d") throw err("EISDIR", `${path}: is a directory`);
           for (const parent of parentsOf(path)) os.put(dirRec(mtimeMs), dirKeyOf(parent));
           os.put({ t: "f", data: bytes, mode: FILE_MODE, mtimeMs }, fileKeyOf(path));
+          await recordChanges(os, [fileKeyOf(path)], this._changeLogLimit);
           await txDone(tx);
           this._notify();
         }
@@ -299,6 +387,7 @@ var ZenFSConfigUI = (() => {
           }
           const now = Date.now();
           for (const dir of chain) os.put(dirRec(now), dirKeyOf(dir));
+          await recordChanges(os, [dirKeyOf(target)], this._changeLogLimit);
           await txDone(tx);
           return { mode: DIR_MODE };
         }
@@ -310,6 +399,7 @@ var ZenFSConfigUI = (() => {
           const rec = await reqP(os.get(key));
           if (rec && rec.t === "f") {
             os.delete(key);
+            await recordChanges(os, [key], this._changeLogLimit);
             await txDone(tx);
             this._notify();
             return;
@@ -333,6 +423,7 @@ var ZenFSConfigUI = (() => {
           const keys = await reqP(os.getAllKeys(childRange(target)));
           if (keys.some((k) => k !== key)) throw err("ENOTEMPTY", `${path}: directory not empty`);
           os.delete(key);
+          await recordChanges(os, [key], this._changeLogLimit);
           await txDone(tx);
         }
         async rename(oldPath, newPath) {
@@ -351,6 +442,7 @@ var ZenFSConfigUI = (() => {
             for (const parent of parentsOf(to)) os.put(dirRec(now), dirKeyOf(parent));
             os.put({ ...file, mtimeMs: now }, fileKeyOf(to));
             os.delete(fileKeyOf(from3));
+            await recordChanges(os, [fileKeyOf(from3), fileKeyOf(to)], this._changeLogLimit);
             await txDone(tx);
             this._notify();
             return;
@@ -364,12 +456,15 @@ var ZenFSConfigUI = (() => {
           const keys = await reqP(os.getAllKeys(range));
           const values = await reqP(os.getAll(range));
           for (const parent of parentsOf(to)) os.put(dirRec(now), dirKeyOf(parent));
+          const moved = [];
           for (let i = 0; i < keys.length; i++) {
             const key = keys[i];
             const suffix = key.slice(fromPrefix.length);
             os.put(values[i], toPrefix + suffix);
             os.delete(key);
+            moved.push(key, toPrefix + suffix);
           }
+          await recordChanges(os, moved, this._changeLogLimit);
           await txDone(tx);
           this._notify();
         }
@@ -23622,9 +23717,9 @@ var ZenFSConfigUI = (() => {
     }
   });
 
-  // node_modules/zen-fs-config/dist/idb-path-fs-6B67WKUB.mjs
-  var idb_path_fs_6B67WKUB_exports = {};
-  __export(idb_path_fs_6B67WKUB_exports, {
+  // node_modules/zen-fs-config/dist/idb-path-fs-FVYBMU2Q.mjs
+  var idb_path_fs_FVYBMU2Q_exports = {};
+  __export(idb_path_fs_FVYBMU2Q_exports, {
     DIR_MODE: () => DIR_MODE,
     FILE_MODE: () => FILE_MODE,
     IdbPathFS: () => IdbPathFS,
@@ -23634,14 +23729,14 @@ var ZenFSConfigUI = (() => {
     normalizePath: () => normalizePath,
     openPathDb: () => openPathDb
   });
-  var init_idb_path_fs_6B67WKUB = __esm({
-    "node_modules/zen-fs-config/dist/idb-path-fs-6B67WKUB.mjs"() {
+  var init_idb_path_fs_FVYBMU2Q = __esm({
+    "node_modules/zen-fs-config/dist/idb-path-fs-FVYBMU2Q.mjs"() {
       "use strict";
-      init_chunk_R76BWKIR();
+      init_chunk_NMP5MWVU();
     }
   });
 
-  // node_modules/zen-fs-config/dist/chunk-CXOYVSSB.mjs
+  // node_modules/zen-fs-config/dist/chunk-UEUVDNFP.mjs
   function idb() {
     return globalThis.indexedDB;
   }
@@ -23779,13 +23874,105 @@ var ZenFSConfigUI = (() => {
     }
     return result;
   }
+  function request22(req2) {
+    return new Promise((resolve4, reject) => {
+      if (!req2 || typeof req2.addEventListener !== "function") {
+        resolve4(req2?.result);
+        return;
+      }
+      req2.addEventListener("success", () => resolve4(req2.result), { once: true });
+      req2.addEventListener("error", () => reject(req2.error), { once: true });
+    });
+  }
+  function readOnlyViolation(op) {
+    return new Error(
+      `[zen-fs-config] readonly \u4E8B\u52A1\u91CC\u51FA\u73B0 ${op}\uFF1A\u8BFB\u8DEF\u5F84\u88AB\u8BEF\u5224\u6210\u4E86\u5199\uFF0C\u8FD9\u4F1A\u628A\u53EA\u8BFB\u4E8B\u52A1\u641E\u574F`
+    );
+  }
+  function createReadOnlyTransaction(store) {
+    const db = store.db;
+    const name = store.name;
+    const idbTx = db.transaction(name, "readonly");
+    const raw = idbTx.objectStore(name);
+    const cache = store.cache;
+    return {
+      // WrappedTransaction.flag() 会读 raw.store.flags
+      store,
+      idbTx,
+      async keys() {
+        const keys = await request22(raw.getAllKeys());
+        return (keys ?? []).map(Number);
+      },
+      async get(id) {
+        const data = await request22(raw.get(id));
+        if (data) cache.set(id, new Uint8Array(data));
+        return data;
+      },
+      getSync(id, offset, end) {
+        if (!cache.has(id)) return void 0;
+        const data = new Uint8Array(cache.get(id));
+        return data.subarray(offset ?? 0, end ?? data.byteLength);
+      },
+      async set() {
+        throw readOnlyViolation("set");
+      },
+      setSync() {
+        throw readOnlyViolation("setSync");
+      },
+      async remove() {
+        throw readOnlyViolation("remove");
+      },
+      removeSync() {
+        throw readOnlyViolation("removeSync");
+      },
+      // 只读事务没有要提交的东西：请求全部结算后浏览器自己收尾。
+      async commit() {
+      },
+      commitSync() {
+      },
+      async abort() {
+        try {
+          idbTx.abort();
+        } catch {
+        }
+      },
+      abortSync() {
+        try {
+          idbTx.abort();
+        } catch {
+        }
+      }
+    };
+  }
+  function enableReadOnlyReads(fs, store) {
+    if (!fs || !store || typeof store.transaction !== "function") return;
+    if (store[ENABLED]) return;
+    let readDepth = 0;
+    const originalTransaction = store.transaction.bind(store);
+    store.transaction = function patchedTransaction() {
+      return readDepth > 0 ? createReadOnlyTransaction(store) : originalTransaction();
+    };
+    for (const name of READ_ONLY_FS_OPS) {
+      const original = fs[name];
+      if (typeof original !== "function") continue;
+      fs[name] = function patchedRead(...args) {
+        readDepth += 1;
+        try {
+          return original.apply(this, args);
+        } finally {
+          readDepth -= 1;
+        }
+      };
+    }
+    Object.defineProperty(store, ENABLED, { value: true, enumerable: false });
+  }
   function idbFactory2() {
     return globalThis.indexedDB ?? null;
   }
-  function req(request22) {
+  function req(request3) {
     return new Promise((resolve4, reject) => {
-      request22.onsuccess = () => resolve4(request22.result);
-      request22.onerror = () => reject(request22.error);
+      request3.onsuccess = () => resolve4(request3.result);
+      request3.onerror = () => reject(request3.error);
     });
   }
   function txDone2(tx) {
@@ -23799,27 +23986,27 @@ var ZenFSConfigUI = (() => {
     const factory = idbFactory2();
     if (!factory) return Promise.reject(new Error("IndexedDB is not available"));
     return new Promise((resolve4, reject) => {
-      const request22 = factory.open(name);
-      request22.onupgradeneeded = () => {
-        const db = request22.result;
+      const request3 = factory.open(name);
+      request3.onupgradeneeded = () => {
+        const db = request3.result;
         if (db.objectStoreNames.contains(name)) db.deleteObjectStore(name);
         db.createObjectStore(name);
       };
-      request22.onsuccess = () => resolve4(request22.result);
-      request22.onerror = () => reject(request22.error);
+      request3.onsuccess = () => resolve4(request3.result);
+      request3.onerror = () => reject(request3.error);
     });
   }
   function openMetaDb(name) {
     const factory = idbFactory2();
     if (!factory) return Promise.reject(new Error("IndexedDB is not available"));
     return new Promise((resolve4, reject) => {
-      const request22 = factory.open(name, 1);
-      request22.onupgradeneeded = () => {
-        const db = request22.result;
+      const request3 = factory.open(name, 1);
+      request3.onupgradeneeded = () => {
+        const db = request3.result;
         if (!db.objectStoreNames.contains(META_STORE)) db.createObjectStore(META_STORE);
       };
-      request22.onsuccess = () => resolve4(request22.result);
-      request22.onerror = () => reject(request22.error);
+      request3.onsuccess = () => resolve4(request3.result);
+      request3.onerror = () => reject(request3.error);
     });
   }
   async function attachAllocId(store, storeName, db) {
@@ -23881,6 +24068,7 @@ var ZenFSConfigUI = (() => {
         await attachAllocId(store, storeName, db);
         const zenfs = await Promise.resolve().then(() => (init_dist4(), dist_exports));
         const fs = new zenfs.StoreFS(store);
+        enableReadOnlyReads(fs, store);
         if (!options?.disableAsyncCache) {
           const tx = store.transaction();
           for (const id of await tx.keys()) await tx.get(id);
@@ -24380,9 +24568,9 @@ var ZenFSConfigUI = (() => {
       return instance;
     }, WEBDAV_BACKEND_METADATA);
   }
-  var INODE_SIZE, S_IFMT2, S_IFDIR3, LEGACY_LISTING_MAGIC, request2, INO_BLOCK, META_DB_SUFFIX, META_STORE, HWM_KEY, WTRACE_KEY, WTRACE_TAG_KEY, WTRACE_ENV, cachedTag, registry, metadataRegistry, REGISTRY_TOKEN, REGISTRY_GLOBAL_KEY, inMemoryCounter, _memCache, OPTIONAL_BACKEND_GLOBALS, OPTIONAL_BACKEND_SUBPATHS, GITHUB_BACKEND_METADATA, GITEE_BACKEND_METADATA, REMOTESTORAGE_BACKEND_METADATA, WEBDAV_BACKEND_METADATA;
-  var init_chunk_CXOYVSSB = __esm({
-    "node_modules/zen-fs-config/dist/chunk-CXOYVSSB.mjs"() {
+  var INODE_SIZE, S_IFMT2, S_IFDIR3, LEGACY_LISTING_MAGIC, request2, READ_ONLY_FS_OPS, ENABLED, INO_BLOCK, META_DB_SUFFIX, META_STORE, HWM_KEY, WTRACE_KEY, WTRACE_TAG_KEY, WTRACE_ENV, cachedTag, registry, metadataRegistry, REGISTRY_TOKEN, REGISTRY_GLOBAL_KEY, inMemoryCounter, _memCache, OPTIONAL_BACKEND_GLOBALS, OPTIONAL_BACKEND_SUBPATHS, GITHUB_BACKEND_METADATA, GITEE_BACKEND_METADATA, REMOTESTORAGE_BACKEND_METADATA, WEBDAV_BACKEND_METADATA;
+  var init_chunk_UEUVDNFP = __esm({
+    "node_modules/zen-fs-config/dist/chunk-UEUVDNFP.mjs"() {
       "use strict";
       INODE_SIZE = 4096;
       S_IFMT2 = 61440;
@@ -24392,6 +24580,15 @@ var ZenFSConfigUI = (() => {
         req2.onsuccess = () => resolve4(req2.result);
         req2.onerror = () => reject(req2.error);
       });
+      READ_ONLY_FS_OPS = [
+        "stat",
+        "readdir",
+        "read",
+        "statSync",
+        "readdirSync",
+        "readSync"
+      ];
+      ENABLED = /* @__PURE__ */ Symbol.for("zen-fs-config.readOnlyReads");
       INO_BLOCK = 32768;
       META_DB_SUFFIX = "__ino";
       META_STORE = "meta";
@@ -24451,7 +24648,7 @@ var ZenFSConfigUI = (() => {
         identityFields: ["storeName"]
       });
       registerBackend("IndexedDBPath", async (options) => {
-        const { IdbPathFS: IdbPathFS2 } = await Promise.resolve().then(() => (init_idb_path_fs_6B67WKUB(), idb_path_fs_6B67WKUB_exports));
+        const { IdbPathFS: IdbPathFS2 } = await Promise.resolve().then(() => (init_idb_path_fs_FVYBMU2Q(), idb_path_fs_FVYBMU2Q_exports));
         const storeName = options.storeName || "zen-fs-path";
         return new IdbPathFS2(storeName);
       }, {
@@ -24594,9 +24791,9 @@ var ZenFSConfigUI = (() => {
     }
   });
 
-  // node_modules/zen-fs-config/dist/backend-registry-2JCSRJXJ.mjs
-  var backend_registry_2JCSRJXJ_exports = {};
-  __export(backend_registry_2JCSRJXJ_exports, {
+  // node_modules/zen-fs-config/dist/backend-registry-PXR5PN6Q.mjs
+  var backend_registry_PXR5PN6Q_exports = {};
+  __export(backend_registry_PXR5PN6Q_exports, {
     GITEE_BACKEND_METADATA: () => GITEE_BACKEND_METADATA,
     GITHUB_BACKEND_METADATA: () => GITHUB_BACKEND_METADATA,
     REMOTESTORAGE_BACKEND_METADATA: () => REMOTESTORAGE_BACKEND_METADATA,
@@ -24618,10 +24815,10 @@ var ZenFSConfigUI = (() => {
     unregisterBackend: () => unregisterBackend,
     wrapZenFSFileSystem: () => wrapZenFSFileSystem
   });
-  var init_backend_registry_2JCSRJXJ = __esm({
-    "node_modules/zen-fs-config/dist/backend-registry-2JCSRJXJ.mjs"() {
+  var init_backend_registry_PXR5PN6Q = __esm({
+    "node_modules/zen-fs-config/dist/backend-registry-PXR5PN6Q.mjs"() {
       "use strict";
-      init_chunk_CXOYVSSB();
+      init_chunk_UEUVDNFP();
     }
   });
 
@@ -25077,9 +25274,9 @@ var ZenFSConfigUI = (() => {
     }
   });
 
-  // node_modules/zen-fs-config/dist/cache-wrapper-BMOR5CBF.mjs
-  var cache_wrapper_BMOR5CBF_exports = {};
-  __export(cache_wrapper_BMOR5CBF_exports, {
+  // node_modules/zen-fs-config/dist/cache-wrapper-HFFU7VHS.mjs
+  var cache_wrapper_HFFU7VHS_exports = {};
+  __export(cache_wrapper_HFFU7VHS_exports, {
     wrapWithCache: () => wrapWithCache
   });
   function wrapWithCache(backend, backendId, options) {
@@ -25111,10 +25308,15 @@ var ZenFSConfigUI = (() => {
     if (typeof backend.createSnapshot === "function") {
       wrapped.createSnapshot = (root, filter2) => backend.createSnapshot(root, filter2);
     }
+    for (const name of ["getRev", "readChangesSince", "readAux", "writeAux"]) {
+      if (typeof backend[name] === "function") {
+        wrapped[name] = (...args) => backend[name](...args);
+      }
+    }
     return wrapped;
   }
-  var init_cache_wrapper_BMOR5CBF = __esm({
-    "node_modules/zen-fs-config/dist/cache-wrapper-BMOR5CBF.mjs"() {
+  var init_cache_wrapper_HFFU7VHS = __esm({
+    "node_modules/zen-fs-config/dist/cache-wrapper-HFFU7VHS.mjs"() {
       "use strict";
       init_dist6();
     }
@@ -25134,7 +25336,9 @@ var ZenFSConfigUI = (() => {
     registerBackend: () => registerBackend,
     runPendingDataGroupStorageRebuild: () => runPendingDataGroupStorageRebuild,
     scheduleDataGroupStorageRebuild: () => scheduleDataGroupStorageRebuild,
+    scheduleVersionMigration: () => scheduleVersionMigration,
     serializeBackend: () => serializeBackend,
+    startDeferredVersionMigration: () => startDeferredVersionMigration,
     wrapZenFSFileSystem: () => wrapZenFSFileSystem2
   });
 
@@ -25203,6 +25407,7 @@ var ZenFSConfigUI = (() => {
     createBackend: () => createBackend,
     createConfigRepo: () => createConfigRepo,
     createSerializerChain: () => createSerializerChain,
+    createVersionSidecarMigration: () => createVersionSidecarMigration,
     dataGroupLocalStoreName: () => dataGroupLocalStoreName,
     dedupeBackends: () => dedupeBackends,
     deleteDataGroupLocalStore: () => deleteDataGroupLocalStore,
@@ -25287,8 +25492,8 @@ var ZenFSConfigUI = (() => {
     writeGroupDescriptor: () => writeGroupDescriptor,
     writeVersion: () => writeVersion
   });
-  init_chunk_R76BWKIR();
-  init_chunk_CXOYVSSB();
+  init_chunk_NMP5MWVU();
+  init_chunk_UEUVDNFP();
 
   // node_modules/@richard432/localstorage-logger/dist/index.mjs
   var PREFIX = "debug:";
@@ -25420,7 +25625,7 @@ var ZenFSConfigUI = (() => {
     const ctorName = fs.constructor?.name;
     return ctorName && ctorName !== "Object" ? ctorName : "unknown";
   }
-  async function walkFiles(fs, root, filter2) {
+  async function walkEntries(fs, root, filter2) {
     const results = [];
     const normalizedRoot = normalizePath3(root);
     async function visit(dir) {
@@ -25457,7 +25662,7 @@ var ZenFSConfigUI = (() => {
             );
             continue;
           }
-          results.push(relPath);
+          results.push({ path: relPath, stat: stat5 });
         }
       }
     }
@@ -25478,19 +25683,14 @@ var ZenFSConfigUI = (() => {
       log2(`buildSnapshot(${fsName}): unreachable, returning null`);
       return null;
     }
-    const files = await walkFiles(fs, root, filter2);
+    const files = await walkEntries(fs, root, filter2);
     const snapshot = /* @__PURE__ */ new Map();
-    for (const relPath of files) {
-      const fullPath = resolvePath(normalizedRoot, relPath);
-      try {
-        const stat5 = await fs.stat(fullPath);
-        snapshot.set(relPath, {
-          path: relPath,
-          size: stat5.size,
-          mtimeMs: stat5.mtimeMs
-        });
-      } catch {
-      }
+    for (const file of files) {
+      snapshot.set(file.path, {
+        path: file.path,
+        size: file.stat.size,
+        mtimeMs: file.stat.mtimeMs
+      });
     }
     return snapshot;
   }
@@ -25714,11 +25914,12 @@ var ZenFSConfigUI = (() => {
   }
   var log22 = createLogger2("detector");
   var IncrementalDetector = class {
-    async detect(source, target, root, prevSnapshots, filter2) {
+    async detect(source, target, root, prevSnapshots, filter2, snapshot) {
+      const snap = snapshot ?? ((fs) => buildSnapshot(fs, root, filter2));
       if (!prevSnapshots || prevSnapshots.size === 0) {
         log22(`[FULL] no prevSnapshots, scanning source + target (root=${root})`);
-        const currentSnap = await buildSnapshot(source, root, filter2);
-        const targetSnap = await buildSnapshot(target, root, filter2);
+        const currentSnap = await snap(source);
+        const targetSnap = await snap(target);
         if (currentSnap === null || targetSnap === null) {
           log22(`[FULL] one side unreachable (null) \u2014 skipping sync cycle`);
           return [];
@@ -25729,7 +25930,7 @@ var ZenFSConfigUI = (() => {
         return changes2;
       }
       log22(`[INCREMENTAL] scanning source vs prevSnapshots (${prevSnapshots.size} entries, root=${root})`);
-      const currentSourceSnap = await buildSnapshot(source, root, filter2);
+      const currentSourceSnap = await snap(source);
       if (currentSourceSnap === null) {
         log22(`[INCREMENTAL] source unreachable (null) \u2014 skipping sync cycle`);
         return [];
@@ -25842,6 +26043,7 @@ var ZenFSConfigUI = (() => {
         pollIntervalMs: options.pollIntervalMs ?? 30 * 60 * 1e3,
         // 30 min
         mergeStaleSubsetDocs: options.mergeStaleSubsetDocs ?? false,
+        snapshotKey: options.snapshotKey,
         filter: options.filter,
         preSyncHook: options.preSyncHook,
         postSyncHook: options.postSyncHook
@@ -26128,12 +26330,14 @@ var ZenFSConfigUI = (() => {
         tgt,
         this.root,
         this.prevSrcSnap,
-        this.options.filter
+        this.options.filter,
+        // 传快照提供者：让检测器也走增量快路径，而不是自己再全量 walk 一遍
+        (fs) => this.getSnapshot(fs, fs === src ? "src" : "tgt")
       );
       if (changes.length > 0) {
         log3(`[zen-fs-sync] syncOneWay START direction=${directionLabel} changes=${changes.length}`);
       }
-      const newSnap = await this.getSnapshot(src);
+      const newSnap = await this.getSnapshot(src, "src");
       if (newSnap !== null) {
         this.prevSrcSnap = newSnap;
       }
@@ -26237,8 +26441,8 @@ var ZenFSConfigUI = (() => {
     async syncBidirectional() {
       const startTime = Date.now();
       const [srcSnap, tgtSnap] = await Promise.all([
-        this.getSnapshot(this.source),
-        this.getSnapshot(this.target)
+        this.getSnapshot(this.source, "src"),
+        this.getSnapshot(this.target, "tgt")
       ]);
       if (srcSnap === null || tgtSnap === null) {
         log3(`[zen-fs-sync] syncBidirectional SKIP (one side unreachable)`);
@@ -26467,14 +26671,108 @@ var ZenFSConfigUI = (() => {
     // Helpers
     // -----------------------------------------------------------------------
     /**
-     * Build a snapshot for the given FS, using its own createSnapshot() if
-     * available, falling back to the generic buildSnapshot() (walkFiles + stat).
+     * Build a snapshot for the given FS.
+     *
+     * 优先级：
+     *   1. 增量快路径（仅本地后端 + 配了 `snapshotKey`）：取「上次快照 + 变更游标」，
+     *      只对改动过的路径重新 stat；没改动就是 0 次 readdir / 0 次 stat。
+     *   2. FS 自带 `createSnapshot()`（远端可用 Git tree 之类的批量接口）。
+     *   3. 通用 `buildSnapshot()`（walkFiles + stat）。
      */
-    async getSnapshot(fs) {
+    async getSnapshot(fs, side = "src") {
+      const incremental = await this.getIncrementalSnapshot(fs, side);
+      if (incremental !== void 0) return incremental;
       if (fs.createSnapshot) {
         return fs.createSnapshot(this.root, this.options.filter);
       }
       return buildSnapshot(fs, this.root, this.options.filter);
+    }
+    /**
+     * aux 里存快照用的键名。
+     *
+     * 一个 pair 里两端有可能都支持增量（本地↔本地），也可能多个 pair 共用同一个
+     * 本地库，所以键名必须同时带上「pair 的 snapshotKey」和「哪一端」。
+     */
+    snapshotAuxKey(side) {
+      const key = this.options.snapshotKey;
+      return key ? `snap:${key}:${side}` : null;
+    }
+    /**
+     * 增量快照。返回 `undefined` 表示「本 FS 不支持，走其它路径」。
+     *
+     * 正确性要点：
+     * - 冷启动（没有缓存）时先取 rev 再扫描，落盘用扫描前的 rev：扫描期间发生的
+     *   写入会在下一轮被 `readChangesSince` 重放，重复 stat 一个路径是幂等的。
+     * - 目录从快照里删掉（快照只含文件）；stat 失败当作文件已删除。
+     * - `truncated` 表示日志已经滚掉了需要的部分，只能退回全量扫描。
+     */
+    async getIncrementalSnapshot(fs, side) {
+      const auxKey = this.snapshotAuxKey(side);
+      if (!auxKey || !fs.readChangesSince || !fs.readAux || !fs.writeAux) return void 0;
+      const cached = await this.readCachedSnapshot(fs, auxKey);
+      if (cached) {
+        let delta;
+        try {
+          delta = await fs.readChangesSince(cached.rev);
+        } catch {
+          return void 0;
+        }
+        if (!delta.truncated) {
+          const snapshot2 = new Map(cached.entries);
+          for (const relPath of delta.paths) {
+            const fullPath = resolvePath(this.root, relPath);
+            try {
+              const st = await fs.stat(fullPath);
+              if (isDirectory2(st) || !isFile2(st)) {
+                snapshot2.delete(relPath);
+              } else {
+                snapshot2.set(relPath, { path: relPath, size: st.size, mtimeMs: st.mtimeMs });
+              }
+            } catch {
+              snapshot2.delete(relPath);
+            }
+          }
+          await this.writeCachedSnapshot(fs, auxKey, delta.rev, snapshot2);
+          log3(
+            `[zen-fs-sync] incremental snapshot ${auxKey}: ${cached.entries.size} cached + ${delta.paths.length} changed \u2192 ${snapshot2.size}`
+          );
+          return snapshot2;
+        }
+        log3(`[zen-fs-sync] incremental snapshot ${auxKey}: cursor ${cached.rev} truncated, falling back to full walk`);
+      }
+      let revBefore;
+      try {
+        revBefore = fs.getRev ? await fs.getRev() : void 0;
+      } catch {
+        revBefore = void 0;
+      }
+      const snapshot = fs.createSnapshot ? await fs.createSnapshot(this.root, this.options.filter) : await buildSnapshot(fs, this.root, this.options.filter);
+      if (snapshot && typeof revBefore === "number") {
+        await this.writeCachedSnapshot(fs, auxKey, revBefore, snapshot);
+      }
+      return snapshot;
+    }
+    async readCachedSnapshot(fs, auxKey) {
+      try {
+        const raw = await fs.readAux?.(auxKey);
+        if (!raw || typeof raw.rev !== "number" || !Array.isArray(raw.entries)) return null;
+        const entries2 = /* @__PURE__ */ new Map();
+        for (const item of raw.entries) {
+          if (!Array.isArray(item)) continue;
+          entries2.set(item[0], { path: item[0], size: item[1], mtimeMs: item[2] });
+        }
+        return { rev: raw.rev, entries: entries2 };
+      } catch {
+        return null;
+      }
+    }
+    async writeCachedSnapshot(fs, auxKey, rev, snapshot) {
+      try {
+        const entries2 = [];
+        for (const [path, entry] of snapshot) entries2.push([path, entry.size, entry.mtimeMs]);
+        await fs.writeAux?.(auxKey, { rev, entries: entries2 });
+      } catch {
+      }
     }
     /**
      * Compare two snapshots for equality (same paths, same size, same mtime).
@@ -26657,8 +26955,8 @@ var ZenFSConfigUI = (() => {
       if (this.paused) return;
       if (this.options.direction === "bi-directional") {
         const [srcSnap, tgtSnap] = await Promise.all([
-          this.getSnapshot(this.source),
-          this.getSnapshot(this.target)
+          this.getSnapshot(this.source, "src"),
+          this.getSnapshot(this.target, "tgt")
         ]);
         if (srcSnap === null || tgtSnap === null) {
           log3(`buildInitialSnapshots: one side unreachable (null) \u2014 skipping init`);
@@ -26671,7 +26969,7 @@ var ZenFSConfigUI = (() => {
         this.prevSrcSnap = srcSnap;
         this.prevTgtSnap = tgtSnap;
       } else {
-        const snap = await this.getSnapshot(this.source);
+        const snap = await this.getSnapshot(this.source, "src");
         if (this.state !== "watching") {
           log3(`buildInitialSnapshots: state changed to ${this.state} during build \u2014 discarding snapshots`);
           return;
@@ -27241,6 +27539,18 @@ var ZenFSConfigUI = (() => {
     if (typeof backend.createSnapshot === "function") {
       syncable.createSnapshot = (root, filter2) => backend.createSnapshot(root, filter2);
     }
+    if (typeof backend.getRev === "function") {
+      syncable.getRev = () => backend.getRev();
+    }
+    if (typeof backend.readChangesSince === "function") {
+      syncable.readChangesSince = (rev) => backend.readChangesSince(rev);
+    }
+    if (typeof backend.readAux === "function") {
+      syncable.readAux = (key) => backend.readAux(key);
+    }
+    if (typeof backend.writeAux === "function") {
+      syncable.writeAux = (key, value) => backend.writeAux(key, value);
+    }
     if (typeof backend.writeFileWithMtime === "function") {
       syncable.writeFileWithMtime = (path, data, mtimeMs) => backend.writeFileWithMtime(path, data, mtimeMs);
     }
@@ -27338,7 +27648,7 @@ var ZenFSConfigUI = (() => {
         const pathMod = await Promise.resolve().then(() => (init_stub_path(), stub_path_exports));
         const dir = options.path;
         const store = new FolderStore({ path: dir, label: options.label, fs, pathMod });
-        return (await Promise.resolve().then(() => (init_backend_registry_2JCSRJXJ(), backend_registry_2JCSRJXJ_exports))).wrapZenFSFileSystem({ backend: FolderBackend, path: dir, label: options.label });
+        return (await Promise.resolve().then(() => (init_backend_registry_PXR5PN6Q(), backend_registry_PXR5PN6Q_exports))).wrapZenFSFileSystem({ backend: FolderBackend, path: dir, label: options.label });
       },
       {
         type: "Folder",
@@ -27509,6 +27819,13 @@ var ZenFSConfigUI = (() => {
         });
       }, timeoutMs);
     });
+  }
+  function perfMark(name) {
+    try {
+      const perf = globalThis.performance;
+      if (perf && typeof perf.mark === "function") perf.mark(name);
+    } catch {
+    }
   }
   function versionPathFor(configFilePath) {
     const lastSlash = configFilePath.lastIndexOf("/");
@@ -29630,6 +29947,12 @@ var ZenFSConfigUI = (() => {
     }
     return result;
   }
+  var PATH_KEYED_LOCAL_TYPE = "IndexedDBPath";
+  function decidePlaceholderScan(input) {
+    const layoutDefault = input.primaryType !== PATH_KEYED_LOCAL_TYPE;
+    const pick2 = (value) => value ?? input.scan ?? layoutDefault;
+    return { keep: pick2(input.keep), mtime: pick2(input.mtime) };
+  }
   var S_IFDIR32 = 16384;
   function isDir(stat5) {
     return typeof stat5.mode === "number" && (stat5.mode & S_IFDIR32) === S_IFDIR32;
@@ -29663,9 +29986,21 @@ var ZenFSConfigUI = (() => {
     return { action: "delete" };
   }
   async function migrateVersionSidecars(fs, options = {}) {
+    const cursor = createVersionSidecarMigration(fs, options);
+    let step = await cursor.step(Number.POSITIVE_INFINITY);
+    while (!step.done) step = await cursor.step(Number.POSITIVE_INFINITY);
+    return {
+      renamed: step.renamed,
+      deleted: step.deleted,
+      remoteDeleted: step.remoteDeleted,
+      failed: step.failed
+    };
+  }
+  function createVersionSidecarMigration(fs, options = {}) {
     const root = options.root && options.root !== "" ? options.root : "/";
     const dryRun = options.dryRun ?? false;
     const replicas = options.replicas ?? [];
+    const marker = options.marker;
     const result = {
       renamed: [],
       deleted: [],
@@ -29673,37 +30008,71 @@ var ZenFSConfigUI = (() => {
       failed: []
     };
     const stack = [root];
-    while (stack.length > 0) {
-      const dir = stack.pop();
+    let current = null;
+    let finished2 = false;
+    let markerChecked = false;
+    function snapshot(done) {
+      return {
+        renamed: result.renamed,
+        deleted: result.deleted,
+        remoteDeleted: result.remoteDeleted,
+        failed: result.failed,
+        done
+      };
+    }
+    async function openDir(dir) {
       let entries2;
       try {
         entries2 = await fs.readdir(dir);
       } catch {
-        continue;
+        return false;
       }
-      for (const entry of entries2) {
+      current = { dir, entries: entries2, index: 0 };
+      return true;
+    }
+    async function advanceOne() {
+      for (; ; ) {
+        if (!current) {
+          const next = stack.pop();
+          if (next === void 0) return false;
+          await openDir(next);
+          continue;
+        }
+        if (current.index >= current.entries.length) {
+          current = null;
+          continue;
+        }
+        const { dir, entries: entries2 } = current;
+        const entry = entries2[current.index];
+        current.index += 1;
+        await handleEntry(dir, entry);
+        return true;
+      }
+    }
+    async function handleEntry(dir, entry) {
+      {
         const full = joinPath4(dir, entry);
         let stat5;
         try {
           stat5 = await fs.stat(full);
         } catch {
-          continue;
+          return;
         }
         if (isDir(stat5)) {
           stack.push(full);
-          continue;
+          return;
         }
         const isLegacyVersion = entry.startsWith(".") && (entry.endsWith(".version") || entry.endsWith(".version.mtime"));
-        if (!isLegacyVersion) continue;
+        if (!isLegacyVersion) return;
         const legacyVerPath = entry.endsWith(".version.mtime") ? full.slice(0, -".mtime".length) : full;
         const target = await resolveTarget(fs, dir, entry);
-        if (target.action === "skip") continue;
+        if (target.action === "skip") return;
         const legacyMtimePath = `${legacyVerPath}.mtime`;
         const newMtimePath = target.newPath ? `${target.newPath}.mtime` : null;
         if (dryRun) {
           if (target.action === "rename") result.renamed.push(full);
           else result.deleted.push(full);
-          continue;
+          return;
         }
         try {
           if (target.action === "rename") {
@@ -29738,7 +30107,7 @@ var ZenFSConfigUI = (() => {
           }
         } catch (e) {
           result.failed.push(full);
-          continue;
+          return;
         }
         for (const rep of replicas) {
           for (const rp of [legacyVerPath, legacyMtimePath]) {
@@ -29751,7 +30120,37 @@ var ZenFSConfigUI = (() => {
         }
       }
     }
-    return result;
+    async function step(budgetMs = Number.POSITIVE_INFINITY) {
+      if (finished2) return snapshot(true);
+      if (!markerChecked) {
+        markerChecked = true;
+        if (marker && await marker.isDone().catch(() => false)) {
+          finished2 = true;
+          return snapshot(true);
+        }
+      }
+      const budget = Number.isFinite(budgetMs) ? Math.max(0, budgetMs) : Number.POSITIVE_INFINITY;
+      const deadline = Number.isFinite(budget) ? Date.now() + budget : Number.POSITIVE_INFINITY;
+      let moved = false;
+      for (; ; ) {
+        if (!moved || Date.now() < deadline) {
+          const more = await advanceOne();
+          if (!more) {
+            finished2 = true;
+            break;
+          }
+          moved = true;
+          continue;
+        }
+        break;
+      }
+      if (finished2 && !dryRun && marker && result.failed.length === 0) {
+        await marker.markDone().catch(() => {
+        });
+      }
+      return snapshot(finished2);
+    }
+    return { step };
   }
   var log5 = createLogger22("backend-pool");
   var VOLATILE_OPTION_KEYS = /* @__PURE__ */ new Set([
@@ -30061,6 +30460,12 @@ var ZenFSConfigUI = (() => {
        * `'auto'`：组里有远端后端就换 path-keyed 库，零后端的组保持老布局。
        */
       __publicField(this, "dataLocalLayout", "auto");
+      /**
+       * 是否在启动时巡检本地主库的历史泄漏（`.keep` / `.mtime`）。
+       * 缺省（`undefined`）按本地库类型自动判断：path-keyed 副本库不扫，老布局照扫。
+       * 见 `CreateConfigRepoOptions.scanLocalPlaceholders`。
+       */
+      __publicField(this, "scanLocalPlaceholders");
       __publicField(this, "fullFS");
       __publicField(this, "serializer");
       __publicField(this, "syncEngine");
@@ -31041,19 +31446,38 @@ var ZenFSConfigUI = (() => {
       return result;
     }
     /**
+     * Build a resumable legacy-sidecar migration over the local primary.
+     *
+     * Callers that must not block startup (the browser tier dashboard) get this
+     * cursor and drive `step(budget)` from idle time; walking every directory
+     * eagerly costs thousands of IDB transactions on the local backend.
+     */
+    createVersionMigrationCursor(marker) {
+      this.assertNotDisposed();
+      const replicas = [...this.replicaBackends.values()].map((r) => ({
+        unlink: (p) => r.syncable.unlink(p)
+      }));
+      return createVersionSidecarMigration(this.cachedFS, { replicas, marker });
+    }
+    /**
      * Migrate legacy `.x.version` sidecars (old dotfile naming) to the new
      * `<name>.version` naming. Renames local sidecars (preserving content/history)
      * and deletes the residual legacy copy from every replica backend so sync
      * does not pull it back. Best-effort: failures are logged, never thrown.
      *
-     * Runs once at startup (see createConfigRepo). Safe to call again.
+     * Runs the cursor to completion. Idle schedulers should call
+     * `createVersionMigrationCursor()` and step it instead.
      */
-    async migrateLegacyVersionSidecars() {
-      this.assertNotDisposed();
-      const replicas = [...this.replicaBackends.values()].map((r) => ({
-        unlink: (p) => r.syncable.unlink(p)
-      }));
-      const result = await migrateVersionSidecars(this.cachedFS, { replicas });
+    async migrateLegacyVersionSidecars(marker) {
+      const cursor = this.createVersionMigrationCursor(marker);
+      let step = await cursor.step(Number.POSITIVE_INFINITY);
+      while (!step.done) step = await cursor.step(Number.POSITIVE_INFINITY);
+      const result = {
+        renamed: step.renamed,
+        deleted: step.deleted,
+        remoteDeleted: step.remoteDeleted,
+        failed: step.failed
+      };
       if (result.renamed.length > 0) {
         log6.log(
           `[ConfigRepo] migrated ${result.renamed.length} legacy version sidecar(s) to new naming`,
@@ -31590,7 +32014,12 @@ var ZenFSConfigUI = (() => {
         }
         if (opts?.migrateVersionSidecars) {
           try {
-            await this.migrateLegacyVersionSidecars();
+            const cursor = this.createVersionMigrationCursor(opts.versionMigrationMarker);
+            if (opts.scheduleVersionMigration) {
+              opts.scheduleVersionMigration(cursor);
+            } else {
+              await this.migrateLegacyVersionSidecars(opts.versionMigrationMarker);
+            }
           } catch (err3) {
             log6.warn("[ConfigRepo] background version sidecar migration failed:", err3);
           }
@@ -31695,7 +32124,7 @@ var ZenFSConfigUI = (() => {
           const instance = entry.instance;
           let fsInstance = instance;
           if (this.cacheOptions) {
-            const { wrapWithCache: wrapWithCache2 } = await Promise.resolve().then(() => (init_cache_wrapper_BMOR5CBF(), cache_wrapper_BMOR5CBF_exports));
+            const { wrapWithCache: wrapWithCache2 } = await Promise.resolve().then(() => (init_cache_wrapper_HFFU7VHS(), cache_wrapper_HFFU7VHS_exports));
             fsInstance = wrapWithCache2(instance, desc.id, this.cacheOptions);
             log6.log(`[ConfigRepo] Replica ${desc.id} wrapped with CachedFileSystem (store=${this.cacheOptions.storeType ?? "IdbCacheStore"})`);
           }
@@ -31707,6 +32136,9 @@ var ZenFSConfigUI = (() => {
               direction: SyncDirection.BiDirectional,
               conflictStrategy: "source-wins",
               pollIntervalMs,
+              // 本地侧快照缓存键（每个 pair 唯一）：本地库只由本程序写入，
+              // 用「rev + 变更日志」增量更新快照，避免每轮全量 walk 一遍。
+              snapshotKey: `cfg:${desc.id}`,
               // 墓碑未清理前排除被删路径：副本残留（含 `.keep` 占位）不会被当成
               // "远端新增"再拉回本地。
               filter: this.syncFilter,
@@ -32626,6 +33058,8 @@ var ZenFSConfigUI = (() => {
         {
           direction: SyncDirection.BiDirectional,
           conflictStrategy: "source-wins",
+          // 本地侧快照缓存键（每个 pair 唯一），走「rev + 变更日志」增量快照。
+          snapshotKey: `cfg:${id}`,
           // 墓碑未清理前排除被删路径，避免副本残留复活到本地。
           filter: this.syncFilter,
           preSyncHook: async () => {
@@ -34941,12 +35375,14 @@ var ZenFSConfigUI = (() => {
     async init(opts = {}) {
       const storeName = dataGroupLocalStoreName(this.appId, this.groupId);
       const dataLayout = this.parent.dataLocalLayout === "auto" ? this._backends.length > 0 ? "path" : "storefs" : this.parent.dataLocalLayout;
+      let localPrimaryTypeName = "";
       try {
         const localPrimary = await resolveLocalPrimary(this.appId, "data", {
           groupId: this.groupId,
           layout: dataLayout,
           ...this.groupId === "default" ? {} : { idbStoreName: storeName }
         });
+        localPrimaryTypeName = localPrimary.type;
         this.localFS = await createBackend(localPrimary);
       } catch (err3) {
         if (isLocalStorageUnavailableError(err3)) {
@@ -34964,27 +35400,35 @@ var ZenFSConfigUI = (() => {
         );
         throw wrapped;
       }
-      try {
-        const purged = await purgeMtimeSidecars(this.localFS);
-        if (purged.removed.length > 0) {
-          log6.warn(
-            `[AppDataGroup:${this.groupId}] purged ${purged.removed.length} leaked .mtime sidecar(s):`,
-            purged.removed
-          );
+      const scanPlaceholders = decidePlaceholderScan({
+        primaryType: localPrimaryTypeName,
+        scan: this.parent.scanLocalPlaceholders
+      });
+      if (scanPlaceholders.mtime) {
+        try {
+          const purged = await purgeMtimeSidecars(this.localFS);
+          if (purged.removed.length > 0) {
+            log6.warn(
+              `[AppDataGroup:${this.groupId}] purged ${purged.removed.length} leaked .mtime sidecar(s):`,
+              purged.removed
+            );
+          }
+        } catch (err3) {
+          log6.warn(`[AppDataGroup:${this.groupId}] .mtime purge failed:`, err3?.message ?? err3);
         }
-      } catch (err3) {
-        log6.warn(`[AppDataGroup:${this.groupId}] .mtime purge failed:`, err3?.message ?? err3);
       }
-      try {
-        const purgedKeep = await purgeKeepFiles(this.localFS);
-        if (purgedKeep.removed.length > 0) {
-          log6.warn(
-            `[AppDataGroup:${this.groupId}] purged ${purgedKeep.removed.length} leaked .keep placeholder(s):`,
-            purgedKeep.removed
-          );
+      if (scanPlaceholders.keep) {
+        try {
+          const purgedKeep = await purgeKeepFiles(this.localFS);
+          if (purgedKeep.removed.length > 0) {
+            log6.warn(
+              `[AppDataGroup:${this.groupId}] purged ${purgedKeep.removed.length} leaked .keep placeholder(s):`,
+              purgedKeep.removed
+            );
+          }
+        } catch (err3) {
+          log6.warn(`[AppDataGroup:${this.groupId}] .keep purge failed:`, err3?.message ?? err3);
         }
-      } catch (err3) {
-        log6.warn(`[AppDataGroup:${this.groupId}] .keep purge failed:`, err3?.message ?? err3);
       }
       this.localSyncable = backendToSyncableFS(this.localFS, `local(${this.groupId})`);
       this.tombstones = new TombstoneStore(this.localFS, this.localBackendId);
@@ -35118,6 +35562,8 @@ var ZenFSConfigUI = (() => {
           direction: SyncDirection.OneWay,
           conflictStrategy: "source-wins",
           pollIntervalMs: this._pollIntervalMs,
+          // 本地侧（target）快照缓存键：增量快照，避免每轮全量 walk。
+          snapshotKey: `data:${desc.id}:ro`,
           filter: this.readOnlySyncFilter,
           // 只读对不跑墓碑写流程（既不确认、也不写远端墓碑）。
           preSyncHook: async () => {
@@ -35134,6 +35580,8 @@ var ZenFSConfigUI = (() => {
         direction: SyncDirection.BiDirectional,
         conflictStrategy: "source-wins",
         pollIntervalMs: this._pollIntervalMs,
+        // 本地侧（source）快照缓存键：增量快照，避免每轮全量 walk。
+        snapshotKey: `data:${desc.id}`,
         // 数据组里多是「整份重写」的登记表（drive-registry / 书签 / 平台清单）。
         // 某个客户端只认识自己那几条时会把整份文档按自己的视图重建再写回，
         // 它的文档是另一端的真子集、mtime 又更新 —— 按 source-wins 会把另一端
@@ -35977,6 +36425,7 @@ var ZenFSConfigUI = (() => {
     const phase = (name, extra) => {
       const ms = Math.round(nowMs() - connectStartedAt);
       log6.log(`[connect-timing] ${name}: ${ms}ms${extra ? ` (${extra})` : ""}`);
+      perfMark(`zb:boot:cfg-${name}`);
     };
     phase("start");
     const localPrimary = await resolveLocalPrimary(appId, "config", {
@@ -35985,10 +36434,18 @@ var ZenFSConfigUI = (() => {
       layout: options.localLayout
     });
     log6.log(`[createConfigRepo] Creating local primary (type: ${localPrimary.type})...`);
+    perfMark("zb:boot:cfg-local-resolved");
     const primaryInstance = await createBackend(localPrimary);
+    perfMark("zb:boot:cfg-local-mounted");
     phase("local-primary");
     const cachedFS = primaryInstance;
-    if (options.purgeMtimeSidecars !== false) {
+    const configScanPlaceholders = decidePlaceholderScan({
+      primaryType: localPrimary.type,
+      scan: options.scanLocalPlaceholders,
+      mtime: options.purgeMtimeSidecars === false ? false : void 0,
+      keep: options.purgeKeepFiles === false ? false : void 0
+    });
+    if (configScanPlaceholders.mtime) {
       try {
         const purged = await purgeMtimeSidecars(cachedFS);
         if (purged.removed.length > 0) {
@@ -36001,7 +36458,7 @@ var ZenFSConfigUI = (() => {
         log6.warn(`[createConfigRepo] .mtime purge failed:`, err3?.message ?? err3);
       }
     }
-    if (options.purgeKeepFiles !== false) {
+    if (configScanPlaceholders.keep) {
       try {
         const purged = await purgeKeepFiles(cachedFS);
         if (purged.removed.length > 0) {
@@ -36141,6 +36598,7 @@ var ZenFSConfigUI = (() => {
     );
     repo.localPrimaryTypeName = localPrimary.type;
     repo.dataLocalLayout = options.dataLocalLayout ?? "auto";
+    repo.scanLocalPlaceholders = options.scanLocalPlaceholders;
     try {
       const nameDescriptor = await repo.getConfigSyncGroupDescriptor();
       if (nameDescriptor?.name) repo.name = nameDescriptor.name;
@@ -36154,7 +36612,11 @@ var ZenFSConfigUI = (() => {
         LOCAL_IDB_BACKEND_ID,
         options.syncPollIntervalMs,
         options.prefetchedRemote,
-        { migrateVersionSidecars: options.migrateVersionSidecars !== false }
+        {
+          migrateVersionSidecars: options.migrateVersionSidecars !== false,
+          versionMigrationMarker: options.versionMigrationMarker,
+          scheduleVersionMigration: options.scheduleVersionMigration
+        }
       );
       phase("return", "replicas pending");
       return repo;
@@ -36163,9 +36625,13 @@ var ZenFSConfigUI = (() => {
     phase("setupSync", `replicas=${allBackends.length}`);
     if (options.migrateVersionSidecars !== false) {
       try {
-        const mig = await repo.migrateLegacyVersionSidecars();
-        if (mig.renamed.length === 0 && mig.deleted.length === 0 && mig.remoteDeleted.length === 0) {
-          log6.log("[createConfigRepo] no legacy version sidecars to migrate");
+        if (options.scheduleVersionMigration) {
+          options.scheduleVersionMigration(repo.createVersionMigrationCursor(options.versionMigrationMarker));
+        } else {
+          const mig = await repo.migrateLegacyVersionSidecars(options.versionMigrationMarker);
+          if (mig.renamed.length === 0 && mig.deleted.length === 0 && mig.remoteDeleted.length === 0) {
+            log6.log("[createConfigRepo] no legacy version sidecars to migrate");
+          }
         }
       } catch (err3) {
         log6.warn(`[createConfigRepo] version sidecar migration failed:`, err3?.message ?? err3);
@@ -36429,13 +36895,19 @@ var ZenFSConfigUI = (() => {
         serializer: options.serializer,
         onConflict: options.onConflict,
         syncPollIntervalMs: options.syncPollIntervalMs,
-        deferReplicaSetup
+        deferReplicaSetup,
+        migrateVersionSidecars: options.migrateVersionSidecars,
+        scanLocalPlaceholders: options.scanLocalPlaceholders,
+        localLayout: options.localLayout
       });
+      perfMark("zb:boot:cfg-repo-done");
       const appDataGroups2 = [];
       const descriptors2 = await repo2.listAppDataGroups();
+      perfMark("zb:boot:cfg-groups-listed");
       for (const d of descriptors2) {
         try {
           appDataGroups2.push(await repo2.getAppDataGroup(d.id));
+          perfMark("zb:boot:cfg-group-loaded");
         } catch (err3) {
           log7(`connect: failed to load app data group "${d.id}":`, err3);
         }
@@ -36500,7 +36972,8 @@ var ZenFSConfigUI = (() => {
         cache: options.cache,
         serializer: options.serializer,
         onConflict: options.onConflict,
-        syncPollIntervalMs: options.syncPollIntervalMs
+        syncPollIntervalMs: options.syncPollIntervalMs,
+        migrateVersionSidecars: options.migrateVersionSidecars
       } : {
         idbStoreName: options.idbStoreName,
         nodeId: options.nodeId,
@@ -36508,7 +36981,8 @@ var ZenFSConfigUI = (() => {
         folderPath: options.folderPath,
         serializer: options.serializer,
         onConflict: options.onConflict,
-        syncPollIntervalMs: options.syncPollIntervalMs
+        syncPollIntervalMs: options.syncPollIntervalMs,
+        migrateVersionSidecars: options.migrateVersionSidecars
       }
     );
     const descriptors = await repo.listAppDataGroups();
@@ -37343,11 +37817,173 @@ var ZenFSConfigUI = (() => {
     return { type, id: id.trim(), options, description };
   }
 
+  // src/core/idle-migration.ts
+  var DEFAULT_BUDGET_MS = 25;
+  function defaultSchedule(fn) {
+    const ric = globalThis.requestIdleCallback;
+    if (typeof ric === "function") return ric(fn, { timeout: 1e3 });
+    return setTimeout(fn, 200);
+  }
+  function defaultCancel(handle) {
+    const cic = globalThis.cancelIdleCallback;
+    if (typeof cic === "function" && typeof handle === "number") {
+      cic(handle);
+      return;
+    }
+    clearTimeout(handle);
+  }
+  function driveInIdle(cursor, options = {}) {
+    const budgetMs = options.budgetMs ?? DEFAULT_BUDGET_MS;
+    const cooldownMs = Math.max(0, options.cooldownMs ?? 0);
+    const schedule = options.schedule ?? defaultSchedule;
+    const cancel = options.cancel ?? defaultCancel;
+    let settled = false;
+    let steps = 0;
+    let handle = null;
+    let timer = null;
+    let resolveDone = () => {
+    };
+    let rejectDone = () => {
+    };
+    const done = new Promise((resolve4, reject) => {
+      resolveDone = resolve4;
+      rejectDone = reject;
+    });
+    function finish2(finished2) {
+      if (settled) return;
+      settled = true;
+      resolveDone({ finished: finished2, steps });
+    }
+    function queue() {
+      if (settled) return;
+      if (cooldownMs > 0) {
+        timer = setTimeout(() => {
+          timer = null;
+          queueIdle();
+        }, cooldownMs);
+        return;
+      }
+      queueIdle();
+    }
+    function queueIdle() {
+      if (settled) return;
+      handle = schedule(() => {
+        handle = null;
+        void tick();
+      });
+    }
+    async function tick() {
+      if (settled) return;
+      let result;
+      try {
+        result = await cursor.step(budgetMs);
+      } catch (err3) {
+        if (settled) return;
+        settled = true;
+        rejectDone(err3);
+        return;
+      }
+      steps += 1;
+      if (settled) return;
+      try {
+        options.onStep?.(result);
+      } catch {
+      }
+      if (result?.done) {
+        finish2(true);
+        return;
+      }
+      queue();
+    }
+    queueIdle();
+    return {
+      done,
+      stop() {
+        if (settled) return;
+        if (timer != null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (handle != null) {
+          cancel(handle);
+          handle = null;
+        }
+        finish2(false);
+      }
+    };
+  }
+  var MARKER_PREFIX = "zenfs:version-migration-done:";
+  function createLocalStorageMarker(appId, storage) {
+    const key = `${MARKER_PREFIX}${appId}`;
+    const store = () => {
+      if (storage) return storage;
+      try {
+        return typeof localStorage !== "undefined" ? localStorage : null;
+      } catch {
+        return null;
+      }
+    };
+    return {
+      async isDone() {
+        try {
+          return store()?.getItem(key) === "1";
+        } catch {
+          return false;
+        }
+      },
+      async markDone() {
+        try {
+          store()?.setItem(key, "1");
+        } catch {
+        }
+      },
+      async reset() {
+        try {
+          store()?.removeItem(key);
+        } catch {
+        }
+      }
+    };
+  }
+
   // src/core/api.ts
+  var VERSION_MIGRATION_IDLE_BUDGET_MS = 25;
+  var VERSION_MIGRATION_IDLE_COOLDOWN_MS = 250;
+  var pendingVersionMigration = null;
+  function scheduleVersionMigration(repo, opts) {
+    const source = repo;
+    if (!source || typeof source.createVersionMigrationCursor !== "function") return false;
+    try {
+      pendingVersionMigration = source.createVersionMigrationCursor(
+        createLocalStorageMarker(opts.appId)
+      );
+      return true;
+    } catch (err3) {
+      console.warn("[zen-fs-config-ui] cannot register version sidecar migration:", err3);
+      return false;
+    }
+  }
+  function startDeferredVersionMigration(opts = {}) {
+    const cursor = pendingVersionMigration;
+    if (!cursor) return null;
+    pendingVersionMigration = null;
+    const run = driveInIdle(cursor, {
+      budgetMs: opts.budgetMs ?? VERSION_MIGRATION_IDLE_BUDGET_MS,
+      cooldownMs: opts.cooldownMs ?? VERSION_MIGRATION_IDLE_COOLDOWN_MS
+    });
+    run.done.catch((err3) => {
+      console.warn("[zen-fs-config-ui] legacy version sidecar migration failed:", err3);
+    });
+    return run;
+  }
   async function connectGroup(appId, backendInfo, nodeId, opts) {
     const options = { backendInfo, nodeId };
     if (opts?.initGroupType) options.groupType = opts.initGroupType;
     if (opts?.deferReplicaSetup) options.deferReplicaSetup = true;
+    options.versionMigrationMarker = createLocalStorageMarker(appId);
+    options.scheduleVersionMigration = (cursor) => {
+      pendingVersionMigration = cursor;
+    };
     try {
       return await connect(appId, options);
     } catch (err3) {
@@ -38458,7 +39094,7 @@ var ZenFSConfigUI = (() => {
     }
     // ── Version logging ──────────────────────────────────────────────────
     logVersion() {
-      const uiVersion = true ? "0.6.7" : "dev";
+      const uiVersion = true ? "0.6.14" : "dev";
       console.log(
         `%c[zen-fs-config-ui] v${uiVersion}%c (appId=${this.props.appId})`,
         "color:#2563eb;font-weight:bold",

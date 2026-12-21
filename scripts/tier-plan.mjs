@@ -13,7 +13,8 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { normalizeConfig, composeTierView, resolveNodeTags, fileKeyForNode } from '../web/tier-model.js';
+import { normalizeConfig, composeTierView, resolveNodeTags } from '../web/tier-model.js';
+import { fileKeyFromSource } from '../web/file-key.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
@@ -307,7 +308,7 @@ async function main() {
     for (const node of bundle.nodes) {
       if (node?.type !== 'file') continue;
       const rel = String(node.rel || '');
-      const fileKey = fileKeyForNode(bundle.meta, rel);
+      const fileKey = fileKeyFromSource(bundle.meta?.source || {}, rel);
       if (!fileKey) continue;
       const hash = String(node.hash || '');
       files.push({

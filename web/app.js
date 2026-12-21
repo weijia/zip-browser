@@ -19,10 +19,10 @@ import { loadStorageMeta } from './storage-meta-store.js';
 import { installPublisherCommand, runPublicPublish, readPublishHistory, readPublishQueue, setPublicTarget, resolveSource as ufsResolveSource, volumeLetters as ufsVolumeLetters } from './ufs-public-publisher.js';
 import { buildQueueTree, buildQueueDestinations, isPublishable, queueRowKey, summarizeQueue, filesFilterOfKeys, targetsFilterOfKeys } from './ufs-publish-queue.js';
 import { initDriveCache } from './drive-cache.js';
-import { initTierDashboard, renderTierDashboard, renderLayoutPage, renderConfigPage, renderHostDisksPage, clearTierPageMode } from './tier-dashboard.js';
+import { initTierDashboard, renderTierDashboard, renderRetirePage, renderLayoutPage, renderConfigPage, renderHostDisksPage, renderDisksPage, leaveTierPages } from './tier-dashboard.js';
 import { initManifestVolumeImport } from './manifest-volume-import.js';
 import { initHostDisksPanel, hostDisksCacheInfo, hostDisksCachedDoc, cacheHostDisksDoc, restoreHostDisksFromCache, writeHostDisksDoc, rememberManualSerial } from './host-disks-panel.js';
-import { loadHostDisksDoc, describeVirtual, describeTreePath, treePath, probeVolumeSources, readHideNoDisk, writeHideNoDisk, invalidateHostDisksDoc, volumeAliasesFor, setLocalVolumeAlias, applyManualDiskSerial, readPendingSerials, addPendingSerial, clearPendingSerial, applyDerivedSerials, attachVolumeAliases, partitionAliasesFor, setLocalPartitionAlias } from './host-disks-browser.js';
+import { loadHostDisksDoc, describeVirtual, describeTreePath, treePath, volumePath, probeVolumeSources, readHideNoDisk, writeHideNoDisk, invalidateHostDisksDoc, volumeAliasesFor, setLocalVolumeAlias, applyManualDiskSerial, readPendingSerials, addPendingSerial, clearPendingSerial, applyDerivedSerials, attachVolumeAliases, partitionAliasesFor, setLocalPartitionAlias } from './host-disks-browser.js';
 import { createSelectionStore, isDirSelected, isFileSelected, addDirSelection, removeDirSelection, removeFileDirSelection, removePickedFile, selectionPathKey, copyRefsFor, DATA_PATH } from './manifest-selection.js';
 import {
   hiddenDirPatterns, isHiddenDirName, hiddenDirKind, patternMatches,
@@ -31,8 +31,10 @@ import {
   addHiddenDirName, removeHiddenDirName, resetHiddenDirs,
 } from './hidden-dirs.js';
 import { copyViewState, copyViewIndex, initCopyView, refreshCopyView } from './copy-view.js';
+import { initNetIndex, renderNetIndexPage } from './net-index.js';
 import { remoteTargetForRef } from './copy-ref-convert.js';
-import { readAllCopyRecords, appendCopyRecords, makeBoundCopyRecord, hostPathForFileKey, normalizeRel, isBoundCopy } from './copy-store.js';
+import { readAllCopyRecords, appendCopyRecords, makeBoundCopyRecord, hostPathForFileKey, normalizeRel, isBoundCopy, setCopiesSnapshotAdapter } from './copy-store.js';
+import { fileKeyFromSource } from './file-key.js';
 import { parseUfsRef } from './ufs-copy-model.js';
 import { readCopiesAll } from './copies-lookup.js';
 import { sanitizeCopyRefs } from './manifest-selection.js';
@@ -54,6 +56,8 @@ import {
   listBundles as listUfsBundles,
   readBundle as readUfsBundle,
   readBundleMeta as readUfsBundleMeta,
+  readBundleText as readUfsBundleText,
+  writeBundleText as writeUfsBundleText,
   writeBundle as writeUfsBundle,
   archiveYearOf as ufsArchiveYear,
   mergeNodeTags,
@@ -61,6 +65,8 @@ import {
   nodeId as ufsNodeId,
 } from './ufs-store.js';
 import { localBundleId } from './ufs-local-id.js';
+import { parseBundleText as parseUfsBundleText, buildBundleText as buildUfsBundleText, backfillBundleHashes } from './ufs-hash-backfill.js';
+import { rowUfsButtonsHtml } from './row-ufs-buttons.js';
 import { initUfsCopyPicker, openUfsPickFile, openUfsPickDir } from './ufs-copy-picker.js';
 import {
   initManifestBuilder, addPickedFromItem, addFileListDir, openCopyRefForItem,
@@ -72,6 +78,9 @@ import {
   trashCardControls, trashChipControls, handleTrashAction,
   selectedItems, clearSelection,
 } from './trash-ui.js';
+
+// 模块图执行完的那一刻（只记时间）：用来把「脚本装载」和「后面的连接/渲染」分开算。
+try { performance.mark('zb:app:module'); } catch { /* 计时不可用时忽略 */ }
 
 const HOST = (typeof window !== 'undefined' && window.ZB_HOST) || {};
 const BASE = String(HOST.basePath || '').replace(/\/+$/, '');
@@ -262,24 +271,8 @@ function rowMenuItems(host) {
       path, name, dir: dirAttr, mtime: data.mtime || '', btime: data.btime || '', size: data.size ?? '',
     },
   });
-  // 两个 UFS 入口排在菜单后段；压缩包内条目加不进去，直接不给这一项，免得点了才报错。
-  if (!String(path).startsWith('zip:')) {
-    options.push({
-      action: 'ufs-add',
-      label: '+ufs',
-      title: isDir ? '把这个目录加入 /ufs/（不打 archive 标签）' : '把这个文件加入 /ufs/（不打 archive 标签）',
-      data: { path, name, dir: dirAttr, mtime: data.mtime || '', size: data.size ?? '' },
-    });
-    // 大文件算 SHA-256 要整份读完；只想先登记的话跳过，节点标成「待补算」，发布时再补。
-    if (!isDir) {
-      options.push({
-        action: 'ufs-add-nohash',
-        label: '+ufs（不算 hash）',
-        title: '只登记不读内容：跳过 SHA-256，秒加；hash 留到发布时补算',
-        data: { path, name, dir: dirAttr, mtime: data.mtime || '', size: data.size ?? '' },
-      });
-    }
-  }
+  // 「+ufs」与「+ufs（不算 hash）」两个入口已挪到行内「+标签」旁边（见 rowUfsButtonsHtml），
+  // 这里不再重复：菜单里只留低频项，行上的高频入口一眼可见。
   if (FEATURES.explorer) {
     options.push({ action: 'ex-open', label: '打开位置', data: { path, name, dir: dirAttr } });
   }
@@ -1069,6 +1062,7 @@ function ufsTagsSlotHtml(path) {
   return `<span class="ufs-tags-slot" data-ufs-tag-path="${esc(path)}">${ufsTagChipsHtml(ufsLocalTagsByPath.get(path))}</span>`;
 }
 
+// 行尾「+标签」后面接两个 UFS 入口（row-ufs-buttons.js）：标签区和 UFS 入口都是行内高频动作。
 function dirTagsHtml(item) {
   if (!item || !item.dir) return '';
   const auto = Array.isArray(item.tags) ? item.tags : (lastDirAutoTags.get(item.path) || []);
@@ -1077,14 +1071,14 @@ function dirTagsHtml(item) {
     ...auto.map((tag) => autoTagChip(tag)),
     ...manual.map((tag) => manualTagChip(tag, item.path)),
   ].join('');
-  return `<span class="row-tags" data-tag-path="${esc(item.path)}" data-tag-kind="dir">${chips}${ufsTagsSlotHtml(item.path)}<button type="button" class="tz-add" data-action="row-tag-add" data-path="${esc(item.path)}" title="给这个目录加自定义标签（hide 可隐藏）">+标签</button></span>`;
+  return `<span class="row-tags" data-tag-path="${esc(item.path)}" data-tag-kind="dir">${chips}${ufsTagsSlotHtml(item.path)}<button type="button" class="tz-add" data-action="row-tag-add" data-path="${esc(item.path)}" title="给这个目录加自定义标签（hide 可隐藏）">+标签</button>${rowUfsButtonsHtml(item)}</span>`;
 }
 
 // 文件行也支持手工标签；键与目录共用 fs:<path>，删除/新增都走同一套 annotations store。
 function fileTagsHtml(item) {
   if (!item || item.dir || !item.path) return '';
   const chips = manualTagsForDir(item.path).map((tag) => manualTagChip(tag, item.path)).join('');
-  return `<span class="row-tags" data-tag-path="${esc(item.path)}" data-tag-kind="file">${chips}${ufsTagsSlotHtml(item.path)}<button type="button" class="tz-add" data-action="row-tag-add" data-path="${esc(item.path)}" title="给这个文件加自定义标签（hide 可隐藏）">+标签</button></span>`;
+  return `<span class="row-tags" data-tag-path="${esc(item.path)}" data-tag-kind="file">${chips}${ufsTagsSlotHtml(item.path)}<button type="button" class="tz-add" data-action="row-tag-add" data-path="${esc(item.path)}" title="给这个文件加自定义标签（hide 可隐藏）">+标签</button>${rowUfsButtonsHtml(item)}</span>`;
 }
 
 function itemTagsHtml(item) {
@@ -1446,7 +1440,9 @@ function remotePathUnder(baseRel, rel) {
 async function fileKeyForLocalPath(path) {
   const local = await localVolumeForPath(path).catch(() => null);
   if (!local) return null;
-  return { fileKey: `vol:${local.volumeId}/${local.rel}`, volumeId: local.volumeId, rel: local.rel };
+  const source = { kind: 'volume', volumeId: local.volumeId, rel: local.rel };
+  // 键一律由构造器拼：rel 本身就是这个文件的卷内路径，所以节点 rel 传空。
+  return { fileKey: fileKeyFromSource(source, ''), volumeId: local.volumeId, rel: local.rel };
 }
 
 /** 现算本机文件的 SHA-256（只读本地，不碰远端）。 */
@@ -1749,6 +1745,18 @@ async function api(url, options = {}) {
   return data;
 }
 
+// 分片快照接本机 /api/shard-cache：命中时只读上次之后新增的片。
+// 失败一律当「没有快照」，由 readCopyRecords 退回全量读，不影响正确性。
+setCopiesSnapshotAdapter({
+  async load(key) {
+    const data = await api(`/api/shard-cache?key=${encodeURIComponent(key)}`).catch(() => null);
+    return data?.value || null;
+  },
+  async save(key, value) {
+    await api('/api/shard-cache', { method: 'POST', body: JSON.stringify({ key, value }) }).catch(() => null);
+  },
+});
+
 // 扫描任务用一条 NDJSON 长连接：进度与最终结果逐行到，避免等一个整包 JSON。
 async function apiNdjson(url, { signal, onEvent } = {}) {
   const response = await fetch(apiUrl(url), {
@@ -2006,6 +2014,10 @@ function renderCrumbs(target) {
     parts.push({ label: '标签视图' });
   } else if (target.kind === 'tier') {
     parts.push({ label: '分层存储' });
+  } else if (target.kind === 'retire') {
+    // 退役页是从看板拆出来的，面包屑保留这条来路，点一下就能回去对照。
+    parts.push({ label: '分层存储', target: { kind: 'tier', path: '/' } });
+    parts.push({ label: '原版退役' });
   } else if (target.kind === 'tier-config') {
     parts.push({ label: '分层配置' });
   } else if (target.kind === 'layout') {
@@ -2013,6 +2025,14 @@ function renderCrumbs(target) {
   } else if (target.kind === 'host-disks') {
     parts.push({ label: '分层配置', target: { kind: 'tier-config' } });
     parts.push({ label: '主机磁盘管理' });
+  } else if (target.kind === 'hd-disks') {
+    // 磁盘页是从主机磁盘管理里拆出来的：面包屑留着这条来路，点一下就能回去对照。
+    parts.push({ label: '分层配置', target: { kind: 'tier-config' } });
+    parts.push({ label: '主机磁盘管理', target: { kind: 'host-disks' } });
+    parts.push({ label: '磁盘' });
+  } else if (target.kind === 'net-index') {
+    // 网盘远端索引是从「此电脑」的网盘卡片点进来的，面包屑留这条来路。
+    parts.push({ label: `网盘 · ${String(target.dir || '')} · 远端索引` });
   } else if (target.kind === 'ufs') {
     parts.push({ label: 'UFS 虚拟网盘', target: { kind: 'ufs', path: UFS_ROOT } });
     const structTarget = parseStructPath(target.path || '');
@@ -2079,6 +2099,8 @@ function renderCrumbs(target) {
     'tier-config': '分层配置',
     'host-disks': '主机磁盘管理',
     'ufs-node': '快照文件详情',
+    'hd-disks': '磁盘',
+    'net-index': '网盘远端索引',
   };
   $('mode').textContent = modeLabels[target.kind]
     || ((target.kind === 'ufs' || target.kind === 'ufs-tree') ? 'UFS 虚拟网盘' : (LABELS.mode || '本地磁盘'));
@@ -3451,7 +3473,7 @@ async function addUfsFromElement(element, { hash = true } = {}) {
 }
 
 /** 批量加入 /ufs/：逐个写 bundle，单项失败不连累后面；zip 内条目跳过并计数。 */
-async function addSelectedToUfs(element) {
+async function addSelectedToUfs(element, { hash = true } = {}) {
   const items = selectedItems();
   if (!items.length) {
     status('没有选中项');
@@ -3472,7 +3494,7 @@ async function addSelectedToUfs(element) {
         skipped += 1;
         continue;
       }
-      status(`正在加入 /ufs/ ${done + failed.length + 1}/${items.length}：${item.name}…`);
+      status(`正在加入 /ufs/ ${done + failed.length + 1}/${items.length}：${item.name}${hash ? '…' : '（不算 hash）…'}`);
       try {
         // eslint-disable-next-line no-await-in-loop -- 逐项写入，进度要能看见，失败也不连累后面
         await addUfsOne(fs, {
@@ -3481,7 +3503,7 @@ async function addSelectedToUfs(element) {
           dir: Boolean(item.dir),
           mtime: Number(item.mtime) || null,
           size: Number.isFinite(Number(item.size)) ? Number(item.size) : null,
-        });
+        }, { hash });
         done += 1;
       } catch (err) {
         failed.push(`${item.name}：${err?.message || err}`);
@@ -3495,7 +3517,7 @@ async function addSelectedToUfs(element) {
   if (skipped) notes.push(`压缩包内 ${skipped} 项跳过（zip 条目无法单独加入）`);
   if (failed.length) notes.push(`${failed.length} 项失败：${failed[0]}`);
   status(done
-    ? `已加入 /ufs/ ${done} 项（年份取加入年，未打 archive 标签）${notes.length ? `；${notes.join('；')}` : ''}`
+    ? `已加入 /ufs/ ${done} 项（年份取加入年，未打 archive 标签${hash ? '' : '，未算 hash（发布时补算）'}）${notes.length ? `；${notes.join('；')}` : ''}`
     : `加入 /ufs/ 失败：${notes[0] || '没有可处理的项'}`, failed.length > 0);
   // 批量结束后整列重绘：UFS 里多了 bundle，行上也可能出现对应提示。
   render(current()).catch(showError);
@@ -3765,6 +3787,15 @@ function ufsRootTagsInner(view) {
     + `<button type="button" class="tz-add" data-action="ufs-tag-add" data-rel="${rel}" title="给整份快照打标签（public 表示发布整份）">+标签</button>`;
 }
 
+/** 快照里「待补算 hash」的文件节点数（含单文件 bundle 的根节点）。 */
+function ufsPendingHashCount(view) {
+  let count = 0;
+  for (const node of view?.byId?.values() || []) {
+    if (node && node.type === 'file' && !node.hash && !node.hashError) count += 1;
+  }
+  return count;
+}
+
 function ufsTreeHeaderHtml(view) {
   const meta = view.meta || {};
   const summary = meta.summary || {};
@@ -3781,9 +3812,12 @@ function ufsTreeHeaderHtml(view) {
     ? `<button type="button" data-action="ufs-hash-failed" title="查看是哪几个文件失败、失败原因" style="margin-left:8px;padding:0;border:0;background:none;color:#c0392b;text-decoration:underline;cursor:pointer;font:inherit">${hashFailedCount} 个文件 hash 失败</button>`
     : '';
   // 采集默认不读内容，所以「待补算」是常态，不是异常。
-  const hashPendingCount = Number(summary.hashPending) || 0;
+  // 数量按树里的节点实算，不用 meta.summary.hashPending：summary 口径把根节点排除在外，
+  // 而「单个文件的快照」整个 bundle 就一个根文件，用它算会永远是 0、按钮不出现。
+  const hashPendingCount = ufsPendingHashCount(view);
+  // 补算是按整份 bundle 做的：源文件在本机的才算，算完写回这份 bundle（写一次，不多次写数据组）。
   const hashPending = hashPendingCount > 0
-    ? `<span style="margin-left:8px;color:var(--text-3)">${hashPendingCount} 个文件待补算 hash</span>`
+    ? `<button type="button" data-action="ufs-hash-backfill" title="给这份快照里「待补算」的文件补 SHA-256：源文件在本机（同一块卷、文件还在）的才算，算完写回这份 bundle；源文件不在本机的保持待补算" style="margin-left:8px;padding:0;border:0;background:none;color:var(--accent);text-decoration:underline;cursor:pointer;font:inherit">${hashPendingCount} 个文件待补算 hash · 补算</button>`
     : '';
   const hint = isFile
     ? '这是 UFS 快照；本机来源文件可用时可打开实时文件。'
@@ -4233,6 +4267,13 @@ async function renderUfsTree(target) {
     filter: ufsFilterQuery,
     localState: { kind: 'checking', localPath: null },
   };
+  // 从别处（分层页的退役行）跳进来时会带一句过滤词：直接落到那份文件上，
+  // 不用人到过滤框里再敲一遍路径。只是定位，不改任何数据。
+  const incomingFilter = String(target?.q ?? '').trim();
+  if (incomingFilter) {
+    ufsFilterQuery = incomingFilter;
+    ufsTreeView.filter = incomingFilter;
+  }
   // 副本事实：与分层页读同一份账（copies/），按 fileKey 落到每个文件行上。
   // 读不到就保持 null，行上显示「副本 ?」——不能显示 0，那是在断言「一份都没有」。
   const copies = await readCopiesAll({ config: null }).catch(() => null);
@@ -4399,6 +4440,79 @@ async function renderUfsNodeDetail(target) {
   sidebar.innerHTML = `<div class="side-title">${sidebarTitle}</div>
     <div class="side-item" data-action="ufs-bundle" data-path="${esc(bundlePath)}">↰ 返回目录树</div>
     <div class="side-empty">${esc(node.name || rel)}<br>副本 ${liveCount} 个</div>`;
+}
+
+/**
+ * 补算这份 bundle 里「待补算」的 hash（bundle 树页头部的按钮）。
+ * 只算本机能对上源文件的那些；算完整份写回同一路径——一次写，不对数据组反复写。
+ * 源文件不在本机（卷不在这台机 / 文件已删）只跳过，不标 hashError：换台机器还该能算。
+ */
+async function backfillUfsHashes() {
+  const view = ufsTreeView;
+  const bundlePath = String(view?.target?.path || '');
+  if (!bundlePath) {
+    status('这份快照没有可写回的路径', true);
+    return;
+  }
+  const fs = await ufsWriteFs();
+  if (!fs) {
+    status(ufsBlockedText('补算 hash'), true);
+    return;
+  }
+  let text = '';
+  try {
+    text = await readUfsBundleText(fs, bundlePath);
+  } catch (err) {
+    status(`读 bundle 失败：${err?.message || err}`, true);
+    return;
+  }
+  const parsed = parseUfsBundleText(text);
+  if (!parsed.meta) {
+    status('bundle 首行读不出来，不写回（免得把整份快照写坏）', true);
+    return;
+  }
+  const source = parsed.meta.source || null;
+  const letters = view.letters instanceof Map ? view.letters : await ufsVolumeLetters().catch(() => new Map());
+  status('正在补算 hash…');
+  let out;
+  try {
+    out = await backfillBundleHashes({
+      meta: parsed.meta,
+      nodes: parsed.nodes,
+      // 本机路径解析复用发布器那一份：按卷 ID 反查盘符，解析不出就是「本机没有这个卷」。
+      resolve: (node) => ufsResolveSource(source, node.rel, letters),
+      allow: (paths) => api('/api/fs/allow', { method: 'POST', body: JSON.stringify({ paths }) }),
+      hashLocal: (path) => api('/api/ufs/hash', { method: 'POST', body: JSON.stringify({ path }) }),
+      onProgress: ({ index, total, node }) => status(`补算 hash ${index}/${total}：${node?.name || node?.rel || ''}`),
+    });
+  } catch (err) {
+    status(`补算 hash 失败：${err?.message || err}`, true);
+    return;
+  }
+  const notes = [];
+  if (out.skipped.length) notes.push(`跳过 ${out.skipped.length} 项（源文件不在本机或已删，保持待补算）`);
+  if (out.failed.length) notes.push(`失败 ${out.failed.length} 项（行上标「hash 失败」）`);
+  if (parsed.broken) notes.push(`${parsed.broken} 行坏行原样保留`);
+  if (!out.written) {
+    status(`没有补到 hash${notes.length ? `：${notes.join('；')}` : ''}`, true);
+    return;
+  }
+  try {
+    // 写回必须用「解析出来的那一份节点」：backfill 只改 hash 字段、不增删行。
+    // 行数对不上就说明数据在中间被动了，宁可不写，也不能把快照写成只剩 meta 的空壳。
+    const nextNodes = Array.isArray(out.nodes) ? out.nodes : parsed.nodes;
+    if (!Array.isArray(nextNodes) || nextNodes.length !== parsed.nodes.length) {
+      status('节点行数与解析结果对不上，不写回（免得把整份快照写坏）', true);
+      return;
+    }
+    await writeUfsBundleText(fs, bundlePath, buildUfsBundleText({ ...parsed.meta, summary: out.summary }, nextNodes));
+  } catch (err) {
+    status(`hash 算好了但写回失败：${err?.message || err}`, true);
+    return;
+  }
+  status(`已补算 hash：写回 ${out.written} 项${notes.length ? `；${notes.join('；')}` : ''}`, out.failed.length > 0);
+  // 重新读一遍再画：树上是新 hash，头部「待补算」计数也会跟着掉。
+  await renderUfsTree(view.target).catch(showError);
 }
 
 async function ufsOpenLocalDirectory() {
@@ -4681,10 +4795,14 @@ async function renderDrives(seq) {
     const meta = fields.length
       ? fields.map(([key, value]) => `${esc(key)} ${esc(value)}`).join('<br>')
       : '未填写容量信息';
-    const canOpen = Boolean(item.path);
-    return `<div class="drive-card network-storage${canOpen ? '' : ' net-static'}"${canOpen ? ` data-action="drive" data-path="${esc(item.path)}"` : ''} title="${canOpen ? '点击进入该网盘的本地缓存目录' : '登记的网络存储信息'}">
+    // 点卡片进「远端索引」（副本账上的远端目录树）；本地缓存目录仍从卡片上的小按钮进，
+    // 那里才是这台机器上真的缓存下来的内容。
+    const canOpenCache = Boolean(item.path);
+    const canIndex = Boolean(item.dir);
+    return `<div class="drive-card network-storage${canIndex ? '' : ' net-static'}"${canIndex ? ` data-action="net-index" data-dir="${esc(item.dir)}"` : ''} title="${canIndex ? '点击查看这个网盘的远端索引：副本账里记着它上面有哪些文件、摆在什么路径' : '登记的网络存储信息'}">
       <div class="drive-head"><span class="drive-letter net">网</span><span class="drive-name" title="${esc(name)}">${esc(name)}</span><button type="button" class="net-edit dc-mini" data-action="net-drive-edit" data-dir="${esc(item.dir)}" title="编辑这个网盘的信息">编辑</button><button type="button" class="dc-mini" data-action="net-drive-tag" data-dir="${esc(item.dir)}" title="切换 public_target 标签">${publicTargets.has(item.dir) ? '取消 public_target' : '设为 public_target'}</button></div>
       <div class="drive-meta net-meta"><span class="net-type">${esc(item.backend || '未知后端')}</span> #${esc(item.seq)}<br>${meta}${item.hasInfo === false ? '<br><span class="dc-warn">info.json 缺失或损坏</span>' : ''}</div>
+      <div class="drive-actions">${canIndex ? `<button type="button" class="dc-mini" data-action="net-index" data-dir="${esc(item.dir)}" title="按副本账看这个网盘远端的目录结构">远端索引</button>` : ''}${canOpenCache ? `<button type="button" class="dc-mini" data-action="drive" data-path="${esc(item.path)}" data-name="${esc(name)}" title="这台机器上缓存下来的内容目录">本地缓存</button>` : ''}</div>
       ${item.dir ? netDriveTagsHtml(item.dir) : ''}${item.dir ? driveMetaTagsHtml(`net:${item.dir}`, netDriveTagsCache.get(item.dir) || []) : ''}
     </div>`;
   }).join('');
@@ -4735,8 +4853,8 @@ async function renderDrives(seq) {
     ? `<div class="side-title side-sub">网络存储</div>${registered.map((item) => {
       const name = item.label || item.backend || item.dir;
       const nameTip = `${name}（${item.backend || ''}）`;
-      return item.path
-        ? `<div class="side-item net-side-item" data-action="drive" data-path="${esc(item.path)}" title="${esc(nameTip)}"><span class="icon icon-dir"></span>${esc(name)}</div>`
+      return item.dir
+        ? `<div class="side-item net-side-item" data-action="net-index" data-dir="${esc(item.dir)}" title="${esc(`${nameTip} · 点开看远端索引`)}"><span class="icon icon-dir"></span>${esc(name)}</div>`
         : `<div class="side-item net-side-item" title="${esc(nameTip)}">网 ${esc(name)}</div>`;
     }).join('')}`
     : '';
@@ -4744,7 +4862,8 @@ async function renderDrives(seq) {
     <div class="side-item" data-action="ufs" data-path="/ufs"><span class="icon icon-dir"></span>UFS 虚拟网盘</div>
     <div class="side-item" data-action="layout" data-path=""><span class="icon icon-dir"></span>分层落点（盘上结构）</div>
     <div class="side-item" data-action="tier-config" data-path=""><span class="icon icon-dir"></span>分层配置（规则与层位）</div>
-    <div class="side-item" data-action="host-disks" data-path=""><span class="icon icon-dir"></span>主机磁盘管理（盘 / 卷 / 别名）</div>`;
+    <div class="side-item" data-action="host-disks" data-path=""><span class="icon icon-dir"></span>主机磁盘管理（盘 / 卷 / 别名）</div>
+    <div class="side-item" data-action="hd-disks" data-path=""><span class="icon icon-dir"></span>磁盘（按盘看卷）</div>`;
   const taggedCount = tagEntries(getAnnotationStore()?.snapshot() || { tags: {}, paths: {} }).length;
   const tagSidebar = `<div class="side-title side-sub">标签</div><div class="side-item" data-action="tags-view"><span class="icon icon-dir"></span>标签视图${taggedCount ? ` <span class="anno-count">${taggedCount}</span>` : ''}</div>`;
   sidebar.innerHTML = `<div class="side-title">${esc(sidebarRoot)}</div>${localSidebar}${networkSidebar}${hdSidebar}${tagSidebar}`;
@@ -5819,24 +5938,51 @@ function staleRender(seq) {
   return seq !== undefined && seq !== renderSeq;
 }
 
+/**
+ * 从别处（分层页退役行）点进来：那边只有 bundleId，路径要现查。
+ * bundle id 形如 `vol:<volumeId>/<卷内路径>`，对应路径在 UFS 的年份索引里
+ * （`loadUfsBundleIndex` 会话内建一次，新归档的 bundle 会即时登记）。
+ * 查到就换成正常的 ufs-tree 目标、带上过滤词，并替换当前历史条目——
+ * 否则「返回」会先回到这个只做转发的空壳。
+ */
+async function openUfsBundleFor(target) {
+  const id = String(target?.id || '');
+  const q = String(target?.q || '');
+  const fs = await waitUfsFs().catch(() => null);
+  if (!fs) throw new Error(ufsBlockedText('打开 UFS'));
+  const index = await loadUfsBundleIndex(fs).catch(() => null);
+  const hit = index?.get(id);
+  if (!hit?.path) {
+    throw new Error(`UFS 里没有这份 bundle（${id}）：可能还没归档，或年份索引是旧的。去「UFS · 目录树」重新读一次再进来`);
+  }
+  navigate({ kind: 'ufs-tree', path: hit.path, q }, false);
+}
+
+// 由 tier-dashboard 接管 stage 的那几页：它们进来时自己设 pageMode，不用外面清。
+const TIER_PAGE_KINDS = new Set(['tier', 'retire', 'tier-config', 'layout', 'host-disks', 'hd-disks']);
+
 async function render(target) {
   const seq = (renderSeq += 1);
-  // 离开分层相关页面就清掉「当前挂着哪一页」的标记：否则数据组/磁盘事件到达时，
-  // 分层看板会以为自己是当前页，把整页重画到别的页面上（刷新时闪一下分层存储）。
-  if (!['tier', 'tier-config', 'layout', 'host-disks'].includes(target.kind)) clearTierPageMode();
+  // 分层那几页自己会设 pageMode；进别的页就要说一声「stage 不归你了」，
+  // 否则后台核对完成时 patch 失败会整页 paint，把用户正在看的别的页盖成分层页。
+  if (!TIER_PAGE_KINDS.has(target.kind)) leaveTierPages();
   // 导航 / 刷新 / 前进后退后自动收起手机端的菜单与抽屉。
   closeMobileChrome();
   status('正在加载…');
   try {
     if (target.kind === 'drives') await renderDrives(seq);
     else if (target.kind === 'ufs') await renderUfs(target);
+    else if (target.kind === 'ufs-bundle-open') await openUfsBundleFor(target);
     else if (target.kind === 'ufs-tree') await renderUfsTree(target);
     else if (target.kind === 'ufs-node') await renderUfsNodeDetail(target);
     else if (target.kind === 'tags') renderTagView(target);
     else if (target.kind === 'tier') await renderTierDashboard(target);
+    else if (target.kind === 'retire') await renderRetirePage(target);
+    else if (target.kind === 'net-index') await renderNetIndexPage(target);
     else if (target.kind === 'tier-config') await renderConfigPage(target);
     else if (target.kind === 'layout') await renderLayoutPage(target);
     else if (target.kind === 'host-disks') await renderHostDisksPage();
+    else if (target.kind === 'hd-disks') await renderDisksPage();
     else if (target.kind === 'hd') await renderHostDisks(target);
     else if (target.kind === 'dir') await renderDir(target.path, seq);
     else if (target.kind === 'zip') renderZip(target);
@@ -6042,9 +6188,9 @@ document.addEventListener('click', async (event) => {
     ufsTogglePicked(pick.dataset.pick);
     return;
   }
-  // 行内标签区（含就地输入框）没有要导航的动作，避免 closest 落到行上触发目录导航。
+  // 行内标签区（含就地输入框、+ufs 两个入口）没有要导航的动作，避免 closest 落到行上触发目录导航。
   const tagHost = event.target.closest?.('.row-tags, .drive-tags');
-  if (tagHost && !event.target.closest?.('[data-action="row-tag-add"], [data-action="row-tag-remove"], [data-action="ufs-tag-add"], [data-action="ufs-tag-remove"], [data-action="vol-tag-add"], [data-action="vol-tag-remove"], [data-action="net-tag-add"], [data-action="net-tag-remove"]')) return;
+  if (tagHost && !event.target.closest?.('[data-action="row-tag-add"], [data-action="row-tag-remove"], [data-action="ufs-add"], [data-action="ufs-add-nohash"], [data-action="ufs-tag-add"], [data-action="ufs-tag-remove"], [data-action="vol-tag-add"], [data-action="vol-tag-remove"], [data-action="net-tag-add"], [data-action="net-tag-remove"]')) return;
   const element = event.target.closest('[data-action]');
   if (!element) return;
   const action = element.dataset.action;
@@ -6265,6 +6411,10 @@ document.addEventListener('click', async (event) => {
     navigate({ kind: 'host-disks' });
     return;
   }
+  if (action === 'hd-disks') {
+    navigate({ kind: 'hd-disks' });
+    return;
+  }
   if (action === 'ufs') {
     navigate({ kind: 'ufs', path: UFS_ROOT });
     return;
@@ -6430,6 +6580,24 @@ document.addEventListener('click', async (event) => {
     openUfsHashFailedDialog();
     return;
   }
+  if (action === 'ufs-hash-backfill') {
+    event.preventDefault();
+    event.stopPropagation();
+    // 重入保护：一次补算可能跑几分钟，重复点会并发写同一份 bundle。
+    if (element.dataset.busy === '1') return;
+    element.dataset.busy = '1';
+    element.disabled = true;
+    try {
+      await backfillUfsHashes();
+    } finally {
+      // 写回失败时页面可能没重绘，按钮要自己恢复可点。
+      if (element.isConnected) {
+        element.dataset.busy = '';
+        element.disabled = false;
+      }
+    }
+    return;
+  }
   if (action === 'ufs-remove') {
     event.preventDefault();
     event.stopPropagation();
@@ -6578,6 +6746,11 @@ document.addEventListener('click', async (event) => {
     await addSelectedToUfs(element);
     return;
   }
+  // 批量「免 hash」：只 stat 不读内容，节点标待补算；目录本来就不算 hash，行为与 +UFS 相同。
+  if (action === 'selection-ufs-nohash') {
+    await addSelectedToUfs(element, { hash: false });
+    return;
+  }
   if (action === 'copy-ufs-pick') {
     event.preventDefault();
     event.stopPropagation();
@@ -6588,6 +6761,13 @@ document.addEventListener('click', async (event) => {
     event.preventDefault();
     event.stopPropagation();
     await openUfsDirCopies();
+    return;
+  }
+  if (action === 'open-volume') {
+    event.preventDefault();
+    event.stopPropagation();
+    const volumeId = String(element.dataset.volume || '').trim();
+    if (volumeId) navigate({ kind: 'hd', path: volumePath(volumeId) });
     return;
   }
   if (action === 'open-ufs-ref') {
@@ -6766,6 +6946,16 @@ document.addEventListener('click', async (event) => {
       await render(current());
     } else if (action === 'drive' || action === 'dir') {
       navigate({ kind: 'dir', path: element.dataset.path });
+    } else if (action === 'net-index') {
+      // 网盘卡片的主入口：远端索引（副本账上的目录树），不是本地缓存目录。
+      const dir = String(element.dataset.dir || '').trim();
+      if (!dir) { status('这张卡片没带上网盘登记名，刷新页面后再点', true); return; }
+      navigate({ kind: 'net-index', dir, path: dir });
+    } else if (action === 'net-index-cache') {
+      const cachePath = element.dataset.path || '';
+      if (cachePath) navigate({ kind: 'dir', path: cachePath });
+    } else if (action === 'net-index-refresh') {
+      await render(current());
     } else if (action === 'crumb') {
       const crumbTarget = crumbTargets[Number(element.dataset.index)];
       if (crumbTarget) navigate(crumbTarget);
@@ -6918,6 +7108,9 @@ initAnnotations({
 
 // 分层存储看板：只读，点顶部「分层」进入；不自带定时器，必须人工刷新。
 initTierDashboard({ navigate, status, api });
+
+// 网盘「远端索引」：拿副本账建远端目录树，不发远程请求。
+initNetIndex({ navigate, status, api });
 
 initManifestSync({
   getSnapshot: () => getAnnotationStore()?.snapshot() || null,

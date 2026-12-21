@@ -7,54 +7,36 @@
 // 这里只放纯数据逻辑与自己算出来的派生值（url、本机可读路径），不碰 DOM。
 
 import { appendShard, listShards, planShards, safeKey, shortHash, stamp, ufsTagKey } from './tags-sharded.js';
-import {
-  COPIES_ROOT,
-  COPY_LIVE_STATUS,
-  COPY_STATUS,
-  copyIdFor,
-  isBoundCopy,
-  makeBoundCopyRecord,
-  makeCopyRecord,
-  normalizeHash,
-  normalizeLocator,
-  normalizeRel,
-  sha1Hex,
-} from '../shared/schema/copy.js';
+import { fileKeyFromSource, normalizeRel } from './file-key.js';
+import { reconcileShardDir } from './shard-snapshot.js';
+import { runWithLimit, shardStoreFor } from './sharded-store.js';
 
-// 记录形状、id 派生、状态判断已搬到 shared/schema/copy.js；这里原样转出，老调用方不用改。
-export {
-  COPIES_ROOT,
-  COPY_LIVE_STATUS,
-  COPY_STATUS,
-  copyIdFor,
-  isBoundCopy,
-  makeBoundCopyRecord,
-  makeCopyRecord,
-  normalizeHash,
-  normalizeLocator,
-  normalizeRel,
-  sha1Hex,
-};
+/** 快照适配器：`{ load(key), save(key, value) }`。没装时 `readCopyRecords` 走原来的全量读。 */
+let copiesSnapshotAdapter = null;
+
+export function setCopiesSnapshotAdapter(adapter) {
+  copiesSnapshotAdapter = adapter || null;
+  return copiesSnapshotAdapter;
+}
+
+// 规范化规则只有 file-key.js 一处实现，这里只转发，方便老调用点继续从这里取。
+export { normalizeRel };
+
+export const COPIES_ROOT = 'copies';
+
+/** content hash 统一成裸小写十六进制；`sha256:` 前缀只是运算来源标记，不入库。 */
+export function normalizeHash(value) {
+  return String(value ?? '').trim().replace(/^sha256:/i, '').toLowerCase();
+}
+
+/** 相对路径规范化：见 file-key.js（唯一实现），此处沿用原导出名。 */
 
 /**
  * UFS bundle 源 + 节点 rel → fileKey。
- * 卷：`vol:<volumeId>/<source.rel>/<node.rel>`；本机目录：`local:<hostId>:<abs>`。
- * zip 源不参与发布，返回空串。
+ * 实现只有 file-key.js 的 fileKeyFromSource 一处，这里保留老名字给既有调用点。
  */
 export function volumeFileKey(source, nodeRel, hostId = 'pc') {
-  const kind = String(source?.kind || '');
-  const rel = normalizeRel(nodeRel);
-  if (kind === 'volume') {
-    const volumeId = String(source?.volumeId || '');
-    if (!volumeId) return '';
-    const base = normalizeRel(source?.rel);
-    return `vol:${volumeId}/${base ? `${base}/` : ''}${rel}`.replace(/\/+$/, '');
-  }
-  if (kind === 'local' && source?.path) {
-    const base = String(source.path).replace(/[\\/]+$/, '');
-    return `local:${hostId}:${base}${rel ? `/${rel}` : ''}`;
-  }
-  return '';
+  return fileKeyFromSource(source, nodeRel, hostId);
 }
 
 /** 远端路径：`<年>/<bundleKey>/<rel>`，由三元组唯一决定，写一次后不再变。 */
@@ -133,6 +115,137 @@ export function copiesDir(targetId) {
   return `${COPIES_ROOT}/${safeKey(targetId)}`;
 }
 
+/** 紧凑 SHA-1（无依赖，浏览器与 node 同结果），用于稳定 id。 */
+export function sha1Hex(value) {
+  const bytes = new TextEncoder().encode(String(value ?? ''));
+  const total = (((bytes.length + 8) >> 6) + 1) * 64;
+  const buffer = new Uint8Array(total);
+  buffer.set(bytes);
+  buffer[bytes.length] = 0x80;
+  const view = new DataView(buffer.buffer);
+  const bits = bytes.length * 8;
+  view.setUint32(total - 8, Math.floor(bits / 0x100000000));
+  view.setUint32(total - 4, bits >>> 0);
+
+  let h0 = 0x67452301;
+  let h1 = 0xefcdab89;
+  let h2 = 0x98badcfe;
+  let h3 = 0x10325476;
+  let h4 = 0xc3d2e1f0;
+  const rotl = (x, n) => ((x << n) | (x >>> (32 - n))) >>> 0;
+  const w = new Uint32Array(80);
+
+  for (let offset = 0; offset < total; offset += 64) {
+    for (let i = 0; i < 16; i += 1) w[i] = view.getUint32(offset + i * 4);
+    for (let i = 16; i < 80; i += 1) w[i] = rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    for (let i = 0; i < 80; i += 1) {
+      let f;
+      let k;
+      if (i < 20) { f = (b & c) | (~b & d); k = 0x5a827999; }
+      else if (i < 40) { f = b ^ c ^ d; k = 0x6ed9eba1; }
+      else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc; }
+      else { f = b ^ c ^ d; k = 0xca62c1d6; }
+      const next = (rotl(a, 5) + f + e + k + w[i]) >>> 0;
+      e = d;
+      d = c;
+      c = rotl(b, 30);
+      b = a;
+      a = next;
+    }
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4].map((value) => value.toString(16).padStart(8, '0')).join('');
+}
+
+/** 记录 id 只由 (fileKey, contentHash, targetId) 决定：同事实重复写入是同一行。 */
+export function copyIdFor(fileKey, contentHash, targetId) {
+  return `cp_${sha1Hex(`${fileKey}\u0000${normalizeHash(contentHash)}\u0000${targetId}`).slice(0, 20)}`;
+}
+
+export const COPY_STATUS = new Set(['active', 'skipped', 'conflict', 'missing', 'deleted', 'failed']);
+
+/** 还算「这份副本在」的状态：active 是我们写上去的，skipped 是远端/中转站本来就有同一内容。 */
+export const COPY_LIVE_STATUS = new Set(['active', 'skipped']);
+
+/**
+ * 绑定的一份副本（不是我们传上去的，是把已有的远端文件认到本机文件头上）。
+ *
+ * 它就是一条正常的 skipped 记录（同一份内容、同一套 id），只多两个标记字段：
+ * `declared: true` 与 `source`（`ufs` 快照 / `manual` 手工指认），用来在页面上写「绑定」。
+ * 没有单独的统计口径——绑定即同一份内容，hash 用本地这份文件的。
+ */
+export function makeBoundCopyRecord(input = {}) {
+  const record = makeCopyRecord({ ...input, status: 'skipped' });
+  if (!record) return null;
+  record.declared = true;
+  record.source = String(input.source || 'manual');
+  record.boundAt = Number(input.boundAt) || Date.now();
+  return record;
+}
+
+/** 这条记录是不是「绑定」来的（远端本来就有，没上传过）。 */
+export function isBoundCopy(record) {
+  return record?.declared === true;
+}
+
+/**
+ * 定位方式：缺省 path（登记.url + remotePath 派生 URL，WebDAV 用）；
+ * share 型（蓝奏云）存分享短链 + 提取码，URL 不参与拼接。
+ * 判断只看 locator==='share'，老记录没有该字段时按 path 处理，天然兼容。
+ */
+export function normalizeLocator(value) {
+  return value === 'share' ? 'share' : 'path';
+}
+
+/**
+ * 组装一条记录：缺 fileKey / hash / targetId 视为无效，返回 null。
+ * locator/share 只对分享型目标写入；path 型不落 locator，保持老数据形状不变。
+ */
+export function makeCopyRecord(input = {}) {
+  const fileKey = String(input.fileKey || '');
+  const contentHash = normalizeHash(input.contentHash);
+  const targetId = String(input.targetId || '');
+  const remotePath = normalizeRel(input.remotePath);
+  if (!fileKey || !contentHash || !targetId || !remotePath) return null;
+  const status = COPY_STATUS.has(input.status) ? input.status : 'active';
+  const record = {
+    v: 1,
+    kind: 'copy',
+    id: copyIdFor(fileKey, contentHash, targetId),
+    fileKey,
+    contentHash,
+    size: Number(input.size) || 0,
+    targetId,
+    targetKind: String(input.targetKind || ''),
+    remoteDir: remotePath.split('/').slice(0, -1).join('/'),
+    remoteName: remotePath.split('/').pop() || '',
+    remotePath,
+    runId: String(input.runId || ''),
+    publishedAt: Number(input.publishedAt) || Date.now(),
+    status,
+    verifiedAt: Number(input.verifiedAt) || 0,
+  };
+  if (normalizeLocator(input.locator) === 'share') {
+    const shareUrl = String(input.share?.url || '').trim();
+    const code = String(input.share?.code || '').trim();
+    if (/^https?:\/\//i.test(shareUrl)) {
+      record.locator = 'share';
+      record.share = { url: shareUrl };
+      if (code) record.share.code = code;
+    }
+  }
+  return record;
+}
+
 export async function appendCopyRecords(connected, { targetId, records, runId = '', at = Date.now(), host = 'pc' }) {
   const list = (Array.isArray(records) ? records : []).filter(Boolean);
   if (!list.length) return null;
@@ -165,6 +278,22 @@ export async function listCopyTargets(connected) {
 
 export async function readCopyRecords(connected, targetId) {
   if (!connected?.fp) return [];
+  // 装了快照适配器才走增量：列目录、只读新增片、按 id 合并。
+  // 任何异常都退回下面的全量读——快照只允许影响速度，不允许影响结果正确性。
+  if (copiesSnapshotAdapter) {
+    try {
+      const result = await reconcileShardDir({
+        store: shardStoreFor(connected),
+        baseDir: copiesDir(targetId),
+        key: `copies-${targetId}`,
+        adapter: copiesSnapshotAdapter,
+        readRecords: (doc) => (Array.isArray(doc?.records) ? doc.records : []),
+      });
+      return result.records.filter((record) => record && record.fileKey && record.remotePath);
+    } catch {
+      // 落到全量读
+    }
+  }
   // 桶级封口：某月有 merged 片时只读它，跳过该月普通片（planShards 负责安全降级）。
   const shards = planShards(await listShards(connected, copiesDir(targetId))).kept;
   const out = [];
@@ -202,9 +331,10 @@ export async function readAllCopyRecords(connected, { extraTargets = [] } = {}) 
     targets.push(name);
   }
   const map = new Map();
-  for (const target of targets) {
-    map.set(target, await readCopyRecords(connected, target));
-  }
+  // 目标之间互相独立（各自的目录、各自的片），串行读等于把 8 个目标的耗时长加起来。
+  // 结果按 targets 顺序写回，读的顺序不影响 buildCopyIndex 的判定（它按 publishedAt 取新）。
+  const perTarget = await runWithLimit(targets, (target) => readCopyRecords(connected, target));
+  targets.forEach((target, index) => map.set(target, perTarget[index]));
   return map;
 }
 
@@ -217,19 +347,28 @@ export async function readAllCopyRecords(connected, { extraTargets = [] } = {}) 
  * 合并是安全的：`buildCopyIndex` 按 `id` 去重、同 id 以 `publishedAt` 新的为准。
  */
 export async function readCopyRecordsFromGroups(groups = [], options = {}) {
+  const list = (Array.isArray(groups) ? groups : []).filter((group) => group?.fp);
+  // 组与组之间没有依赖：各自一个数据组、各自的库。串行读会让「慢组」挡住其它组开工
+  // （实测 8 个组是一个连一个读完的）。这里并发读，结果仍按入参顺序组装。
+  const perGroup = await runWithLimit(list, async (group) => {
+    const id = String(group.id || '');
+    try {
+      const map = await readAllCopyRecords(group, options);
+      return { id, rows: [...map.values()].flat() };
+    } catch (error) {
+      return { id, message: error?.message || String(error) };
+    }
+  });
   const records = [];
   const sources = [];
   const errors = [];
-  for (const group of Array.isArray(groups) ? groups : []) {
-    if (!group?.fp) continue;
-    try {
-      const map = await readAllCopyRecords(group, options);
-      const rows = [...map.values()].flat();
-      sources.push({ id: String(group.id || ''), count: rows.length });
-      records.push(...rows);
-    } catch (error) {
-      errors.push({ id: String(group.id || ''), message: error?.message || String(error) });
+  for (const item of perGroup) {
+    if (item.message !== undefined) {
+      errors.push({ id: item.id, message: item.message });
+      continue;
     }
+    sources.push({ id: item.id, count: item.rows.length });
+    records.push(...item.rows);
   }
   return { records, sources, errors };
 }
@@ -395,9 +534,11 @@ export async function readCopyShardInventory(connected) {
   if (!connected?.fp) return { shards: [], superseded: [] };
   const targets = await listCopyTargets(connected);
   const shards = [];
-  for (const target of targets) {
-    const list = await listShards(connected, copiesDir(target));
-    for (const shard of list) {
+  // 与读记录同一个毛病：8 个目标一个接一个列（2,239 片摊到这 8 次列举里）。
+  // 目标之间互不依赖，并发列举，再按 targets 顺序展开，`planSupersededShards` 的输入顺序不变。
+  const perTarget = await runWithLimit(targets, (target) => listShards(connected, copiesDir(target)));
+  targets.forEach((target, index) => {
+    for (const shard of perTarget[index]) {
       const doc = shard.doc || {};
       const records = Array.isArray(doc.records) ? doc.records.filter(Boolean) : [];
       const shardAt = Number(doc.at) || 0;
@@ -414,7 +555,7 @@ export async function readCopyShardInventory(connected) {
         })),
       });
     }
-  }
+  });
   return { shards, superseded: planSupersededShards(shards) };
 }
 

@@ -42,8 +42,36 @@ const LAST_KEY = 'zip-browser:manifest-last';
 const SCAN_BASES_KEY = 'zip-browser:scan-shard-bases';
 const FILE_LIST_PATHS_KEY = 'zip-browser:file-list-paths';
 const DATA_GROUP_KEY = 'zip-browser:data-group-id';
+// 上一次成功导出时「本地输入」的指纹。自动导出靠它跳过「什么都没变」的重导：
+// syncNow 要读远端 file-tags（几千个文件的标签）再写分片，是重活；它和首屏读撞在
+// 同一套 IndexedDB 上时，首屏的读会被拖成几十秒一跳（实测 20–70 秒的停摆）。
+const EXPORT_FINGERPRINT_KEY = 'zip-browser:manifest-export-fingerprint';
 
 const $ = (id) => document.getElementById(id);
+
+/** 键序稳定的 JSON：只用来比「有没有变」，不参与任何内容的语义。 */
+function canonicalJson(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value ?? null);
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(',')}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(',')}}`;
+}
+
+/**
+ * 清单导出输入的指纹：只看本地决定清单内容的三样（收藏/注释、选中文件、副本引用）。
+ *
+ * 用途只有一个——自动导出前比一次，没变就不导。远端状态不进来：导出是「把本地状态
+ * 推上去」，远端变了不该触发一次推送。
+ */
+export function exportFingerprint({ snapshot = null, fileSelection = null, copyRefs = null } = {}) {
+  const text = `${canonicalJson(snapshot)}\u0000${canonicalJson(fileSelection)}\u0000${canonicalJson(copyRefs)}`;
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < text.length; index += 1) {
+    hash ^= text.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return `${hash.toString(16)}:${text.length}`;
+}
 
 let appFs = null;
 let prefix = null;
@@ -63,6 +91,8 @@ let timer = null;
 let syncGroupsPoll = null;
 let running = false;
 let queued = false;
+// 下一次自动导出的原因：'connect'（连接建立/变更）还是 'mutate'（本地真的改了东西）。
+let pendingReason = null;
 let connectRetry = null;
 /** 上一次广播 zb:host-disks-change 时的「组 + 后端」签名，用来吞掉重复广播。 */
 let lastBroadcastKey = '';
@@ -231,7 +261,7 @@ async function applyConnection(detail, { keepIfMissing = false } = {}) {
   // 只在「连接真的建立 / 换了组或后端」时补一次导出。
   // 每次 'sync' 事件都补导出会变成自我喂养：导出写 struct/<host>.json → 触发一轮同步
   // → 又来一个 sync 事件 → 再导出，于是数据组每十几秒多一个提交。启动首屏那一次仍然会导。
-  if (remotes.length && connectionChanged) scheduleSync(0);
+  if (remotes.length && connectionChanged) scheduleSync(0, 'connect');
 }
 
 /**
@@ -244,25 +274,55 @@ async function applyConnection(detail, { keepIfMissing = false } = {}) {
 async function connectLocalDataGroup() {
   if (appFs) return getConnectedFs();
   if (localGroupConnectPromise) return localGroupConnectPromise;
+  // 分段计时（只记时间、不改流程）：首屏前这段黑箱到底耗在 connectV2 还是取组上。
+  const bootMark = (name) => {
+    try {
+      performance.mark(name);
+    } catch {
+      /* 计时不可用时忽略 */
+    }
+  };
   localGroupConnectPromise = (async () => {
     // 全局 zen-fs-config 的旧 connect 在当前包里 preload 不兼容；UI 包导出的
     // connectV2 是同版本的可用入口，且返回官方 AppRepo 小接口。
     const api = globalThis.ZenFSConfigUI || (typeof window !== 'undefined' ? window.ZenFSConfigUI : null);
     if (!api || typeof api.connectV2 !== 'function') return null;
     let appRepo;
+    bootMark('zb:boot:connect-call');
     try {
-      appRepo = await api.connectV2(APP_ID);
+      // 旧命名 `.x.version` 侧车迁移不在连接路径上整树走：它逐目录 stat，
+      // 而本地 StoreFS 的每次 stat 都是一个写事务，会在首屏窗口里抢提交通道。
+      // 这里只要句柄，迁移由首屏画完后 startDeferredVersionMigration() 分片推进。
+      // `.keep` / `.mtime` 残留巡检同理：dir-struct 本地库上每次启动都整树
+      // readdir + 逐文件 stat（实测 760 个 inode、命中 0 条），纯给连接段加成本。
+      // 本地库也用 path-keyed：配置组原来跑 StoreFS（inode 表），打开时要逐 key
+      // 预热整库（760 次 get ≈ 1.0~1.7 s），而且目录树是内存索引，两个标签页
+      // 各持一份、互不可见。path 库路径即 key，无预热、跨标签页靠事务串行化。
+      // 新库首开为空，等于这台设备「没有本地缓存」，后端清单由远端重建。
+      appRepo = await api.connectV2(APP_ID, {
+        migrateVersionSidecars: false,
+        scanLocalPlaceholders: false,
+        localLayout: 'path',
+      });
     } catch (err) {
       console.warn('[manifest-sync] 本地数据组连接失败：', err);
       return null;
     }
+    bootMark('zb:boot:connect-v2');
     const group = await appRepo.getDefaultDataGroup().catch(() => null);
+    bootMark('zb:boot:group');
     if (!group?.fs) return null;
     // 远端连接抢在前面：本地 fallback 不再覆盖它。
     if (appFs) return getConnectedFs();
     const conn = typeof api.getUiConnection === 'function'
       ? api.getUiConnection(appRepo)
       : { appId: APP_ID, repo: null, dataGroup: group };
+    // 把迁移游标登记给 UI，等首屏画完再由空闲驱动跑（见 tier-dashboard）。
+    try {
+      api.scheduleVersionMigration?.(conn.repo || appRepo, { appId: APP_ID });
+    } catch (err) {
+      console.warn('[manifest-sync] 侧车迁移登记失败：', err);
+    }
     appFs = group.fs;
     prefix = '';
     activeGroupId = group.id || group.groupId || 'default';
@@ -521,6 +581,39 @@ async function requestLocalHostInfo() {
 
 const hostInfoCache = createHostInfoCache({ load: requestLocalHostInfo, ttl: HOSTINFO_TTL_MS });
 
+/**
+ * 本机上报遥测的身份（uuid / device_name）。
+ * 存在服务端 `server/data/local-identity.json`：本机专属、不进同步组。
+ * uuid 必须与已有遥测里这条主机的 device_uuid 一致，否则 ufs-nodes/ 下会变成两台主机。
+ */
+export async function fetchLocalIdentity() {
+  const response = await fetch(apiUrlOf('/api/local-identity'), { headers: authHeaders() });
+  if (!response.ok) throw new Error(`读取本机身份失败：HTTP ${response.status}`);
+  return await response.json();
+}
+
+export async function saveLocalIdentity({ uuid, name } = {}) {
+  const response = await fetch(apiUrlOf('/api/local-identity'), {
+    method: 'POST',
+    headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ uuid, name }),
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body?.error || `保存本机身份失败：HTTP ${response.status}`);
+  return body;
+}
+
+/** 取一份可直接写进 ufs-nodes/{uuid}_disks.json 的遥测文档（字段与 cpp-daemon reporter 一致）。 */
+export async function fetchTelemetryPayload({ uuid, name } = {}) {
+  const query = new URLSearchParams();
+  if (uuid) query.set('uuid', uuid);
+  if (name) query.set('name', name);
+  const response = await fetch(apiUrlOf(`/api/hostinfo/telemetry?${query.toString()}`), { headers: authHeaders() });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body?.error || `生成遥测文档失败：HTTP ${response.status}`);
+  return body;
+}
+
 /** 供调用方判断缓存新鲜度（面板上标「数据来自 X 分钟前」）。 */
 export function hostInfoCacheState() {
   return hostInfoCache.state();
@@ -629,15 +722,41 @@ export async function patchCopyRefs(copyRefs = getCopyRefs()) {
 async function runSync(manual) {
   if (running) { queued = manual || queued; return; }
   running = true;
+  const reason = pendingReason || 'mutate';
+  pendingReason = null;
   try {
     if (prefix === null) {
       if (manual) report(`清单导出不可用：${blockReason}`, false);
       return;
     }
+    const fileSelection = getFileSelection();
+    const copyRefs = getCopyRefs();
+    const fingerprint = exportFingerprint({ snapshot: getSnapshot(), fileSelection, copyRefs });
+    if (!manual) {
+      // 自动导出先过两道闸，避免它和首屏读抢同一套 IndexedDB（实测会把首屏的读拖成
+      // 20–70 秒一跳，整页从十几秒变成三分钟）：
+      //   1) 连接建立这种「不是本地改动」的触发，十分钟内只导一次 —— 重载页面不重跑；
+      //   2) 本地三样输入跟上次导出时一模一样，也不用重导。
+      const skip = shouldSkipAutoExport({
+        reason,
+        lastExportAt: Number(readRaw(LAST_KEY) ? JSON.parse(readRaw(LAST_KEY)).at : 0) || 0,
+        now: Date.now(),
+      });
+      if (skip) {
+        report('刚导过、连接无变化，跳过清单导出', true, `原因 ${reason}`);
+        return;
+      }
+      const lastFingerprint = readRaw(EXPORT_FINGERPRINT_KEY);
+      if (lastFingerprint && lastFingerprint === fingerprint) {
+        report('本地无变更，跳过清单导出', true, `指纹 ${fingerprint}`);
+        return;
+      }
+    }
     if (manual) report('正在导出 v2 清单…');
     const stats = await syncNow(null, {
-      fileSelection: getFileSelection(), copyRefs: getCopyRefs(),
+      fileSelection, copyRefs,
     });
+    writeRaw(EXPORT_FINGERPRINT_KEY, fingerprint);
     const detail = `${stats.bookmarkShardCount} 书签分片 · ${stats.scanShardCount} 扫描分片 · ${stats.tagFileCount} 标签文件 · r${stats.revision}`;
     report(`已导出 v2 清单（${new Date().toLocaleTimeString()}）`, true, detail);
   } catch (err) {
@@ -648,14 +767,112 @@ async function runSync(manual) {
   }
 }
 
-export function scheduleSync(delay = 300) {
+/**
+ * 自动导出该不该跳过。
+ *
+ * 只有「连接建立/变更」这种非本地改动才受时间窗限制：它每次重载都会触发一次，
+ * 而导出本身要读远端几千个文件标签再写分片，和首屏读争同一套 IndexedDB。
+ * 用户真的改了东西（mutate）时照常导，不受时间窗影响；手动导出也不受影响。
+ */
+export function shouldSkipAutoExport({ reason = 'mutate', lastExportAt = 0, now = Date.now(), windowMs = 600000 } = {}) {
+  if (reason !== 'connect') return false;
+  if (!lastExportAt) return false;
+  const elapsed = now - lastExportAt;
+  // 时间倒退（换了系统时钟）不算「刚导过」，宁可导一次。
+  if (elapsed < 0) return false;
+  return elapsed < windowMs;
+}
+
+export function scheduleSync(delay = 300, reason = 'mutate') {
   if (timer) clearTimeout(timer);
+  pendingReason = reason;
   timer = setTimeout(() => { timer = null; void runSync(false); }, delay);
 }
 
 export function cancelScheduledSync() {
   if (timer) clearTimeout(timer);
   timer = null;
+}
+
+/**
+ * 同步引擎当前是否在忙：正在跑一轮，或已经排了一轮还没开始。
+ *
+ * 导出给视图用：连上远端那一刻引擎会立刻跑一轮镜像/导出，它的大 JSON 处理
+ * 会按住主线程好几秒（实测一帧 6.1 s 全在 gitee 客户端里）。这时候去重读事实，
+ * 读到的既可能是半同步状态，单条 IndexedDB 请求也会被排到十几秒后——
+ * ufs 那 116 份 bundle 从 0.2 s 变 10.8 s 就是这么来的。
+ */
+export function isSyncBusy() {
+  return running === true || Boolean(timer);
+}
+
+/**
+ * 等到同步引擎空闲再返回。超时也返回（`idle: false`），由调用方决定要不要继续。
+ */
+export function whenSyncIdle({ timeoutMs = 120000, stepMs = 250 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve) => {
+    const tick = () => {
+      if (!isSyncBusy()) {
+        resolve({ idle: true, waitedMs: timeoutMs - Math.max(0, deadline - Date.now()) });
+        return;
+      }
+      if (Date.now() >= deadline) {
+        resolve({ idle: false, waitedMs: timeoutMs });
+        return;
+      }
+      setTimeout(tick, stepMs);
+    };
+    tick();
+  });
+}
+
+// 长任务观察器：只记「最近一次长任务什么时候结束」，用来判断主线程现在稳不稳。
+// 同步引擎自己的那一轮不只是我们这边的导出：连上远端后 zen-fs-config 也会立刻
+// 跑一轮镜像，它的大 JSON 处理在 gitee 客户端里按住主线程 6 秒（实测一帧 6.1 s）。
+// 那段不在 `running` 里，只能用长任务来判断「现在去读会不会被堵住」。
+let longTaskEndedAt = 0;
+let longTaskObserver = null;
+function ensureLongTaskObserver() {
+  if (longTaskObserver || typeof PerformanceObserver !== 'function') return;
+  try {
+    longTaskObserver = new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) {
+        const ended = entry.startTime + entry.duration;
+        if (ended > longTaskEndedAt) longTaskEndedAt = ended;
+      }
+    });
+    longTaskObserver.observe({ type: 'longtask', buffered: false });
+  } catch {
+    // 没有 longtask 类型（旧浏览器 / 非浏览器环境）：当作「一直很稳」，不额外加等待。
+    longTaskObserver = null;
+    longTaskEndedAt = -1;
+  }
+}
+
+/**
+ * 等到主线程安静 `calmMs` 之后返回。没有长任务的环境（含测试）立刻返回。
+ */
+export function whenMainThreadCalm({ calmMs = 1200, timeoutMs = 120000, stepMs = 200 } = {}) {
+  ensureLongTaskObserver();
+  if (longTaskEndedAt < 0) return Promise.resolve({ calm: true, waitedMs: 0 });
+  const started = Date.now();
+  return new Promise((resolve) => {
+    const tick = () => {
+      const sinceLast = performance.now() - longTaskEndedAt;
+      const waitedMs = Date.now() - started;
+      if (longTaskEndedAt === 0 || sinceLast >= calmMs) {
+        resolve({ calm: true, waitedMs });
+        return;
+      }
+      if (waitedMs >= timeoutMs) {
+        resolve({ calm: false, waitedMs });
+        return;
+      }
+      setTimeout(tick, stepMs);
+    };
+    tick();
+  });
 }
 
 // 首屏 restore() 早于同步组连接：config repo 的 connected 事件先到，app-data 数据组

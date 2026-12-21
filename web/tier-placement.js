@@ -542,6 +542,21 @@ export function planRedundancy({
   const skipped = [];
   // 原版该退役：标签要的是别的层，原版所在层一份都不要，而要求层都已达标。
   const retireRows = [];
+  // 「原版本该退役、却没被列出来」的那些：判定链上有五道闸门，任何一道不过都被静默吞掉，
+  // 页面上就只剩「看不到」。这里把每一条卡在哪一道记下来，界面上直接摊开，
+  // 否则只能靠猜是缺 hash 还是某层没凑够。`want-not-zero` 不进来——原版本来就该留在原层，
+  // 那占绝大多数，列出来只会淹掉真正的问题，它单独计数。
+  const blocked = [];
+  let sourceStays = 0;
+  // 「账上有副本、但那份没算进任何层」的摘要：用户看到「Archive 要 2、现 0」时，
+  // 真正想知道的是「我那两份到底被算到哪去了」。有盘符没登记的、网盘没登记的都要说出来。
+  const offTierFacts = (diff) => {
+    const items = asArray(diff?.offTier);
+    const disks = [...new Set(items
+      .map((item) => str(letterOfDisk(item.diskId) || item.letter).replace(/:$/, '').trim())
+      .filter(Boolean))].sort();
+    return { offTierCopies: items.length, offTierDisks: disks };
+  };
   // 目录级退役：`total` / `retirable` 都按**子树**口径数（含子目录里的文件）——
   // 「整棵可退」要求这棵树下每个文件都能退，缺一个就只能逐行点。
   // 先数一遍全部文件（不只候选），候选只统计能点的。
@@ -557,6 +572,20 @@ export function planRedundancy({
     const spec = diff?.spec || {};
     if (diff?.status === 'insufficient' || spec.incomplete) {
       skipped.push({ fileKey: str(diff?.fileKey), reason: '所在 bundle 不完整或缺少 hash，不判断达标' });
+      blocked.push({
+        fileKey: str(diff?.fileKey),
+        name: str(spec.name),
+        rel: str(spec.rel),
+        dir: str(spec.rel).replace(/\\/g, '/').split('/').slice(0, -1).join('/'),
+        bundleId: str(spec.bundleId),
+        bundleRel: bundleRelOf(str(spec.bundleId)),
+        tier: str(asArray(diff?.placed).find((item) => item?.source === true)?.tier),
+        path: str(spec.sourcePath),
+        absDir: absDirOfPath(str(spec.sourcePath)),
+        size: num(spec.size, 0),
+        reason: 'bundle-incomplete-or-no-hash',
+        ...offTierFacts(diff),
+      });
       continue;
     }
     const wantByTier = new Map();
@@ -597,8 +626,12 @@ export function planRedundancy({
       // `bundleKeyFor` 把清单摘要写进了目录名（`copy-store.js:127`），清单一变就换目录，
       // 老目录里的记录不会被置成新状态——数据组里 960 条 active 有 403 组是同一目标同一内容的两条。
       // 份数必须按「目标 + 内容」去重，否则一份副本被数成两份，退役门槛吃的是假数据。
+      // `unknown` 也算一份：盘没插上、目录读不到、大小对不上都只是「这次没核到」，
+      // 不是「文件没了」。只把它算进份数、不进任何可撤集合（可撤只认 `present`），
+      // 否则离线盘上的副本会被判成 0 份——账上明明有，页面却说没有。
+      // 真正「没了」只有 `ghost`（目录列出来了、里面确实没有这个文件）。
       const rawPresent = items
-        .filter((entry) => entry.state === 'present' || entry.state === 'ledger');
+        .filter((entry) => entry.state === 'present' || entry.state === 'ledger' || entry.state === 'unknown');
       const present = [];
       const seenContent = new Map();
       let duplicateRecords = 0;
@@ -633,8 +666,11 @@ export function planRedundancy({
       const verifiedOnly = new Set(
         items.filter((entry) => entry.state === 'present').map((entry) => str(entry.item.record?.id)),
       );
-      const stale = items.filter((entry) => entry.state !== 'present' && entry.state !== 'ledger').length;
+      const stale = items.filter((entry) => entry.state === 'ghost').length;
       const ledger = items.filter((entry) => entry.state === 'ledger').length;
+      // 算进份数、但这次没能实核的那几份（盘没插上 / 目录读不到 / 大小对不上）。
+      // 只用于说明「现 N 份里有 M 份没核到」，不进可撤集合。
+      const unverified = items.filter((entry) => entry.state === 'unknown').length;
       perTier.push({
         tier,
         wanted,
@@ -642,6 +678,7 @@ export function planRedundancy({
         verifiedOnly,
         ledger,
         stale,
+        unverified,
         duplicateRecords,
         have: present.length,
         copies: present.filter((item) => item.source !== true).length,
@@ -739,19 +776,70 @@ export function planRedundancy({
       const srcTier = str(srcItem.tier);
       const srcWant = num(wantByTier.get(srcTier)?.count, 0);
       const wantedLayers = perTier.filter((entry) => num(entry.wanted.count, 0) > 0);
-      const everyWantMet = wantedLayers.every((entry) => entry.have >= num(entry.wanted.count, 0));
+      const unmet = wantedLayers
+        .filter((entry) => entry.have < num(entry.wanted.count, 0))
+        .map((entry) => ({
+          tier: entry.tier,
+          want: num(entry.wanted.count, 0),
+          have: entry.have,
+          unverified: num(entry.unverified, 0),
+          offsite: entry.wanted.offsite === true,
+        }));
+      const everyWantMet = unmet.length === 0;
       const srcState = sourceExistence instanceof Map
         ? (sourceExistence.get(str(diff?.fileKey)) || 'unknown')
         : 'unknown';
       const letter = letterOfDisk(srcItem.diskId);
       const sourcePath = str(spec.sourcePath);
+      // 五道闸门按顺序判：原版所在层还要份数 → 正常文件（不进 blocked，只计数）；
+      // 否则一路记下第一个没过的闸门，界面按它分组说明。
+      if (srcWant !== 0) {
+        sourceStays += 1;
+      } else {
+        const gate = !wantedLayers.length ? 'no-requirement'
+          : !everyWantMet ? 'layers-not-met'
+            : !letter ? 'no-letter'
+              : !sourcePath ? 'no-source-path'
+                : '';
+        if (gate) {
+          blocked.push({
+            fileKey: str(diff?.fileKey),
+            name: str(spec.name),
+            rel: str(spec.rel),
+            dir: str(spec.rel).replace(/\\/g, '/').split('/').slice(0, -1).join('/'),
+            bundleId: str(spec.bundleId),
+            bundleRel: bundleRelOf(str(spec.bundleId)),
+            tier: srcTier,
+            letter,
+            path: sourcePath,
+            absDir: absDirOfPath(sourcePath),
+            size: num(spec.size, 0),
+            reason: gate,
+            want: srcWant,
+            unmet,
+            // 这个文件的「要几份 / 现几份」按层全摊开：只写缺口的话，用户看不到
+            // 那两份副本其实被算在别的层（或者根本没算进层）。
+            tierState: perTier
+              .filter((entry) => num(entry.wanted.count, 0) > 0 || entry.have > 0)
+              .map((entry) => ({
+                tier: entry.tier,
+                want: num(entry.wanted.count, 0),
+                have: entry.have,
+                unverified: num(entry.unverified, 0),
+                offsite: entry.wanted.offsite === true,
+              })),
+            ...offTierFacts(diff),
+            rulePath: asArray(spec.rulePath).map(str),
+          });
+        }
+      }
       if (srcWant === 0 && wantedLayers.length > 0 && everyWantMet && letter && sourcePath) {
         // 记录里的 contentHash 入库时已去前缀，bundle 的 hash 可能带 `sha256:`——比较前统一裸小写十六进制。
         const bareHash = (value) => str(value).trim().replace(/^sha256:/i, '').toLowerCase();
         const wantHash = str(spec.hash);
         const copies = perTier.reduce((list, entry) => list.concat(entry.present.filter((item) => item.source !== true)), []);
-        // 「至少一份可核实」：网盘那份只算数不算证据。若所有对得上 hash 的副本都在核不到的盘上，
-        // 删原版就是删掉唯一被证实的实物——宁可把候选列出来但不开按钮（`retirable: false`）。
+        // 「至少一份可核实」：网盘那份只算数不算证据，所以这份标记只用来在行上说清
+        // 「副本是账上的、这次没实核」——它已经不再是开按钮的前提（见下面的 retirable）。
         const verifiedCopies = perTier.reduce(
           (list, entry) => list.concat(
             entry.present.filter((item) => item.source !== true && (entry.verifiedOnly || new Set()).has(str(item.record?.id))),
@@ -761,15 +849,44 @@ export function planRedundancy({
         // 副本记录里的 hash 是复制时和源逐字节比对过的；对得上才敢说「归档的那份就是这个源」。
         const hashOk = Boolean(wantHash) && copies.some((item) => bareHash(item.record?.contentHash) === bareHash(wantHash));
         const hashOkVerified = Boolean(wantHash) && verifiedCopies.some((item) => bareHash(item.record?.contentHash) === bareHash(wantHash));
-        // 这一轮没实核过、但**核得动**的那份（WebDAV 有 HEAD/PROPFIND，蓝奏没有）：把它当作
-        // 「可核实」，否则网盘副本永远只能算账、永远撤不了任何原版。
-        // TODO: 点删除时对这类副本补一次远端 stat，核不到就拒绝——那需要密码库会话，本次未接。
+        // 这一轮没实核过、但**核得动**的那份（WebDAV 有 HEAD/PROPFIND，蓝奏没有）。
         const verifiableCopies = copies.filter((item) => /^webdav$/i.test(str(item.record?.targetKind)));
         const hashOkVerifiable = Boolean(wantHash)
           && verifiableCopies.some((item) => bareHash(item.record?.contentHash) === bareHash(wantHash));
-        const retirable = srcState === 'present' && hashOk && (hashOkVerified || hashOkVerifiable);
+        // 口径（2026-12-18 起）：只认「源本轮实核 + 账上有一份 hash 一致的副本」。
+        // 以前还要求那份副本本轮也实核，结果副本盘一离线，候选就永远停在「不给按钮」——
+        // 而账上 hash 是复制时记下的内容指纹，退役又是送回收站（可还原），
+        // 所以副本按账算，行上标明「只在账上（未实核）」，让人自己决定要不要等插盘。
+        const retirable = srcState === 'present' && hashOk;
         const cut = sourcePath.lastIndexOf('\\');
         const absDir = cut > 2 ? sourcePath.slice(0, cut) : '';
+        // 账上这份原版有哪些副本、落在哪层哪块盘、核没核过——行上要直接看见，
+        // 不能只靠「要求层达标了」这句话让人自己相信归档里真有一份。
+        const copyFacts = copies
+          .map((item) => {
+            const entry = perTier.find((one) => one.present.includes(item));
+            const diskId = str(item.diskId);
+            return {
+              tier: str(item.tier) || str(entry?.tier),
+              diskId,
+              letter: letterOfDisk(diskId) || str(item.letter),
+              verified: Boolean(entry?.verifiedOnly?.has(str(item.record?.id))),
+              targetKind: str(item.record?.targetKind),
+              size: num(item.record?.size, 0),
+            };
+          })
+          .sort((a, b) => String(a.letter || a.diskId).localeCompare(String(b.letter || b.diskId)));
+        // 每一层「要几份 / 现在几份」都摊在行上：退役的底气是「别的层已经够了」，
+        // 只写「已达标」不写数，用户没法自己判断，只能信。
+        const tierState = perTier
+          .filter((entry) => num(entry.wanted.count, 0) > 0 || entry.have > 0)
+          .map((entry) => ({
+            tier: entry.tier,
+            want: num(entry.wanted.count, 0),
+            have: entry.have,
+            unverified: num(entry.unverified, 0),
+            offsite: entry.wanted.offsite === true,
+          }));
         retireRows.push({
           fileKey: str(diff?.fileKey),
           name: str(spec.name),
@@ -788,13 +905,19 @@ export function planRedundancy({
           hash: wantHash,
           hashOk,
           hashOkVerified,
+          // 副本只在账上：hash 对得上，但这一轮没有一份在盘上核到（也没法远端核）。
+          // 行上要写出来，这是「能不能放心退」的唯一区别。
+          copyLedgerOnly: hashOk && !hashOkVerified && !hashOkVerifiable,
+          copyCount: copyFacts.length,
+          copies: copyFacts,
+          tierState,
           sourceState: srcState,
           retirable,
           reason: !hashOk
             ? 'off-tier-source-no-hash'
-            : !(hashOkVerified || hashOkVerifiable)
-              ? 'off-tier-source-unverified'
-              : srcState === 'present' ? 'off-tier-source' : 'off-tier-source-not-checked',
+            : srcState === 'present'
+              ? 'off-tier-source'
+              : srcState === 'ghost' ? 'off-tier-source-gone' : 'off-tier-source-not-checked',
         });
         if (absDir) {
           for (const node of retireDirChain(sourcePath, str(spec.bundleId), str(spec.rel))) {
@@ -810,6 +933,27 @@ export function planRedundancy({
           }
         }
       }
+    } else if (asArray(diff?.placed).length) {
+      // 有副本记录、却连原版都没认出来：源不在任何登记盘上（卷没登记层 / 记录里的
+      // targetId 折算不出层）。这种也永远进不了退役区，得说出来。
+      blocked.push({
+        fileKey: str(diff?.fileKey),
+        name: str(spec.name),
+        rel: str(spec.rel),
+        dir: str(spec.rel).replace(/\\/g, '/').split('/').slice(0, -1).join('/'),
+        bundleId: str(spec.bundleId),
+        bundleRel: bundleRelOf(str(spec.bundleId)),
+        tier: '',
+        letter: '',
+        path: str(spec.sourcePath),
+        absDir: absDirOfPath(str(spec.sourcePath)),
+        size: num(spec.size, 0),
+        reason: 'no-source-item',
+        want: 0,
+        unmet: [],
+        ...offTierFacts(diff),
+        rulePath: asArray(spec.rulePath).map(str),
+      });
     }
 
     const tierPlans = [];
@@ -1046,6 +1190,46 @@ export function planRedundancy({
     };
   }).sort((a, b) => a.dir.localeCompare(b.dir));
 
+  // 「没进列表」的那些也按目录收拢：可能上千条，页面先只出目录行，
+  // 文件行等用户点开某一行再取（`retireBlocked` 里原样留着）。
+  const blockedDirAgg = new Map();
+  for (const row of blocked) {
+    const chain = retireDirChain(row.path, row.bundleId, row.rel);
+    if (!chain.length) {
+      const key = 'b:';
+      if (!blockedDirAgg.has(key)) {
+        blockedDirAgg.set(key, { key, dir: '', depth: 0, letter: '', tier: '', total: 0, bytes: 0, byReason: {} });
+      }
+      const agg = blockedDirAgg.get(key);
+      agg.total += 1;
+      agg.bytes += num(row.size, 0);
+      agg.byReason[row.reason] = (agg.byReason[row.reason] || 0) + 1;
+      continue;
+    }
+    for (const node of chain) {
+      const key = `b:${node.key}`;
+      if (!blockedDirAgg.has(key)) {
+        blockedDirAgg.set(key, {
+          key,
+          dir: node.abs,
+          depth: node.depth,
+          letter: str(row.letter),
+          tier: str(row.tier),
+          total: 0,
+          bytes: 0,
+          byReason: {},
+        });
+      }
+      const agg = blockedDirAgg.get(key);
+      agg.total += 1;
+      agg.bytes += num(row.size, 0);
+      agg.byReason[row.reason] = (agg.byReason[row.reason] || 0) + 1;
+      if (!agg.letter && row.letter) agg.letter = str(row.letter);
+      if (!agg.tier && row.tier) agg.tier = str(row.tier);
+    }
+  }
+  const retireBlockedDirs = [...blockedDirAgg.values()].sort((a, b) => a.dir.localeCompare(b.dir));
+
   return {
     rows: surface,
     held,
@@ -1059,6 +1243,16 @@ export function planRedundancy({
     // 原版该退役：错层、且要求层已达标。hash 对得上的才给按钮。
     retire: retireRows,
     retireDirs,
+    // 本该退役却没进列表的（缺 hash / 某层没凑够 / 认不出原版…），按原因分组给界面摊开。
+    retireBlocked: blocked,
+    // 同一批按目录收拢：页面只画这几十行，文件行点开才算。
+    retireBlockedDirs,
+    retireBlockedByReason: blocked.reduce((acc, row) => {
+      acc[row.reason] = (acc[row.reason] || 0) + 1;
+      return acc;
+    }, {}),
+    // 原版本来就该留在它那一层（want>0）——正常文件，只计数不列举。
+    retireSourceStays: sourceStays,
     retireFiles: retireRows.filter((row) => row.retirable).length,
     retireBytes: retireRows.filter((row) => row.retirable).reduce((sum, row) => sum + row.size, 0),
     actionableFiles: actionable.length,
@@ -1090,6 +1284,13 @@ function bundleRelOf(bundleId) {
  * `bundleRel` 的各段 + `rel` 去掉文件名后的各段；从 `sourcePath` 倒推每级的绝对路径。
  * 停在 bundle 根，不往上爬到 `C:\Users\vivia\Documents`——那几层是用户的，不是这次要处置的对象。
  */
+/** 源文件的父目录（绝对路径）。盘符根 / 认不出就给空串。 */
+function absDirOfPath(sourcePath) {
+  const full = str(sourcePath).replace(/\//g, '\\');
+  const cut = full.lastIndexOf('\\');
+  return cut > 2 ? full.slice(0, cut) : '';
+}
+
 export function retireDirChain(sourcePath, bundleId, rel) {
   const full = str(sourcePath).replace(/\//g, '\\');
   const cut = full.lastIndexOf('\\');
