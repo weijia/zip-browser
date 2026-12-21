@@ -75,15 +75,27 @@ export function markOffline(entry, at, previousSeenAt) {
  * @returns {{doc: object, kept: {disks: number, volumes: number, mappings: number}, revived: number, uuidMismatch: boolean}}
  */
 export function mergeTelemetryKeepingOffline(previous, current, { now } = {}) {
-  const next = clone(current) || {};
-  const stamp = ISO(now) || ISO(next.last_updated) || ISO(next.collection_time)
-    || new Date().toISOString();
-
+  const currentDoc = clone(current) || {};
   const prev = (previous && typeof previous === 'object') ? previous : null;
   // 不同主机（device_uuid 不一致）的文档不能互相合并：那会把别人的盘搬到这台机下面。
-  const prevUuid = String(prev?.host_info?.device_uuid || '').trim().toLowerCase();
-  const nextUuid = String(next?.host_info?.device_uuid || '').trim().toLowerCase();
+  const uuidOf = (doc) => String(doc?.host_info?.device_uuid || '').trim().toLowerCase();
+  const prevUuid = uuidOf(prev);
+  const nextUuid = uuidOf(currentDoc);
   const uuidMismatch = Boolean(prevUuid && nextUuid && prevUuid !== nextUuid);
+
+  // 整份写入不等于「只写我们认识的字段」：同一份 ufs-nodes/{uuid}_disks.json 还有别的写端
+  // （cpp-daemon reporter、home_cloud）。它们加的顶层字段（比如 mounts、smart 汇总）
+  // 我们没有语义去改，但也绝不能因为我们不认识就在下一次上报时抹掉——那正是「别人的数据
+  // 被我们的遥测覆盖」的由来。所以：上一份的键先铺底，本次生成的键覆盖在上面。
+  const next = uuidMismatch ? currentDoc : { ...clone(prev || {}), ...currentDoc };
+  // host_info 里我们有 device_uuid/device_name/hostname/platform/platform_version/machine/serial_number；
+  // 别的写端可能还写了我们没有的身份字段，同样按「字段级」保留，只让本次采到的值优先。
+  if (!uuidMismatch && prev?.host_info && typeof prev.host_info === 'object') {
+    next.host_info = { ...clone(prev.host_info), ...(currentDoc.host_info || {}) };
+  }
+
+  const stamp = ISO(now) || ISO(next.last_updated) || ISO(next.collection_time)
+    || new Date().toISOString();
 
   const prevCollection = ISO(prev?.last_updated) || ISO(prev?.collection_time) || stamp;
   const stats = { disks: 0, volumes: 0, mappings: 0 };
