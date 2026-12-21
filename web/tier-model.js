@@ -1193,7 +1193,9 @@ export function copyActionState({ spec, action, letterByVolume } = {}) {
   else if (kind !== 'volume' && kind !== 'local') blockers.push(`不支持的来源类型：${kind || '未知'}`);
   if (isNetRef(targetDisk)) blockers.push('目标是网盘：层位副本上传通道尚未接入（配置已保存，执行前会拦下）');
   else if (!targetVolumeId) blockers.push('目标不是可写的卷标识');
-  else if (!letters.get(targetVolumeId)) blockers.push('目标盘不在本机（离线只排队）');
+  // 说清「不在本机的是哪块盘」：这一行里源文件可能就在本机（D:\…），
+  // 拦下它的是「要落的那块盘没插/在别的机器上」，不写盘号会被读成「这份文件不在这」。
+  else if (!letters.get(targetVolumeId)) blockers.push(`目标盘不在本机（${targetVolumeId} 现在没连上，离线只排队）`);
 
   const sourcePath = kind === 'volume'
     ? volumeAbsolutePath(letters.get(str(source?.volumeId)), source?.rel, rel)
@@ -1205,6 +1207,9 @@ export function copyActionState({ spec, action, letterByVolume } = {}) {
     executable: blockers.length === 0,
     blockers,
     sourcePath,
+    // 源卷在本机挂成哪个盘符：有了它，页面才能正面说「这份就在 D:」，
+    // 而不是只在拦下的时候说「目标不在本机」，让人以为文件跑丢了。
+    sourceLetter: kind === 'volume' ? (letters.get(str(source?.volumeId)) || '') : '',
     targetVolumeId,
     targetLetter: targetVolumeId ? (letters.get(targetVolumeId) || '') : '',
   };
@@ -1719,6 +1724,7 @@ export function dashboardView(input = {}) {
         executable: state.executable,
         blockers: state.blockers,
         sourcePath: state.sourcePath,
+        sourceLetter: state.sourceLetter,
         targetLetter: state.targetLetter,
         physicalDisk: physicalOf(action.diskId),
         samePhysicalDisk: action.samePhysicalDisk === true,
@@ -1729,6 +1735,9 @@ export function dashboardView(input = {}) {
         targetSizeBytes: deviceByDisk.get(action.diskId)?.sizeBytes ?? null,
         targetUsedPercent: deviceByDisk.get(action.diskId)?.usedPercent ?? null,
         targetMaxPercent: deviceByDisk.get(action.diskId)?.maxPercent ?? null,
+        // 目标盘此刻在不在本机、登记在哪台机器上：行上要能一句话说清「这块盘现在没插」。
+        targetOnline: deviceByDisk.get(action.diskId)?.online ?? null,
+        targetHostname: deviceByDisk.get(action.diskId)?.hostname || '',
       });
     }
   }

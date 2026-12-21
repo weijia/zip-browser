@@ -566,11 +566,39 @@ function queueRowHtml(row, { depth = 0, hidden = false, parentKey = '' } = {}) {
     : `<span class="tier-blocked" title="${esc(title)}">不可执行</span>`;
   // 同一份规则的多个副本会各占一行，行上标「第 k/n 份」，否则「同一依据出现两次」会被当成重复。
   const slot = row.copySlots > 1 && row.copySeq ? ` · 第 ${row.copySeq}/${row.copySlots} 份` : '';
+  // 文件名后面挂两个入口，省掉「这行说源不在本机，可它到底在哪」的来回找：
+  //   UFS ↗  只递坐标（bundleId + bundle 内相对路径），账、标签、副本都在 UFS 树页里看；
+  //   本地 ↗ 直接让资源管理器选中源文件——源路径拼得出来才有，拼不出来（卷没挂/没 rel）就不画。
+  // 两个都是「看一眼」，不改任何账、不动任何文件。
+  const linkBundleId = String(row.bundleId || '');
+  const linkSourcePath = String(row.sourcePath || '');
+  const ufsLink = linkBundleId
+    ? `<button type="button" class="tier-ufs-link" data-action="tier-open-ufs" data-bundle="${esc(linkBundleId)}" data-rel="${esc(String(row.rel || ''))}" title="在 UFS 里看这份：hash、标签、active 副本份数与所在盘">UFS ↗</button>`
+    : '';
+  const localLink = linkSourcePath
+    ? `<button type="button" class="tier-ufs-link" data-action="tier-open-dir" data-path="${esc(linkSourcePath)}" title="在本机资源管理器里选中 ${esc(linkSourcePath)}">本地 ↗</button>`
+    : '';
+  // 迁往那一列先正面说清源：这一份现在在本机哪个盘符上（源卷没挂就没有，不猜）。
+  const sourceChip = row.sourceLetter
+    ? `<span class="tier-hint-inline" title="源文件就在本机 ${esc(row.sourceLetter)}:，拦下这条的不是它">在本机 ${esc(row.sourceLetter)}:</span>`
+    : '';
+  // 目标盘没盘符 = 这块盘现在不在本机（没插 / 在别的机器上），行上直接写出来，
+  // 否则只剩一串卷号，看着像「文件不存在本地」。
+  const targetBareId = esc(String(row.diskId || '').replace(/^vol:/, ''));
+  const targetCell = row.targetLetter
+    ? `${esc(row.targetLetter)}:<span class="tier-hint-inline">${targetBareId}</span>`
+    : `${targetBareId}${row.offlineTarget || row.targetOnline === false
+      ? `<span class="tier-hint-inline" title="这块盘现在不在本机（没插或挂在别的机器上）：这一行会留在待写动作里排队，等它连上再点复制">不在本机${row.targetHostname ? `（在 ${esc(row.targetHostname)} 上）` : ''}</span>`
+      : ''}`;
+  // 不可执行的原因也从 hover 里拿出来一行：只靠 title 的话，人只看到「不可执行」三个字。
+  const blockedWhy = row.executable
+    ? ''
+    : `<span class="tier-dir-sub">${esc((row.blockers || [])[0] || '')}${(row.blockers || []).length > 1 ? esc(` 等 ${row.blockers.length} 条`) : ''}</span>`;
   return `<tr data-parent-key="${esc(parentKey)}"${hidden ? ' hidden' : ''}>
-      <td class="tier-file" title="${esc(row.fileKey)}" style="padding-left:${8 + depth * 18}px">${esc(row.name)}</td>
+      <td class="tier-file" title="${esc(row.fileKey)}" style="padding-left:${8 + depth * 18}px">${esc(row.name)}${ufsLink}${localLink}</td>
       <td class="num">${esc(formatBytes(row.size))}</td>
-      <td>${esc(row.from)} → <b>${esc(row.to)}</b></td>
-      <td class="mono">${row.targetLetter ? `${esc(row.targetLetter)}:<span class="tier-hint-inline">${esc(row.diskId.replace(/^vol:/, ''))}</span>` : esc(row.diskId.replace(/^vol:/, ''))}${row.samePhysicalDisk ? '<span class="tier-hint-inline" title="和已有副本在同一块物理盘上，坏了会一起丢">同盘</span>' : ''}${capacityHint({
+      <td>${esc(row.from)} → <b>${esc(row.to)}</b>${sourceChip}</td>
+      <td class="mono">${targetCell}${row.samePhysicalDisk ? '<span class="tier-hint-inline" title="和已有副本在同一块物理盘上，坏了会一起丢">同盘</span>' : ''}${capacityHint({
         freeBytes: row.targetFreeBytes,
         sizeBytes: row.targetSizeBytes,
         usedPercent: row.targetUsedPercent,
@@ -579,7 +607,7 @@ function queueRowHtml(row, { depth = 0, hidden = false, parentKey = '' } = {}) {
       <td>${row.encrypted ? '加密' : '—'}</td>
       <td class="num">${row.copies == null ? '—' : row.copies}</td>
       <td class="tier-reason" title="${esc(row.reason)}">${esc(row.reason)}${esc(slot)}</td>
-      <td class="tier-action">${action}</td>
+      <td class="tier-action">${action}${blockedWhy}</td>
     </tr>`;
 }
 
