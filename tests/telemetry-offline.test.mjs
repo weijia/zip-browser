@@ -102,6 +102,37 @@ test('mergeTelemetryKeepingOffline：不同 device_uuid 的文档绝不合并（
   assert.deepEqual(res.kept, { disks: 0, volumes: 0, mappings: 0 });
 });
 
+test('mergeTelemetryKeepingOffline：别的写端写进去的字段不会被我们的上报抹掉', () => {
+  // 同一份 ufs-nodes/{uuid}_disks.json 有多个写端（cpp-daemon / home_cloud）。
+  // 我们不认识它们加的顶层字段（这里用 mounts 与 smart_summary 代表），
+  // 整份覆盖时也必须原样留着，只把我们自己产出的字段换成这次的。
+  const previous = {
+    ...doc({ disks: [disk('SN-A')], volumes: [vol('F:')], at: '2026-12-10T00:00:00.000Z' }),
+    mounts: [{ letter: 'F:', volumeId: 'A47A-8033', mt: '/Volumes/F' }],
+    smart_summary: { 'SN-A': { health: 'OK' } },
+    host_info: { ...doc({}).host_info, lan_ip: '192.168.1.26' },
+  };
+  const current = doc({ disks: [disk('SN-A')], volumes: [vol('F:', 99, 1)], at: '2026-12-14T08:00:00.000Z' });
+  const { doc: out } = off.mergeTelemetryKeepingOffline(previous, current, { now: '2026-12-14T08:00:00.000Z' });
+  assert.deepEqual(out.mounts, [{ letter: 'F:', volumeId: 'A47A-8033', mt: '/Volumes/F' }]);
+  assert.deepEqual(out.smart_summary, { 'SN-A': { health: 'OK' } });
+  assert.equal(out.host_info.lan_ip, '192.168.1.26', '别的写端写的身份字段要留着');
+  assert.equal(out.logical_disks[0].SizeGB, 99, '容量这类我们自己产出的字段用本次的值');
+  assert.equal(out.last_updated, '2026-12-14T08:00:00.000Z');
+});
+
+test('mergeTelemetryKeepingOffline：uuid 不一致时连别的写端字段也不许继承', () => {
+  const previous = {
+    ...doc({ disks: [disk('SN-OTHER')], volumes: [vol('Z:')], uuid: '21981675-113e-4a4c-831f-7846e1161985' }),
+    mounts: [{ letter: 'Z:', volumeId: 'BEDE-7CA6' }],
+  };
+  const { doc: out } = off.mergeTelemetryKeepingOffline(previous, doc({ volumes: [vol('F:')] }), {
+    now: '2026-12-14T08:00:00.000Z',
+  });
+  assert.equal(out.mounts, undefined, '别人的 mounts 搬过来就是串主机');
+  assert.equal(out.host_info.device_uuid, UUID);
+});
+
 test('mergeTelemetryKeepingOffline：同一块盘的 SN 写法不同（WMI 与真实 SN）不算两块盘', () => {
   // cpp-daemon 用 DeviceIoControl 取到的真实 SN，zip-browser 用 WMI 的 SN：
   // 两者 DeviceID 相同，就必须是同一块盘，否则页面上会多一块「离线幽灵盘」。

@@ -58,7 +58,7 @@
 
 - `readBundle()` 会把整份 bundle 读进内存：几千节点的 bundle 没问题，几万节点会有明显等待；以后可以只读前 N 行做名字过滤。
 - UFS 快照是历史事实，bundle 里记录的原文件可能早已不在原处；引用只说明「当时快照里有这份同名内容」。
-- 引用存在 selection（数据组 `/selection.json`），跨设备共享；写入后回写 file-list 分片，导出文档里带 `kind: ufs` 的副本项。
+- 引用早期存在 selection（数据组 `/selection.json`，跨设备共享）；2026-12-13 起该文件退役，副本只走 `/copies/`，旧引用只在本机迁移期间读一次。
 
 ## 副本账里的绑定记录（后加）
 
@@ -70,6 +70,28 @@ UFS 同名副本的真实用途往往是「文件早就单独传到网盘了」�
 - hash 先取快照节点（+UFS 时算过就有），没有就现算本地这份文件（`/api/ufs/hash`，只读本地），拿不到就不写记录。
 - 目录批量：`saveUfsCopyRefs()` 批量写记录，目标卷取 bundle 首行 `source`；`zip` 源或盘符反查不到卷时直接拒绝并提示，不再「只留引用」。
 - 单文件：`+ 副本` 弹窗挑完快照后由 `manifest-builder` 调 `saveCopyRefRecord()` 直接写记录（同样在取消弹窗时不留孤儿）。
+
+**UFS 里怎么看到这条绑定**：记录的 `fileKey` 是**本地文件**的卷内身份，跟快照节点自己的 fileKey 通常不一样，所以 UFS 树行不能只按 fileKey 找。行上的「副本 N」同时用
+`(targetId, remotePath)`（bundle source 推出的远端坐标）走 `index.byRemote` 反查——命中就说明「这份快照被某份本机文件认成了副本」，鼠标悬停能看到源 fileKey。本地文件恰好就是快照本身时两条索引指向同一条记录，按 id 去重，不会算成两份。
+
+**来源盘不在本机时点文件行**：快照来源是盘卷、但那块盘没插时，`resolveSource()` 拿不到盘符。
+副本是本地事实，不能因此断言「打不开」——`localCopyPaths()`（`web/file-copy-ui.js`）按
+`(targetId, bundle 基准目录 + 节点 rel)` 扫账里所有绑到这个远端路径的记录，把每条记录自己的
+`fileKey` 用 `hostPathForFileKey()` 还原成本机路径（只认 `active` / `skipped`）。点击顺序：
+快照来源路径优先，取不到就用第一份可用的本机副本，底部提示「来源盘不在本机，改用本机副本打开：…（账上有 N 份）」。
+
+## 快照文件详情页（2026-12-13）
+
+原来的「文件详情」按**本机绝对路径**做（`renderFileDetail`），UFS 节点没有这个路径，套不上。
+新增 `kind: 'ufs-node'`（`target = { path: bundle 路径, rel: 节点相对路径 }`），渲染函数 `renderUfsNodeDetail()`：
+
+- **身份**：bundle 路径 + 节点 `rel`，URL hash 里记 `k/ufs-node`、`p`、`r`、`n`，刷新和前进后退都能回到这一页；
+- **快照信息**：bundle 名 + 年份、来源（卷 ID 与盘符，或本机目录）、快照内路径、大小、修改时间、hash（可复制）、标签（含上级目录的继承标签，发布时同样命中）；
+- **本机原文件**：`ufsNodeFacts()` 现取盘符映射与副本账，算出快照路径；来源盘不在就给出能还原的本机副本及份数；
+- **副本明细**：`ufsCopyRecordsForNode()` 合两种身份（① 文件自己是源 `fileKey` 命中；② 别的本机文件把这份快照当副本，按目标坐标反查），逐条显示 `targetId（盘符）`、`remotePath`、状态（在盘上 / 远端已有 / 路径冲突 / 盘上找不到 / 已删除 / 失败）、是否绑定、`fileKey` 还原出的本机路径（能还原时给「定位」）。徽标只数 `active`/`skipped`，历史记录单独计；
+- **动作**：打开文件（`ufs-node-open-rel`，与点行同一条 `openUfsFileNode` 链路）、打开位置、返回目录树。
+
+点击口径：**目录树的「副本 N」是按钮**（`data-action="ufs-node-detail"`，`stopPropagation`），点它进详情页；点行仍是打开文件。过滤结果行同理，点徽标不再只是勾选。
 
 ## 2026-12-13：唯一入口改成 `/copies/`
 
@@ -87,7 +109,7 @@ UFS 同名副本的真实用途往往是「文件早就单独传到网盘了」�
   - `url`（http/https）→ `{targetId:'net:<host>', targetKind:'url', remotePath:<解码后的 pathname 或 'link'>, locator:'share', share:{url, code?}}`，提取码从 note 的「提取码 xxxx」里取
   - 其它（`ufs` 以外的 `other`、`ftp:`、坏 URL）→ `null`，表单直接报错「对不上已登记的卷 / 网盘，记不成副本」
 - **算不出 hash**：现算本机文件；还是拿不到就报「算不出这份文件的内容 hash，没法登记副本」，不静默降级。
-- **旧客户端**：`selection.json` 是数据组里整份覆盖写的文件，还停在旧版本的机器会继续把 `copies` 段写回来。本版本不再读它做事实（只展示），所以不会污染 `/copies/`；要彻底清掉旧段，等所有在用客户端都升级。
+- **旧客户端**：`selection.json` 整份文件 2026-12-13 起直接删除（草稿迁到本机后 `unlink`），没升级的机器再打开会把它当「空文档」重建，但不会影响 `/copies/`。旧 `copies` 段、配置仓 `/dir-struct-gen/file-copy-refs` 都随之作废，「已有」提示不再出现。
 
 ## 已知边界（更新）
 

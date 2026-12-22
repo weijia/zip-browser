@@ -6,12 +6,13 @@ import {
   winBasename,
   winDirname,
 } from './location.js';
-import { tagRowTarget, parentRel, parentDir } from './tag-row-target.js';
+import { tagRowTarget, parentRel, parentDir, rowLocalPath } from './tag-row-target.js';
 import { initAnnotations, onRender, getAnnotationStore } from './annotations-ui.js';
 import { addTag, removeTag, rememberPath, listTags, keyForTarget } from './annotations-store.js';
 import { tagEntries, matchTagEntries, tagCounts, filterTagCounts, pickTagForQuery } from './tag-filter.js';
 import { initVault, openVault, openVaultForPassword, saveZipPassword, getVaultSessionId, getDefaultPassword, openDefaultPasswordModal } from './vault.js';
 import { initManifestSync, scheduleSync, fetchLocalHostInfo, getDataGroupFs, getConnectedFs, getActiveDataGroup, waitForDataGroupFs, syncState, patchCopyRefs } from './manifest-sync.js';
+import { fileKeyForNode } from './tier-model.js';
 import { readUfsTags, setUfsNodeTags, setUfsNodesTags, readNetDriveTags, setNetDriveTag, setNetDriveTags, readVolumeTags, setVolumeTags } from './tags-sharded.js';
 import { PUBLIC_TAG, PUBLIC_TARGET_TAG } from './tags/constants.js';
 import { loadStorageMeta } from './storage-meta-store.js';
@@ -22,23 +23,23 @@ import { initTierDashboard, renderTierDashboard, renderRetirePage, renderLayoutP
 import { initManifestVolumeImport } from './manifest-volume-import.js';
 import { initHostDisksPanel, hostDisksCacheInfo, hostDisksCachedDoc, cacheHostDisksDoc, restoreHostDisksFromCache, writeHostDisksDoc, rememberManualSerial } from './host-disks-panel.js';
 import { loadHostDisksDoc, describeVirtual, describeTreePath, treePath, volumePath, probeVolumeSources, readHideNoDisk, writeHideNoDisk, invalidateHostDisksDoc, volumeAliasesFor, setLocalVolumeAlias, applyManualDiskSerial, readPendingSerials, addPendingSerial, clearPendingSerial, applyDerivedSerials, attachVolumeAliases, partitionAliasesFor, setLocalPartitionAlias } from './host-disks-browser.js';
-import { createSelectionStore, isDirSelected, isFileSelected, addDirSelection, removeDirSelection, removeFileDirSelection, removePickedFile, selectionPathKey, copyRefsFor } from './manifest-selection.js';
+import { createSelectionStore, isDirSelected, isFileSelected, addDirSelection, removeDirSelection, removeFileDirSelection, removePickedFile, selectionPathKey, copyRefsFor, DATA_PATH } from './manifest-selection.js';
 import {
   hiddenDirPatterns, isHiddenDirName, hiddenDirKind, patternMatches,
   hiddenDirDoc, applyHiddenDirDoc, setHiddenDirsOnChange,
   HIDDEN_DIRS_DATA_PATH, isHideTag, hasHideTag,
   addHiddenDirName, removeHiddenDirName, resetHiddenDirs,
 } from './hidden-dirs.js';
-import { copyViewState, copyViewIndex, initCopyView, refreshCopyView, setLegacyCopyRefs } from './copy-view.js';
+import { copyViewState, copyViewIndex, initCopyView, refreshCopyView } from './copy-view.js';
 import { initNetIndex, renderNetIndexPage } from './net-index.js';
 import { remoteTargetForRef } from './copy-ref-convert.js';
-import { readAllCopyRecords, appendCopyRecords, makeBoundCopyRecord, setCopiesSnapshotAdapter } from './copy-store.js';
+import { readAllCopyRecords, appendCopyRecords, makeBoundCopyRecord, hostPathForFileKey, normalizeRel, isBoundCopy, setCopiesSnapshotAdapter } from './copy-store.js';
 import { fileKeyFromSource } from './file-key.js';
 import { parseUfsRef } from './ufs-copy-model.js';
 import { readCopiesAll } from './copies-lookup.js';
 import { sanitizeCopyRefs } from './manifest-selection.js';
 import { configureBackfillIO, runBackfill, showBackfillReport } from './copies-backfill.js';
-import { copyBadgeHtml, copyBadgeSlotHtml, copyRefsHtml, ufsCopyBadgeSlotHtml, ufsCopyFactBadgeHtml, mergeCopyRefs } from './file-copy-ui.js';
+import { copyBadgeHtml, copyBadgeSlotHtml, copyRefsHtml, ufsCopyFactBadgeHtml, localCopyPaths } from './file-copy-ui.js';
 import { getConfigRepo, onConfigRepo } from './config-repo.js';
 import { COPY_REFS_KEY } from './manifest-selection.js';
 import { loadVolumeTree, findTreeNode, listStructVolumes, invalidateVolumeTree } from './volume-tree.js';
@@ -1357,38 +1358,32 @@ function copyControls(item, withButton = true) {
     title="给这个文件预留一个网络副本链接或远端路径">+ 副本</button>`;
 }
 
-// 早期版本把网络副本写在配置仓 /<appId>/file-copy-refs，而选择集现在走数据组
-// /selection.json。若配置仓还有这些引用，合并进选择集（按 id 去重），让所有页面
-// 都能看到副本。成功合并后写回数据组，之后以数据组为准，不会重复追加。
+// 早年把网络副本写在配置仓 /<appId>/file-copy-refs，副本视图会把它并进来显示，
+// 于是「+ 副本」总说已有。2026-12-13 起副本只走数据组 /copies/，这份旧文件直接删：
+// 先确认读得到（证明路径没写错），再用普通 unlink 交给 zen-fs-config 自己写墓碑。
 let copyRefsMigrated = false;
 async function migrateLegacyCopyRefs() {
   if (copyRefsMigrated) return;
   const repo = getConfigRepo();
-  const fs = getDataGroupFs();
-  if (!repo || !fs) return;
+  if (!repo) return;
   const legacyFs = repo.fullFS || repo.cachedFS;
   if (!legacyFs || typeof legacyFs.readFile !== 'function') return;
   const legacyPath = `/${repo.appId || 'dir-struct-gen'}${COPY_REFS_KEY}`;
-  let legacy = null;
   try {
-    const raw = await legacyFs.readFile(legacyPath);
-    const text = typeof raw === 'string' ? raw : new TextDecoder().decode(raw);
-    legacy = JSON.parse(text);
+    await legacyFs.readFile(legacyPath);
   } catch {
-    copyRefsMigrated = true; // 没有旧文件，无需再试
+    copyRefsMigrated = true; // 没有旧文件，不用再试
     return;
   }
-  if (!legacy?.refs || !Object.keys(legacy.refs).length) {
-    copyRefsMigrated = true;
-    return;
-  }
-  const current = selectionStore.get('copies');
-  const { doc, added } = mergeCopyRefs(current, legacy);
+  if (typeof legacyFs.unlink !== 'function') return;
   copyRefsMigrated = true;
-  if (!added) return;
-  // 旧引用没有 fileKey / 内容哈希，升级不成 /copies 记录，只留在视图里显示。
-  setLegacyCopyRefs(doc);
-  status(`已合并 ${added} 条旧网络副本（只读，未写入 /copies）`);
+  try {
+    await legacyFs.unlink(legacyPath);
+    status('已删除旧的网络副本文件（file-copy-refs），副本只走 /copies/');
+  } catch (err) {
+    copyRefsMigrated = false;
+    console.warn('删除旧 file-copy-refs 失败', err);
+  }
 }
 
 // 数据组晚于首屏连上时，只替换行里的副本槽；不重列目录，避免清掉勾选和表单。
@@ -2000,6 +1995,12 @@ function appendPathCrumbs(parts, abs) {
   }
 }
 
+/** bundle 路径 → 面包屑上显示的名字（文件名去掉 .jsonl）。 */
+function ufsNodeBundleLabel(path) {
+  const base = String(path || '').split('/').filter(Boolean).pop() || '';
+  return base.replace(/\.jsonl$/i, '') || '快照';
+}
+
 function renderCrumbs(target) {
   crumbTargets = [];
   const rootLabel = LABELS.root || '此电脑';
@@ -2059,6 +2060,12 @@ function renderCrumbs(target) {
     const year = /^\/ufs\/(\d{4})/.exec(target.path || '')?.[1];
     if (year) parts.push({ label: year, target: { kind: 'ufs', path: ufsYearPath(year) } });
     if (ufsTreeView?.meta?.name) parts.push({ label: ufsTreeView.meta.name });
+  } else if (target.kind === 'ufs-node') {
+    parts.push({ label: 'UFS 虚拟网盘', target: { kind: 'ufs', path: UFS_ROOT } });
+    const year = /^\/ufs\/(\d{4})/.exec(target.path || '')?.[1];
+    if (year) parts.push({ label: year, target: { kind: 'ufs', path: ufsYearPath(year) } });
+    parts.push({ label: ufsNodeBundleLabel(target.path), target: { kind: 'ufs-tree', path: target.path } });
+    parts.push({ label: target.name || winBasename(target.rel || '') });
   } else if (target.kind === 'dir' || (target.kind === 'preview' && target.scope === 'local')) {
     appendPathCrumbs(parts, target.kind === 'dir' ? target.path : target.dir);
     if (target.kind === 'preview') parts.push({ label: target.label });
@@ -2091,6 +2098,7 @@ function renderCrumbs(target) {
     tier: '分层存储',
     'tier-config': '分层配置',
     'host-disks': '主机磁盘管理',
+    'ufs-node': '快照文件详情',
     'hd-disks': '磁盘',
     'net-index': '网盘远端索引',
   };
@@ -2154,6 +2162,24 @@ function tvArrow(key, open, canExpand) {
   return `<button type="button" class="tv-arrow${open ? ' open' : ''}" data-action="tags-expand" data-key="${esc(key)}" title="${open ? '收起' : '展开这个目录'}">${open ? '▾' : '▸'}</button>`;
 }
 
+/** 当前缓存里的「卷 ID → 盘符」映射，供标签行拼本机路径（同步）。 */
+function volumeLettersFromCache() {
+  const info = localHostCache.value;
+  const out = {};
+  for (const [letter, id] of Object.entries(info?.volumes || {})) {
+    if (id) out[id] = String(letter);
+  }
+  return out;
+}
+
+/** 标签视图行里的副本数徽标：有本机路径才算，槽位供 refreshCopyBadges() 后续回填。 */
+function tvCopyBadgeHtml({ path = '', vkey = '', name = '', size = 0 }) {
+  const local = rowLocalPath({ path, vkey }, volumeLettersFromCache());
+  if (!local) return '';
+  const item = { path: local, name: name || winBasename(local), dir: false, size: Number(size) || 0 };
+  return copyBadgeSlotHtml(item, copyRefsFor(copyViewState(), local));
+}
+
 function tvChildrenHtml(key, depth) {
   const expand = tagExpandState.get(key);
   if (!expand) return '';
@@ -2196,6 +2222,7 @@ function tvChildRowHtml(item, depth, data) {
       <span class="icon ${item.dir ? 'icon-dir' : 'icon-file'}"></span>
       <span class="tv-name">${esc(item.name)}</span>
       ${item.dir ? '' : `<span class="tv-meta">${esc(formatSize(item.size))}</span>`}
+      ${item.dir ? '' : tvCopyBadgeHtml({ path: item.path, vkey: isVol ? item.key : '', name: item.name, size: item.size })}
       <span class="tv-tags">${tags.map((tag) => tvChipHtml(tag, item.key)).join('')}</span>
       ${rowActs}
     </div>
@@ -2227,6 +2254,7 @@ function tvEntryHtml(entry) {
       <span class="icon ${canExpand ? 'icon-dir' : 'icon-file'}"></span>
       <span class="tv-name">${esc(entry.label)}</span>
       <span class="tv-path" title="${esc(pos)}">${esc(pos)}</span>
+      ${canExpand ? '' : tvCopyBadgeHtml({ path: entry.path || '', name: entry.label })}
       <span class="tv-tags">${entry.tags.map((tag) => tvChipHtml(tag, entry.sourceKey || entry.key)).join('')}</span>
       ${zipActs}
     </div>
@@ -3965,27 +3993,27 @@ function ufsTagsHtml(view, rel) {
 }
 
 /**
- * UFS 文件节点的「副本 N」槽。副本引用以本机绝对路径为 key，
- * 用与发布相同的 resolveSource 把 bundle 节点还原成该路径后再匹配。
- * 目录 / zip 快照 / 取不到盘符映射的节点不显示。
- */
-function ufsCopyBadgeHtml(view, node) {
-  const localPath = ufsResolveSource(view.meta?.source, node.rel, view.letters || new Map());
-  return ufsCopyBadgeSlotHtml(node, localPath, copyViewState());
-}
-
-/**
  * 分层副本槽：这个文件在 `copies/` 账里有几份 active、分别落在哪块盘。
  * 渲染在 file-copy-ui（有单测），这里只把当前页面的视图状态递进去。
  */
 function ufsCopyFactSlotHtml(view, node) {
   if (!view) return '';
-  return ufsCopyFactBadgeHtml({
+  // 这个节点在副本账里的坐标：绑定型记录的 fileKey 是本地文件的，只能靠
+  // (目标卷 + 卷内路径) 从 byRemote 反查，否则「增加 UFS 副本」在 UFS 里看不到。
+  const remote = view.copyTarget
+    ? { targetId: view.copyTarget.targetId, remotePath: remotePathUnder(view.copyTarget.rel, node.rel) }
+    : null;
+  const badge = ufsCopyFactBadgeHtml({
     index: view.copyIndex,
     meta: view.meta,
     node,
     letters: view.letters,
+    remote,
   });
+  if (!badge) return '';
+  // 徽标单独可点：进「快照文件详情」看副本明细。stopPropagation 在点击处理里做，
+  // 否则会冒泡到行上变成「打开文件」。
+  return `<button type="button" class="ufs-copy-fact-btn" data-action="ufs-node-detail" data-id="${esc(node.id)}">${badge}</button>`;
 }
 
 function ufsTreeNodeRowHtml(view, node, depth) {
@@ -4012,14 +4040,12 @@ function ufsTreeNodeRowHtml(view, node, depth) {
     : (node.hashError
       ? '<span style="color:#c0392b">hash 失败</span>'
       : (node.hashPending ? '<span class="ufs-hash-pending">待补算</span>' : '—'));
-  const copySlot = ufsCopyBadgeHtml(view, node);
   const factSlot = ufsCopyFactSlotHtml(view, node);
   return `<div class="ufs-tree-row" data-action="ufs-node-open" data-id="${esc(node.id)}" style="display:flex;align-items:center;gap:7px;padding:5px 4px 5px ${indent + 4}px;border-bottom:1px solid var(--border);cursor:pointer">
     <span style="width:14px"></span>
     <span class="icon icon-file"></span>
     <span style="font-size:12px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(node.rel)}">${esc(node.name)}</span>
     ${tagSlot}
-    ${copySlot}
     ${factSlot}
     <span style="flex:1;min-width:0;font-size:10px;color:var(--text-3);text-align:right">${formatSize(Number(node.size) || 0)} · ${esc(ufsFormatTime(node.mtime))}</span>
     <button type="button" data-action="ufs-copy" data-text="${esc(hash || node.rel)}" title="${esc(node.hashError || hash || node.rel)}" style="font-size:10px;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${hashHtml}</button>
@@ -4071,7 +4097,6 @@ function ufsFilterRowHtml(view, node) {
     <span class="icon ${isDir ? 'icon-dir' : 'icon-file'}"></span>
     <span class="ufs-filter-path">${esc(node.rel || node.name)}</span>
     ${ufsTagsHtml(view, node.rel)}
-    ${isDir ? '' : ufsCopyBadgeHtml(view, node)}
     ${isDir ? '' : ufsCopyFactSlotHtml(view, node)}
     <span class="ufs-filter-meta">${isDir ? '目录' : formatSize(Number(node.size) || 0)} · ${esc(ufsFormatTime(node.mtime))}</span>
     ${isDir ? '' : `<button type="button" data-action="ufs-copy" data-text="${esc(hash || node.rel)}" title="${esc(node.hashError || hash || node.rel)}" style="font-size:10px;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${hashHtml}</button>`}
@@ -4235,6 +4260,8 @@ async function renderUfsTree(target) {
     letters,
     // 分层副本事实：与分层页同一份账。读不到就是 null（行上显示「副本 ?」）。
     copyIndex: null,
+    // 这个 bundle 在副本账里的目标坐标（vol:<id> + 基准目录），行徽标靠它反查绑定。
+    copyTarget: null,
     copyIssues: [],
     selected: new Set(),
     filter: ufsFilterQuery,
@@ -4251,8 +4278,14 @@ async function renderUfsTree(target) {
   // 读不到就保持 null，行上显示「副本 ?」——不能显示 0，那是在断言「一份都没有」。
   const copies = await readCopiesAll({ config: null }).catch(() => null);
   ufsTreeView.copyIndex = copies?.index || null;
+  ufsTreeView.copyTarget = await bundleTargetBase(bundle.meta).catch(() => null);
   ufsTreeView.copyIssues = (copies?.errors || []).map((error) => `组 ${error.id || '当前'}：${error.message}`);
-  stage.innerHTML = `<div id="ufsTreeHead">${ufsTreeHeaderHtml(ufsTreeView)}</div>
+  // 这一页是「工具条 + 一个可滚动列表」：和外层列表一样进 list-mode，
+  // 由 .stage-scroll 自己接管高度。只靠 .stage 的 overflow 在 WebView /
+  // 内容很高的 bundle 里会拿不到受限高度，表现就是右侧没有滚动条。
+  stage.classList.add('list-mode');
+  stage.innerHTML = `<div class="stage-scroll" id="ufsTreeScroll">
+    <div id="ufsTreeHead">${ufsTreeHeaderHtml(ufsTreeView)}</div>
     ${bundle.broken ? `<p class="stage-hint" style="color:#c0392b">${bundle.broken} 行节点读取失败，已跳过。</p>` : ''}
     ${ufsPublishControlsHtml()}
     <div class="ufs-filter-bar">
@@ -4269,7 +4302,8 @@ async function renderUfsTree(target) {
       <button type="button" data-action="ufs-batch-tag-add" title="给勾选的节点追加标签（public 可用于发布）">加标签</button>
       <button type="button" data-action="ufs-batch-tag-remove" title="从勾选的节点移除这些标签">移除标签</button>
     </div>
-    <div id="ufsTreeBody"></div>`;
+    <div id="ufsTreeBody"></div>
+  </div>`;
   renderUfsTreeBody();
   renderPublishHistoryPanel();
   const filterInput = $('ufsTreeFilter');
@@ -4295,6 +4329,117 @@ async function renderUfsTree(target) {
     const head = $('ufsTreeHead');
     if (head) head.innerHTML = ufsTreeHeaderHtml(ufsTreeView);
   }).catch(() => {});
+}
+
+/** 副本记录状态的中文说法：账里的状态是事实，不要用「未知」糊过去。 */
+const UFS_COPY_STATUS_TEXT = {
+  active: '在盘上',
+  skipped: '远端已有（未再上传）',
+  conflict: '路径冲突',
+  missing: '盘上找不到',
+  deleted: '已删除',
+  failed: '失败',
+};
+
+/**
+ * 快照文件详情页：按「bundle 路径 + 节点 rel」的身份渲染，不依赖本机路径。
+ * 主文件列表的文件详情是按本机绝对路径做的，UFS 节点没有那个路径，套不上。
+ */
+async function renderUfsNodeDetail(target) {
+  stage.classList.remove('list-mode');
+  const bundlePath = String(target.path || '');
+  const rel = String(target.rel || '');
+  const title = target.name || winBasename(rel) || 'UFS 快照文件';
+  stage.innerHTML = `<h2 class="stage-title">${esc(title)}</h2><p class="stage-hint">正在读取快照…</p>`;
+  const fs = await waitUfsFs();
+  if (!fs) {
+    stage.innerHTML = `<h2 class="stage-title">${esc(title)}</h2><p class="stage-hint">这个快照读不到：${esc(ufsBlockedReason || '数据同步组未就绪')}。在「更多 → 同步收藏」里连上数据组后刷新。</p>`;
+    return;
+  }
+  const bundle = await readUfsBundle(fs, bundlePath).catch(() => null);
+  if (!bundle?.meta) {
+    stage.innerHTML = `<h2 class="stage-title">${esc(title)}</h2><p class="stage-hint">读不到这个 bundle：${esc(bundlePath || '(空路径)')}</p>`;
+    return;
+  }
+  const node = (bundle.nodes || []).find((item) => item?.type === 'file' && String(item.rel) === rel);
+  if (!node) {
+    stage.innerHTML = `<h2 class="stage-title">${esc(title)}</h2><p class="stage-hint">这份快照里没有 ${esc(rel)} 这个文件了（bundle 可能被重写过）。</p>`;
+    return;
+  }
+  const facts = await ufsNodeFacts({ meta: bundle.meta, node });
+  const connected = getConnectedFs();
+  const tagMap = connected?.fp
+    ? await readUfsTags(connected, bundle.meta.id).catch(() => new Map())
+    : new Map();
+  const ownTags = tagMap.get(rel) || [];
+  // 上级目录上的标签在发布时也算命中（与 publisher 的 isTagged 同口径），单独列出来。
+  const inherited = [];
+  const segments = rel.split('/').filter(Boolean);
+  for (let i = 1; i < segments.length; i += 1) {
+    const prefix = segments.slice(0, i).join('/');
+    for (const tag of tagMap.get(prefix) || []) {
+      if (!ownTags.includes(tag) && !inherited.includes(tag)) inherited.push(tag);
+    }
+  }
+  const source = bundle.meta.source || {};
+  const sourceVolume = String(source.volumeId || '');
+  const sourceLetter = sourceVolume ? (facts.letters.get(sourceVolume) || '') : '';
+  const sourceText = source.kind === 'volume'
+    ? `卷 ${sourceVolume}${sourceLetter ? `（${sourceLetter}:）` : '（本机没有这个盘符）'}${source.rel ? ` · 基准目录 ${source.rel}` : ''}`
+    : (source.kind === 'local' ? `本机目录 ${source.path || ''}${source.rel ? `\\${source.rel}` : ''}` : (source.kind || '未知来源'));
+  const year = /^\/ufs\/(\d{4})/.exec(bundlePath)?.[1] || '';
+  const hash = String(node.hash || '');
+  const records = facts.records;
+  // 徽标数「还在的副本」：deleted / failed 是历史事实，也算记录但不算份数。
+  const liveCount = records.filter((record) => record.status === 'active' || record.status === 'skipped').length;
+  const copyRows = records.map((record) => {
+    const targetId = String(record.targetId || '');
+    const volume = targetId.replace(/^vol:/i, '');
+    const letter = facts.letters.get(volume) || '';
+    const localPath = hostPathForFileKey(record.fileKey, facts.letters);
+    const where = localPath
+      ? `<code>${esc(localPath)}</code> ${FEATURES.explorer ? `<button type="button" data-action="ex-open" data-path="${esc(localPath)}">定位</button>` : ''}`
+      : `<code>${esc(record.fileKey || '?')}</code>（本机还原不出路径）`;
+    return `<div class="ufs-fd-copy-row">
+      <div><strong>${esc(targetId || '?')}${letter ? `（${esc(letter)}:）` : ''}</strong> <code>${esc(record.remotePath || '')}</code></div>
+      <div>${esc(UFS_COPY_STATUS_TEXT[record.status] || record.status || '?')}${isBoundCopy(record) ? ' · 绑定（远端本来就有）' : ''}${record.source === 'ufs' ? ' · 来自 UFS' : ''}</div>
+      <div>${where}</div>
+    </div>`;
+  }).join('') || `<p class="builder-hint">副本账里这个文件没有记录。</p>`;
+  const localHint = facts.snapshotPath
+    ? `<code>${esc(facts.snapshotPath)}</code>`
+    : (facts.copyPaths.length
+      ? `来源盘不在本机，可用副本：<code>${esc(facts.copyPaths[0])}</code>${facts.copyPaths.length > 1 ? `（共 ${facts.copyPaths.length} 份）` : ''}`
+      : '来源盘不在本机，副本账里也还原不出本机路径');
+  stage.innerHTML = `<div class="file-detail">
+    <h2 class="stage-title">${esc(node.name || rel)} <span class="copy-badge-static">副本 ${liveCount}</span></h2>
+    <div class="fd-card">
+      <div class="fd-meta">
+        <div><span>快照</span><code>${esc(bundle.meta.name || bundlePath)}${year ? ` · ${esc(year)}` : ''}</code></div>
+        <div><span>来源</span><code>${esc(sourceText)}</code></div>
+        <div><span>快照内路径</span><code>${esc(rel || '/')}</code></div>
+        <div><span>大小</span><strong>${formatSize(Number(node.size) || 0)}</strong></div>
+        <div><span>修改时间</span><strong>${esc(ufsFormatTime(node.mtime))}</strong></div>
+        <div><span>内容 hash</span>${hash ? `<code>${esc(hash)}</code> <button type="button" data-action="ufs-copy" data-text="${esc(hash)}">复制</button>` : (node.hashError ? '<span style="color:#c0392b">hash 失败</span>' : '—')}</div>
+        <div><span>本机原文件</span>${localHint}</div>
+        <div><span>标签</span>${ownTags.length ? ufsTagChipsHtml(ownTags) : '（无）'}${inherited.length ? ` <span title="来自上级目录，发布时同样命中">继承：${ufsTagChipsHtml(inherited)}</span>` : ''}</div>
+      </div>
+      <div class="fd-actions">
+        <button type="button" class="primary" data-action="ufs-node-open-rel" data-path="${esc(bundlePath)}" data-rel="${esc(rel)}">打开文件</button>
+        ${facts.snapshotPath ? `<button type="button" data-action="ex-open" data-path="${esc(facts.snapshotPath)}">打开位置</button>` : ''}
+        <button type="button" data-action="ufs-bundle" data-path="${esc(bundlePath)}">返回目录树</button>
+      </div>
+    </div>
+    <section class="fd-section">
+      <h3>副本（${liveCount}${records.length > liveCount ? ` · 历史 ${records.length - liveCount}` : ""}）</h3>
+      <p class="builder-hint">事实源是数据组 <code>/copies/</code>：只列这个快照文件自己的记录（它作为源，或别的本机文件把它认成副本）。</p>
+      ${copyRows}
+    </section>
+  </div>`;
+  const sidebarTitle = '快照文件详情';
+  sidebar.innerHTML = `<div class="side-title">${sidebarTitle}</div>
+    <div class="side-item" data-action="ufs-bundle" data-path="${esc(bundlePath)}">↰ 返回目录树</div>
+    <div class="side-empty">${esc(node.name || rel)}<br>副本 ${liveCount} 个</div>`;
 }
 
 /**
@@ -4412,18 +4557,115 @@ async function ufsOpenFileNode(nodeIdValue) {
   const view = ufsTreeView;
   const node = view?.byId.get(nodeIdValue);
   if (!view || !node || node.type !== 'file') return;
-  const source = view.meta.source || {};
-  if (source.kind !== 'volume' || !source.volumeId) {
-    status('这个文件没有可用的卷来源', true);
+  await openUfsFileNode({ meta: view.meta, node });
+}
+
+/** 详情页里的「打开文件」：只有 bundle 路径 + rel，现读快照再开。 */
+async function ufsOpenRel(bundlePath, rel) {
+  const fs = await waitUfsFs();
+  if (!fs) {
+    status(`读不到数据同步组：${ufsBlockedReason || '数据组未就绪'}`, true);
     return;
   }
-  const rel = [source.rel || '', node.rel || ''].filter(Boolean).join('/');
-  const local = await localPathForVolume(source.volumeId, rel).catch(() => null);
-  if (!local) {
-    status('这个文件所在的卷不在本机，只能查看 UFS 快照信息', true);
+  const bundle = await readUfsBundle(fs, bundlePath).catch(() => null);
+  const node = (bundle?.nodes || []).find((item) => item?.type === 'file' && String(item.rel) === String(rel));
+  if (!bundle?.meta || !node) {
+    status('这个文件已经不在快照里了（bundle 可能被重写过）', true);
     return;
+  }
+  await openUfsFileNode({ meta: bundle.meta, node });
+}
+
+/**
+ * 一个快照文件在这里能查到的全部事实：盘符映射、副本账、目标坐标、能还原出的本机路径。
+ * 目录树和详情页共用，免得两处各算一套、结论不一致。
+ */
+async function ufsNodeFacts({ meta, node }) {
+  // 现取而不是用页面缓存：盘刚插上 / 数据组刚连上时，缓存里的映射会缺。
+  let letters = new Map();
+  try {
+    letters = (await ufsVolumeLetters({ force: true })) || letters;
+  } catch {
+    // 探测失败就按空映射走，下面会显示「还原不出路径」。
+  }
+  const copies = await readCopiesAll({ config: null }).catch(() => null);
+  const index = copies?.index || null;
+  const target = await bundleTargetBase(meta).catch(() => null);
+  // 来源路径：volume 按卷 ID 换盘符，local 直接拼快照记录的目录。
+  const snapshotPath = ufsResolveSource(meta?.source || {}, node.rel || '', letters);
+  // 来源盘没插时不能就此认定「打不开」：副本是本地事实，账里绑到这条远端路径的
+  // 记录各自有本机 fileKey，还原成路径就能直接开。
+  const copyPaths = localCopyPaths({
+    index,
+    letters,
+    targetId: target?.targetId,
+    baseRel: target?.rel,
+    rel: node.rel || '',
+  });
+  const records = ufsCopyRecordsForNode({ index, meta, node, target });
+  return { letters, index, target, snapshotPath, copyPaths, records };
+}
+
+/**
+ * 这个节点在副本账里的全部记录，两种身份都算：
+ * ① 快照文件自己就是被复制的源（fileKey 一致）；
+ * ② 别的本机文件把这份快照当副本（按目标坐标反查）。
+ */
+function ufsCopyRecordsForNode({ index, meta, node, target }) {
+  if (!index) return [];
+  const out = [];
+  const seen = new Set();
+  const push = (record) => {
+    if (!record?.id || seen.has(record.id)) return;
+    seen.add(record.id);
+    out.push(record);
+  };
+  const ownKey = fileKeyForNode(meta, node.rel);
+  for (const record of (ownKey && index.byFileKey?.get?.(ownKey)) || []) push(record);
+  if (target?.targetId) {
+    const remote = normalizeRel(remotePathUnder(target.rel, node.rel || ''));
+    for (const record of index.byId?.values?.() || []) {
+      if (String(record?.targetId || '') !== target.targetId) continue;
+      if (normalizeRel(record.remotePath) !== remote) continue;
+      push(record);
+    }
+  }
+  return out;
+}
+
+/** 快照文件 → 本机文件：来源路径优先，其次账里能还原出来的本机副本。 */
+async function openUfsFileNode({ meta, node }) {
+  const facts = await ufsNodeFacts({ meta, node });
+  const local = facts.snapshotPath || facts.copyPaths[0] || '';
+  if (!local) {
+    console.debug('[ufs-open] 打不开这个节点', {
+      node: node.rel,
+      source: meta?.source || null,
+      snapshotPath: facts.snapshotPath || null,
+      copyIndex: facts.index ? 'ok' : 'missing',
+      targetId: facts.target?.targetId || null,
+      baseRel: facts.target?.rel ?? null,
+      remotePath: facts.target?.targetId ? remotePathUnder(facts.target.rel, node.rel || '') : null,
+      letters: [...facts.letters.entries()],
+      copyPaths: facts.copyPaths,
+    });
+    status(ufsOpenFailureHint({ source: meta?.source || {}, index: facts.index, target: facts.target }), true);
+    return;
+  }
+  if (!facts.snapshotPath) {
+    status(`来源盘不在本机，改用本机副本打开：${local}${facts.copyPaths.length > 1 ? `（账上有 ${facts.copyPaths.length} 份）` : ''}`);
   }
   await previewFile(local, node.name, winDirname(local));
+}
+
+/** 点文件行打不开时，把「缺哪一环」说清楚，别一律说「卷不在本机」。 */
+function ufsOpenFailureHint({ source, index, target }) {
+  if (!target?.targetId) return '这个快照对不上目标卷（bundle 没记录来源卷，或本机认不出它所在的卷）';
+  if (!index) return '副本账没读到（数据同步组未就绪，或 copies/ 读取失败）';
+  if (source.kind === 'volume') {
+    return '快照来源盘不在本机，副本账里也没有能还原成本机路径的副本（副本那块盘的盘符没映射出来）';
+  }
+  return '这个快照没有记录来源路径，副本账里也没有可用的本机副本';
 }
 
 async function copyUfsText(text) {
@@ -5732,6 +5974,7 @@ async function render(target) {
     else if (target.kind === 'ufs') await renderUfs(target);
     else if (target.kind === 'ufs-bundle-open') await openUfsBundleFor(target);
     else if (target.kind === 'ufs-tree') await renderUfsTree(target);
+    else if (target.kind === 'ufs-node') await renderUfsNodeDetail(target);
     else if (target.kind === 'tags') renderTagView(target);
     else if (target.kind === 'tier') await renderTierDashboard(target);
     else if (target.kind === 'retire') await renderRetirePage(target);
@@ -6309,6 +6552,22 @@ document.addEventListener('click', async (event) => {
     await ufsOpenFileNode(element.dataset.id || '');
     return;
   }
+  if (action === 'ufs-node-detail') {
+    // 副本徽标单独可点：看这个快照文件的详情与副本明细，不冒泡去打开文件。
+    event.preventDefault();
+    event.stopPropagation();
+    const node = ufsTreeView?.byId.get(element.dataset.id || '');
+    const bundlePath = ufsTreeView?.target?.path || '';
+    if (!node || !bundlePath) return;
+    navigate({ kind: 'ufs-node', path: bundlePath, rel: node.rel, name: node.name });
+    return;
+  }
+  if (action === 'ufs-node-open-rel') {
+    event.preventDefault();
+    event.stopPropagation();
+    await ufsOpenRel(element.dataset.path || '', element.dataset.rel || '');
+    return;
+  }
   if (action === 'ufs-copy') {
     event.preventDefault();
     event.stopPropagation();
@@ -6776,33 +7035,63 @@ window.addEventListener('hashchange', () => {
   restore().catch(showError);
 });
 
-// 选择集只走数据同步组的 /selection.json；副本记录已独立到 /copies，这里只读旧字段做兼容。
+// 选择草稿只在本机：不进同步组（data-model-v2 §10 D1-A）。
+// 历史上的数据组 /selection.json 由 adoptLegacySelection() 搬一次再删掉；
+// 副本记录早已独立到 /copies，这里不再读 selection 的 copies 段。
 const selectionStore = createSelectionStore({
+  localOnly: true,
   readFs: () => getDataGroupFs(),
-  flush: async () => {
-    const group = await getActiveDataGroup();
-    if (group && typeof group.flush === 'function') await group.flush();
-  },
   onChange: () => {
-    // selection 里的副本引用（含新加的 UFS 快照引用）是「只显示」的一侧，
-    // 但必须跟着变更重喂一次，否则徽标要等刷新页面才更新。
-    setLegacyCopyRefs(selectionStore.get('copies'));
     refreshManifestBadges();
     refreshCopyBadges();
   },
 });
 selectionStore.init()
   .then(() => {
-    // /selection.json 里的旧副本引用只显示，不再写入。
-    setLegacyCopyRefs(selectionStore.get('copies'));
     refreshManifestBadges();
     refreshCopyBadges();
     void refreshCopyView();
-    void migrateLegacyCopyRefs();
+    void adoptLegacySelection();
   })
   .catch((err) => console.warn('selection store unavailable', err));
 
-// 配置仓比数据组晚就绪时，补一次副本合并。
+// 迁移：数据组 /selection.json → 本机草稿，成功后删旧文件；顺带删配置仓里早年那份副本引用。
+async function adoptLegacySelection() {
+  let result = null;
+  try {
+    result = await selectionStore.adoptLegacyFile();
+  } catch (err) {
+    console.warn('selection migration failed', err);
+    return;
+  }
+  if (!result?.consumed) {
+    if (result?.reason === 'no-fs') {
+      // 数据组晚就绪时补一次，别把「fs 没好」当成「没有旧文件」。
+      const fs = await waitForDataGroupFs(15000).catch(() => null);
+      if (!fs) return;
+      try { result = await selectionStore.adoptLegacyFile(); } catch { return; }
+      if (!result?.consumed) return;
+    } else {
+      return;
+    }
+  }
+  const fs = getDataGroupFs();
+  if (fs && typeof fs.unlink === 'function') {
+    try {
+      await fs.unlink(DATA_PATH);
+      const group = await getActiveDataGroup();
+      if (group && typeof group.flush === 'function') await group.flush();
+    } catch (err) {
+      console.warn('删除旧 /selection.json 失败', err);
+    }
+  }
+  await migrateLegacyCopyRefs();
+  status(result.adopted
+    ? `选择草稿已转为本机存储（迁移 ${result.adopted} 组），旧的 /selection.json 已清理`
+    : '选择草稿已转为本机存储，旧的 /selection.json 已清理');
+}
+
+// 配置仓比数据组晚就绪时，补一次旧副本文件的清理。
 onConfigRepo(() => void migrateLegacyCopyRefs());
 
 initAnnotations({
@@ -6957,7 +7246,10 @@ initManifestVolumeImport({ api, status });
 initHostDisksPanel({ status });
 
 // 预热本机卷身份：/api/hostinfo 要跑 PowerShell + 逐个盘 vol，先取一次，打开「此电脑」时卷 ID 直接就有。
-void localHostInfoFor();
+void localHostInfoFor().then(() => {
+  // 标签视图的副本徽标要用这份映射把卷内相对路径换成本机路径；先画出来的行这里补一次。
+  if (current()?.kind === 'tags') paintTagList();
+});
 
 // 文本选择保护按需加载：未重启的旧服务没有该模块白名单时也不影响主程序。
 import('./text-selection-guard.js')
@@ -6971,15 +7263,15 @@ window.addEventListener('zb:drive-cache-change', () => {
 
 // 主机磁盘面板写回后，此电脑的虚拟挂载点 / 当前虚拟视图立即刷新。
 window.addEventListener('zb:host-disks-change', () => {
-  // 数据组连上/同步完成后，选择集、副本记录与标签都从组内文件重读一次。
-  void selectionStore.reload().then(() => {
-    setLegacyCopyRefs(selectionStore.get('copies'));
-    return migrateLegacyCopyRefs();
-  }).catch(() => {});
+  // 数据组连上/同步完成后，副本记录与标签从组内文件重读；选择草稿只在本机，
+  // reload() 只重读 localStorage，不碰同步组。
+  void selectionStore.reload().then(() => migrateLegacyCopyRefs()).catch(() => {});
   void refreshCopyView();
   void loadHiddenDirsFromDataGroup();
   const kind = current().kind;
   if (kind === 'drives' || kind === 'hd') render(current());
+  // 标签视图的副本徽标要盘符映射才能把卷内相对路径换成 C:\…；映射就绪后重画一次。
+  if (kind === 'tags') paintTagList();
   // hostInfo 是异步预热的：UFS 树首帧可能拿不到完整盘符映射，副本槽因此空缺。
   // 就绪后只更新映射并重绘列表体，保留展开/过滤/勾选状态。
   if (kind === 'ufs-tree' && ufsTreeView) {

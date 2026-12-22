@@ -3,7 +3,7 @@
 // 不读写文件、不上传内容，事实源仍是数据组的 /file-copy-refs。
 
 import { copyRefsFor } from './manifest-selection.js';
-import { isBoundCopy } from './copy-store.js';
+import { COPY_LIVE_STATUS, hostPathForFileKey, isBoundCopy, normalizeRel } from './copy-store.js';
 import { fileKeyFromSource } from './file-key.js';
 import { parseUfsRef } from './ufs-copy-model.js';
 
@@ -128,14 +128,33 @@ export function ufsCopyBadgeSlotHtml(node, localPath, copies) {
  * @param {object} input.meta        bundle 元数据（fileKey 由它 + rel 得出）
  * @param {object} input.node        ufs 节点
  * @param {Map}    [input.letters]   卷 ID → 盘符
+ * @param {{targetId?: string, remotePath?: string}|null} [input.remote]
+ *        这个节点在副本账里的远端坐标（目标 + 卷内路径）。绑定型记录（本地文件把这份远端
+ *        快照当成自己的副本）的 fileKey 是本地文件的，不等于快照自己的 fileKey，
+ *        所以必须再用这个坐标从 byRemote 反查一遍，否则 UFS 里看不到「刚才加的副本」。
  */
-export function ufsCopyFactBadgeHtml({ index = null, meta = null, node = null, letters = null } = {}) {
+export function ufsCopyFactBadgeHtml({ index = null, meta = null, node = null, letters = null, remote = null } = {}) {
   if (!node || node.type === 'dir') return '';
   if (!index) {
     return '<span class="ufs-copy-fact unknown" title="副本账没读到：数据同步组未就绪，或 copies/ 读取失败">副本 ?</span>';
   }
   const key = fileKeyFromSource(meta?.source || {}, node.rel);
-  const records = (key && index.byFileKey?.get?.(key)) || [];
+  const own = (key && index.byFileKey?.get?.(key)) || [];
+  // 远端坐标 → 谁把这份快照认成了自己的副本（绑定）。
+  const remoteKey = remote?.targetId && remote?.remotePath
+    ? `${remote.targetId}\u0000${normalizeRel(remote.remotePath)}`
+    : '';
+  // byRemote 存的是「这条路径上最新的那一条」，不是数组。
+  const pointingRaw = remoteKey && index.byRemote?.get?.(remoteKey);
+  const pointing = Array.isArray(pointingRaw) ? pointingRaw : (pointingRaw ? [pointingRaw] : []);
+  const pointingIds = new Set(pointing.map((record) => record?.id).filter(Boolean));
+  const seen = new Set();
+  const records = [];
+  for (const record of [...own, ...pointing]) {
+    if (!record?.id || seen.has(record.id)) continue;
+    seen.add(record.id);
+    records.push(record);
+  }
   const active = records.filter((record) => record?.status === 'active' || record?.status === 'skipped');
   // 绑定的副本（远端本来就有，不是我们传的）只多一个小标记，不另算一套。
   const bound = active.filter((record) => isBoundCopy(record)).length;
@@ -148,12 +167,52 @@ export function ufsCopyFactBadgeHtml({ index = null, meta = null, node = null, l
     return letter ? `${letter}:` : (volume || target || '?');
   });
   const title = active.length
-    ? active.map((record) => `${record.targetId} → ${record.remotePath}${isBoundCopy(record) ? '（绑定）' : ''}`).join('\n')
+    ? active.map((record) => {
+      const line = `${record.targetId} → ${record.remotePath}${isBoundCopy(record) ? '（绑定）' : ''}`;
+      // 这条记录是「别的本机文件把本快照当副本」，标出源文件更直观。
+      return pointingIds.has(record.id) && record.fileKey !== key
+        ? `${record.fileKey} 的副本 ← 本快照\n${line}`
+        : line;
+    }).join('\n')
     : 'copies/ 里这个文件没有副本';
   const label = active.length
     ? `副本 ${active.length}${where.length ? ` · ${where.join(' ')}` : ''}${bound ? ` · 绑定 ${bound}` : ''}`
     : '副本 0';
   return `<span class="ufs-copy-fact ${active.length ? 'ok' : 'none'}" title="${esc(title)}">${esc(label)}</span>`;
+}
+
+/**
+ * 这个 UFS 节点在本机的副本落在哪：按 (目标, 基准目录 + rel) 对上账里的绑定记录，
+ * 把每条记录自己的 fileKey 还原成本机路径。
+ *
+ * 为什么需要：快照来源盘不在本机时（卷没插），点文件行原本只能提示「卷不在本机」，
+ * 但副本是本地事实——副本在盘上，就应该能直接打开。同一节点可能有多份副本，
+ * 这里全返回，去重后由调用方决定用哪一份。
+ */
+export function localCopyPaths({ index = null, letters = null, targetId = '', baseRel = '', rel = '' } = {}) {
+  const target = String(targetId || '');
+  if (!index || !target) return [];
+  const wanted = normalizeRel([baseRel, rel]
+    .map((part) => String(part ?? '').trim())
+    .filter((part) => part !== '')
+    .join('/'));
+  if (!wanted) return [];
+  const lookup = letters instanceof Map ? letters : new Map();
+  const out = [];
+  const seen = new Set();
+  for (const record of index.byId?.values?.() || []) {
+    if (!record || String(record.targetId || '') !== target) continue;
+    if (normalizeRel(record.remotePath) !== wanted) continue;
+    // 只认「这份副本还在」的记录：deleted / failed / conflict 不当作可打开的本机文件。
+    if (!COPY_LIVE_STATUS.has(String(record.status || ''))) continue;
+    const path = hostPathForFileKey(record.fileKey, lookup);
+    if (!path) continue;
+    const key = path.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(path);
+  }
+  return out;
 }
 
 /**

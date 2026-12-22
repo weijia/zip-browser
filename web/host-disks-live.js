@@ -9,24 +9,30 @@
 
 import { fetchUfsNodesRaw, normalizeUfsNodes, getLastReadDiagnostic } from './ufs-nodes-reader.js';
 import { mergeHostsWithVolumes, buildHostDiskDocument } from './host-disk-merge.js';
-import { mappingBySerial, hostAliasIndex, diskAliasIndex } from './device-indexes.js';
+import { mappingBySerial, hostAliasIndex, diskAliasIndex, hostLabelIndex, localMountsFromRegistry } from './device-indexes.js';
 
 /**
  * 纯函数：设备上报原始记录 + 清单卷 + 注册表 → 同一份 host-disks 文档。
  * 测试直接喂 raws / volumes，不必连网。
+ *
+ * `localHost` 优先由调用方从身份注册表算（localMountsFromRegistry），/api/hostinfo 只作兜底：
+ * 文档里的 localHost 是「最后一个写回的人」，注册表才是本机自己那片。
  */
 export function buildLiveDoc({
-  raws = [], volumes = [], registry = null, localHost = null, at = Date.now(), source = 'zip-browser',
+  raws = [], volumes = [], registry = null, localHost = null, hostname = null, at = Date.now(), source = 'zip-browser',
 } = {}) {
   const list = Array.isArray(raws) ? raws : [];
-  const { hosts } = normalizeUfsNodes(list);
+  const { hosts, smartDisks } = normalizeUfsNodes(list);
+  const labels = hostLabelIndex(registry);
+  const local = localMountsFromRegistry(registry, hostname) || localHost;
   const merge = mergeHostsWithVolumes(
     hosts,
     Array.isArray(volumes) ? volumes : [],
     mappingBySerial(registry),
     hostAliasIndex(registry),
     diskAliasIndex(registry),
-    localHost,
+    local,
+    { smartDisks, hostLabel: (id) => labels.get(String(id).toLowerCase()) || null },
   );
   const doc = buildHostDiskDocument(merge, source);
   return { doc, stats: merge.stats, rawCount: list.length, at };
@@ -110,7 +116,9 @@ export async function loadLiveHostDisks({ force = false } = {}) {
   } catch (error) {
     localError = error?.message || String(error);
   }
-  let built = buildLiveDoc({ raws, volumes, registry: registry.data, localHost, at });
+  // 本机主机名的三个来源：注册表上下文（本机分片名就是它）/ 本机身份文件 / /api/hostinfo。
+  const hostname = registry.hostContext?.hostname || localHost?.host || null;
+  let built = buildLiveDoc({ raws, volumes, registry: registry.data, localHost, hostname, at });
   try { built.doc = hd.attachVolumeAliases(built.doc); } catch { /* 别名是锦上添花 */ }
   return { ...built, localError, sources: { files, structFiles, volumeSources } };
 }

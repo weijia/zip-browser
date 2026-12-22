@@ -128,3 +128,49 @@ export function volumesOfDisk(registry, diskId) {
     .find((d) => d.type === 'disk' && d.id.toLowerCase() === key);
   return disk?.links?.volumeIds ? [...disk.links.volumeIds] : [];
 }
+
+/**
+ * 纯函数：本机「盘符 → volumeId」——从身份注册表算，而不是读 host-disks 文档里的
+ * `localHost` 单例槽。文档是多机共写的，那一槽只能记住最后一个写回的人；
+ * 注册表按主机分片（`/device-registry/<hostname>-<machineId8>.json`），本机永远只写自己那片。
+ *
+ * 判据：volume 实体的 hostname 别名或 links.hostnames 命中本机主机名，且有 driveLetter 别名。
+ * 一个盘符都没登记就返回 null（调用方自己决定退回 /api/hostinfo 还是空着）。
+ */
+export function localMountsFromRegistry(registry, hostname) {
+  const want = asString(hostname);
+  if (!want) return null;
+  const key = want.toLowerCase();
+  const volumes = {};
+  for (const d of (sanitizeRegistry(registry) || emptyRegistry()).devices) {
+    if (d.type !== 'volume') continue;
+    const own = d.aliases.some((a) => a.kind === 'hostname' && String(a.value).toLowerCase() === key)
+      || (Array.isArray(d.links?.hostnames) ? d.links.hostnames : []).some((h) => String(h).toLowerCase() === key);
+    if (!own) continue;
+    const letter = asString(d.aliases.find((a) => a.kind === 'driveLetter')?.value);
+    if (!letter) continue;
+    volumes[letter.toUpperCase()] = d.id;
+  }
+  return Object.keys(volumes).length ? { host: want, volumes } : null;
+}
+
+/**
+ * 纯函数：主机标识（规范 id 与全部别名 uuid，小写）→ 显示名。
+ * 给 attachSmartDisks 用：SMART 里的 host_uuid 认出来之后，主机要显示人看得懂的名字，
+ * 而不是一串 uuid。
+ */
+export function hostLabelIndex(registry) {
+  const out = new Map();
+  for (const d of (sanitizeRegistry(registry) || emptyRegistry()).devices) {
+    if (d.type !== 'host') continue;
+    const label = asString(d.primaryName) || d.id;
+    out.set(d.id.toLowerCase(), label);
+    for (const a of d.aliases) {
+      if (a.kind === 'deviceUuid') out.set(String(a.value).toLowerCase(), label);
+    }
+    for (const h of (Array.isArray(d.links?.hostnames) ? d.links.hostnames : [])) {
+      out.set(`hostname:${String(h).toLowerCase()}`, label);
+    }
+  }
+  return out;
+}

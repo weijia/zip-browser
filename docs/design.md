@@ -20,13 +20,16 @@
 ┌───────────────▼──────────────────────────────┐
 │ 数据同步组（appId=dir-struct-gen）             │
 │  /struct /file-list /ufs /copies /tags         │
-│  /selection.json /host-disks /device-registry  │
+│  /host-disks /device-registry                  │
+│  （/selection.json 已退役，草稿只存本机）        │
 └──────────────────────────────────────────────┘
 ```
 
 关键约束：数据组由**浏览器**连（不是 server），所以 server 不持有任何云端凭据；server 只做「本机事实 + 重活」。这条约束决定了几乎所有模块的边界。
 
 ## 2. 模块清单
+
+> 副本 / UFS / 卷身份的**领域动作层**与**按类型的存储接口**（`shared/*`，浏览器与 Node 共用）目前仍是设计稿，未实现；对象字段、接口形状、两种后端映射与迁移顺序见 `module-design.md`（v3）。本节描述的是 as-built，数据格式与落点不变。
 
 ### 2.1 壳层与状态
 
@@ -528,7 +531,8 @@ bundle 这一段**按原本的层级铺开**，不是压成一个 key：`vol:BED
 
 | 类别 | 例子 | 谁写 | 能否丢 |
 |---|---|---|---|
-| 业务事实 | `/ufs/*.jsonl` 节点、`/selection.json`、`/drive-registry.json`、`/device-registry/*.json` | 用户操作触发 | 不能 |
+| 业务事实 | `/ufs/*.jsonl` 节点、`/drive-registry.json`、`/device-registry/*.json` | 用户操作触发 | 不能 |
+| 本机草稿 | 选择集 `dirs`/`files`（localStorage） | 用户在清单面板勾选 | 可丢（只影响面板勾选） |
 | 投影 | `/struct/*`、`/file-list/*` | 由事实派生（含扫描） | 可重建 |
 | 审计 | `/copies/*.json`、`ufs-public-state/*` | 只追加 | 不能（丢了就无法回答「副本在哪」） |
 | 缓存 | `codes/cached/`、程序目录 `scan-cache/`（`jobs.db` + `dir-index/<卷>/{dir,hash}.db`）、WMI 缓存 | 本机进程 | 可丢 |
@@ -544,7 +548,6 @@ bundle 这一段**按原本的层级铺开**，不是压成一个 key：`vol:BED
 /struct/zip-browser.<host>.<volumeKey>.bookmarks.json   书签（固定名覆盖）
 /file-list/<volumeKey>/<盘符>/<层级>/files.json
 /copies/<targetKey>/<年>/copies-<stamp>.json
-/selection.json
 /drive-registry.json
 /device-registry/<hostKey>.json          身份主体：每台主机一片，多机互不覆盖
 /device-registry.json                    旧版单文件（只读迁移来源，不再写）
@@ -657,3 +660,4 @@ HTTP 分三组（共 39 条路由）：
 - `scan-jobs` 的目录级缓存仍走 `dir-index` 0.1 的 `openScanIndex`：它比 Service 多需要「逐目录 batch（带 parent/depth）、`totalSizeOnDisk`、每任务超时」，所以 0.2 的表面还没能替掉它。`src/indexer.js` 与 `openScanIndex` 因此暂不删除，等这批信息迁进 Service 后一起清。
 - `host-disks.v2.json` 的 `telemetry.diskId` 被填成卷 ID，而归并逻辑把它当归并键。
 - 清单同步的幂等修复未合入主干。
+- 业务动作仍集中在 `web/app.js`（路由、渲染、身份换算、存储调用混在一起）：副本写入、UFS 加文件、卷身份各有第二份实现，且无法脱离 DOM 做单测。拆分方案见 `module-design.md`（设计稿，未实现）。

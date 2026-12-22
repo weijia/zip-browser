@@ -430,5 +430,6 @@ rebuildTagIndex(connected, options?)
   - 压缩包内的标签条目（`kind:'zip'`）：点行打开压缩包；同样有「所在目录 / 资源管理器」，指向**压缩包文件本身**的父目录。
   - 散文件（`kind:'file'`，含旧数据里被记成 `dir` 的 `.zip`/`.7z`）：点行进压缩包浏览或文件预览；两个按钮同上。
 - 定位换算集中在 `web/tag-row-target.js`（纯函数）：`tagRowTarget()` 解释 `vol:` 键与本机路径，`parentRel()` / `parentDir()` 算父目录。
+- **副本数徽标**：文件行（含压缩包 / 散文件顶层条目）显示「副本 N」，数据来自 `/copies` 派生的 `copyViewState()`；卷树行先用 `rowLocalPath(dataset, letters)` 把卷内相对路径换成 `盘符:\…` 再查，没有盘符映射时不显示（不会拿相对路径瞎匹配）。槽位复用 `.copy-badge-slot`，副本变更时由 `refreshCopyBadges()` 就地回填。
 - 边界：`zip:` 包内伪路径不给资源管理器；`FEATURES.explorer === false`（POSIX 宿主）只渲染「所在目录」。
 

@@ -1,8 +1,9 @@
-// 清单生成的三套「选择集」持久化：纯函数部分可直接被 node:test 引入。
-//   /manifest-selection     哪些目录进 struct 清单（含选项）
-//   /file-list-selection    哪些目录的文件列表要上传 + 手工加入的散文件
-//   /file-copy-refs         某个文件预留的网络副本链接 / 远端路径（仅元数据，不上传内容）
-// 三者相互独立，均存 zen-fs-config 配置仓，localStorage 作同步镜像与兜底。
+// 清单生成的「选择集」持久化：纯函数部分可直接被 node:test 引入。
+//   dirs   哪些目录进 struct 清单（含选项）
+//   files  哪些目录的文件列表要上传 + 手工加入的散文件
+//   copies 旧的网络副本引用：2026-12-13 起由 /copies/ 唯一承载，这里只剩空壳，不再读写。
+// 草稿（dirs / files）按 data-model-v2 §10 D1-A 只存本机 localStorage，不进同步组；
+// 历史上它们存在数据组的 /selection.json，由 adoptLegacyFile() 一次性搬回本机后删除。
 
 import { hostRelativePath } from './manifest-export.js';
 import { getConfigRepo, onConfigRepo } from './config-repo.js';
@@ -14,6 +15,8 @@ export const COPY_REFS_KEY = '/file-copy-refs';
 export const LOCAL_DIR_KEY = 'zip-browser:manifest-selection:v1';
 export const LOCAL_FILE_KEY = 'zip-browser:file-list-selection:v1';
 export const LOCAL_COPY_KEY = 'zip-browser:file-copy-refs:v1';
+/** 数据组 /selection.json 已搬到本机的标记：写过就不再搬，也以此确认可以删旧文件。 */
+export const LOCALIZED_KEY = 'zip-browser:selection-localized:v1';
 
 const MAX_DIRS = 300;
 const MAX_FILES = 2000;
@@ -360,15 +363,17 @@ function newer(a, b) {
 export const DATA_PATH = '/selection.json';
 
 /**
- * 三套选择集的仓库。
- * 生产路径（readFs）：三套选择集合并存数据同步组的 /selection.json。
- * 旧参数 storage / repoFactory 仅留给单测，不再读写配置同步组。
+ * 选择集的仓库。
+ *
+ * localOnly（生产）：草稿只读写本机 localStorage，副本段恒为空；
+ *   历史上的数据组 /selection.json 用 adoptLegacyFile() 迁移一次，然后由调用方删除。
+ * storage / repoFactory / readFs 这些旧参数只留给单测与迁移。
  */
-export function createSelectionStore({ storage, repoFactory, readFs, flush, onChange } = {}) {
+export function createSelectionStore({ storage, repoFactory, readFs, flush, onChange, localOnly = false } = {}) {
   const globals = typeof window !== 'undefined' ? window : globalThis;
   const local = storage || globals.localStorage || memoryStorage();
-  const fileMode = typeof readFs === 'function';
-  const useShared = !fileMode && repoFactory === undefined;
+  const fileMode = !localOnly && typeof readFs === 'function';
+  const useShared = !localOnly && !fileMode && repoFactory === undefined;
   const factory = useShared ? null : repoFactory;
   const specs = {
     dirs: { config: DIR_SELECTION_KEY, local: LOCAL_DIR_KEY, empty: emptyDirSelection, clean: sanitizeDirSelection },
@@ -387,6 +392,23 @@ export function createSelectionStore({ storage, repoFactory, readFs, flush, onCh
   }
   function writeLocal(key, value) {
     try { local.setItem(key, JSON.stringify(value)); } catch { /* 隐私模式忽略 */ }
+  }
+  function removeLocal(key) {
+    try { local.removeItem(key); } catch { /* 隐私模式忽略 */ }
+  }
+  function readMarker() {
+    try { return Number(local.getItem(LOCALIZED_KEY)) || 0; } catch { return 0; }
+  }
+  function writeMarker() {
+    try { local.setItem(LOCALIZED_KEY, String(Date.now())); } catch { /* 隐私模式忽略 */ }
+  }
+  function hasDrafts(value) {
+    return Boolean((value?.dirs || []).length || (value?.files || []).length);
+  }
+  /** 清掉旧的本地副本镜像：副本现在只有 /copies/ 一个入口。 */
+  function dropLegacyCopies() {
+    state.copies = emptyCopyRefs();
+    removeLocal(LOCAL_COPY_KEY);
   }
   function writeRepo(key, value) {
     try { repo?.setConfig?.(key, value); } catch { /* 降级由 localStorage 兜底 */ }
@@ -452,6 +474,16 @@ export function createSelectionStore({ storage, repoFactory, readFs, flush, onCh
   }
 
   async function init() {
+    if (localOnly) {
+      // 草稿只在本机：不再读 /selection.json，也不碰配置仓；副本段一律清空。
+      for (const which of ['dirs', 'files']) {
+        const spec = specs[which];
+        state[which] = readLocal(spec.local, spec.clean) || spec.empty();
+      }
+      dropLegacyCopies();
+      backend = 'local';
+      return snapshot();
+    }
     if (fileMode) {
       const doc = await readFileDoc();
       for (const [which, spec] of Object.entries(specs)) {
@@ -478,6 +510,40 @@ export function createSelectionStore({ storage, repoFactory, readFs, flush, onCh
     return snapshot();
   }
 
+  /**
+   * 把数据组 /selection.json 里的草稿搬到本机（一次性）。
+   *
+   * 只在 localOnly 下有实际动作：
+   *   - 已有迁移标记 / 数据组 fs 还没就绪 / 文件读不到 → consumed:false，调用方不动旧文件；
+   *   - 本机已有草稿时以本机为准，不被远端覆盖；
+   *   - 无论有没有搬到内容，只要确认文件读到了就写标记，调用方据此删旧文件。
+   * 返回 { consumed, adopted, reason }。
+   */
+  async function adoptLegacyFile() {
+    if (!localOnly) return { consumed: false, adopted: 0, reason: 'not-local-only' };
+    if (readMarker()) return { consumed: false, adopted: 0, reason: 'already-localized' };
+    const fp = typeof readFs === 'function' ? readFs() : null;
+    if (!fp || typeof fp.readFile !== 'function') return { consumed: false, adopted: 0, reason: 'no-fs' };
+    let doc = null;
+    try { doc = JSON.parse(await fp.readFile(DATA_PATH, 'utf8')); } catch { doc = null; }
+    if (!doc) return { consumed: false, adopted: 0, reason: 'no-file' };
+    let adopted = 0;
+    for (const which of ['dirs', 'files']) {
+      const spec = specs[which];
+      const fromFile = spec.clean(doc[which]);
+      if (!hasDrafts(fromFile)) continue;
+      const localNow = readLocal(spec.local, spec.clean);
+      if (hasDrafts(localNow)) continue; // 本机草稿更新，保留本机
+      state[which] = fromFile;
+      writeLocal(spec.local, fromFile);
+      adopted += 1;
+    }
+    dropLegacyCopies();
+    writeMarker();
+    if (adopted && onChange) onChange('adopted', snapshot());
+    return { consumed: true, adopted, reason: 'adopted' };
+  }
+
   function get(which) {
     return JSON.parse(JSON.stringify(state[which] || specs[which].empty()));
   }
@@ -485,8 +551,11 @@ export function createSelectionStore({ storage, repoFactory, readFs, flush, onCh
   function set(which, value) {
     const spec = specs[which];
     if (!spec) return get(which);
+    if (localOnly && which === 'copies') return get(which); // 副本只走 /copies/
     state[which] = stamp(spec.clean(value));
-    if (fileMode) {
+    if (localOnly) {
+      writeLocal(spec.local, state[which]);
+    } else if (fileMode) {
       void writeFileDoc();
     } else {
       writeLocal(spec.local, state[which]);
@@ -496,12 +565,23 @@ export function createSelectionStore({ storage, repoFactory, readFs, flush, onCh
     return get(which);
   }
 
+  function reloadLocal() {
+    for (const which of ['dirs', 'files']) {
+      const spec = specs[which];
+      state[which] = readLocal(spec.local, spec.clean) || spec.empty();
+    }
+    dropLegacyCopies();
+    return snapshot();
+  }
+
   function snapshot() {
     return { dirs: get('dirs'), files: get('files'), copies: get('copies') };
   }
 
   return {
-    init, get, set, snapshot, reload: fileMode ? reloadFromFile : async () => snapshot(),
+    init, get, set, snapshot, adoptLegacyFile,
+    reload: localOnly ? async () => reloadLocal() : (fileMode ? reloadFromFile : async () => snapshot()),
     get backend() { return backend; },
+    get localized() { return Boolean(readMarker()); },
   };
 }

@@ -248,3 +248,28 @@ test('路由接线：kind hd-disks 有渲染分派、面包屑、侧栏入口与
   assert.match(dashboard, /export async function renderDisksPage/, '页面渲染要导出给 app.js');
   assert.match(dashboard, /hd-disks-view/, '视图切换要有人接');
 });
+
+// 标签是「一眼认出这块盘」的一部分，该跟盘号 / SN 同一排；笔记是一句话，有内容才占行。
+test('renderDisksPageHtml：标签在盘标题行，笔记有内容才占一行', () => {
+  const band = renderDisksPageHtml(view());
+  assert.match(band, /class="hdb-head">[\s\S]*?hd-store-tags-inline[\s\S]*?class="hdb-meta"/, '标签要落在盘标题行里，不在卡片下面');
+  assert.match(band, /<button type="button" class="hd-store-tag" data-action="hd-meta-edit" data-hd-meta-key="disk:SN002"/, '点标签本身就能改');
+  assert.match(band, /hd-store-note">西数红盘/, '笔记仍要画出来');
+
+  const list = renderDisksPageHtml(view(), { mode: 'list' });
+  assert.match(list, /class="hd-disk-title">[\s\S]*?hd-store-tags-inline/, '列表视图同样摆在标题行');
+  assert.match(list, /hd-store-note">西数红盘/);
+});
+
+// 笔记是这块盘的一部分，要画在卡片框里；画在卡片外面会变成一行悬空的字。
+test('renderDisksPageHtml：笔记画在盘卡片里面，不浮在卡外', () => {
+  const band = renderDisksPageHtml(view());
+  const chunk = band.split('<div class="hd-store-wrap').find((part) => part.includes('data-hdb-disk="SN002"')) || '';
+  assert.ok(chunk, '找到 SN002 那张卡');
+  const inCard = chunk.slice(0, chunk.indexOf('</section>'));
+  assert.match(inCard, /hd-store-note">西数红盘/, '笔记要在卡片里');
+
+  const list = renderDisksPageHtml(view(), { mode: 'list' });
+  const listChunk = list.split('<div class="hd-store-wrap').find((part) => part.includes('hd-disk-card') && part.includes('SN002')) || '';
+  assert.ok(listChunk.indexOf('hd-store-note') > -1, '列表视图也要画出来');
+});

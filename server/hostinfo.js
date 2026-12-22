@@ -94,8 +94,10 @@ const DISK_QUERY = [
   '$d = Get-CimInstance Win32_DiskDrive | ForEach-Object { [pscustomobject]@{ deviceId = $_.DeviceID; index = $_.Index; model = $_.Model; serial = $_.SerialNumber; pnp = $_.PNPDeviceID; bus = $_.InterfaceType; media = $_.MediaType; size = $_.Size; caption = $_.Caption; status = $_.Status; firmware = $_.FirmwareRevision; parts = $_.Partitions } };',
   '$dp = Get-CimInstance Win32_DiskDriveToDiskPartition | ForEach-Object { [pscustomobject]@{ disk = $_.Antecedent.DeviceID; partition = $_.Dependent.DeviceID } };',
   '$pl = Get-CimInstance Win32_LogicalDiskToPartition | ForEach-Object { [pscustomobject]@{ partition = $_.Antecedent.DeviceID; logical = $_.Dependent.DeviceID } };',
-  // 卷容量与剩余空间：只取本地固定盘（DriveType=3），网络盘/光驱的体积与占用没有意义。
-  '$ld = Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | ForEach-Object { [pscustomobject]@{ id = $_.DeviceID; size = $_.Size; free = $_.FreeSpace; label = $_.VolumeName; fs = $_.FileSystem } };',
+  // 卷容量与剩余空间：取本地固定盘（3）和可移动盘（2）。网络盘/光驱（4/5）的体积与占用没有意义，仍然排除。
+  // 为什么必须带 2：分层归档盘常常是 USB 盒里的 2.5/3.5 吋盘，Windows 把整块 USB 盘的卷报成 DriveType=2。
+  // 只认 3 的做法会让这些盘的每一条卷都「容量未知」，而它们恰恰是要被算进 Archive 的那些盘。
+  '$ld = Get-CimInstance Win32_LogicalDisk | Where-Object { $_.DriveType -eq 2 -or $_.DriveType -eq 3 } | ForEach-Object { [pscustomobject]@{ id = $_.DeviceID; size = $_.Size; free = $_.FreeSpace; label = $_.VolumeName; fs = $_.FileSystem; driveType = $_.DriveType } };',
   // MachineGuid 顺手一起取：单独起 reg.exe 在本机首次会卡住事件循环约 1.6 秒（AV 扫可执行文件），
   // 反正这条 PowerShell 已经在跑了，多读一个注册表值几乎不花钱。
   '$mg = (Get-ItemProperty -Path "HKLM:\\SOFTWARE\\Microsoft\\Cryptography" -Name MachineGuid).MachineGuid;',
@@ -330,8 +332,9 @@ export function listPhysicalDisks(volumeIdByLetter = {}) {
 }
 
 /**
- * 盘符 → 容量 / 剩余 / 占用。只取本地固定盘（DriveType=3），
- * 网络盘和光驱的体积对「占用百分比」没有意义。
+ * 盘符 → 容量 / 剩余 / 占用。取本地固定盘与可移动盘（DriveType 2/3）：
+ * USB 盒里的归档盘在 Windows 眼里就是可移动盘，把它们排除掉会让这些盘的水位永远是「未知」。
+ * 网络盘和光驱（4/5）的体积对「占用百分比」没有意义，仍然不取。
  */
 export function listVolumeUsage() {
   const table = readDiskTableCache();
@@ -460,7 +463,8 @@ export function buildTelemetryPayload(table, { uuid, name, hostname, platformVer
       FreeSpaceGB: free == null ? null : gbOf(free),
       UsedSpaceGB: used == null ? null : gbOf(used),
       UsagePercent: used == null ? null : round2((used / size) * 100),
-      DriveType: 3,
+      // 采到的盘类型照实写：USB 盒里的归档盘是 2（可移动），写成 3 会让读端以为它是内置盘。
+      DriveType: Number.isFinite(Number(item?.driveType)) ? Number(item.driveType) : 3,
     });
   }
   const reportedLetters = new Set(logicalDisks.map((d) => d.DeviceID.toUpperCase()));

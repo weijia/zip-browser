@@ -1178,3 +1178,55 @@ test('runCopySubtree：第二组失败就停，并说清停在哪一组；空子
   for (const dir of [src, dst, dataDir]) await fs.rm(dir, { recursive: true, force: true });
 });
 
+// 队列行只写文件名，人就只能自己去 UFS / 资源管理器里找回这份文件——
+// 尤其那行显示「源卷不在本机」时，找不到东西比判定错更让人没法判断。
+// 所以行上给两个只读入口，坐标分别是 bundleId+rel 和源绝对路径。
+test('待写动作行：文件名后面有 UFS 与本机两个入口，缺坐标就不画', () => {
+  const html = renderTierHtml(viewFor([qrow({})]));
+  assert.match(html, /data-action="tier-open-ufs" data-bundle="vol:A401\/stuff" data-rel="docs\/a\.txt"/);
+  assert.match(html, /data-action="tier-open-dir" data-path="C:\\src\\stuff\\docs\\a\.txt"/);
+
+  const noSource = renderTierHtml(viewFor([qrow({ sourcePath: '' })]));
+  assert.doesNotMatch(noSource, /data-action="tier-open-dir" data-path="C:/, '拼不出源路径就没得开，不画本地入口');
+  assert.match(noSource, /data-action="tier-open-ufs"/, 'UFS 入口不依赖源路径');
+
+  const noBundle = renderTierHtml(viewFor([qrow({ bundleId: '' })]));
+  assert.doesNotMatch(noBundle, /data-action="tier-open-ufs"/, '没有 bundleId 定位不到，不画 UFS 入口');
+  assert.match(noBundle, /data-action="tier-open-dir"/, '本地入口不依赖 bundleId');
+});
+
+
+// 一条真实行（Stage → Archive，目标盘 A47A-8033 没插在本机，源文件其实就在 D:）：
+// 页面只说「不可执行」，人就以为「这份文件不在了」。行上必须把两边分开说清。
+test('待写动作行：源在本机、目标盘不在本机，两件事各说各的', () => {
+  const letters = new Map([['4f7c29f5-10e9-4468-8c8f-352e2a49eb0e', 'D'], ['BEDE-7CA6', 'C']]);
+  const spec = { rel: 'apps/x.mib', source: { kind: 'volume', volumeId: '4f7c29f5-10e9-4468-8c8f-352e2a49eb0e', rel: 'apps' } };
+  const state = copyActionState({ spec, action: { diskId: 'vol:A47A-8033' }, letterByVolume: letters });
+  assert.equal(state.executable, false);
+  assert.equal(state.sourceLetter, 'D', '源卷在本机挂成 D:');
+  assert.equal(state.sourcePath, 'D:\\apps\\apps\\x.mib');
+  assert.match(state.blockers.join('；'), /目标盘不在本机（A47A-8033 现在没连上，离线只排队）/, '拦下的原因要带盘号');
+
+  const html = renderTierHtml(viewFor([qrow({
+    sourceVolumeId: '4f7c29f5-10e9-4468-8c8f-352e2a49eb0e',
+    from: 'Stage',
+    to: 'archive',
+    diskId: 'vol:A47A-8033',
+    targetLetter: '',
+    sourceLetter: 'D',
+    sourcePath: 'D:\\apps\\x.mib',
+    executable: false,
+    blockers: ['目标盘不在本机（A47A-8033 现在没连上，离线只排队）'],
+    offlineTarget: true,
+    targetOnline: false,
+    targetHostname: '',
+  })]));
+  assert.match(html, /在本机 D:/, '源在本机要正面写出来');
+  assert.match(html, /A47A-8033<span class="tier-hint-inline"[^>]*>不在本机/, '目标盘不在本机要写在盘号后面');
+  assert.match(html, /class="tier-dir-sub">目标盘不在本机（A47A-8033 现在没连上/, '原因要直接写在行上，不是只在 hover 里');
+  assert.doesNotMatch(html, /源卷不在本机/, '源在本机时不许出现源不在本机的说法');
+
+  // 目标盘就在本机，别乱贴「不在本机」。
+  const online = renderTierHtml(viewFor([qrow({ diskId: 'vol:4E21-0000', targetLetter: 'J', targetOnline: true })]));
+  assert.doesNotMatch(online, /不在本机/);
+});

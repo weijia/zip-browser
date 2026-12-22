@@ -26,6 +26,29 @@ export function tagRowTarget(dataset) {
   return { localPath: path };
 }
 
+/**
+ * 行 → 本机绝对路径：副本账按本机路径记账，卷树行的 path 只是卷内相对路径。
+ *
+ * @param {{path?: string, vkey?: string}} dataset
+ * @param {Record<string, string>} letters `{ <卷 ID>: 'C' }`，来自主机信息缓存
+ * @returns {string} 认不出时返回空串（zip 伪路径、缺盘符映射）
+ */
+export function rowLocalPath(dataset, letters = {}) {
+  const vol = parseVolumeKey(dataset?.vkey);
+  if (vol) {
+    const letter = String(letters?.[vol.volumeId] || '').trim();
+    if (!/^[A-Za-z]$/.test(letter)) return '';
+    const rel = vol.rel || String(dataset?.path || '');
+    const parts = String(rel).split(/[\\/]+/).filter(Boolean);
+    return `${letter.toUpperCase()}:\\${parts.join('\\')}`;
+  }
+  const path = String(dataset?.path || '').trim();
+  if (!path || /^zip:/i.test(path)) return '';
+  if (/^[A-Za-z]:[\\/]/.test(path)) return path;
+  if (/^\/[A-Za-z]\//.test(path)) return path; // Go 宿主把盘符暴露成 /C/...
+  return '';
+}
+
 /** 卷内相对路径的父目录（'' 表示卷根）。 */
 export function parentRel(rel) {
   const parts = String(rel || '').split('/').filter(Boolean);

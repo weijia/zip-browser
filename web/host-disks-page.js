@@ -14,6 +14,10 @@ import { PUBLIC_TARGET_TAG } from './tags/constants.js';
 import { VOLUME_DISK_MAP_PATH, normalizeVolumeDiskMap } from './volume-disk-map-store.js';
 
 export const HOST_DISKS_PAGE_PATH = 'host-disks/host-disks.v2.json';
+// 卷容量只有一个来源：主机上报（ufs-nodes/{uuid}_disks.json → logical_disks[].SizeGB）。
+// struct 清单是目录树、copies 是文件字节、tier 配置是水位策略，三样都没有「这个卷多大」。
+// 所以容量空着不是页面丢了数，而是这条链上从来没进来过——hover 上就把这句说出来，别让人去别处找。
+export const VOLUME_SIZE_UNKNOWN_WHY = '容量只写在主机上报里（ufs-nodes 的 logical_disks）；这份记录里没有它的尺寸（struct 只有目录树、copies 只有文件字节）';
 // 网盘登记清单的落点（drive-cache-store.js:REGISTRY_PATH），页面上要写清楚它不在 host-disks 里。
 export const NET_DRIVE_REGISTRY_PATH = '/drive-registry.json';
 
@@ -1640,16 +1644,31 @@ function netdrivesSpec(view) {
  * 只是用「卷 / 分区 / 网盘」标出来源；网盘那几行把上传、下载配额也写进去。
  */
 /**
- * 一行存储的人工标签 / 笔记：平时只显示 chips 与笔记，点「＋标签 / 笔记」就地展开输入。
- * 不弹窗：这一页的原则是一眼看全，编辑也只占这一行。
+ * 人工标签：摆在标题行（SN / 盘号边上），和「磁盘」「本机」「离线」同一排。
+ *
+ * 标签是「一眼认出这块盘」的一部分（例如「素材盘」「冷备-老家」），不属于正文，
+ * 落在卡片下面会白占一行，而且每张盘都有一行只有个「＋标签」按钮的空白。
+ * 点标签本身也进编辑，省掉再去找那个小按钮。
+ */
+function storageMetaChips(row) {
+  const shared = Array.isArray(row.sharedTags) ? row.sharedTags : [];
+  const key = esc(row.metaKey || '');
+  const label = esc(row.label || '');
+  const chips = (row.tags || []).map((tag) => `<button type="button" class="hd-store-tag${tag === PUBLIC_TARGET_TAG ? ' public' : ''}" data-action="hd-meta-edit" data-hd-meta-key="${key}" data-hd-meta-label="${label}" title="${shared.includes(tag) ? '来自网盘 / 卷标签（在网盘信息或此电脑页改）；点这里改这条存储自己的标签 / 笔记' : '点这里改这条存储的标签 / 笔记'}">${esc(tag)}</button>`).join('');
+  return `<span class="hd-store-tags hd-store-tags-inline" data-hd-meta-chips>${chips}<button type="button" class="hd-meta-btn" data-action="hd-meta-edit" data-hd-meta-key="${key}" data-hd-meta-label="${label}" title="给这条存储加标签或写一句笔记">＋标签${chips ? '' : ' / 笔记'}</button></span>`;
+}
+
+/**
+ * 卡片下面那块：笔记（有内容才占行）+ 就地编辑框（点上面的标签 / ＋展开，默认隐藏）。
+ *
+ * 笔记不搬进标题行：那是一句话（最多 200 字），塞进标题会和型号、主机、容量、UFS 抢位置。
+ * 没有笔记、也没在编辑时，整块由 CSS `:has` 收成 0 高——不再让每张卡都留一行空白。
  */
 function storageMetaHtml(row) {
-  const tags = (row.tags || []).map((tag) => `<span class="hd-store-tag${tag === PUBLIC_TARGET_TAG ? ' public' : ''}"${(row.sharedTags || []).includes(tag) ? ' title="来自网盘 / 卷标签（在网盘信息或此电脑页改）"' : ''}>${esc(tag)}</span>`).join('');
   const note = row.note ? `<div class="hd-store-note">${esc(row.note)}</div>` : '';
   const key = esc(row.metaKey || '');
   const label = esc(row.label || '');
   return `<div class="hd-store-meta-extra">
-      <div class="hd-store-tags" data-hd-meta-chips>${tags}<button type="button" class="hd-meta-btn" data-action="hd-meta-edit" data-hd-meta-key="${key}" data-hd-meta-label="${label}" title="给这条存储加标签或写一句笔记">＋标签 / 笔记</button></div>
       ${note}
       <div class="hd-store-edit" hidden>
         <label>标签<input type="text" data-hd-meta-tags value="${esc((row.tags || []).join(', '))}" placeholder="空格或逗号分隔，最多 8 个"></label>
@@ -1721,10 +1740,11 @@ function diskBandCardHtml(view, card) {
       const used = seg.percent === null || !seg.sizeBytes ? null : Math.max(0, Math.min(100, 100 - seg.percent));
       // 容量读不到时不拿「剩 100%」冒充：那只是记录里没写容量，不是这块空间空着。
       const pctText = !seg.sizeBytes ? '容量未知' : (seg.percent === null ? '占比未知' : `剩 ${seg.percent}%`);
+      const whyUnknown = seg.sizeBytes ? '' : VOLUME_SIZE_UNKNOWN_WHY;
       return `<button type="button" class="hdb-seg hdb-seg-${esc(seg.tone)}" style="flex:${Math.max(seg.share, 0.06).toFixed(4)} 1 0"
           data-action="hdb-open-volume" data-volume-id="${esc(seg.volumeId)}" data-hdb-label="${esc(seg.label)}"
           ${seg.volumeId ? '' : 'disabled'}
-          title="${esc([seg.drive, seg.label, seg.volumeId ? `卷 ID ${seg.volumeId}` : '没有卷 ID（打不开卷页）', pctText, seg.offline ? '离线' : ''].filter(Boolean).join(' · '))}">
+          title="${esc([seg.drive, seg.label, seg.volumeId ? `卷 ID ${seg.volumeId}` : '没有卷 ID（打不开卷页）', pctText, whyUnknown, seg.offline ? '离线' : ''].filter(Boolean).join(' · '))}">
           <span class="hdb-seg-top"><b>${esc(seg.drive || seg.label)}</b><span class="hdb-seg-pct">${esc(pctText)}</span></span>
           <span class="hdb-seg-size">${seg.sizeBytes ? formatBytes(seg.sizeBytes) : '容量未知'}</span>
           <span class="hdb-seg-id">${esc(seg.volumeId || seg.label)}</span>
@@ -1741,7 +1761,7 @@ function diskBandCardHtml(view, card) {
         <td><span class="hdb-vol-cell">${drive}${seg.offline ? '<span class="hd-tag off">离线</span>' : ''}</span></td>
         <td>${seg.alias ? esc(seg.alias) : '<span class="hdb-volid-plain">—</span>'}</td>
         <td>${idCell}</td>
-        <td>${seg.sizeBytes ? formatBytes(seg.sizeBytes) : '容量未知'}</td>
+        <td title="${esc(seg.sizeBytes ? '' : VOLUME_SIZE_UNKNOWN_WHY)}">${seg.sizeBytes ? formatBytes(seg.sizeBytes) : '容量未知'}</td>
         <td>${seg.offline ? '离线' : (seg.sizeBytes ? formatBytes(seg.freeBytes) : '—')}</td>
         <td title="${esc(seg.ufs ? ufsSummaryText(seg.ufs) : '')}">${seg.ufs ? esc(ufsSummaryText(seg.ufs)) : '—'}</td>
         <td title="${esc(seg.copies ? copySummaryText(seg.copies) : '')}">${seg.copies ? esc(copySummaryText(seg.copies)) : '—'}</td>
@@ -1753,6 +1773,7 @@ function diskBandCardHtml(view, card) {
           <span class="hdb-num">${esc(card.title)}</span>
           <b class="hdb-sn">${esc(card.serial || card.label || '未命名磁盘')}</b>
           ${diskHeadTags(card)}
+          ${storageMetaChips(card)}
           <span class="hdb-meta">${esc(headMeta)}</span>
           ${pctHtml(card.percent, card.band)}
           ${pinButtonHtml(card, `磁盘 ${card.serial || card.label || '未命名'}`)}
@@ -1762,8 +1783,8 @@ function diskBandCardHtml(view, card) {
           <thead><tr><th>卷</th><th>别名</th><th>卷 ID</th><th>容量</th><th>剩余</th><th>UFS 快照</th><th>副本</th></tr></thead>
           <tbody>${rows}</tbody>
         </table>` : ''}
+        ${storageMetaHtml(card)}
       </section>
-      ${storageMetaHtml(card)}
       ${detailHtml(view, card, diskExtra(card), card.hostRaw)}
     </div>`;
 }
@@ -1775,10 +1796,10 @@ function diskListCardHtml(view, row) {
   const title = row.diskNumber === null || row.diskNumber === undefined ? '盘' : `盘#${row.diskNumber}`;
   return `<div class="hd-store-wrap" data-hd-store>
       <div class="hd-disk-card hd-band-${row.band}">
-        <div class="hd-disk-title">${pinButtonHtml(row, `磁盘 ${row.serial || row.label || '未命名'}`)}<span class="hdb-num">${esc(title)}</span><b class="hd-sn">${esc(row.serial || row.label)}</b>${diskHeadTags(row)}${pctHtml(row.percent, row.band)}</div>
+        <div class="hd-disk-title">${pinButtonHtml(row, `磁盘 ${row.serial || row.label || '未命名'}`)}<span class="hdb-num">${esc(title)}</span><b class="hd-sn">${esc(row.serial || row.label)}</b>${diskHeadTags(row)}${storageMetaChips(row)}${pctHtml(row.percent, row.band)}</div>
         <div class="hd-disk-meta">${esc(bit)}</div>
+        ${storageMetaHtml(row)}
       </div>
-      ${storageMetaHtml(row)}
       ${detailHtml(view, row, diskExtra(row), row.hostRaw)}
     </div>`;
 }
@@ -2071,7 +2092,7 @@ function storagesSpec(view) {
       row.label, row.drive, row.volumeId, row.hostname, row.disk?.serial, row.disk?.model, row.dir,
     ].filter(Boolean).join(' '))}" data-hd-tags="${esc((row.tags || []).join(' '))}">
       <div class="hd-store hd-band-${row.band}" data-kind="${row.kind}"${row.dir ? ` data-dir="${esc(row.dir)}"` : ''}${row.volumeId ? ` data-volume="${esc(row.volumeId)}"` : ''}>
-        <div class="hd-store-name">${pinButtonHtml(row, row.label)}<b>${esc(row.label)}</b>${volumeIdChip(row.volumeId, row.label)}<span class="hd-tag${row.kind === 'net' ? ' net' : ''}">${esc(row.tag)}</span>${row.ufsOnly ? '<span class="hd-tag off" title="只在 /ufs/ 快照里记过，struct 清单与主机遥测都没有这个卷">仅 UFS</span>' : ''}${row.offline ? `<span class="hd-tag off" title="遥测里标了离线：这次采集没看到它，记录与最后容量保留${row.lastSeenAt ? `（最后读到 ${esc(row.lastSeenAt)}）` : ''}；离线容量不计入合计">离线</span>` : ''}${row.copiesOnly ? '<span class="hd-tag off" title="只在 /copies/ 副本账里记过：副本写到了这块盘，但 struct 清单与主机遥测都没有它">仅副本</span>' : ''}${row.local ? '<span class="hd-row-local">本机</span>' : ''}${identBadge}${row.kind === 'volume' && row.disk
+        <div class="hd-store-name">${pinButtonHtml(row, row.label)}<b>${esc(row.label)}</b>${volumeIdChip(row.volumeId, row.label)}<span class="hd-tag${row.kind === 'net' ? ' net' : ''}">${esc(row.tag)}</span>${row.ufsOnly ? '<span class="hd-tag off" title="只在 /ufs/ 快照里记过，struct 清单与主机遥测都没有这个卷">仅 UFS</span>' : ''}${row.offline ? `<span class="hd-tag off" title="遥测里标了离线：这次采集没看到它，记录与最后容量保留${row.lastSeenAt ? `（最后读到 ${esc(row.lastSeenAt)}）` : ''}；离线容量不计入合计">离线</span>` : ''}${row.copiesOnly ? '<span class="hd-tag off" title="只在 /copies/ 副本账里记过：副本写到了这块盘，但 struct 清单与主机遥测都没有它">仅副本</span>' : ''}${row.local ? '<span class="hd-row-local">本机</span>' : ''}${storageMetaChips(row)}${identBadge}${row.kind === 'volume' && row.disk
     ? `<span class="hd-row-disk" data-hd-row-disk="${esc(row.disk.serial || row.disk.model || row.disk.deviceId || '')}">盘 ${esc(row.disk.serial || row.disk.model || row.disk.deviceId || '未命名')}${row.disk.manual ? ' · 手建' : ''}</span>` : ''}</div>
         <div class="hd-store-meta">${esc([
     capacityText(row),
@@ -2083,8 +2104,8 @@ function storagesSpec(view) {
     copySummaryText(row.copies),
   ].filter(Boolean).join(' · '))}</div>
         ${pctHtml(row.percent, row.band)}
+        ${storageMetaHtml(row)}
       </div>
-      ${storageMetaHtml(row)}
       ${assignBlock(row)}
       ${detailHtml(view, row, row.kind === 'net' ? [] : diskExtraFields(row))}
     </div>`;

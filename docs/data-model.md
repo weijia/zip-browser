@@ -26,7 +26,7 @@
   device-registry/<hostKey>.json        # 设备与卷身份（按主机分片，实体结构外部 v1 兼容）
   drive-registry.json                   # 网盘目标配置（纯配置）
   annotations.json                      # 标签 + 路径描述符 + 书签（v1，待收口）
-  selection.json                        # 选择草稿；copies 段只读兼容
+  selection.json                        # 已退役：仅作一次性迁移来源，迁完即删（草稿改存本机）
   copies/
     <targetKey>/<年>/copies-<stamp>.json    # 副本事实（追加）
   ufs/
@@ -84,6 +84,8 @@ local:<hostId>:<abs>              # 不属于任何已登记卷的本机路径
 | LWW 小文档 | `device-registry`、`drive-registry`、`annotations` | 整份覆盖，靠 `updatedAt` 决胜 |
 | 可重建投影 | `struct`、`file-list`、`host-disks` | 允许覆盖；禁止被当作事实源反写 |
 
+这四种模式对应存储接口的四类方法（见 `module-design.md` §4）：追加型走 `copies.append` / `ufs.appendBundle` / `ufs.appendTags`，覆盖型走 `fileList.put` / `docs.put`；接口不暴露目录与分片，后端各自落地。
+
 ### 3.4 schema 版本
 
 统一用 `v`。`contentHash` 表示内容版本，投影用 `revision`。
@@ -129,7 +131,7 @@ local:<hostId>:<abs>              # 不属于任何已登记卷的本机路径
 - `remoteDir` / `remoteName` 由 `remotePath` 派生，冗余存一份便于按目录聚合。
 - **没有 `url`**：URL 由「网盘登记的 endpoint + remotePath」在显示时现拼（`remoteUrlFor()`），换域名不会让历史记录指向错地址。
 - `status`：`active` / `skipped` / `conflict` / `missing` / `deleted` / `failed`。
-- 没有内容 hash 的记录不允许写成 `active`。
+- 没有内容 hash 的记录不允许写成 `active`；绑定的远端文件算不出 hash 时，只能写 `skipped` + `declared`，并带 `hashSource: 'unknown'`（见下表）。
 - **一条 `active` 记录就是一份副本**，发布写入的和层位复制写入的同权，记录里不区分来源，也没有 `channel` 字段。分层判定汇总时先折算存储再计数：同一 `targetId` 只算一份，同一物理盘上的多个卷也只算一份；`skipped`/`conflict`/`missing`/`deleted`/`failed` 不算。
 
 绑定副本额外带三个字段（2026-12-13）：
@@ -139,6 +141,14 @@ local:<hostId>:<abs>              # 不属于任何已登记卷的本机路径
 | `declared: true` | 这条副本是「认领」出来的，不是本次搬字节写出来的 |
 | `source` | 认领来源：`ufs`（UFS 快照里已有同名文件）/ `manual`（表单里填链接或卷路径） |
 | `boundAt` | 认领时间（毫秒） |
+
+hash 来源额外带一个字段（2026-12-13，向后兼容，老记录缺省按 `measured`）：
+
+| 字段 | 取值 | 含义 |
+|---|---|---|
+| `hashSource` | `measured` | 本机文件实测 SHA-256 |
+| | `declared` | 取自 UFS 快照节点上已声明的 hash |
+| | `unknown` | 拿不到 hash（远端文件、未生成哈希上传）；此时 `contentHash` 为空，`id` 用 `sha1(fileKey\|targetId\|remotePath)` 兜底，状态只能是 `skipped` |
 
 绑定的 `status` 只能是 `skipped`：远端文件本来就在，我们既没写也没覆盖。`contentHash` 仍是本机这份文件的 hash——两边是同一份内容，所以远端那份的 hash 与它相同，只是没去远端核一遍。撤销绑定 = 追加同 `id`、`status: 'deleted'` 的记录。
 
@@ -181,6 +191,8 @@ bundleKey  = ufsTagKey(bundleId)
 - `byRemote`：`targetId + remotePath` → 记录，用于三态判定。
 
 会把内存索引缓存到本机，进程重启后重建。**不要**把索引写回数据组。
+
+读取必须容忍未知 `kind` 与未知字段：新版本只会追加新片/新字段，老代码忽略即可；已封口（`merged`）的片只读，不改写。
 
 ***
 
@@ -253,14 +265,17 @@ LWW 小文档，`{ v, updatedAt, targets[] }`。每个目标：`targetId`（不�
 
 ***
 
-## 9. 草稿与选择 `selection.json`
+## 9. 选择草稿（本机）与已退役的 `selection.json`
 
-`{ v, updatedAt, dirs:{...}, files:{...}, copies:{...} }`。
+**2026-12-13 起草稿不进同步组**：`dirs` / `files` 只存本机 localStorage，键为 `zip-browser:manifest-selection:v1`、`zip-browser:file-list-selection:v1`；换机器要重新勾（data-model-v2 §10 D1-A）。
 
-- `dirs` / `files`：勾选草稿，LWW，**只在本机有意义**；不参与副本与发布的事实。
-- `copies`：历史包袱，只读兼容。2026-12-13 起**所有写入点已停**（「+ 副本」表单、UFS 同名副本、批量 +UFS 都不再写它），新副本一律在 `copies/`；读到的只用于展示旧引用（`setLegacyCopyRefs()`）。
-- 停写后这个文件仍会整份覆盖写 `dirs`/`files`，写入内容里 `copies` 段是**读进来什么样就原样写回去**，不新增、不修改、不删除条目——这样别的机器上的旧客户端还能看到同样的旧引用。
-- 页面上的「副本」徽标来自 `copies/`，不是这个文件。`file-list` 里的 `files[].copies` 仍是投影，但数据源已换成 `copies/`（`patchCopyRefs(copyViewState())`）。
+- 一次性迁移：首次加载时若本机这两键还没草稿，就从数据组 `/selection.json` 搬 `dirs`/`files` 过来，写标记 `zip-browser:selection-localized:v1`，然后删掉 `/selection.json`（`adoptLegacySelection()`）。本机已有草稿时以本机为准，旧文件照删。
+- fs 还没就绪时不写标记、不删文件，等数据组连上后重试一次。
+- `copies` 段随这次迁移一起退场：既不迁移也不显示，本机旧镜像键 `zip-browser:file-copy-refs:v1` 同时清掉。副本只认 `copies/`。
+- 旧版整份文件 `{ v, updatedAt, dirs, files, copies }` 仅作为迁移来源存在；迁移后不再读写，`init()` 也不会再重建它。
+- 页面上的「副本」徽标来自 `copies/`；`file-list` 里的 `files[].copies` 仍是投影，数据源是 `copyViewState()`。
+
+配置仓里早年那份 `/<appId>/file-copy-refs` 同样作废：确认读得到后直接 `unlink`，不再合并进副本视图（「已有」提示的来源就此消失）。
 
 ***
 
@@ -409,5 +424,5 @@ ufs/2026/ufs-20261202-100000-1a2b3c.jsonl
 | `copies/tree` | 未落盘（设计里是投影） | 读时聚合即可，倾向不做 |
 | `ExportJob` | 未实现；草稿仍在本机 | `/export/jobs/<jobId>.json`，只存选择意图 |
 | `file-tags` 分片 | 代码已有分片路径 | 与 oneNAV 同步发版后成为唯一写入口 |
-| `selection.json` | 仍写 `dirs/files`，`copies` 只读 | 草稿完全本机化后下线该文件 |
+| `selection.json` | 已停写，仅作一次性迁移来源，迁完即删 | 无（已完成） |
 | oneNAV struct 视图副本 | 未显示（投影无 hash） | struct 带上 `contentHash` 后再接徽标 |

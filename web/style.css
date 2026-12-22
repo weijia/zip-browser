@@ -997,6 +997,12 @@ button.sel-pill:hover { filter: brightness(.92); }
 .ufs-copy-fact.ok { color: #0b5c46; background: #e1f5ee; border-color: #b7e3d3; }
 .ufs-copy-fact.none { color: var(--text-3); background: #f1f3f5; border-color: #e2e6ea; }
 .ufs-copy-fact.unknown { color: #8a4b00; background: #fff3d6; border-color: #e8c36a; }
+/* 徽标本身是按钮：点它进「快照文件详情」看副本明细，点行仍然是打开文件。 */
+.ufs-copy-fact-btn { background: none; border: 0; padding: 0; margin: 0; display: inline-flex; align-items: center; cursor: pointer; }
+.ufs-copy-fact-btn:hover { background: none; }
+/* 快照文件详情里的副本行：目标 → 远端路径 / 状态 / 本机路径，三行一叠。 */
+.ufs-fd-copy-row { display: grid; gap: 2px; padding: 9px 2px; border-bottom: 1px dashed var(--border); font-size: 12px; }
+.ufs-fd-copy-row:last-child { border-bottom: 0; }
 /* 卷标签：挂在此电脑的磁盘卡片底部，跟着 volumeId 走 */
 .drive-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; margin-top: 5px; }
 /* 此电脑上的「主机磁盘管理」标签：只读展示，笔记放 title；public_target 单独着色。 */
@@ -1635,10 +1641,19 @@ button.sel-pill:hover { filter: brightness(.92); }
 
 /* 存储标签 / 笔记：平时是几枚 chip + 一行字，点「＋标签 / 笔记」就地展开输入。 */
 .hd-store-meta-extra { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 8px; padding: 0 2px 2px; font-size: 11px; cursor: text; }
+/* 标签已经搬到标题行；剩下这块只有笔记和隐藏的编辑框，摆在卡片里面当脚注，没内容时收成 0 高。 */
+.hd-store-meta-extra { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 8px; padding: 4px 0 0; font-size: 11px; cursor: text; }
+.hd-store-meta-extra:not(:has(.hd-store-note)):not(:has(.hd-store-edit:not([hidden]))) { display: none; }
+/* 「所有存储」那一行是 grid：笔记要横跨整行，不能只占第一列。 */
+.hd-store .hd-store-meta-extra { grid-column: 1 / -1; }
 .hd-store-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+/* 标题行里的那组标签：跟「磁盘」「本机」同一排，左边留一点空。 */
+.hd-store-tags-inline { margin-left: 2px; }
 .hd-store-tag { padding: 0 6px; border-radius: 999px; background: var(--bg-soft); border: 1px solid var(--line); color: var(--text-1); font-size: 10px; line-height: 16px; }
+button.hd-store-tag { font-family: inherit; cursor: pointer; }
+button.hd-store-tag:hover { border-color: var(--accent); color: var(--accent); }
 .hd-store-tag.public { color: #8a4b00; background: #fff3d6; border-color: #e8c36a; font-weight: 600; }
-.hd-store-note { flex-basis: 100%; color: var(--text-2); overflow-wrap: anywhere; }
+.hd-store-note { flex-basis: 100%; margin-top: 2px; padding-top: 4px; border-top: 1px dashed var(--line); color: var(--text-2); overflow-wrap: anywhere; }
 .hd-meta-btn { border: none; background: none; color: var(--text-3); font-size: 10px; padding: 0 2px; cursor: pointer; }
 .hd-meta-btn:hover { color: var(--accent); }
 .hd-store-edit { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; cursor: default; }

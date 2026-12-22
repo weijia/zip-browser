@@ -1290,11 +1290,9 @@ meta 首行：
 * 已定：D2（同一远端路径只写一次，拒绝覆盖）。
 * 待拍板：D1、D3、D4、D5。
 
-### D1. 选择草稿要不要跨设备？
+### D1. 选择草稿要不要跨设备？（已定：A）
 
-
-
-* **A（推荐）**：草稿只在本机（localStoragecIndexedDB），只有冻结的 `ExportJob` 进数据组。优点：无冲突、写入少、语义清楚；缺点：换机器不能接着勾。
+* **A（已采用，2026-12-13）**：草稿只在本机（localStorage），只有冻结的 `ExportJob` 进数据组。优点：无冲突、写入少、语义清楚；缺点：换机器不能接着勾。落地见 `web/manifest-selection.js` 的 `localOnly` + `adoptLegacyFile()`：首次加载把数据组 `/selection.json` 的 `dirs`/`files` 搬过来后删掉该文件。
 
 * **B**：每主机一份草稿 `/selectioncdrafts/<hostId>.json`，同主机 LWW，跨主机不合并。折中；仍会写数据组。
 

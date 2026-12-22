@@ -52,7 +52,10 @@ uuid 是「这台机器是谁」，写进同步组会被别的机器覆盖，也
 ## 采集口径
 
 - 物理盘：`SELECT * FROM Win32_DiskDrive`，不过滤——外接盘也上报（正是要解决的部分）。
-- 逻辑卷：`Win32_LogicalDisk -Filter "DriveType=3"`，网络盘（O:，DriveType=4）天然不含。
+- 逻辑卷：取 `DriveType` 为 **2（可移动盘）或 3（本地固定盘）** 的卷，网络盘（O:，DriveType 4）与光驱（5）天然不含。
+  为什么必须带 2：分层归档盘常常是 USB 盒里的 2.5/3.5 吋盘，Windows 把整块 USB 盘的卷报成可移动盘；
+  只认 3 会让这些盘一条卷都采不到（没有 `SizeGB`、映射也被 `reportedLetters` 丢掉），
+  而它们恰恰是要被算进 Archive 的那些盘。`logical_disks[].DriveType` 照实写采到的值。
 - 虚拟盘占位值：单卷报出 **≥1 PiB**（FUSE/rclone 常见，如本机 U:）视为占位值，
   **不写进遥测**，对应映射也一并丢掉——否则它会污染其他设备的总容量统计
   （口径见 `docs/design.md:199`）。
@@ -60,6 +63,8 @@ uuid 是「这台机器是谁」，写进同步组会被别的机器覆盖，也
   不用 0 冒充（0 会被看成「满了」）。
 - 卷标中文：`DISK_QUERY` 开头把 `[Console]::OutputEncoding` 钉成 UTF-8，
   否则重定向 stdout 走 OEM 代码页，`资料` 会变成 `????`。
+
+> 格式口径以 `my-data/docs/formats/host-disk-info-format.md` 为准（§3.3 离线保留、§3.4 容量粒度、§3.5 身份与 SN 的多套写法）；本节只记 zip-browser 这一侧的实现细节。
 
 ## 离线保留（三端同一套标记）
 
@@ -79,7 +84,10 @@ uuid 是「这台机器是谁」，写进同步组会被别的机器覆盖，也
 - 上一份有、本次没有的条目**原样保留**并标 `Online: false`，`LastSeenAt` 沿用上一份的采集时间；
 - 映射跟卷同生共死：卷留着，`disk_partition_mappings` 也留着，否则读端拼不出它挂在哪块盘；
 - `device_uuid` 不一致的两份文档**绝不合并**（会把别人的盘搬过来），此时只写本次的；
-- 容量数字保留「最后一次读到」的值，但读端不能当当前可用空间用。
+- 容量数字保留「最后一次读到」的值，但读端不能当当前可用空间用；
+- **我们不产出、但上一份里存在的顶层字段与 `host_info` 字段一律原样保留**：这份文件还有别的写端
+  （daemon、home_cloud），「只写我认识的四个数组」等于把别人加的字段静默删掉。实现上以
+  `{...上一份, ...本次}` 铺底覆盖，`host_info` 按字段合并；`device_uuid` 不一致时不继承任何键。
 
 读端口径（`web/ufs-nodes-reader.js` → `host-disk-merge.js` → 页面）：
 
@@ -90,9 +98,11 @@ uuid 是「这台机器是谁」，写进同步组会被别的机器覆盖，也
 
 ## 已知边界
 
-- reporter 侧已改成「先 GET 上一份 → 合并 → PUT」（`cpp-daemon/src/plugins/reporter/reporter.cpp`
-  `uploadDisk()`），它按自己的节奏（启动 + 每 24 小时）写也不会再把离线盘抹掉。
-  要让改动生效需要重编 `reporter.dll` 并重启 tray 应用。
+- reporter 侧**仍是整份 PUT、不读不合并**：RemoteStorage 里 `8694cae7…_disks.json` 被覆盖成
+  「1 盘 1 卷」（对照同机早期快照的 3 盘 7 卷），覆盖者正是 12-03 构建的 `reporter.dll`
+  （证据：整表没有 `Online` 字段、时间戳带微秒、`host_info.platform_version`）。离线保留与字段
+  保留目前只有 zip-browser 实现了，daemon 需按同一套规则补；`reporter.cpp` 源码不在这台机，
+  根治要重编 `reporter.dll` 并重启 tray 应用。
 - 手动上报是「快照」：数字停在上报那一刻。跨设备看实时容量仍需遥测有新鲜数据。
 - 本页面自己的「容量 / 剩余」列当前只读遥测；本机实时值（`/api/hostinfo.volumeUsage`）
   只参与「占用 %」回退，把本机实时容量注入视图是另一条改动。
@@ -109,6 +119,23 @@ uuid 是「这台机器是谁」，写进同步组会被别的机器覆盖，也
 - `disk_partition_mappings.PhysicalDiskSerial` 一律从合并后的盘表回填，避免映射带着全 0 断链。
 
 盘的身份键始终是 `DeviceID`（`\\.\PHYSICALDRIVE n`），SN 只作展示与兼容，不参与判重。
+
+## 读端怎么把两套写端认成一台机、一块盘
+
+判断「是不是同一台机 / 同一块盘 / 同一个卷」不在读端做字符串比较，统一走数据组的身份注册表
+（`folders/device-registry/<hostname>-<machineId8>.json`，格式见 my-data
+`docs/formats/device-identity-registry.md`）：
+
+- **主机**：`{uuid}_disks.json` 的 `device_uuid` 与 SMART 的 `host_uuid` 是同一台机的两个别名；
+  未登记时不会用 `host_uuid` 造主机（那正是「幽灵主机」的来源）。
+- **磁盘**：WMI 的 EUI64 写法与厂商 SN 是同一块盘的别名，`attachSmartDisks()` 用
+  `diskAliasIndex` 认领，认不上才独立成盘。
+- **本机挂载**：写入磁盘视图 / 上报遥测成功后，`upsertMounts()` 会把「盘符 → volumeId」
+  登记进注册表，`localMountsFromRegistry()` 读回来判断本机有哪些盘符、每个盘符挂哪个卷。
+  这也取代了原计划的 `{uuid}_mounts.json`。
+
+验收：归并结果的 `stats.smartLeftovers` 应为 0；非 0 说明有 SMART 没登记别名，会在磁盘页
+以 `smartOnly` 主机暴露出来，需要补注册表。
 
 ## 验证
 
