@@ -665,6 +665,44 @@ test('所有存储：同一盘符的分区与卷只留一行，不出现两个�
   assert.equal(rows2.length, 1, '没主机名的本机卷也不能和 C 分区重复');
 });
 
+test('离线分区：容量照旧显示，剩余没测到就说「剩余未知」，不拿 0 冒充', () => {
+  // 2026-12-23 的实例：盘拔了之后，重建的记录只有容量（SizeGB），没有 FreeSpaceGB。
+  // 老代码把缺失的 free 折成 0，页面上就成了「剩 0 B / 195.31 GB」，看着像盘满；
+  // usagePercent 缺失还会被 Number(null) === 0 算成「用了 0% → 剩 100%」。
+  const offline = doc();
+  offline.hosts[0].disks[0].logicalDisks = [
+    { deviceId: 'C:', volumeName: '系统', fileSystem: 'NTFS', sizeGB: 475, freeSpaceGB: 39, usagePercent: 91.8 },
+    { deviceId: 'D:', sizeGB: 195.31, freeSpaceGB: null, usedSpaceGB: null, usagePercent: null, online: false, lastSeenAt: '2026-12-23T09:58:00' },
+  ];
+  offline.hosts[0].disks[0].volumes = ['vol:A401-6B8F'];
+  const view = hostDisksPageModel({ doc: offline, hostInfo: hostInfo(), from: 'telemetry', at: 1700000000000 });
+
+  const part = view.hosts[0].disks[0].partitions.find((row) => row.deviceId === 'D:');
+  assert.ok(part, '离线分区要照旧列出来');
+  assert.equal(Math.round(part.sizeBytes / 1024 ** 3), 195, '容量是最后一次读到的值');
+  assert.equal(part.freeKnown, false, '剩余没测到要标出来');
+  assert.equal(part.percent, null, '剩余未知不能算成 100%');
+  assert.equal(part.offline, true);
+
+  const row = view.storages.find((item) => item.deviceId === 'D:');
+  assert.ok(row, '所有存储里也要有它');
+  assert.equal(row.freeKnown, false);
+
+  const html = renderHostDisksPageHtml(view);
+  assert.match(html, /剩余未知/, '文案要说剩余未知');
+  assert.doesNotMatch(html, /剩 0 B \/ 195/, '不能把缺失的剩余渲染成 0 B');
+
+  // 反过来：真的测到「剩余 0」时仍然是 0 B，别把正常情况也写成未知。
+  const full = doc();
+  full.hosts[0].disks[0].logicalDisks = [
+    { deviceId: 'C:', volumeName: '系统', fileSystem: 'NTFS', sizeGB: 475, freeSpaceGB: 0, usagePercent: 100 },
+  ];
+  const v2 = hostDisksPageModel({ doc: full, hostInfo: hostInfo(), from: 'telemetry', at: 1700000000000 });
+  const c = v2.hosts[0].disks[0].partitions[0];
+  assert.equal(c.freeKnown, true);
+  assert.equal(c.percent, 0, '确实是 0 剩余时百分比是 0，不是 null');
+});
+
 test('所有存储的行带上标签与笔记，能就地打开编辑器', () => {
   const view = hostDisksPageModel({
     doc: doc(),

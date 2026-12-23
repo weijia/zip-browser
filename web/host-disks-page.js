@@ -339,6 +339,7 @@ function diskSegmentOf(row, kind) {
     label: alias || name || drive || (row.volumeId ? `卷 ${String(row.volumeId).slice(0, 10)}` : '未命名'),
     sizeBytes,
     freeBytes: Number(row.freeBytes) || 0,
+    freeKnown: row.freeKnown !== false,
     percent: usablePercent,
     band: row.band || freeBand(usablePercent),
     offline: Boolean(row.offline),
@@ -522,11 +523,17 @@ function volumeIdOf(entry) {
   return '';
 }
 
+/** 数字判据：`null` / `''` 也是「没有值」，不能被 `Number(null) === 0` 蒙成 0。 */
+function hasNumber(value) {
+  return value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value));
+}
+
 function percentOfPartition(disk) {
   const sizeBytes = Number(disk?.sizeGB) * 1024 ** 3 || 0;
   const freeBytes = Number(disk?.freeSpaceGB) * 1024 ** 3 || 0;
-  const used = Number(disk?.usagePercent);
-  if (sizeBytes > 0 && Number.isFinite(Number(disk?.freeSpaceGB))) {
+  // usagePercent 为 null 时 `Number(null) === 0` 会算成「用了 0% → 剩 100%」，那是在编数字。
+  const used = hasNumber(disk?.usagePercent) ? Number(disk.usagePercent) : NaN;
+  if (sizeBytes > 0 && hasNumber(disk?.freeSpaceGB)) {
     return freePercentOf({ sizeBytes, freeBytes });
   }
   return Number.isFinite(used) ? Math.max(0, Math.min(100, Math.round(100 - used))) : null;
@@ -633,6 +640,8 @@ function diskStorageRow(row, host, kind) {
     drive: String(row.drive || '').trim(),
     sizeBytes: Number(row.sizeBytes) || 0,
     freeBytes: Number(row.freeBytes) || 0,
+    // 分区 / 卷行可能只留了容量、没留剩余（离线条目）：带上这个标记，容量文案才不会把 0 当成「剩 0」。
+    freeKnown: row.freeKnown !== false,
     percent: row.percent === null || row.percent === undefined ? null : row.percent,
     band: row.band || 'unknown',
     local: Boolean(row.local) || Boolean(host?.local),
@@ -780,6 +789,9 @@ export function hostDisksPageModel({
       const volumeRows = (Array.isArray(disk.volumes) ? disk.volumes : []).map(volumeIdOf).filter(Boolean).map(volumeRow);
       const partitions = (Array.isArray(disk.logicalDisks) ? disk.logicalDisks : []).map((part) => {
         const percent = percentOfPartition(part);
+        // 「剩余 0」和「剩余没测到」是两件事：离线条目只留了容量、没留 FreeSpaceGB，
+        // 折成 0 会渲染成「剩 0 B」，看着像盘满了。这里显式记下剩余是否已知。
+        const freeKnown = hasNumber(part.freeSpaceGB);
         const key = driveKey(part.deviceId);
         const keyed = key ? volumeRows.find((row) => driveKey(row.drive) === key) : null;
         const explicit = String((doc.partitionAliases || {})[`/partition/${host.hostname || host.hostId}/${disk.serial || disk.diskId}/${part.deviceId}`] || '').trim();
@@ -788,7 +800,8 @@ export function hostDisksPageModel({
           name: String(part.volumeName || part.deviceId || '分区'),
           fileSystem: String(part.fileSystem || ''),
           sizeBytes: Number(part.sizeGB) * 1024 ** 3 || 0,
-          freeBytes: Number(part.freeSpaceGB) * 1024 ** 3 || 0,
+          freeBytes: freeKnown ? Number(part.freeSpaceGB) * 1024 ** 3 : 0,
+          freeKnown,
           percent: Number.isFinite(percent) ? percent : null,
           band: freeBand(Number.isFinite(percent) ? percent : null),
           alias: explicit || (keyed ? keyed.alias : ''),
@@ -1195,6 +1208,8 @@ function pctHtml(percent, band) {
 
 function capacityText(row) {
   if (!row.sizeBytes) return '容量未知';
+  // 容量有、剩余没测到（离线条目）：只报容量，不把 0 当成「一点没剩」。
+  if (row.freeKnown === false) return `容量 ${formatBytes(row.sizeBytes)} · 剩余未知`;
   return `剩 ${formatBytes(row.freeBytes)} / ${formatBytes(row.sizeBytes)}`;
 }
 
