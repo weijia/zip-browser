@@ -2216,7 +2216,7 @@ function notesSpec(view) {
       : `<p class="tier-note">文件位置 <code>${esc(view.path)}</code>，属于数据同步组里的 host-disks 文档；
         这一页只读，不写盘。</p>`}
       <p class="tier-note">要改东西（识别 SN 映射、卷别名、分区别名、写回组）点顶部<b>打开完整面板</b>——
-      那边还是原来那个管理窗口，改完写回，这一页刷新就能看到。</p>
+      那是独立的一页（顶栏「主机磁盘」同一页），改完写回，这一页刷新就能看到。</p>
       ${notes.map((note) => `<p class="tier-note tier-warn">${esc(note)}</p>`).join('')}`,
   };
 }

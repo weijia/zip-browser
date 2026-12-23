@@ -12,6 +12,8 @@ import {
 } from './device-registry-store.js';
 import { autoRegisterLocalIdentity } from './device-autoregister.js';
 import { invalidateHostDisksDoc, readHostDisksFrom, readHideNoDisk, writeHideNoDisk, HOST_DISKS_V2_PATH, HOST_DISKS_MIRROR_PATH, attachVolumeAliases } from './host-disks-browser.js';
+// 面板正文的 DOM 模板：独立页（kind:'host-panel'），不再是 index.html 里的弹窗。
+import { hostDisksPanelPageHtml } from './host-disks-panel-view.js';
 
 const $ = (id) => document.getElementById(id);
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({
@@ -1289,11 +1291,11 @@ async function writeBack() {
   }
 }
 
-/** 一键折叠/展开弹窗内所有可折叠节点。 */
+/** 一键折叠/展开页内所有可折叠节点。 */
 function toggleFoldAll(btn) {
   if (collapsedKeys.size) collapsedKeys.clear();
   else {
-    for (const box of document.querySelectorAll('#hostDiskModal details[data-hd-key]')) {
+    for (const box of document.querySelectorAll('#hostDiskPage details[data-hd-key]')) {
       collapsedKeys.add(box.dataset.hdKey);
     }
   }
@@ -1301,12 +1303,15 @@ function toggleFoldAll(btn) {
   if (btn) btn.textContent = collapsedKeys.size ? '全部展开' : '全部折叠';
 }
 
-function open() {
-  $('hostDiskModal')?.classList.remove('hidden');
+/**
+ * 进页面时的一次性准备：清掉上一次的归并结果，视图回到「按卷」，再读本机身份并重新拉数据。
+ * 等价于以前弹窗打开时做的那些动作，只是不再有 show/hide 容器。
+ */
+function enter() {
   currentMerge = null;
   currentDoc = null;
   currentTree = null;
-  // 虚拟挂载点页面里也可能切换过这个开关，打开面板时按同一份设置刷新。
+  // 虚拟挂载点页面里也可能切换过这个开关，进页面时按同一份设置刷新。
   hideNoDiskHosts = readHideNoDisk();
   setView('volumes');
   render();
@@ -1314,22 +1319,35 @@ function open() {
   const foldBtn = $('hdFoldAll');
   if (foldBtn) foldBtn.textContent = collapsedKeys.size ? '全部展开' : '全部折叠';
   setError('');
-  // 本机上报身份（uuid/机器名）只在本机文件里，打开面板时读一次并预填输入框。
+  // 本机上报身份（uuid/机器名）只在本机文件里，进页面时读一次并预填输入框。
   void loadLocalIdentity({ prefill: true });
   void reload();
 }
-function close() { $('hostDiskModal')?.classList.add('hidden'); }
 
 /**
  * 从别的页面把面板叫起来（主机磁盘管理页顶部那个「打开完整面板」）。
  *
- * 面板是绑定固定 id 的单例，open 又依赖 initHostDisksPanel 装好的事件与视图状态，
- * 所以这里不复制一套打开逻辑，直接走顶栏那个入口按钮——点它和用户手点完全一样。
+ * 面板已经是独立页，路由归 app.js 管，这里不自己改 hash（会和路由互相打架）：
+ * 抛一个事件出去，由 app.js 转到 kind:'host-panel'。
  */
 export function openHostDisksPanel() {
-  const btn = $('hostDiskBtn');
-  if (btn) btn.click();
-  return Boolean(btn);
+  window.dispatchEvent(new CustomEvent('zb:open-host-panel'));
+  return true;
+}
+
+/**
+ * 渲染「主机磁盘」页（路由 kind:'host-panel'）。
+ *
+ * 模板每次进页都是全新 DOM，旧监听跟着旧节点一起没了，所以必须重新 bindEvents()。
+ */
+export function renderHostDisksPanelPage() {
+  const stage = document.getElementById('stage');
+  if (!stage) return false;
+  stage.innerHTML = hostDisksPanelPageHtml();
+  stage.classList.add('list-mode');
+  bindEvents();
+  enter();
+  return true;
 }
 
 export function initHostDisksPanel({ status } = {}) {
@@ -1377,15 +1395,21 @@ export function initHostDisksPanel({ status } = {}) {
     renderMappings();
     void autoRegisterNow();
   });
-  $('hostDiskBtn')?.addEventListener('click', open);
-  $('hdClose')?.addEventListener('click', close);
+  return { ok: true, enter };
+}
+
+/**
+ * 绑定页面内全部事件。模板每次进页都会重建，旧节点上的监听随之失效，
+ * 所以独立成函数，由 renderHostDisksPanelPage() 每进页调一次。
+ */
+function bindEvents() {
   $('hdRefresh')?.addEventListener('click', () => void reload({ force: true }));
   $('hdHideNoDisk')?.addEventListener('change', (e) => {
     setHideNoDisk(e.target?.checked);
     renderHosts();
   });
   $('hdFoldAll')?.addEventListener('click', (e) => toggleFoldAll(e.currentTarget));
-  $('hostDiskModal')?.addEventListener('toggle', (e) => {
+  $('hostDiskPage')?.addEventListener('toggle', (e) => {
     const box = e.target;
     if (!box?.matches?.('details[data-hd-key]')) return;
     if (box.open) collapsedKeys.delete(box.dataset.hdKey);
@@ -1439,8 +1463,4 @@ export function initHostDisksPanel({ status } = {}) {
       setError(err?.message || String(err));
     }
   });
-  $('hostDiskModal')?.addEventListener('click', (e) => {
-    if (e.target?.id === 'hostDiskModal') close();
-  });
-  return { ok: true, open };
 }

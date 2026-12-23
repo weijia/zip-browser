@@ -21,7 +21,8 @@ import { buildQueueTree, buildQueueDestinations, isPublishable, queueRowKey, sum
 import { initDriveCache } from './drive-cache.js';
 import { initTierDashboard, renderTierDashboard, renderRetirePage, renderLayoutPage, renderConfigPage, renderHostDisksPage, renderDisksPage, leaveTierPages } from './tier-dashboard.js';
 import { initManifestVolumeImport } from './manifest-volume-import.js';
-import { initHostDisksPanel, hostDisksCacheInfo, hostDisksCachedDoc, cacheHostDisksDoc, restoreHostDisksFromCache, writeHostDisksDoc, rememberManualSerial } from './host-disks-panel.js';
+import { initHostDisksPanel, hostDisksCacheInfo, hostDisksCachedDoc, cacheHostDisksDoc, restoreHostDisksFromCache, writeHostDisksDoc, rememberManualSerial, renderHostDisksPanelPage } from './host-disks-panel.js';
+import { hostDisksPanelSidebarHtml } from './host-disks-panel-view.js';
 import { loadHostDisksDoc, describeVirtual, describeTreePath, treePath, volumePath, probeVolumeSources, readHideNoDisk, writeHideNoDisk, invalidateHostDisksDoc, volumeAliasesFor, setLocalVolumeAlias, applyManualDiskSerial, readPendingSerials, addPendingSerial, clearPendingSerial, applyDerivedSerials, attachVolumeAliases, partitionAliasesFor, setLocalPartitionAlias } from './host-disks-browser.js';
 import { createSelectionStore, isDirSelected, isFileSelected, addDirSelection, removeDirSelection, removeFileDirSelection, removePickedFile, selectionPathKey, copyRefsFor, DATA_PATH } from './manifest-selection.js';
 import {
@@ -2030,6 +2031,11 @@ function renderCrumbs(target) {
     parts.push({ label: '分层配置', target: { kind: 'tier-config' } });
     parts.push({ label: '主机磁盘管理', target: { kind: 'host-disks' } });
     parts.push({ label: '磁盘' });
+  } else if (target.kind === 'host-panel') {
+    // 面板页（原弹窗）也是从主机磁盘管理页拐进来的，来路同一套。
+    parts.push({ label: '分层配置', target: { kind: 'tier-config' } });
+    parts.push({ label: '主机磁盘管理', target: { kind: 'host-disks' } });
+    parts.push({ label: '主机磁盘' });
   } else if (target.kind === 'net-index') {
     // 网盘远端索引是从「此电脑」的网盘卡片点进来的，面包屑留这条来路。
     parts.push({ label: `网盘 · ${String(target.dir || '')} · 远端索引` });
@@ -2098,6 +2104,7 @@ function renderCrumbs(target) {
     tier: '分层存储',
     'tier-config': '分层配置',
     'host-disks': '主机磁盘管理',
+    'host-panel': '主机磁盘',
     'ufs-node': '快照文件详情',
     'hd-disks': '磁盘',
     'net-index': '网盘远端索引',
@@ -5982,6 +5989,12 @@ async function render(target) {
     else if (target.kind === 'tier-config') await renderConfigPage(target);
     else if (target.kind === 'layout') await renderLayoutPage(target);
     else if (target.kind === 'host-disks') await renderHostDisksPage();
+    else if (target.kind === 'host-panel') {
+      await renderHostDisksPanelPage();
+      // 这页不归 tier-dashboard 管，侧栏得自己铺：不铺就只剩「书签」那一块。
+      const sb = $('sidebar');
+      if (sb) sb.innerHTML = hostDisksPanelSidebarHtml();
+    }
     else if (target.kind === 'hd-disks') await renderDisksPage();
     else if (target.kind === 'hd') await renderHostDisks(target);
     else if (target.kind === 'dir') await renderDir(target.path, seq);
@@ -7244,6 +7257,10 @@ try {
 const driveCache = initDriveCache({ api, status });
 initManifestVolumeImport({ api, status });
 initHostDisksPanel({ status });
+// 顶栏「主机磁盘」进的是独立页（原弹窗）；入口路由归 app，面板模块自己不再绑这个按钮。
+$('hostDiskBtn')?.addEventListener('click', () => navigate({ kind: 'host-panel' }));
+// 主机磁盘管理页顶部「打开完整面板」走事件，避免面板模块反向依赖路由。
+window.addEventListener('zb:open-host-panel', () => navigate({ kind: 'host-panel' }));
 
 // 预热本机卷身份：/api/hostinfo 要跑 PowerShell + 逐个盘 vol，先取一次，打开「此电脑」时卷 ID 直接就有。
 void localHostInfoFor().then(() => {
