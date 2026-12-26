@@ -596,6 +596,74 @@ test('记录里同一个卷 ID 写了两遍：盘上只画一段，容量不合�
   assert.equal(row.length, 1, '所有存储里也只有一条');
 });
 
+test('同一个 SN 在两条主机记录里都出现：归盘只挂到该卷真正在的那块盘', () => {
+  // 2026-12-26 的实例：58D0-CCB4 是本机 WD20EARX（SN WD-WCAZAK926835）上的 E:，
+  // 但旧机 vivi-old-desktop 的记录里也有同 SN 的一块盘，volume-disk-map 那条
+  // 又把 hostname 写成旧机 UUID。以前只按 SN 找盘 → 同一个卷 ID 同时出现在两块盘里。
+  const d = doc();
+  d.hosts[0].disks[0] = {
+    serial: 'WD-SN',
+    diskId: 'WD-SN',
+    model: 'WDC WD20EARX',
+    deviceId: '\\\\.\\PHYSICALDRIVE1',
+    logicalDisks: [{ deviceId: 'E:', volumeName: '资料', fileSystem: 'NTFS', sizeGB: 1000, freeSpaceGB: 200 }],
+    volumes: ['vol:58D0-CCB4'],
+  };
+  d.hosts[0].unassigned = [];
+  d.volumes.push({ volumeId: '58D0-CCB4', drive: 'E:', telemetry: { hostname: 'LAPTOP' } });
+  d.hosts.push({
+    hostId: 'old-uuid',
+    hostname: 'vivi-old-desktop',
+    deviceUuid: 'old-uuid',
+    local: false,
+    online: false,
+    disks: [{ serial: 'WD-SN', diskId: 'WD-SN', model: 'WDC WD20EARX', volumes: [] }],
+    unassigned: [],
+  });
+  const view = hostDisksPageModel({
+    doc: d,
+    hostInfo: hostInfo(),
+    from: 'group',
+    at: 1,
+    diskMap: { 'vol:58D0-CCB4': { serial: 'WD-SN', diskId: 'WD-SN', hostname: 'old-uuid', manual: false } },
+  });
+  const owners = [];
+  for (const host of view.hosts) {
+    for (const disk of host.disks) {
+      if (disk.partitions.some((p) => lower(p.volumeId) === '58d0-ccb4')) owners.push(`${host.hostname}/part`);
+      if (disk.volumes.some((v) => lower(v.volumeId) === '58d0-ccb4')) owners.push(`${host.hostname}/vol`);
+    }
+  }
+  assert.deepEqual(owners, ['LAPTOP/part'], '只算在本机那块盘的分区上，不再挂到旧机同名盘');
+  const oldDisk = view.hosts.find((host) => host.hostname === 'vivi-old-desktop').disks[0];
+  assert.equal(oldDisk.volumes.length, 0, '旧机那块盘上不再多一条卷');
+});
+
+test('归盘表写的主机是 UUID 也要认：优先挂到那台机的盘，不是先扫到的同名盘', () => {
+  const d = doc();
+  d.hosts[0].disks[0] = { serial: 'SHARED-SN', diskId: 'SHARED-SN', model: '同型号', volumes: [] };
+  d.hosts[0].unassigned = ['vol:EEEE-5555'];
+  d.volumes.push({ volumeId: 'EEEE-5555', telemetry: { hostname: 'NAS' } });
+  d.hosts.push({
+    hostId: 'other-uuid',
+    hostname: '另一台',
+    deviceUuid: 'other-uuid',
+    local: false,
+    online: true,
+    disks: [{ serial: 'SHARED-SN', diskId: 'SHARED-SN', model: '同型号', volumes: [] }],
+    unassigned: [],
+  });
+  const view = hostDisksPageModel({
+    doc: d,
+    hostInfo: hostInfo(),
+    from: 'group',
+    at: 1,
+    diskMap: { 'vol:EEEE-5555': { serial: 'SHARED-SN', hostname: 'other-uuid', manual: false } },
+  });
+  assert.equal(view.hosts.find((host) => host.hostname === '另一台').disks[0].volumes.length, 1, '按 UUID 认到「另一台」');
+  assert.equal(view.hosts.find((host) => host.hostname === 'LAPTOP').disks[0].volumes.length, 0, '不挂到先扫到的 LAPTOP 同类盘');
+});
+
 test('盘与卷：卷 ID 空也说清「为什么算在这块盘上」，不把它当没归属', () => {
   // 2026-12-26 的实例：DESKTOP-QAESO0P 的 C:、VIVI-OLD-LAPTOP 的 C: 在盘上，
   // 但 struct 清单里没有同盘符的卷，卷 ID 只能是空的。归盘依据来自遥测的分区映射。

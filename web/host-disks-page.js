@@ -897,12 +897,38 @@ export function hostDisksPageModel({
   const manualDisks = [];
   const diskRefs = hostRows.flatMap((host) => host.disks.map((disk) => ({ host, disk })));
   const diskByVolume = new Map();
-  const findDiskRef = (entry) => {
+  // 同一个 SN 可能在两条主机记录里都出现（盘换过机器、旧记录没删）：
+  // 只按 SN 找盘会把卷挂到「别人那台机的同名盘」上，所以先按主机名 / UUID 挑。
+  const hostKeyOf = (host) => [host?.hostname, host?.hostId, host?.uuid, host?.deviceName].map(lower).filter(Boolean);
+  const sameHost = (host, name) => {
+    const key = lower(name);
+    return Boolean(key) && hostKeyOf(host).includes(key);
+  };
+  const findDiskRef = (entry, vol = null) => {
     const keys = [entry?.serial, entry?.deviceId, entry?.diskId].map(lower).filter(Boolean);
     if (!keys.length) return null;
-    return diskRefs.find(({ disk }) => keys.includes(lower(disk.serial))
-      || keys.includes(lower(disk.deviceId)) || keys.includes(lower(disk.diskId))) || null;
+    const hits = diskRefs.filter(({ disk }) => keys.includes(lower(disk.serial))
+      || keys.includes(lower(disk.deviceId)) || keys.includes(lower(disk.diskId)));
+    if (!hits.length) return null;
+    // 主机线索：先在归盘表写的主机上找，再退到「这条卷的遥测主机」，最后才是任意一条。
+    for (const name of [entry?.hostname, vol?.raw?.telemetry?.hostname]) {
+      if (!name) continue;
+      const onHost = hits.find(({ host }) => host && sameHost(host, name));
+      if (onHost) return onHost;
+    }
+    return hits[0];
   };
+  // 遥测已经把这卷画在某块盘的分区上（盘符对上的），那就是它的家：
+  // 人工归盘表只能给它补标记，不能把它再挂到另一块同名盘上。
+  const partitionHome = new Map();
+  for (const host of hostRows) {
+    for (const disk of host.disks) {
+      for (const part of disk.partitions) {
+        const id = lower(part.volumeId);
+        if (id) partitionHome.set(id, disk);
+      }
+    }
+  }
   const hostByName = (name) => (name ? hostRows.find((host) => lower(host.hostname) === lower(name)) || null : null);
   /**
    * 人工归盘挂到已有磁盘上：这块空间可能已经在那块盘上出现了——
@@ -932,8 +958,24 @@ export function hostDisksPageModel({
     const id = bareVol(key);
     if (!id) continue;
     const vol = volumeRow(id);
-    const target = findDiskRef(entry);
+    const home = partitionHome.get(lower(id));
+    if (home) {
+      // 遥测已经把这条卷画在某块盘的分区上：以遥测为准，人工表只补个标记。
+      // 以前这里会再挂到「SN 相同的那块盘」上，于是同一个卷 ID 出现在两块盘里。
+      const part = home.partitions.find((p) => p.volumeId && lower(p.volumeId) === lower(id));
+      if (part) {
+        part.diskAssigned = true;
+        part.attachShort = '遥测分区映射 + 人工归盘';
+        part.attachReason = `${part.attachReason || ''}；人工归盘：volume-disk-map.json 也指定到这块盘；这次以遥测的分区映射为准，没有另挂到同 SN 的其他盘记录`
+          .replace(/^；/, '');
+      }
+      diskByVolume.set(lower(id), home);
+      continue;
+    }
+    const target = findDiskRef(entry, vol);
     if (target) {
+      // 一条卷只归一块盘：已经挂过就不再挂第二块（同名 SN 的历史盘记录很常见）。
+      if (diskByVolume.has(lower(id)) && diskByVolume.get(lower(id)) !== target.disk) continue;
       attachVolumeToDisk(target.disk, vol);
       diskByVolume.set(lower(id), target.disk);
       continue;
