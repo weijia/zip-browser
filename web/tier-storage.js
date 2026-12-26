@@ -79,13 +79,15 @@ export function freePercentOf({ sizeBytes = 0, freeBytes = 0, percent = null } =
   return Math.max(0, Math.min(100, Math.round(pct)));
 }
 
-/** 剩余百分比 → 颜色档：够用（ok）/ 吃紧（warn）/ 快满（low）/ 不知道（unknown）。 */
+/** 剩余百分比 → 颜色档：够用（ok）/ 吃紧（warn）/ 快满（low）/ 不知道（unknown）。
+ *  档位按「占用」说人话定：占用 <75% 绿、75–90% 橙、>90%（剩余不到 10%）才红。
+ *  以前是剩余 <20% 就红，等于占用过 80% 就报警，和「盘快满了」的直觉不符。 */
 export function freeBand(percent) {
   if (percent === null || percent === undefined) return 'unknown';
   const pct = Number(percent);
   if (!Number.isFinite(pct)) return 'unknown';
-  if (pct < 20) return 'low';
-  if (pct < 50) return 'warn';
+  if (pct < 10) return 'low';
+  if (pct <= 25) return 'warn';
   return 'ok';
 }
 

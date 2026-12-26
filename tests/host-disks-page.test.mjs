@@ -106,7 +106,7 @@ test('hostDisksPageModel：主机 / 盘 / 卷 / 别名都摊开，剩余百分�
   assert.equal(nasVolume.alias, '仓库盘');
   assert.equal(nasVolume.drive, 'X:');
   assert.equal(nasVolume.percent, 30, '遥测记的已用 70%，可用 30%');
-  assert.equal(nasVolume.band, 'warn');
+  assert.equal(nasVolume.band, 'ok', '剩 30%（占用 70%）不报警');
   assert.equal(nasVolume.local, false, '别的机器上的卷不能标本机');
 
   const laptopVolume = laptop.disks[0].volumes;
@@ -130,7 +130,7 @@ test('renderHostDisksPageHtml：名字、SN、容量、百分比与两个入口�
   assert.match(html, /SN001/, '磁盘序列号要显示');
   assert.match(html, /Samsung SSD 980/);
   assert.match(html, /仓库盘/, '卷别名要显示');
-  assert.match(html, /hd-pct fp-warn"[^>]*>30%/, '剩 30% 走「吃紧」色');
+  assert.match(html, /hd-pct fp-ok"[^>]*>30%/, '剩 30%（占用 70%）是绿档');
   assert.match(html, /hd-pct fp-low"[^>]*>8%/, '剩 8% 走「快满」色');
   assert.match(html, /hd-band-low/);
   assert.match(html, /剩 600\.00 GiB \/ 1\.95 TiB/, '容量写「剩多少 / 总共」');

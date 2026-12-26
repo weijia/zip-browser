@@ -78,9 +78,12 @@ test('freePercentOf / freeBand：百分比按剩余算，档位边界不外推',
   assert.equal(freePercentOf({ sizeBytes: 0, percent: null }), null);
   assert.equal(freeBand(80), 'ok');
   assert.equal(freeBand(50), 'ok', '50% 还算够用');
-  assert.equal(freeBand(49), 'warn');
-  assert.equal(freeBand(20), 'warn');
-  assert.equal(freeBand(19), 'low');
+  assert.equal(freeBand(30), 'ok', '占用 70% 不报警');
+  assert.equal(freeBand(26), 'ok', '占用 74% 还是绿');
+  assert.equal(freeBand(25), 'warn', '剩 25%（占用 75%）转橙');
+  assert.equal(freeBand(12), 'warn', '剩 12%（占用 88%）还是橙，不到红');
+  assert.equal(freeBand(10), 'warn', '占用 90% 仍是橙（按「90% 以下不红」）');
+  assert.equal(freeBand(9), 'low', '剩 9%（占用 91%）才红');
   assert.equal(freeBand(null), 'unknown');
   assert.equal(freeBand(undefined), 'unknown');
 });
@@ -232,8 +235,8 @@ test('renderConfigHtml：筛选条在层位设置里，chip 带剩余百分比�
   assert.match(html, /data-action="tier-opt-sort"/);
   assert.match(html, /显示 2 \/ 6/, '筛掉几个要说清楚，不能让人以为存储变少了');
   // chip：剩余百分比可见、颜色档可读
-  assert.match(html, /class="tier-chip-pct fp-warn">30%</, '网盘剩 30% 是「吃紧」档');
-  assert.match(html, /data-free="warn"/);
+  assert.match(html, /class="tier-chip-pct fp-ok">30%/, '网盘剩 30%（占用 70%）是绿档');
+  assert.match(html, /data-free="ok"/);
   // 记录里的卷照样能点
   assert.match(html, /data-volume="BBBB-2222"/);
   assert.match(html, /记录卷/, '要写明这块是系统记录里的卷');

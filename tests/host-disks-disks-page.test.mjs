@@ -116,7 +116,7 @@ test('diskBoardModel：一块盘一张卡，盘上每个卷一段，段宽按容
   assert.ok(nas.segments[0].share > nas.segments[1].share, '1000 GiB 的段要比 200 GiB 的宽');
   assert.equal(nas.segments[1].offline, true, '这次没出现的卷仍然占一段，但要标离线');
   assert.equal(nas.segments[0].alias, '仓库盘', '别名跟着卷段走');
-  assert.equal(nas.segments[0].tone, 'warn', '剩 30% 落在「吃紧」档');
+  assert.equal(nas.segments[0].tone, 'ok', '剩 30%（占用 70%）是绿档，不报警');
   assert.equal(nas.segments[1].tone, 'off', '离线卷不能混进正常色档');
   assert.ok(nas.segments.every((seg) => seg.unallocated !== true), '盘带上没有「未分配」这种东西');
   assert.equal(nas.knownBytes, 1200 * GiB, '已知卷容量合计');
