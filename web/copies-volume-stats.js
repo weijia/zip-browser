@@ -83,7 +83,43 @@ function bumpMap(map, key, record, { volumeId = '', withDirs = false } = {}) {
 }
 
 /**
+ * 账里的「一份副本一行」：同 id 取后写的那条（撤副本 = 追加一条 deleted），
+ * 没有 id 的老记录按 (fileKey, targetId, remotePath) 认同一个身份，不静默丢。
+ * 同一时刻两条都在时，deleted / failed 的结论优先——和 copy-store 的位置索引同一口径。
+ */
+function copyFacts(byTarget) {
+  const out = new Map();
+  const entries = byTarget && typeof byTarget.entries === 'function' ? [...byTarget.entries()] : [];
+  for (const [, records] of entries) {
+    for (const record of Array.isArray(records) ? records : []) {
+      if (!record) continue;
+      const key = record?.id
+        ? `id:${record.id}`
+        : `k:${record?.fileKey}\u0000${record?.targetId}\u0000${record?.contentHash}\u0000${record?.remotePath}`;
+      const previous = out.get(key);
+      if (!previous) {
+        out.set(key, record);
+        continue;
+      }
+      const before = Number(previous.publishedAt) || 0;
+      const now = Number(record.publishedAt) || 0;
+      if (now !== before) {
+        if (now > before) out.set(key, record);
+        continue;
+      }
+      // 同一时刻：删掉 / 失败的结论优先，别让先读到的 active 盖回去。
+      if (!COPY_LIVE_STATUS.has(String(record.status || 'active'))) out.set(key, record);
+    }
+  }
+  return [...out.values()];
+}
+
+/**
  * 纯函数：`readAllCopyRecords()` 的 Map<targetId, records[]> → 按目标卷 / 源卷 / 网盘三份汇总。
+ *
+ * 账是追加式的：撤掉一份副本是再写一条同 id、`status: deleted` 的记录，不是删掉旧那条。
+ * 所以这里必须先按 id 去重、后写的为准（`buildCopyIndex` 的 byId 就是这条口径），
+ * 否则「已删的副本」会跟着更早那条 active 一直算在份数里、还挂在目录明细上。
  *
  * @param {Map<string, Array>} byTarget
  * @returns {{byTargetVolume: Map, bySourceVolume: Map, byNet: Map, totals: object, dead: object}}
@@ -92,43 +128,57 @@ export function aggregateCopyRecords(byTarget) {
   const byTargetVolume = new Map();
   const bySourceVolume = new Map();
   const byNet = new Map();
+  // 已删 / 失败的副本单独按目标卷记一份：它不进「存了几份」，但要让卷行能说清「这 3 份是删掉的」。
+  const deadByVolume = new Map();
   const totals = { records: 0, copies: 0, sizeBytes: 0, volumeCopies: 0, netCopies: 0, deadCopies: 0, deadBytes: 0 };
   const dead = { copies: 0, sizeBytes: 0 };
 
   const entries = byTarget && typeof byTarget.entries === 'function' ? [...byTarget.entries()] : [];
-  for (const [dirKey, records] of entries) {
-    for (const record of Array.isArray(records) ? records : []) {
-      totals.records += 1;
-      const live = COPY_LIVE_STATUS.has(String(record?.status || 'active'));
-      const size = Number(record?.size) || 0;
-      if (!live) {
-        dead.copies += 1;
-        dead.sizeBytes += size;
-        continue;
+  // 原始条数照记（这是「账里有多少行」），份数按去重后的身份算。
+  for (const [, records] of entries) {
+    totals.records += Array.isArray(records) ? records.length : 0;
+  }
+  for (const record of copyFacts(byTarget)) {
+    const live = COPY_LIVE_STATUS.has(String(record?.status || 'active'));
+    const size = Number(record?.size) || 0;
+    if (!live) {
+      dead.copies += 1;
+      dead.sizeBytes += size;
+      const deadVolume = volumeOfRef(record?.targetId);
+      if (deadVolume) {
+        const key = lower(deadVolume);
+        let row = deadByVolume.get(key);
+        if (!row) {
+          row = { volumeId: deadVolume, copies: 0, sizeBytes: 0 };
+          deadByVolume.set(key, row);
+        }
+        row.copies += 1;
+        row.sizeBytes += size;
       }
-      totals.copies += 1;
-      totals.sizeBytes += size;
-
-      // 目标：记录里的 targetId 最准；老记录缺字段时退回目录名。
-      const targetRef = String(record?.targetId || dirKey || '');
-      const targetVolume = volumeOfRef(targetRef);
-      if (targetVolume) {
-        bumpMap(byTargetVolume, lower(targetVolume), record, { volumeId: targetVolume, withDirs: true });
-        totals.volumeCopies += 1;
-      } else {
-        bumpMap(byNet, targetRef || '(未标明目标)', record, { withDirs: true });
-        totals.netCopies += 1;
-      }
-
-      // 源：fileKey 形如 `vol:<id>/<rel>`；不是卷的（例如 C:\ 绝对路径的老记录）无法归卷。
-      const sourceVolume = volumeOfRef(record?.fileKey);
-      if (sourceVolume) bumpMap(bySourceVolume, lower(sourceVolume), record);
+      continue;
     }
+    totals.copies += 1;
+    totals.sizeBytes += size;
+
+    // 目标：记录里的 targetId 最准；老记录缺字段时退回目录名。
+    const targetRef = String(record?.targetId || '');
+    const targetVolume = volumeOfRef(targetRef);
+    if (targetVolume) {
+      bumpMap(byTargetVolume, lower(targetVolume), record, { volumeId: targetVolume, withDirs: true });
+      totals.volumeCopies += 1;
+    } else {
+      bumpMap(byNet, targetRef || '(未标明目标)', record, { withDirs: true });
+      totals.netCopies += 1;
+    }
+
+    // 源：fileKey 形如 `vol:<id>/<rel>`；不是卷的（例如 C:\ 绝对路径的老记录）无法归卷。
+    const sourceVolume = volumeOfRef(record?.fileKey);
+    if (sourceVolume) bumpMap(bySourceVolume, lower(sourceVolume), record);
   }
 
   totals.deadCopies = dead.copies;
   totals.deadBytes = dead.sizeBytes;
-  return { byTargetVolume, bySourceVolume, byNet, totals, dead };
+  return { byTargetVolume, bySourceVolume, byNet, deadByVolume, totals, dead };
 }
 
 /**

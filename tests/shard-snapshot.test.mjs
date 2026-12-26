@@ -66,14 +66,18 @@ test('没有快照时全读，并把快照落下来', async () => {
   assert.deepEqual(first.records.map((r) => r.id), ['1', '2']);
   assert.equal(first.readShards, 2);
   assert.equal(calls.readFile, 2);
-  assert.deepEqual(adapter.saved.get('copies/t1').names, ['copies-a.json', 'copies-b.json']);
+  assert.deepEqual(adapter.saved.get('copies/t1').shards.map((s) => s.name), ['copies-a.json', 'copies-b.json']);
+  assert.equal(adapter.saved.get('copies/t1').v, 2, '快照按片存，版本号是 2');
 });
 
 test('有快照时只读新增片，旧记录直接复用', async () => {
   const { connected, files, calls } = fakeConnected();
   files.set('copies/t1/2026/copies-a.json', JSON.stringify({ records: [record('1')] }));
   const adapter = memoryAdapter({
-    'copies/t1': { v: 1, names: ['copies-a.json'], records: [record('1')] },
+    'copies/t1': {
+      v: 2,
+      shards: [{ name: 'copies-a.json', path: 'copies/t1/2026/copies-a.json', records: [record('1')] }],
+    },
   });
   const store = createShardStore({ connected });
   files.set('copies/t1/2026/copies-b.json', JSON.stringify({ records: [record('2')] }));
@@ -81,6 +85,55 @@ test('有快照时只读新增片，旧记录直接复用', async () => {
   assert.deepEqual(result.records.map((r) => r.id), ['1', '2']);
   assert.equal(result.reusedShards, 1);
   assert.equal(calls.readFile, 1, '老的 copies-a 不该再读');
+});
+
+test('片被清掉后，快照里它写下的记录一起忘掉（删过的副本不会再回来）', async () => {
+  const { connected, files } = fakeConnected();
+  // 只剩下了「删除那一片」，早先写 active 的那片已经被清理
+  files.set('copies/t1/2026/copies-20261207.json', JSON.stringify({
+    records: [record('1', { status: 'deleted' })],
+  }));
+  const adapter = memoryAdapter({
+    'copies/t1': {
+      v: 2,
+      shards: [
+        { name: 'copies-20261206.json', path: 'copies/t1/2026/copies-20261206.json', records: [record('1')], ok: true },
+        { name: 'copies-20261207.json', path: 'copies/t1/2026/copies-20261207.json', records: [record('1', { status: 'deleted' })], ok: true },
+      ],
+    },
+  });
+  const store = createShardStore({ connected });
+  const result = await reconcileShardDir({ store, baseDir: 'copies/t1', key: 'copies/t1', adapter, readRecords });
+  assert.equal(result.records.length, 1);
+  assert.equal(result.records[0].status, 'deleted', 'active 那条来自已不存在的片，不能在账里续命');
+  assert.deepEqual(adapter.saved.get('copies/t1').shards.map((s) => s.name), ['copies-20261207.json']);
+});
+
+test('上次没读成的片（ok:false）不算读到过，下次重试', async () => {
+  const { connected, files, calls } = fakeConnected();
+  files.set('copies/t1/2026/copies-a.json', JSON.stringify({ records: [record('1', { status: 'deleted' })] }));
+  const adapter = memoryAdapter({
+    'copies/t1': {
+      v: 2,
+      shards: [{ name: 'copies-a.json', path: 'copies/t1/2026/copies-a.json', records: [], ok: false }],
+    },
+  });
+  const store = createShardStore({ connected });
+  const result = await reconcileShardDir({ store, baseDir: 'copies/t1', key: 'copies/t1', adapter, readRecords });
+  assert.equal(calls.readFile, 1, '没读成的片必须重读');
+  assert.equal(result.records[0].status, 'deleted');
+});
+
+test('老版快照（v1：只存合并结果）一律当没有，退回全读', async () => {
+  const { connected, files, calls } = fakeConnected();
+  files.set('copies/t1/2026/copies-a.json', JSON.stringify({ records: [record('1', { status: 'deleted' })] }));
+  const adapter = memoryAdapter({
+    'copies/t1': { v: 1, names: ['copies-a.json'], records: [record('1')] },
+  });
+  const store = createShardStore({ connected });
+  const result = await reconcileShardDir({ store, baseDir: 'copies/t1', key: 'copies/t1', adapter, readRecords });
+  assert.equal(calls.readFile, 1, 'v1 快照不能复用，必须重读');
+  assert.equal(result.records[0].status, 'deleted');
 });
 
 test('快照读失败或版本不符，退回全读且不抛错', async () => {

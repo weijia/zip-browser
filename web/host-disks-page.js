@@ -388,14 +388,15 @@ function sumUfs(rows) {
   return out.bundles ? out : null;
 }
 
-/** 副本账里属于这个卷的两份数：`stored` 存在本卷，`sent` 本卷文件复制出去。 */
+/** 副本账里属于这个卷的三份数：`stored` 存在本卷，`sent` 本卷文件复制出去，`dead` 已删/失败。 */
 function copiesOf(row, copyStats) {
   if (!row || !copyStats) return null;
   const id = lower(bareVol(row.volumeId));
   if (!id) return null;
   const stored = copyStats.byTargetVolume?.get(id) || null;
   const sent = copyStats.bySourceVolume?.get(id) || null;
-  return stored || sent ? { stored, sent } : null;
+  const dead = copyStats.deadByVolume?.get(id) || null;
+  return stored || sent || dead ? { stored, sent, dead } : null;
 }
 
 /** 网盘行的目标名可能是 `net:<dir>`、注册目录名或桶名，按几种写法挨个对。 */
@@ -421,6 +422,12 @@ export function copySummaryText(copies) {
   const bits = [];
   if (copies.stored?.copies) bits.push(`本卷存副本 ${copies.stored.copies} 份 · ${formatBytes(Number(copies.stored.sizeBytes) || 0)}`);
   if (copies.sent?.copies) bits.push(`本卷文件出去 ${copies.sent.copies} 份`);
+  // 已删 / 失败的副本不算「在」，但要说出来：否则「账里明明有过，页面上一份都没有」不好对账。
+  if (copies.dead?.copies) {
+    bits.push(copies.stored?.copies
+      ? `另有 ${copies.dead.copies} 份已删/失败`
+      : `只剩 ${copies.dead.copies} 份已删/失败 · ${formatBytes(Number(copies.dead.sizeBytes) || 0)}`);
+  }
   return bits.join(' · ');
 }
 
@@ -502,12 +509,16 @@ export function copyPanelHtml(copies, { drive = '', offline = false, volumeId = 
   const sentText = copies?.sent?.copies
     ? `<p class="hdb-copy-sent">本卷文件复制出去 ${copies.sent.copies} 份（目标在别的卷 / 网盘）</p>`
     : '';
+  const deadText = copies?.dead?.copies
+    ? `<p class="hdb-copy-sent">另有 ${copies.dead.copies} 份已删/失败 · ${formatBytes(Number(copies.dead.sizeBytes) || 0)}，不算在「本卷存副本」里</p>`
+    : '';
   return `<div class="hdb-copies-panel" data-hdb-copies-for="${esc(volumeId)}">
       <div class="hdb-copies-head"><b>${esc(`${label || ''}${label ? ' · ' : ''}本卷存副本`)}</b><span>${esc(summary)}</span>
         <button type="button" class="tv-mini" data-action="hdb-toggle-copies" data-volume-id="${esc(volumeId)}" title="收起这份明细">收起</button></div>
       ${groups}
       ${stored?.dirsMore ? `<p class="hdb-copy-more">还有 ${stored.dirsMore} 个目录没列出来</p>` : ''}
       ${sentText}
+      ${deadText}
       <p class="hdb-copy-hint">事实源：数据组 <code>/copies/&lt;卷&gt;/</code> 里 targetId 是本卷的记录；路径按盘符还原，卷离线时只能看。</p>
     </div>`;
 }

@@ -82,6 +82,73 @@ test('aggregateCopyRecords：目标卷 / 源卷 / 网盘各归各的，deleted �
   assert.equal(agg.byNet.get('WebDav-2').copies, 2);
 });
 
+test('同一 id 后补一条 deleted：这份副本算撤掉，不回落到更早的 active 里', () => {
+  const agg = aggregateCopyRecords(new Map([
+    ['vol_BBBB-2222', [
+      record({ id: 'x1', fileKey: 'vol:AAAA-1111/codes/a.zip', targetId: 'vol:BBBB-2222', size: 100, publishedAt: 1_700_000_000_000 }),
+      record({ id: 'x1', fileKey: 'vol:AAAA-1111/codes/a.zip', targetId: 'vol:BBBB-2222', size: 100, status: 'deleted', publishedAt: 1_700_000_900_000 }),
+      record({ id: 'x2', fileKey: 'vol:AAAA-1111/codes/b.zip', targetId: 'vol:BBBB-2222', size: 200, publishedAt: 1_700_000_000_000 }),
+    ]],
+  ]));
+
+  assert.equal(agg.totals.records, 3, '账里还是 3 行');
+  assert.equal(agg.totals.copies, 1, '撤掉的那份不再算在');
+  assert.equal(agg.totals.sizeBytes, 200);
+  assert.equal(agg.dead.copies, 1, '同一份只记一次已删，不按行累加');
+  assert.equal(agg.dead.sizeBytes, 100);
+
+  const target = agg.byTargetVolume.get('bbbb-2222');
+  assert.equal(target.copies, 1);
+  assert.equal(target.dirs.get('cold/2026').files.length, 1, '明细里只剩没被撤的那份');
+  assert.equal(agg.bySourceVolume.get('aaaa-1111').copies, 1);
+});
+
+test('同一 id 同一时刻 active + deleted：删掉的结论优先', () => {
+  const agg = aggregateCopyRecords(new Map([
+    ['vol_BBBB-2222', [
+      record({ id: 'y1', targetId: 'vol:BBBB-2222', status: 'active', publishedAt: 1_700_000_000_000 }),
+      record({ id: 'y1', targetId: 'vol:BBBB-2222', status: 'deleted', publishedAt: 1_700_000_000_000 }),
+    ]],
+  ]));
+  assert.equal(agg.totals.copies, 0);
+  assert.equal(agg.dead.copies, 1);
+  assert.equal(agg.byTargetVolume.has('bbbb-2222'), false);
+});
+
+test('没有 id 的老记录按 (fileKey, 目标, 路径) 认同一个身份，不重复计数', () => {
+  const agg = aggregateCopyRecords(new Map([
+    ['vol_BBBB-2222', [
+      record({ id: '', targetId: 'vol:BBBB-2222', size: 100, publishedAt: 1_700_000_000_000 }),
+      record({ id: '', targetId: 'vol:BBBB-2222', size: 100, publishedAt: 1_700_000_500_000 }),
+    ]],
+  ]));
+  assert.equal(agg.totals.copies, 1);
+  assert.equal(agg.totals.sizeBytes, 100);
+});
+
+test('整卷只剩已删副本：卷行写明「只剩 N 份已删/失败」，不当成 0 份也不当成本卷存副本', () => {
+  const agg = aggregateCopyRecords(new Map([
+    ['vol_BBBB-2222', [
+      record({ id: 'z1', targetId: 'vol:BBBB-2222', size: 100, status: 'deleted' }),
+      record({ id: 'z2', targetId: 'vol:BBBB-2222', size: 200, status: 'deleted' }),
+    ]],
+  ]));
+  assert.equal(agg.totals.copies, 0);
+  assert.equal(agg.dead.copies, 2);
+  assert.deepEqual([...agg.deadByVolume.keys()], ['bbbb-2222']);
+  assert.equal(agg.deadByVolume.get('bbbb-2222').copies, 2);
+
+  const view = hostDisksPageModel({ doc: docFixture(), copyStats: { ...agg } });
+  const vol = volumeOf(view, 'BBBB-2222');
+  assert.equal(vol.copies.stored, null);
+  assert.equal(vol.copies.dead.copies, 2);
+  const text = copySummaryText(vol.copies);
+  assert.match(text, /只剩 2 份已删\/失败/);
+  const html = renderHostDisksPageHtml(view);
+  assert.match(html, /只剩 2 份已删\/失败/);
+  assert.doesNotMatch(html, /本卷存副本 0 份/);
+});
+
 test('接进磁盘页：卷行分别拿到「存在」与「出去」，磁盘与主机合计跟着变', () => {
   const agg = aggregateCopyRecords(new Map([
     ['vol_BBBB-2222', [
