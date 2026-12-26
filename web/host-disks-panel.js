@@ -425,7 +425,16 @@ async function uploadTelemetry() {
     const payload = await fetchTelemetryPayload({ uuid, name });
     // 本次没采到的盘/卷不能就这么被覆盖掉：沿用上一份里同 uuid 的文档，把缺的条目
     // 标成 Online:false 保留下来，容量留「最后一次读到」的值。见 web/telemetry-offline.js。
-    const previous = (Array.isArray(currentRaw) ? currentRaw : [])
+    // 上一份只能从「已经读到的 ufs-nodes/」里来：还没读过就上报，previous 为空，
+    // 离线盘会被整份覆盖掉。所以这里先强读一次，读到再合并。
+    let raws = Array.isArray(currentRaw) ? currentRaw : [];
+    if (!raws.length) {
+      try {
+        raws = await fetchUfsNodesRaw(creds, { force: true });
+        currentRaw = raws;
+      } catch { /* 读不到就按首次上报处理，下面把这一点写进结果里 */ }
+    }
+    const previous = (Array.isArray(raws) ? raws : [])
       .find((doc) => String(doc?.host_info?.device_uuid || '').toLowerCase() === uuid.toLowerCase()) || null;
     const merged = mergeTelemetryKeepingOffline(previous, payload);
     if (merged.uuidMismatch) throw new Error('上一份遥测的 device_uuid 与当前 UUID 不一致，拒绝合并覆盖（会串主机）');
@@ -444,12 +453,14 @@ async function uploadTelemetry() {
     const offline = countOffline(back);
     const offlineNote = (offline.disks + offline.volumes)
       ? ` · 离线保留 ${offline.disks} 盘 / ${offline.volumes} 卷` : '';
+    // 上一份没读到 = 这次写入等于整份覆盖，离线盘的历史留不住；如实写出来，别让人以为保住了。
+    const prevNote = previous ? '' : ' · 没读到上一份（按首次上报整份写入）';
     if (box) {
-      box.innerHTML = `<div class="hd-unassigned">已写入 <code>/${esc(res.path)}</code> · ${phys} 盘 / ${logs} 卷 / ${maps} 条映射 · ${res.bytes} 字节${esc(offlineNote)}</div>
+      box.innerHTML = `<div class="hd-unassigned">已写入 <code>/${esc(res.path)}</code> · ${phys} 盘 / ${logs} 卷 / ${maps} 条映射 · ${res.bytes} 字节${esc(offlineNote)}${esc(prevNote)}</div>
         <div class="hd-unassigned">读回一致：device_uuid <code>${esc(back.host_info.device_uuid)}</code> · ${esc(back.host_info.device_name || '')} @ ${esc(back.host_info.hostname || '')}</div>
         <div class="hd-unassigned">${esc(back.last_updated || '')}</div>`;
     }
-    setStatus(`已上报遥测 /${res.path} · ${phys} 盘 / ${logs} 卷${offlineNote}（未写同步组数据组）`, true);
+    setStatus(`已上报遥测 /${res.path} · ${phys} 盘 / ${logs} 卷${offlineNote}${prevNote}（未写同步组数据组）`, true);
     // 上报成功顺手把本机「盘符 → volumeId」登记进身份注册表：以后别的页面靠注册表认本机，
     // 不再依赖 host-disks 文档里那个会被别的机器覆盖的 localHost 单例槽。
     try { await registerLocalMounts(); } catch (err) {
