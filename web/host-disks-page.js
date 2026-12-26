@@ -344,6 +344,9 @@ function diskSegmentOf(row, kind) {
     band: row.band || freeBand(usablePercent),
     offline: Boolean(row.offline),
     lastSeenAt: String(row.lastSeenAt || ''),
+    // 这一段为什么算在这块盘上：遥测分区映射 / 记录归并 / 人工归盘 / 手建盘。
+    attachShort: String(row.attachShort || ''),
+    attachReason: String(row.attachReason || ''),
     ufs: row.ufs || null,
     copies: row.copies || null,
   };
@@ -780,6 +783,8 @@ export function hostDisksPageModel({
 
   // 盘符归一：'C:' / 'c:' / 'C' 都是同一个分区，别因为写法不同漏了去重。
   const driveKey = (value) => lower(String(value || '').replace(/:$/, ''));
+  // 人工归盘表先读一遍：后面挂卷、补标记都用同一份，避免两次解析结果不一致。
+  const manualMap = normalizeVolumeDiskMap(diskMap);
 
   const hostRows = (Array.isArray(doc.hosts) ? doc.hosts : []).map((host) => {
     const disks = (Array.isArray(host.disks) ? host.disks : []).map((disk) => {
@@ -795,6 +800,16 @@ export function hostDisksPageModel({
         const key = driveKey(part.deviceId);
         const keyed = key ? volumeRows.find((row) => driveKey(row.drive) === key) : null;
         const explicit = String((doc.partitionAliases || {})[`/partition/${host.hostname || host.hostId}/${disk.serial || disk.diskId}/${part.deviceId}`] || '').trim();
+        // 归盘依据：分区挂在哪块盘上，靠的是遥测里的「分区 → 物理盘」，跟卷 ID 无关。
+        // 卷 ID 空只说明 struct 清单里没有同盘符的卷，不代表这块空间没归属。
+        const manualDisk = Boolean(disk.manual);
+        const attachShort = manualDisk ? '手建盘' : '遥测分区映射';
+        let attachReason = manualDisk
+          ? '人工归盘：这块盘没有遥测明细，是人在数据组 host-disks/volume-disk-map.json 里建的，分区由人填的盘符定'
+          : `主机上报（ufs-nodes）：${host.hostname || host.hostId || '这台机'} 把 ${part.deviceId || '这个分区'} 归在 ${disk.deviceId || '物理盘'} 上（盘 SN ${disk.serial || disk.diskId || '没写'}）`;
+        if (!keyed) {
+          attachReason += '；struct/ 清单里没有同盘符的卷记录，所以卷 ID 是空的（容量与剩余仍来自这次上报）';
+        }
         return {
           deviceId: String(part.deviceId || ''),
           name: String(part.volumeName || part.deviceId || '分区'),
@@ -807,6 +822,8 @@ export function hostDisksPageModel({
           alias: explicit || (keyed ? keyed.alias : ''),
           volumeId: keyed ? keyed.volumeId : '',
           driveKey: key,
+          attachShort,
+          attachReason,
           // 分区往往就是那个卷（C: 既是逻辑分区也登记成卷），UFS 统计按同样两条线去对。
           ufs: keyed?.ufs || ufsBucketOf({ volumeId: keyed ? keyed.volumeId : '', drive: part.deviceId }, ufsStats),
           copies: keyed?.copies || null,
@@ -831,7 +848,13 @@ export function hostDisksPageModel({
         if (seenVolumeIds.has(id)) return false;
         seenVolumeIds.add(id);
         return true;
-      });
+      }).map((row) => ({
+        ...row,
+        // 归盘依据：这条卷是记录（host-disks 文档）里这块盘的 volumes 列出来的，
+        // 那份记录来自主机上报或清单归并，跟卷 ID 无关。
+        attachShort: '记录归并',
+        attachReason: `记录归并（数据组 host-disks/host-disks.v2.json）：这块盘（SN ${disk.serial || disk.diskId || '没写'}）的卷列表里有它${row.drive ? `，盘符 ${row.drive}` : '，记录里没写盘符'}`,
+      }));
       return {
         serial: String(disk.serial || disk.diskId || ''),
         diskId: String(disk.diskId || ''),
@@ -888,13 +911,24 @@ export function hostDisksPageModel({
    */
   const attachVolumeToDisk = (disk, vol) => {
     const id = lower(vol.volumeId);
+    const manualWhy = `人工归盘：数据组 host-disks/volume-disk-map.json 把这个卷指定到这块盘（SN ${disk.serial || disk.diskId || '没写'}）`;
     const part = disk.partitions.find((p) => p.volumeId && lower(p.volumeId) === id);
-    if (part) { part.diskAssigned = true; return; }
+    if (part) {
+      part.diskAssigned = true;
+      part.attachShort = '遥测分区映射 + 人工归盘';
+      part.attachReason = `${part.attachReason || ''}；${manualWhy}`.replace(/^；/, '');
+      return;
+    }
     const existing = disk.volumes.find((v) => lower(v.volumeId) === id);
-    if (existing) { existing.diskAssigned = true; return; }
-    disk.volumes.push({ ...vol, diskAssigned: true });
+    if (existing) {
+      existing.diskAssigned = true;
+      existing.attachShort = '人工归盘';
+      existing.attachReason = `${existing.attachReason ? `${existing.attachReason}；` : ''}${manualWhy}`;
+      return;
+    }
+    disk.volumes.push({ ...vol, diskAssigned: true, attachShort: '人工归盘', attachReason: manualWhy });
   };
-  for (const [key, entry] of Object.entries(normalizeVolumeDiskMap(diskMap))) {
+  for (const [key, entry] of Object.entries(manualMap)) {
     const id = bareVol(key);
     if (!id) continue;
     const vol = volumeRow(id);
@@ -1414,10 +1448,12 @@ function diskExtraFields(row, host = null, disk = null) {
   if (row.kind === 'partition') bits.push(['类型', '逻辑分区']);
   // 卷 ID 是这块空间的身份证（UFS / 副本账 / 卷标记都按它认）：分区与卷两种行都要写出来。
   if (row.kind === 'partition') {
-    bits.push(['卷 ID', row.volumeId || (row.driveKey ? '按盘符没对上卷记录' : '记录里没写')]);
+    bits.push(['卷 ID', row.volumeId || (row.driveKey ? '清单没扫到（struct 里没有同盘符的卷记录）' : '记录里没写')]);
   }
   if (row.kind === 'volume') bits.push(['卷 ID', row.volumeId || '记录里没写']);
   if (row.kind === 'volume') bits.push(['类型', row.volumeId ? '卷' : '未命名卷']);
+  // 这条空间为什么算在这块盘上：遥测分区映射 / 记录归并 / 人工归盘 / 手建盘。
+  if (row.attachReason) bits.push(['归盘依据', row.attachReason]);
   // /ufs/ 快照：按卷 ID 或本机盘符对上的那一份，页面上和清单（struct）统计分开写，别混成一份账。
   const ufs = row.ufs;
   if (ufs?.bundles) {
@@ -1781,7 +1817,7 @@ function diskBandCardHtml(view, card) {
       return `<button type="button" class="hdb-seg hdb-seg-${esc(seg.tone)}" style="flex:${Math.max(seg.share, 0.06).toFixed(4)} 1 0"
           data-action="hdb-open-volume" data-volume-id="${esc(seg.volumeId)}" data-hdb-label="${esc(seg.label)}"
           ${seg.volumeId ? '' : 'disabled'}
-          title="${esc([seg.drive, seg.label, seg.volumeId ? `卷 ID ${seg.volumeId}` : '没有卷 ID（打不开卷页）', pctText, whyUnknown, seg.offline ? '离线' : ''].filter(Boolean).join(' · '))}">
+          title="${esc([seg.drive, seg.label, seg.volumeId ? `卷 ID ${seg.volumeId}` : '没有卷 ID（清单没扫到，打不开卷页）', seg.attachShort ? `归盘依据 ${seg.attachShort}` : '', pctText, whyUnknown, seg.offline ? '离线' : ''].filter(Boolean).join(' · '))}">
           <span class="hdb-seg-top"><b>${esc(seg.drive || seg.label)}</b><span class="hdb-seg-pct">${esc(pctText)}</span></span>
           <span class="hdb-seg-size">${seg.sizeBytes ? formatBytes(seg.sizeBytes) : '容量未知'}</span>
           <span class="hdb-seg-id">${esc(seg.volumeId || seg.label)}</span>
@@ -1791,13 +1827,18 @@ function diskBandCardHtml(view, card) {
     : '<span class="hdb-empty-band">这块盘上没有卷 / 分区记录</span>';
   const rows = card.segments.map((seg) => {
     const drive = seg.drive ? `<b class="hdb-vol">${esc(seg.drive)}</b>` : '<span class="hdb-vol">（无盘符）</span>';
+    // 卷 ID 空不是「没有归属」：这块空间是主机上报里那块盘的分区，只是 struct 清单没有同盘符的卷。
     const idCell = seg.volumeId
       ? `<button type="button" class="hdb-volid" data-action="hdb-open-volume" data-volume-id="${esc(seg.volumeId)}" data-hdb-label="${esc(seg.label)}" title="打开卷页">${esc(seg.volumeId)}</button>`
-      : '<span class="hdb-volid-plain">记录里没写</span>';
+      : `<span class="hdb-volid-plain" title="${esc(seg.attachReason || '清单里没有同盘符的卷记录')}">清单没扫到</span>`;
+    const attachCell = seg.attachShort
+      ? `<span class="hdb-attach hdb-attach-${esc(seg.kind)}" title="${esc(seg.attachReason || seg.attachShort)}">${esc(seg.attachShort)}</span>`
+      : '<span class="hdb-volid-plain">—</span>';
     return `<tr${seg.offline ? ' class="hdb-row-off"' : ''}>
         <td><span class="hdb-vol-cell">${drive}${seg.offline ? '<span class="hd-tag off">离线</span>' : ''}</span></td>
         <td>${seg.alias ? esc(seg.alias) : '<span class="hdb-volid-plain">—</span>'}</td>
         <td>${idCell}</td>
+        <td>${attachCell}</td>
         <td title="${esc(seg.sizeBytes ? '' : VOLUME_SIZE_UNKNOWN_WHY)}">${seg.sizeBytes ? formatBytes(seg.sizeBytes) : '容量未知'}</td>
         <td>${seg.offline ? '离线' : (seg.sizeBytes ? formatBytes(seg.freeBytes) : '—')}</td>
         <td title="${esc(seg.ufs ? ufsSummaryText(seg.ufs) : '')}">${seg.ufs ? esc(ufsSummaryText(seg.ufs)) : '—'}</td>
@@ -1817,7 +1858,7 @@ function diskBandCardHtml(view, card) {
         </div>
         <div class="hdb-band">${segments}</div>
         ${card.segments.length ? `<table class="hdb-table">
-          <thead><tr><th>卷</th><th>别名</th><th>卷 ID</th><th>容量</th><th>剩余</th><th>UFS 快照</th><th>副本</th></tr></thead>
+          <thead><tr><th>卷</th><th>别名</th><th>卷 ID</th><th>归盘依据</th><th>容量</th><th>剩余</th><th>UFS 快照</th><th>副本</th></tr></thead>
           <tbody>${rows}</tbody>
         </table>` : ''}
         ${storageMetaHtml(card)}

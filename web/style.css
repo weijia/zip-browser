@@ -1755,9 +1755,10 @@ button.hd-store-tag:hover { border-color: var(--accent); color: var(--accent); }
 .hdb-table td { padding: 3px 6px; border-bottom: 1px dashed var(--line); vertical-align: baseline; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hdb-table tr:last-child td { border-bottom: none; }
 .hdb-table th:nth-child(1), .hdb-table td:nth-child(1) { width: 92px; }
-.hdb-table th:nth-child(2), .hdb-table td:nth-child(2) { width: 18%; }
-.hdb-table th:nth-child(4), .hdb-table td:nth-child(4),
-.hdb-table th:nth-child(5), .hdb-table td:nth-child(5) { width: 92px; }
+.hdb-table th:nth-child(2), .hdb-table td:nth-child(2) { width: 16%; }
+.hdb-table th:nth-child(4), .hdb-table td:nth-child(4) { width: 104px; }
+.hdb-table th:nth-child(5), .hdb-table td:nth-child(5),
+.hdb-table th:nth-child(6), .hdb-table td:nth-child(6) { width: 92px; }
 .hdb-row-off td { color: var(--text-3); }
 .hdb-vol-cell { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
 .hdb-vol-cell .hd-tag { flex: 0 0 auto; white-space: nowrap; }
@@ -1765,6 +1766,9 @@ button.hd-store-tag:hover { border-color: var(--accent); color: var(--accent); }
 .hdb-volid { border: none; background: none; padding: 0; font: inherit; font-family: ui-monospace, Consolas, monospace; color: var(--accent); cursor: pointer; }
 .hdb-volid:hover { text-decoration: underline; }
 .hdb-volid-plain { color: var(--text-3); }
+/* 归盘依据：这一段为什么算在这块盘上（遥测分区映射 / 记录归并 / 人工归盘 / 手建盘），全文在 title 与详情里。 */
+.hdb-attach { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; padding: 0 6px; border: 1px solid var(--line); border-radius: 999px; background: var(--bg-soft); color: var(--text-2); font-size: 10px; line-height: 16px; }
+.hdb-attach-partition { border-color: #cfe1f3; background: #f2f8fe; color: #2b6aa6; }
 
 /* 没归到具体磁盘的卷：不进任何盘卡，单独一小块 chips。 */
 .hdb-unassigned { margin-top: 10px; border: 1px dashed var(--line); border-radius: 8px; padding: 8px 10px; background: var(--bg-soft); }
@@ -1779,7 +1783,7 @@ button.hd-store-tag:hover { border-color: var(--accent); color: var(--accent); }
 @media (max-width: 720px) {
   .hdb-head { flex-wrap: wrap; }
   .hdb-sn { max-width: 45vw; }
-  .hdb-table th:nth-child(6), .hdb-table td:nth-child(6),
-  .hdb-table th:nth-child(7), .hdb-table td:nth-child(7) { display: none; }
+  .hdb-table th:nth-child(7), .hdb-table td:nth-child(7),
+  .hdb-table th:nth-child(8), .hdb-table td:nth-child(8) { display: none; }
 }
 

@@ -596,6 +596,46 @@ test('记录里同一个卷 ID 写了两遍：盘上只画一段，容量不合�
   assert.equal(row.length, 1, '所有存储里也只有一条');
 });
 
+test('盘与卷：卷 ID 空也说清「为什么算在这块盘上」，不把它当没归属', () => {
+  // 2026-12-26 的实例：DESKTOP-QAESO0P 的 C:、VIVI-OLD-LAPTOP 的 C: 在盘上，
+  // 但 struct 清单里没有同盘符的卷，卷 ID 只能是空的。归盘依据来自遥测的分区映射。
+  const d = doc();
+  d.hosts[0].disks[0].volumes = [];
+  d.volumes = d.volumes.filter((v) => v.volumeId !== 'A401-6B8F');
+  const view = hostDisksPageModel({ doc: d, hostInfo: hostInfo(), from: 'telemetry', at: 1 });
+  const part = view.hosts[0].disks[0].partitions[0];
+  assert.equal(part.volumeId, '', '清单没扫到，卷 ID 就是空');
+  assert.equal(part.attachShort, '遥测分区映射');
+  assert.match(part.attachReason, /主机上报（ufs-nodes）/);
+  assert.match(part.attachReason, /PHYSICALDRIVE0/);
+  assert.match(part.attachReason, /清单里没有同盘符的卷记录/, '要说清为什么卷 ID 是空的');
+
+  const html = renderDisksPageHtml(view);
+  assert.match(html, /<th>卷 ID<\/th><th>归盘依据<\/th>/, '卷表里单列一栏「归盘依据」');
+  assert.match(html, /清单没扫到/, '卷 ID 空不写「记录里没写」，要说清单没扫到');
+  assert.match(html, /class="hdb-attach hdb-attach-partition" title="[^"]*主机上报（ufs-nodes）/, '依据挂在 title 里可查全文');
+  // 概览页「所有存储」里的分区行，详情里也要有这条依据。
+  const overview = renderHostDisksPageHtml(view);
+  assert.match(overview, /<dt>归盘依据<\/dt><dd>主机上报（ufs-nodes）/, '详情里也列出来');
+});
+
+test('盘与卷：记录归并与人工归盘各自写出来源，不混成一句「已归盘」', () => {
+  const base = doc();
+  const viaRecord = hostDisksPageModel({ doc: base, hostInfo: hostInfo(), from: 'group', at: 1 });
+  const nasVol = viaRecord.hosts.find((host) => host.hostname === 'NAS').disks[0].volumes[0];
+  assert.equal(nasVol.attachShort, '记录归并');
+  assert.match(nasVol.attachReason, /host-disks\.v2\.json/);
+
+  const viaManual = hostDisksPageModel({
+    doc: doc(), hostInfo: hostInfo(), from: 'group', at: 1,
+    diskMap: { 'vol:XXXX-0000': { serial: 'SN001', model: 'Samsung SSD 980', hostname: 'LAPTOP', manual: false } },
+  });
+  const laptop = viaManual.hosts.find((host) => host.hostname === 'LAPTOP').disks[0];
+  const manualVol = laptop.volumes.find((v) => v.volumeId === 'XXXX-0000');
+  assert.equal(manualVol.attachShort, '人工归盘');
+  assert.match(manualVol.attachReason, /volume-disk-map\.json/);
+});
+
 test('磁盘列表里没有的，可以手建一块盘：算进磁盘块，并标人工', () => {
   const view = hostDisksPageModel({
     doc: doc(), hostInfo: hostInfo(), from: 'group', at: 1700000000000,
