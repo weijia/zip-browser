@@ -822,7 +822,16 @@ export function hostDisksPageModel({
         };
       });
       const covered = new Set(partitions.map((part) => part.driveKey).filter(Boolean));
-      const leftoverVolumes = volumeRows.filter((row) => !covered.has(driveKey(row.drive)));
+      // 记录里同一个卷 ID 出现两次（历史脏数据、两次归并叠在一起）时只留一行：
+      // 同一块空间画两条会把容量合计算两遍。
+      const seenVolumeIds = new Set();
+      const leftoverVolumes = volumeRows.filter((row) => {
+        if (covered.has(driveKey(row.drive))) return false;
+        const id = lower(row.volumeId);
+        if (seenVolumeIds.has(id)) return false;
+        seenVolumeIds.add(id);
+        return true;
+      });
       return {
         serial: String(disk.serial || disk.diskId || ''),
         diskId: String(disk.diskId || ''),
@@ -872,13 +881,26 @@ export function hostDisksPageModel({
       || keys.includes(lower(disk.deviceId)) || keys.includes(lower(disk.diskId))) || null;
   };
   const hostByName = (name) => (name ? hostRows.find((host) => lower(host.hostname) === lower(name)) || null : null);
+  /**
+   * 人工归盘挂到已有磁盘上：这块空间可能已经在那块盘上出现了——
+   * 作为分区（遥测 logicalDisks 按盘符认到的卷）或本来就在卷列表里。
+   * 再 push 一条就是同一个卷 ID 两行、容量算两遍，所以只补 diskAssigned 标记，不新增行。
+   */
+  const attachVolumeToDisk = (disk, vol) => {
+    const id = lower(vol.volumeId);
+    const part = disk.partitions.find((p) => p.volumeId && lower(p.volumeId) === id);
+    if (part) { part.diskAssigned = true; return; }
+    const existing = disk.volumes.find((v) => lower(v.volumeId) === id);
+    if (existing) { existing.diskAssigned = true; return; }
+    disk.volumes.push({ ...vol, diskAssigned: true });
+  };
   for (const [key, entry] of Object.entries(normalizeVolumeDiskMap(diskMap))) {
     const id = bareVol(key);
     if (!id) continue;
     const vol = volumeRow(id);
     const target = findDiskRef(entry);
     if (target) {
-      target.disk.volumes.push({ ...vol, diskAssigned: true });
+      attachVolumeToDisk(target.disk, vol);
       diskByVolume.set(lower(id), target.disk);
       continue;
     }

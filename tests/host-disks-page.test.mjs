@@ -567,6 +567,35 @@ test('没对应磁盘的卷可以归到已有盘：卷并进那块盘，不再�
   assert.match(html, /data-hd-row-disk="SN001"/, '行名旁要有归属盘徽标，不能只藏在详情里');
 });
 
+test('归盘指向的卷已经作为该盘分区出现时：只补标记，不新增一行（同一卷 ID 两行）', () => {
+  // 2026-12-26 的实例：1EFA-B734 / 58D0-CCB4 / 78DD-162C 三个卷既按盘符对上了
+  // WD 盘的 D:/E:/I: 分区，又被 volume-disk-map 人工归到同一块盘，
+  // 结果盘卡上同一卷 ID 出现两行、容量算两遍。
+  const view = hostDisksPageModel({
+    doc: doc(), hostInfo: hostInfo(), from: 'group', at: 1700000000000,
+    diskMap: { 'vol:A401-6B8F': { serial: 'SN001', model: 'Samsung SSD 980', hostname: 'LAPTOP', manual: false } },
+  });
+  const laptop = view.hosts.find((host) => host.hostname === 'LAPTOP').disks[0];
+  assert.equal(laptop.partitions.length, 1);
+  assert.equal(laptop.volumes.length, 0, '已被分区占掉的卷不再单列');
+  assert.equal(laptop.partitions[0].diskAssigned, true, '人工归盘的标记补到分区上');
+  const ids = [...laptop.partitions.map((p) => p.volumeId), ...laptop.volumes.map((v) => v.volumeId)].map(lower);
+  assert.equal(new Set(ids).size, ids.length, '同一块盘上卷 ID 不能重复');
+  const rows = view.storages.filter((row) => lower(row.volumeId) === 'a401-6b8f');
+  assert.equal(rows.length, 1, '这条卷只出现一次');
+  assert.equal(rows[0].kind, 'partition', '由分区那一行代表它');
+});
+
+test('记录里同一个卷 ID 写了两遍：盘上只画一段，容量不合计算两遍', () => {
+  const dup = doc();
+  dup.hosts[1].disks[0].volumes = ['vol:BBBB-2222', 'vol:BBBB-2222'];
+  const view = hostDisksPageModel({ doc: dup, hostInfo: hostInfo(), from: 'group', at: 1700000000000 });
+  const nas = view.hosts.find((host) => host.hostname === 'NAS').disks[0];
+  assert.equal(nas.volumes.length, 1, '同一个卷只留一行');
+  const row = view.storages.filter((item) => lower(item.volumeId) === 'bbbb-2222');
+  assert.equal(row.length, 1, '所有存储里也只有一条');
+});
+
 test('磁盘列表里没有的，可以手建一块盘：算进磁盘块，并标人工', () => {
   const view = hostDisksPageModel({
     doc: doc(), hostInfo: hostInfo(), from: 'group', at: 1700000000000,
