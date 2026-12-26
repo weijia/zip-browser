@@ -123,8 +123,8 @@ test('hostDisksPageModel：主机 / 盘 / 卷 / 别名都摊开，剩余百分�
 test('renderHostDisksPageHtml：名字、SN、容量、百分比与两个入口都在页面上', () => {
   const view = hostDisksPageModel({ doc: doc(), hostInfo: hostInfo(), from: 'group', at: 1700000000000 });
   const html = renderHostDisksPageHtml(view);
-  assert.match(html, /主机磁盘管理/);
-  assert.match(html, /data-action="hd-open-panel"/, '要能回到完整面板');
+  assert.match(html, /<span class="tier-tools-title">主机磁盘<\/span>/, '标题就是「主机磁盘」');
+  assert.match(html, /data-action="hd-page-tab" data-tab="identity"/, '要能进「识别与映射」改数据');
   assert.match(html, /data-action="hd-page-refresh"/, '要能重读');
   assert.match(html, /<b>LAPTOP<\/b>/, '主机名要显示');
   assert.match(html, /SN001/, '磁盘序列号要显示');
@@ -171,7 +171,7 @@ test('renderHostDisksPageHtml：读不到文档时给出原因和出路，不留
   const html = renderHostDisksPageHtml(view);
   assert.match(html, /没有读到主机磁盘记录/);
   assert.match(html, /数据组与本机缓存都没有这份 host-disks 文档/);
-  assert.match(html, /data-action="hd-open-panel"/);
+  assert.match(html, /data-action="hd-page-tab" data-tab="identity"/, '空页也要给出路：进「识别与映射」读一次');
   assert.match(html, /data-action="hd-page-refresh"/);
   assert.doesNotMatch(html, /class="hd-row/, '没数据就不要摆空行');
   const side = hostDisksPageSidebar(view);
@@ -352,7 +352,7 @@ test('tier-view：层位设置里挂了主机磁盘管理的入口', () => {
     matrix: null,
   });
   assert.match(html, /data-action="tier-open-host-disks"/, '入口要长在层位设置里');
-  assert.match(html, /主机磁盘管理/);
+  assert.match(html, />主机磁盘</, '入口名字统一叫「主机磁盘」');
 
   // 组没连上 / 缺配置时，层位设置整块是空态，入口不能跟着一起消失。
   const bare = renderConfigHtml({
@@ -383,7 +383,7 @@ test('目录树并进概览页：页面里有「按树看」，侧栏与首屏�
   assert.doesNotMatch(app, /data-action="hd" data-path=""><span class="icon icon-dir"><\/span>主机磁盘/, '侧栏不再挂第二个只读入口');
   assert.doesNotMatch(app, /drive-card network-storage" data-action="hd"/, '首屏也不重复出卡片');
   assert.match(app, /let hdCrumbParts = \[\{ label: '按树看'/, '树页自己的面包屑改成按树看');
-  assert.match(app, /label: '主机磁盘管理', target: \{ kind: 'host-disks' \}/, '树页面包屑从概览页下来');
+  assert.match(app, /parts\.push\(\{ label: '主机磁盘', target: \{ kind: 'host-disks' \} \}\)/, '树页面包屑从主机磁盘页下来');
   assert.match(dashboard, /hd-open-tree/, '点击要能进树');
 });
 
@@ -405,11 +405,11 @@ test('路由接线：kind host-disks 有渲染分派、面包屑、侧栏与 has
   assert.match(app, /renderHostDisksPage/, 'app.js 要 import 并调用这一页的渲染');
   assert.match(app, /target\.kind === 'host-disks'/, 'render() 要分派 host-disks');
   assert.match(app, /action === 'host-disks'/, '侧栏/卡片点击要能进这一页');
-  assert.match(app, /主机磁盘管理/, '面包屑与模式名要有人话');
+  assert.match(app, /'host-disks': '主机磁盘'/, '模式名要有人话');
   assert.match(location, /k: 'host-disks'/, '刷新后要能回到同一页');
   assert.match(location, /snap\.k === 'host-disks'/, '从 hash 恢复要认这个 kind');
   assert.match(dashboard, /tier-open-host-disks/, '层位设置的入口要走导航');
-  assert.match(dashboard, /hd-open-panel/, '「打开完整面板」要接到面板按钮');
+  assert.match(dashboard, /hd-page-tab/, '页内 tab 切换要有人接');
   assert.match(dashboard, /hd-page-refresh/, '「重新读取」要重跑这一页');
   assert.match(dashboard, /export async function renderHostDisksPage/, '页面渲染要导出给 app.js');
 });
@@ -532,8 +532,8 @@ test('磁盘层单独成块：盘身份是 SN，容量按分区合计，盘符�
   assert.equal(laptop.segments.length, 1, '盘上每个分区 / 卷都收成一段，给磁盘页的盘带用');
 
   const html = renderHostDisksPageHtml(view);
-  assert.doesNotMatch(html, /data-hd-block="disks"/, '磁盘这一层已经挪到独立页，概览页不再摊一遍');
-  assert.match(html, /data-action="hd-open-disks"/, '概览页留一个进磁盘页的入口');
+  assert.doesNotMatch(html, /data-hd-block="disks"/, '磁盘这一层是页内一档，概览页不再摊一遍');
+  assert.match(html, /data-action="hd-page-tab" data-tab="disks"/, '概览页留一个进「盘与卷」的 tab 入口');
 });
 
 test('没遥测的清单卷（OpenList 这类）：来源只写自己的 struct 分片，不冒充 ufs-nodes', () => {

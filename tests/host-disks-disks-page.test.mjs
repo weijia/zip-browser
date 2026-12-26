@@ -181,7 +181,7 @@ test('renderDisksPageHtml：盘带上有段、有卷表、有别名与标签编�
   assert.match(html, /西数红盘/, '笔记也画出来');
   assert.match(html, /离线/, '离线卷要有标记');
   assert.match(html, /data-action="hd-page-refresh"/, '能重新读');
-  assert.match(html, /data-action="hd-open-panel"/, '完整面板的入口还在');
+  assert.match(html, /data-action="hd-page-tab" data-tab="identity"/, '改数据那一档的入口还在');
   assert.doesNotMatch(html, /未分配/, '没卷记录的容量不画，也不写「未分配」');
   assert.match(html, /没归到具体磁盘的卷/, '未归盘的卷单独一块');
 });
@@ -201,19 +201,20 @@ test('renderDisksPageHtml：没读到文档时给原因和出路，不留白屏'
   const empty = hostDisksPageModel({ doc: null, from: 'cache', at: 0, error: '没有读到主机磁盘文档' });
   const html = renderDisksPageHtml(empty);
   assert.match(html, /没有读到主机磁盘文档/);
-  assert.match(html, /完整面板/);
+  assert.match(html, /识别与映射/, '空页也要给出路：去「识别与映射」读一次并写回');
   const board = diskBoardModel(empty);
   assert.equal(board.cards.length, 0);
   assert.match(disksPageSidebar(board), /磁盘/, '侧栏也要有这一页的摘要');
 });
 
-test('磁盘从概览页挪出去：概览页不再有磁盘块，改成进这一页的入口', () => {
+test('磁盘层不再占一个块：概览里留下的是「盘与卷」这一档的 tab 入口', () => {
   assert.ok(!HOST_DISKS_PAGE_BLOCKS.includes('disks'), '块顺序里不再有 disks');
   const overview = renderHostDisksPageHtml(view());
   assert.doesNotMatch(overview, /data-hd-block="disks"/, '概览页不再画磁盘块');
-  assert.match(overview, /data-action="hd-open-disks"/, '概览页给一个「磁盘」入口');
+  assert.match(overview, /data-action="hd-page-tab" data-tab="disks"/, '概览页给一个「盘与卷」的 tab 入口');
+  // 「盘与卷」这一档自己身上不再挂一个回自己的入口。
   const html = renderDisksPageHtml(view());
-  assert.doesNotMatch(html, /data-action="hd-open-disks"/, '磁盘页自己身上不再挂一个回自己的入口');
+  assert.doesNotMatch(html, /data-action="hd-open-disks"/, '磁盘档里不再挂回自己的入口');
 });
 
 test('视图模式只存本机：坏值当没存过，默认盘带', () => {
@@ -232,20 +233,19 @@ test('diskNumberOf：只从设备 ID / 记录字段读盘号，读不出来就�
   assert.equal(diskNumberOf(null), null);
 });
 
-test('路由接线：kind hd-disks 有渲染分派、面包屑、侧栏入口与 hash 快照', async () => {
+test('路由接线：「盘与卷」是主机磁盘页的一档，不再有独立 kind / 侧栏入口', async () => {
   const [app, location, dashboard] = await Promise.all([
     fs.readFile(path.join(ROOT, 'web', 'app.js'), 'utf8'),
     fs.readFile(path.join(ROOT, 'web', 'location.js'), 'utf8'),
     fs.readFile(path.join(ROOT, 'web', 'tier-dashboard.js'), 'utf8'),
   ]);
-  assert.match(app, /renderDisksPage/, 'app.js 要 import 并调用这一页的渲染');
-  assert.match(app, /target\.kind === 'hd-disks'/, 'render() 要分派 hd-disks');
-  assert.match(app, /action === 'hd-disks'/, '侧栏 / 入口点击要能进这一页');
-  assert.match(app, /'hd-disks': '磁盘'/, '模式名要是人话');
-  assert.match(app, /data-action="hd-disks"/, '侧栏要有这一页的入口');
-  assert.match(location, /k: 'hd-disks'/, '刷新后要能回到同一页');
-  assert.match(location, /snap\.k === 'hd-disks'/, '从 hash 恢复要认这个 kind');
-  assert.match(dashboard, /export async function renderDisksPage/, '页面渲染要导出给 app.js');
+  assert.match(app, /target\.kind === 'host-disks'\) await renderHostDisksPage\(\{ tab: target\.tab/, 'render() 按 tab 进合并页');
+  assert.match(app, /data-action="host-disks"[^>]*>[\s\S]{0,40}主机磁盘（盘 \/ 卷 \/ 别名 \/ 写回）/, '侧栏只剩一个入口');
+  assert.doesNotMatch(app, /data-action="hd-disks"/, '旧的第二个侧栏入口要删掉');
+  assert.match(location, /if \(target\.kind === 'hd-disks'\) return \{ k: 'host-disks', t: 'disks' \}/, '老地址落到「盘与卷」这一档');
+  assert.match(location, /if \(snap\.k === 'hd-disks'\) return \{ kind: 'host-disks', tab: 'disks' \}/, '从 hash 恢复也认老 kind');
+  assert.match(dashboard, /export async function renderDisksPage/, '老调用点还留着一个转调 tab 的导出');
+  assert.match(dashboard, /return renderHostDisksPage\(\{ force, tab: 'disks' \}\)/, '转调走同一个渲染入口');
   assert.match(dashboard, /hd-disks-view/, '视图切换要有人接');
 });
 

@@ -19,10 +19,9 @@ import { loadStorageMeta } from './storage-meta-store.js';
 import { installPublisherCommand, runPublicPublish, readPublishHistory, readPublishQueue, setPublicTarget, resolveSource as ufsResolveSource, volumeLetters as ufsVolumeLetters } from './ufs-public-publisher.js';
 import { buildQueueTree, buildQueueDestinations, isPublishable, queueRowKey, summarizeQueue, filesFilterOfKeys, targetsFilterOfKeys } from './ufs-publish-queue.js';
 import { initDriveCache } from './drive-cache.js';
-import { initTierDashboard, renderTierDashboard, renderRetirePage, renderLayoutPage, renderConfigPage, renderHostDisksPage, renderDisksPage, leaveTierPages } from './tier-dashboard.js';
+import { initTierDashboard, renderTierDashboard, renderRetirePage, renderLayoutPage, renderConfigPage, renderHostDisksPage, leaveTierPages } from './tier-dashboard.js';
 import { initManifestVolumeImport } from './manifest-volume-import.js';
-import { initHostDisksPanel, hostDisksCacheInfo, hostDisksCachedDoc, cacheHostDisksDoc, restoreHostDisksFromCache, writeHostDisksDoc, rememberManualSerial, renderHostDisksPanelPage } from './host-disks-panel.js';
-import { hostDisksPanelSidebarHtml } from './host-disks-panel-view.js';
+import { initHostDisksPanel, hostDisksCacheInfo, hostDisksCachedDoc, cacheHostDisksDoc, restoreHostDisksFromCache, writeHostDisksDoc, rememberManualSerial } from './host-disks-panel.js';
 import { loadHostDisksDoc, describeVirtual, describeTreePath, treePath, volumePath, probeVolumeSources, readHideNoDisk, writeHideNoDisk, invalidateHostDisksDoc, volumeAliasesFor, setLocalVolumeAlias, applyManualDiskSerial, readPendingSerials, addPendingSerial, clearPendingSerial, applyDerivedSerials, attachVolumeAliases, partitionAliasesFor, setLocalPartitionAlias } from './host-disks-browser.js';
 import { createSelectionStore, isDirSelected, isFileSelected, addDirSelection, removeDirSelection, removeFileDirSelection, removePickedFile, selectionPathKey, copyRefsFor, DATA_PATH } from './manifest-selection.js';
 import {
@@ -2008,8 +2007,8 @@ function renderCrumbs(target) {
   const parts = [{ label: rootLabel, target: { kind: 'drives' } }];
 
   if (target.kind === 'hd') {
-    // 目录树只有一个入口：主机磁盘管理页里的「按树看」，所以面包屑也从那一页下来。
-    parts.push({ label: '主机磁盘管理', target: { kind: 'host-disks' } });
+    // 目录树只有一个入口：主机磁盘页里的「按树看」，所以面包屑也从那一页下来。
+    parts.push({ label: '主机磁盘', target: { kind: 'host-disks' } });
     for (const part of hdCrumbParts) parts.push({ label: part.label, target: { kind: 'hd', path: part.path } });
   } else if (target.kind === 'tags') {
     parts.push({ label: '标签视图' });
@@ -2024,17 +2023,8 @@ function renderCrumbs(target) {
   } else if (target.kind === 'layout') {
     parts.push({ label: '分层落点' });
   } else if (target.kind === 'host-disks') {
+    // 主机磁盘只有这一页：四个 tab 是页内切换，不再往面包屑里塞层级。
     parts.push({ label: '分层配置', target: { kind: 'tier-config' } });
-    parts.push({ label: '主机磁盘管理' });
-  } else if (target.kind === 'hd-disks') {
-    // 磁盘页是从主机磁盘管理里拆出来的：面包屑留着这条来路，点一下就能回去对照。
-    parts.push({ label: '分层配置', target: { kind: 'tier-config' } });
-    parts.push({ label: '主机磁盘管理', target: { kind: 'host-disks' } });
-    parts.push({ label: '磁盘' });
-  } else if (target.kind === 'host-panel') {
-    // 面板页（原弹窗）也是从主机磁盘管理页拐进来的，来路同一套。
-    parts.push({ label: '分层配置', target: { kind: 'tier-config' } });
-    parts.push({ label: '主机磁盘管理', target: { kind: 'host-disks' } });
     parts.push({ label: '主机磁盘' });
   } else if (target.kind === 'net-index') {
     // 网盘远端索引是从「此电脑」的网盘卡片点进来的，面包屑留这条来路。
@@ -2103,10 +2093,8 @@ function renderCrumbs(target) {
     tags: '标签视图',
     tier: '分层存储',
     'tier-config': '分层配置',
-    'host-disks': '主机磁盘管理',
-    'host-panel': '主机磁盘',
+    'host-disks': '主机磁盘',
     'ufs-node': '快照文件详情',
-    'hd-disks': '磁盘',
     'net-index': '网盘远端索引',
   };
   $('mode').textContent = modeLabels[target.kind]
@@ -4869,8 +4857,7 @@ async function renderDrives(seq) {
     <div class="side-item" data-action="ufs" data-path="/ufs"><span class="icon icon-dir"></span>UFS 虚拟网盘</div>
     <div class="side-item" data-action="layout" data-path=""><span class="icon icon-dir"></span>分层落点（盘上结构）</div>
     <div class="side-item" data-action="tier-config" data-path=""><span class="icon icon-dir"></span>分层配置（规则与层位）</div>
-    <div class="side-item" data-action="host-disks" data-path=""><span class="icon icon-dir"></span>主机磁盘管理（盘 / 卷 / 别名）</div>
-    <div class="side-item" data-action="hd-disks" data-path=""><span class="icon icon-dir"></span>磁盘（按盘看卷）</div>`;
+    <div class="side-item" data-action="host-disks" data-path=""><span class="icon icon-dir"></span>主机磁盘（盘 / 卷 / 别名 / 写回）</div>`;
   const taggedCount = tagEntries(getAnnotationStore()?.snapshot() || { tags: {}, paths: {} }).length;
   const tagSidebar = `<div class="side-title side-sub">标签</div><div class="side-item" data-action="tags-view"><span class="icon icon-dir"></span>标签视图${taggedCount ? ` <span class="anno-count">${taggedCount}</span>` : ''}</div>`;
   sidebar.innerHTML = `<div class="side-title">${esc(sidebarRoot)}</div>${localSidebar}${networkSidebar}${hdSidebar}${tagSidebar}`;
@@ -5966,7 +5953,7 @@ async function openUfsBundleFor(target) {
 }
 
 // 由 tier-dashboard 接管 stage 的那几页：它们进来时自己设 pageMode，不用外面清。
-const TIER_PAGE_KINDS = new Set(['tier', 'retire', 'tier-config', 'layout', 'host-disks', 'hd-disks']);
+const TIER_PAGE_KINDS = new Set(['tier', 'retire', 'tier-config', 'layout', 'host-disks']);
 
 async function render(target) {
   const seq = (renderSeq += 1);
@@ -5988,14 +5975,7 @@ async function render(target) {
     else if (target.kind === 'net-index') await renderNetIndexPage(target);
     else if (target.kind === 'tier-config') await renderConfigPage(target);
     else if (target.kind === 'layout') await renderLayoutPage(target);
-    else if (target.kind === 'host-disks') await renderHostDisksPage();
-    else if (target.kind === 'host-panel') {
-      await renderHostDisksPanelPage();
-      // 这页不归 tier-dashboard 管，侧栏得自己铺：不铺就只剩「书签」那一块。
-      const sb = $('sidebar');
-      if (sb) sb.innerHTML = hostDisksPanelSidebarHtml();
-    }
-    else if (target.kind === 'hd-disks') await renderDisksPage();
+    else if (target.kind === 'host-disks') await renderHostDisksPage({ tab: target.tab || '' });
     else if (target.kind === 'hd') await renderHostDisks(target);
     else if (target.kind === 'dir') await renderDir(target.path, seq);
     else if (target.kind === 'zip') renderZip(target);
@@ -6422,10 +6402,6 @@ document.addEventListener('click', async (event) => {
   }
   if (action === 'host-disks') {
     navigate({ kind: 'host-disks' });
-    return;
-  }
-  if (action === 'hd-disks') {
-    navigate({ kind: 'hd-disks' });
     return;
   }
   if (action === 'ufs') {
@@ -7258,9 +7234,9 @@ const driveCache = initDriveCache({ api, status });
 initManifestVolumeImport({ api, status });
 initHostDisksPanel({ status });
 // 顶栏「主机磁盘」进的是独立页（原弹窗）；入口路由归 app，面板模块自己不再绑这个按钮。
-$('hostDiskBtn')?.addEventListener('click', () => navigate({ kind: 'host-panel' }));
+$('hostDiskBtn')?.addEventListener('click', () => navigate({ kind: 'host-disks', tab: 'identity' }));
 // 主机磁盘管理页顶部「打开完整面板」走事件，避免面板模块反向依赖路由。
-window.addEventListener('zb:open-host-panel', () => navigate({ kind: 'host-panel' }));
+window.addEventListener('zb:open-host-panel', () => navigate({ kind: 'host-disks', tab: 'identity' }));
 
 // 预热本机卷身份：/api/hostinfo 要跑 PowerShell + 逐个盘 vol，先取一次，打开「此电脑」时卷 ID 直接就有。
 void localHostInfoFor().then(() => {

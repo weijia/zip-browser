@@ -917,10 +917,15 @@ button.sel-pill:hover { filter: brightness(.92); }
 .mv-existing { font-size: 11px; color: #0f6e56; background: #eef8f4; border-radius: 4px; padding: 1px 6px; }
 .mv-item-meta { font-size: 11px; color: var(--text-2); }
 .hd-card { width: min(760px, 96vw); max-height: 90vh; display: flex; flex-direction: column; overflow: hidden; }
-/* 「主机磁盘」现在是独立页（kind:host-panel）：组件还是这套 .hd-*，只把弹窗的定宽/最大高放开，
-   滚动交给页内的 .hd-scroll（stage.list-mode 已经是 flex 列，.hd-page 撑满即可）。 */
+/* 「主机磁盘」是一页四档（overview / disks / identity / telemetry）：组件还是这套 .hd-*，
+   只把弹窗的定宽/最大高放开，滚动交给页内的 .hd-scroll（stage.list-mode 已经是 flex 列，
+   .hd-page 撑满即可）。identity / telemetry 两档的 DOM 挂在 .stage > .hd-panel-host 里，
+   隔了一层，所以同样的放开规则要跟着挂到那层下面。 */
 .stage > .hd-page { flex: 1 1 auto; min-height: 0; width: auto; max-width: none; max-height: none; background: transparent; border: 0; border-radius: 0; padding: 0; }
 .stage > .hd-page .hd-scroll { max-height: none; }
+.stage > .hd-panel-host { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.stage > .hd-panel-host > .hd-page { flex: 1 1 auto; min-height: 0; width: auto; max-width: none; max-height: none; background: transparent; border: 0; border-radius: 0; padding: 0; }
+.stage > .hd-panel-host > .hd-page .hd-scroll { max-height: none; }
 .hd-scroll { flex: 1 1 auto; min-height: 0; max-height: 62vh; overflow-y: auto; overscroll-behavior: contain; padding-right: 6px; scrollbar-width: thin; scrollbar-color: #94a3b8 var(--bg-soft); }
 .hd-scroll::-webkit-scrollbar, .hd-virtual-scroll::-webkit-scrollbar { width: 10px; }
 .hd-scroll::-webkit-scrollbar-track, .hd-virtual-scroll::-webkit-scrollbar-track { background: var(--bg-soft); border-radius: 99px; }

@@ -1821,8 +1821,8 @@ function tierEditorHtml(view) {
     （<code>net:&lt;dir&gt;</code>，例如 WebDAV 的 <code>net:WebDav-2</code>）。每块右边写「已挂 / 挂上 / 不可选」，
     剩余可用按 <b>≥50%</b> 绿、<b>20–50%</b> 黄、<b>&lt;20%</b> 红标出来，点一下即存。</p>
     <p class="tier-note">名字、盘符、还剩多少都来自数据组里那份主机磁盘记录：
-    <button type="button" class="tv-mini" data-action="tier-open-host-disks" title="一页看完所有主机、盘、卷与别名（只读）">主机磁盘管理</button>
-    <span class="tier-hint-inline">那一页只读；识别 SN、改别名、写回还在完整面板里。</span></p>
+    <button type="button" class="tv-mini" data-action="tier-open-host-disks" title="主机磁盘：概览 / 盘与卷 / 识别与映射 / 遥测与写回 四档一页">主机磁盘</button>
+    <span class="tier-hint-inline">那一页四档：概览 / 盘与卷只看，识别 SN、改别名、写回在同页的「识别与映射 / 遥测与写回」。</span></p>
     ${filterBar}
     <div class="tier-layers">${layers}</div>
     ${empty}
@@ -2106,7 +2106,7 @@ export function renderConfigHtml(view) {
       <span class="tier-tools-sub">${esc(view.missingConfig ? (view.connected ? '缺配置' : '未连接') : `读到 ${when(view.generatedAt)}`)}</span>
       <button type="button" class="tv-mini" data-action="tier-config-refresh">重读配置</button>
       <!-- 缺配置 / 组没连上时整块层位设置是空态，入口不能跟着消失，所以工具条上再挂一个。 -->
-      <button type="button" class="tv-mini" data-action="tier-open-host-disks" title="盘 / 卷 / 别名 / 网盘一页看完，不依赖数据组">主机磁盘管理</button>
+      <button type="button" class="tv-mini" data-action="tier-open-host-disks" title="盘 / 卷 / 别名 / 网盘一页看完，不依赖数据组">主机磁盘</button>
     </div>
     <div class="stage-scroll tier-scroll">
       ${configSyncHtml(view)}

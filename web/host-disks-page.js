@@ -1,7 +1,7 @@
-// 主机磁盘管理页：把数据组记录下来的「主机 → 磁盘 → 卷 / 分区」摊平成一页看，
+// 「主机磁盘」页（路由 kind:'host-disks'）：概览把数据组记录的「主机 → 磁盘 → 卷 / 分区」摊平成一页看，
 // 再加上登记过的网盘（它们没有本地盘符，是另一本账：drive-registry）。
 //
-// 这一页只读：识别盘、改别名、写回数据组仍然在原来的完整面板里做（地址栏里那个弹窗），
+// 概览 / 盘与卷两档只读；识别盘、改别名、写回数据组在同页的「识别与映射 / 遥测与写回」两档，
 // 网盘信息在「网盘信息登记」弹窗里改；这边负责「一眼看清有哪些存储、还剩多少」。
 // 纯函数，不做 IO、不碰 DOM，这样 Node 里能直接单测（IO 在 tier-dashboard 里）。
 
@@ -1569,10 +1569,10 @@ function hostsSpec(view) {
       title: '没有读到主机磁盘记录',
       hint: '',
       body: `<p class="tier-note">${esc(view.error)}</p>
-        <p class="tier-note">先在完整面板里读一次并写回数据同步组，再回到这里。
+        <p class="tier-note">先在「识别与映射 → 本机遥测」里读一次并写回数据同步组，再回到这里。
         另外：这一页要连上数据组才能读到别的主机，没连上时读的是本机缓存。
         网盘登记是另一本账，下面的网盘清单不受这份记录影响。</p>
-        <p class="tier-note"><button type="button" class="tv-mini" data-action="hd-open-panel">打开完整面板</button>
+        <p class="tier-note"><button type="button" class="tv-mini" data-action="hd-page-tab" data-tab="identity">识别与映射</button>
         <button type="button" class="tv-mini" data-action="hd-page-refresh">重新读取</button></p>`,
     };
   }
@@ -1580,7 +1580,7 @@ function hostsSpec(view) {
     return {
       title: '主机',
       hint: '',
-      body: `<p class="tier-note">记录里还没有主机。打开完整面板跑一次「重新读取」并写回，
+      body: `<p class="tier-note">记录里还没有主机。去「识别与映射」跑一次「重新读取」并写回，
         或者在本机插入一块盘后回到这里刷新。</p>`,
     };
   }
@@ -1879,7 +1879,7 @@ export function diskBoardModel(view, { localOnly = false, offlineOnly = false } 
   return { cards: cards2, allCards: cards, unassigned, totals };
 }
 
-function disksToolsHtml(view, board, { mode, localOnly, offlineOnly }) {
+function disksToolsHtml(view, board, { mode, localOnly, offlineOnly, embedded = false }) {
   const total = board.totals;
   const bits = [`${total.disks} 块`];
   if (total.local) bits.push(`本机 ${total.local}`);
@@ -1890,14 +1890,21 @@ function disksToolsHtml(view, board, { mode, localOnly, offlineOnly }) {
     : (view?.error || '没有读到主机磁盘文档');
   const viewBtn = (value, text) => `<button type="button" class="tv-mini${mode === value ? ' on' : ''}" data-action="hd-disks-view" data-mode="${value}" aria-pressed="${mode === value ? 'true' : 'false'}">${text}</button>`;
   const filterBtn = (value, text, active) => `<button type="button" class="tv-mini${active ? ' on' : ''}" data-action="hd-disks-filter" data-filter="${value}" aria-pressed="${active ? 'true' : 'false'}">${text}</button>`;
-  return `<div class="stage-tools tier-tools">
-      <span class="tier-tools-title">磁盘</span>
-      <span class="tier-tools-sub">${esc(sub)}</span>
+  // 并进「主机磁盘」页之后，这一层只是页内一个 tab：标题与「重新读取」都由页外壳统一给。
+  const head = embedded
+    ? `<span class="tier-tools-sub">${esc(sub)}</span>`
+    : `<span class="tier-tools-title">磁盘</span>
+      <span class="tier-tools-sub">${esc(sub)}</span>`;
+  const refresh = embedded
+    ? ''
+    : `<button type="button" class="tv-mini" data-action="hd-page-refresh" title="重新读设备上报与数据组文档">重新读取</button>`;
+  return `<div class="stage-tools tier-tools${embedded ? ' hd-subtools' : ''}">
+      ${head}
       <span class="hdb-switch" role="group" aria-label="视图">${viewBtn('band', '盘带')}${viewBtn('list', '列表')}</span>
       ${filterBtn('local', '只看本机', localOnly)}
       ${filterBtn('offline', '只看离线', offlineOnly)}
-      <button type="button" class="tv-mini" data-action="hd-page-refresh" title="重新读设备上报与数据组文档">重新读取</button>
-      <button type="button" class="tv-mini" data-action="hd-open-panel" title="打开原来的管理面板：识别 SN、改别名、写回数据组">完整面板</button>
+      ${refresh}
+      <button type="button" class="tv-mini" data-action="hd-page-tab" data-tab="identity" title="识别 SN、改别名、写回数据组">识别与映射</button>
     </div>`;
 }
 
@@ -1921,7 +1928,7 @@ function diskUnassignedHtml(board) {
       <div class="hdb-unassigned-title">没归到具体磁盘的卷（${board.unassigned.length}）</div>
       <div class="hdb-chips">${chips}</div>
       <p class="tier-note">这些卷在记录里有，但没挂到任何一块盘上（盘没上报、卷是新插的，或者还没归盘）。
-      它们不进任何盘卡：要归盘，去「主机磁盘管理 → 所有存储」那行上「指定磁盘」。</p>
+      它们不进任何盘卡：要归盘，去「概览 → 所有存储」那行上「指定磁盘」。</p>
     </div>`;
 }
 
@@ -1931,16 +1938,16 @@ function diskUnassignedHtml(board) {
  * 两种画法同一份事实：盘带（一块盘一张卡，卷按容量分段）与列表（一行一块盘）。
  * 标签 / 笔记 / 别名 / 离线 / 手建都在卡上，跟其它存储共用 storage-meta 那一本账。
  */
-export function renderDisksPageHtml(view, { mode = 'band', localOnly = false, offlineOnly = false } = {}) {
+export function renderDisksPageHtml(view, { mode = 'band', localOnly = false, offlineOnly = false, embedded = false } = {}) {
   const board = diskBoardModel(view, { localOnly, offlineOnly });
-  const tools = disksToolsHtml(view, board, { mode, localOnly, offlineOnly });
+  const tools = disksToolsHtml(view, board, { mode, localOnly, offlineOnly, embedded });
   const hasDisks = board.allCards.length > 0;
   let body = '';
   if (!hasDisks) {
     body = `<div class="tier-block"><p class="tier-note">${view?.doc
-      ? '记录里还没有物理盘：先在完整面板里读一次本机磁盘，或确认同步组的 RS 凭据能读 <code>ufs-nodes/</code>。'
+      ? '记录里还没有物理盘：先在「识别与映射 → 本机遥测」里上报一次，或确认同步组的 RS 凭据能读 <code>ufs-nodes/</code>。'
       : esc(view?.error || '没有读到主机磁盘文档')}</p>
-      <p class="tier-note"><button type="button" class="tv-mini" data-action="hd-open-panel">打开完整面板</button></p></div>`;
+      <p class="tier-note"><button type="button" class="tv-mini" data-action="hd-page-tab" data-tab="telemetry">去上报遥测</button></p></div>`;
   } else if (!board.cards.length) {
     body = `<div class="tier-block"><p class="tier-note">当前筛选条件下没有盘：${localOnly ? '「只看本机」' : ''}${localOnly && offlineOnly ? ' 与 ' : ''}${offlineOnly ? '「只看离线」' : ''} 把它们都挡掉了，关掉其中一个再看。</p></div>`;
   } else if (mode === 'list') {
@@ -1952,8 +1959,10 @@ export function renderDisksPageHtml(view, { mode = 'band', localOnly = false, of
   }
   const foot = `<p class="tier-note">一块盘一个身份（SN）：盘符 <code>C:</code> / <code>Z:</code> 只是卷的挂载名，换台机器、换个盘符都不影响这块盘。
     盘带上每一段就是一个卷 / 分区，宽度按这块盘上已知卷的容量占比，点段进卷页；记录里没有卷的那部分容量不画成段，也不当成可用空间。
-    标签与笔记存在数据组的 <code>host-disks/storage-meta.json</code>；卷 / 分区的别名在完整面板里改，改完这里刷新就能看到。</p>`;
-  return `${tools}<div class="stage-scroll tier-scroll">${body}${diskUnassignedHtml(board)}${foot}</div>`;
+    标签与笔记存在数据组的 <code>host-disks/storage-meta.json</code>；卷 / 分区的别名在「识别与映射」里改，改完这里刷新就能看到。</p>`;
+  const inner = `${body}${diskUnassignedHtml(board)}${foot}`;
+  // 嵌进「主机磁盘」页时由页外壳提供唯一的滚动容器，这里不再套一层 stage-scroll。
+  return embedded ? `${tools}${inner}` : `${tools}<div class="stage-scroll tier-scroll">${inner}</div>`;
 }
 
 /** 磁盘页的侧栏：报盘 / 卷 / 容量的合计，以及在这台机器上没归盘的卷数。 */
@@ -1965,7 +1974,7 @@ export function disksPageSidebar(board) {
     <div class="side-empty">${esc(total.sizeBytes ? `剩 ${formatBytes(total.freeBytes)} / ${formatBytes(total.sizeBytes)}` : '容量没读到')}</div>
     ${total.local ? `<div class="side-empty">本机 ${total.local} 块</div>` : ''}
     <div class="side-empty">${esc(unassigned ? `${unassigned} 个卷没归到盘` : '卷都归到了盘')}</div>
-    <div class="side-item" data-action="host-disks"><span class="icon icon-dir"></span>主机磁盘管理（概览）</div>
+    <div class="side-item" data-action="host-disks"><span class="icon icon-dir"></span>主机磁盘（概览）</div>
     <div class="side-item" data-action="layout"><span class="icon icon-dir"></span>分层落点</div>`;
 }
 
@@ -2041,7 +2050,7 @@ function storagesSpec(view) {
     return {
       title: '所有存储',
       hint: '0 个',
-      body: '<p class="tier-note">记录里没有任何卷，也还没登记网盘。先在完整面板里读一次本机磁盘，或去「网盘信息」登记一个网盘。</p>',
+      body: '<p class="tier-note">记录里没有任何卷，也还没登记网盘。先在「识别与映射 → 本机遥测」里读一次本机磁盘，或去「网盘信息」登记一个网盘。</p>',
     };
   }
   const counts = {
@@ -2127,7 +2136,7 @@ function storagesSpec(view) {
   }).join('')}</div>
     <p class="tier-note" data-hd-store-empty hidden>没有匹配的存储：换个名字，或者把标签调回「全部标签」。</p>
     <p class="tier-note">卷与网盘在同一张清单里：网盘没有盘符、容量靠手填，所以「剩多少」能算才算，算不出来写「?」。
-    点任意一行展开详情：数据来源、上报时间与记录里的全部字段；改名入口在下面的块与完整面板。
+    点任意一行展开详情：数据来源、上报时间与记录里的全部字段；改名入口在下面的块与「识别与映射」两档。
     没有对应磁盘的卷可以在行上「指定磁盘」：归到已有盘，或者磁盘列表里没有记录时手建一块；
     指定写数据组的 <code>${esc(VOLUME_DISK_MAP_PATH)}</code>，不改遥测，重新归并也不会被冲掉。
     标签与笔记存在数据组的 <code>host-disks/storage-meta.json</code>。</p>
@@ -2146,7 +2155,7 @@ function aliasSpec(view) {
     return {
       title: '卷别名 / 分区别名',
       hint: '',
-      body: `<p class="tier-note">还没有起过别名。别名在完整面板里改（卷别名、分区别名两块）；
+      body: `<p class="tier-note">还没有起过别名。别名在「识别与映射」里改（卷别名、分区别名两块）；
         改完这里会跟着变，层位设置里的存储名字也会跟着变。</p>`,
     };
   }
@@ -2178,7 +2187,7 @@ function treeSpec(view) {
     hint: live ? '树读数据组文档；实时归并只覆盖这一页' : '主机 → 盘 → 卷 → 目录',
     body: `<p class="tier-note">上面是账，这里是分层点：从主机点进盘、卷，再看卷里的目录结构与文件列表——
       只读，不碰本机磁盘。${hosts ? `现在是 ${hosts} 台主机 / ${disks} 块盘。` : '记录没读到，树里也只有网盘那部分能看。'}
-      ${live ? '目录树仍按数据组里的 <code>host-disks.v2.json</code> 走，不跟着这一页的实时归并变；要树也看到新盘，得在完整面板写回一次。' : ''}</p>
+      ${live ? '目录树仍按数据组里的 <code>host-disks.v2.json</code> 走，不跟着这一页的实时归并变；要树也看到新盘，得在「遥测与写回」里写回一次。' : ''}</p>
       <button type="button" class="tv-mini" data-action="hd-open-tree" title="按数据组里的 host-disks 文档逐层浏览（只读）">打开目录树（只读）</button>`,
   };
 }
@@ -2230,7 +2239,7 @@ function notesSpec(view) {
         读不到才退到数据组里的 <code>${esc(view.path)}</code>。</p>`
       : `<p class="tier-note">文件位置 <code>${esc(view.path)}</code>，属于数据同步组里的 host-disks 文档；
         这一页只读，不写盘。</p>`}
-      <p class="tier-note">要改东西（识别 SN 映射、卷别名、分区别名、写回组）点顶部<b>打开完整面板</b>——
+      <p class="tier-note">要改东西（识别 SN 映射、卷别名、分区别名、写回组）点顶部 <b>识别与映射 / 遥测与写回</b> 两档——
       那是独立的一页（顶栏「主机磁盘」同一页），改完写回，这一页刷新就能看到。</p>
       ${notes.map((note) => `<p class="tier-note tier-warn">${esc(note)}</p>`).join('')}`,
   };
@@ -2271,7 +2280,7 @@ export function hostDisksPageSidebar(view) {
       <div class="side-empty">没读到主机磁盘记录</div>
       <div class="side-empty">${esc(view.error)}</div>
       <div class="side-empty">${esc(netLine)}</div>
-      <div class="side-empty">先在完整面板里读一次并写回，再刷新这一页</div>
+      <div class="side-empty">先在「识别与映射」里读一次并写回，再刷新这一页</div>
       <div class="side-item" data-action="tier-config"><span class="icon icon-dir"></span>分层配置（用这份清单）</div>
       <div class="side-item" data-action="layout"><span class="icon icon-dir"></span>分层落点</div>`;
   }
@@ -2286,27 +2295,53 @@ export function hostDisksPageSidebar(view) {
     <div class="side-empty">${esc(netLine)}</div>
     <div class="side-empty">${esc(stats.orphans ? `${stats.orphans} 个卷未归属主机` : '所有卷都归到了主机')}</div>
     <div class="side-empty">${esc(view.at ? `${fromText} · ${when(view.at)}` : fromText)}</div>
-    <div class="side-empty">只读；改别名与写回在完整面板</div>
+    <div class="side-empty">只读；改别名与写回在本页「识别与映射」</div>
     <div class="side-item" data-action="tier-config"><span class="icon icon-dir"></span>分层配置（用这份清单）</div>
     <div class="side-item" data-action="layout"><span class="icon icon-dir"></span>分层落点</div>`;
 }
 
-export function renderHostDisksPageHtml(view) {
+/** 「主机磁盘」一页的四个 tab：浏览两档 + 改数据两档。顺序就是使用顺序。 */
+export const HOST_DISKS_PAGE_TABS = [
+  { id: 'overview', label: '概览', title: '所有主机 / 盘 / 卷，一页看完（只读）' },
+  { id: 'disks', label: '盘与卷', title: '一块盘一张卡，盘上每个卷按容量画成一段' },
+  { id: 'identity', label: '识别与映射', title: '磁盘 SN、SN → 卷映射、主机 / 磁盘标识归并' },
+  { id: 'telemetry', label: '遥测与写回', title: '上报本机遥测、写回同步组数据组' },
+];
+
+export function hostDisksPageTabsHtml(tab) {
+  return `<div class="hd-tabs hd-page-tabs" role="tablist">
+    ${HOST_DISKS_PAGE_TABS.map((item) => `<button type="button" class="hd-tab${item.id === tab ? ' active' : ''}" data-action="hd-page-tab" data-tab="${item.id}" role="tab" aria-selected="${item.id === tab ? 'true' : 'false'}" title="${esc(item.title)}">${item.label}</button>`).join('')}
+  </div>`;
+}
+
+/**
+ * 「主机磁盘」一页的整页 HTML（路由 kind:'host-disks'）。
+ *
+ * 四个 tab 共用同一次读取出来的 view；只有当前 tab 的内容铺出来，
+ * 「识别与映射 / 遥测与写回」两块是懒挂载的空容器（#hdPanelHost），由 tier-dashboard
+ * 第一次切过去时才让 host-disks-panel.js 挂 DOM——避免一进页就建两套只改数据的表单。
+ */
+export function renderHostDisksPageHtml(view, { tab = 'overview', disks = {} } = {}) {
   const blocks = hostDisksPageBlocks(view);
   const subBits = [];
   if (view.doc) subBits.push(`读到 ${when(view.at)}`);
   else subBits.push('记录没读到');
   if (view.netdrives?.length) subBits.push(`网盘 ${view.netdrives.length} 个`);
   const tools = `<div class="stage-tools tier-tools">
-      <span class="tier-tools-title">主机磁盘管理</span>
+      <span class="tier-tools-title">主机磁盘</span>
       <span class="tier-tools-sub">${esc(subBits.join(' · '))}</span>
-      <button type="button" class="tv-mini" data-action="hd-open-disks" title="磁盘这一层已经独立成页：一块盘一张卡，盘上每个卷按容量画成一段">磁盘（按盘看卷）</button>
-      <button type="button" class="tv-mini" data-action="hd-page-refresh" title="重新读数据组里的 host-disks 文档与网盘登记">重新读取</button>
-      <button type="button" class="tv-mini" data-action="hd-open-panel" title="打开原来的管理面板：识别 SN、改别名、写回数据组">打开完整面板</button>
+      <button type="button" class="tv-mini" data-action="hd-page-refresh" title="重新读设备上报与数据组文档">重新读取</button>
     </div>`;
-  return `${tools}<div class="stage-scroll tier-scroll">
-      ${HOST_DISKS_PAGE_BLOCKS.map((name) => blocks[name] || '').join('')}
-    </div>`;
+  const overview = tab === 'overview'
+    ? `<div class="stage-scroll tier-scroll">${HOST_DISKS_PAGE_BLOCKS.map((name) => blocks[name] || '').join('')}</div>`
+    : '';
+  const disksBody = tab === 'disks'
+    ? `<div class="stage-scroll tier-scroll">${renderDisksPageHtml(view, { ...disks, embedded: true })}</div>`
+    : '';
+  const panelBody = tab === 'identity' || tab === 'telemetry'
+    ? `<div id="hdPanelHost" class="hd-panel-host"></div>`
+    : '';
+  return `${tools}${hostDisksPageTabsHtml(tab)}${overview}${disksBody}${panelBody}`;
 }
 
 

@@ -11,9 +11,9 @@ import {
   hostLabelIndex, localMountsFromRegistry,
 } from './device-registry-store.js';
 import { autoRegisterLocalIdentity } from './device-autoregister.js';
-import { invalidateHostDisksDoc, readHostDisksFrom, readHideNoDisk, writeHideNoDisk, HOST_DISKS_V2_PATH, HOST_DISKS_MIRROR_PATH, attachVolumeAliases } from './host-disks-browser.js';
+import { invalidateHostDisksDoc, readHostDisksFrom, HOST_DISKS_V2_PATH, HOST_DISKS_MIRROR_PATH, attachVolumeAliases } from './host-disks-browser.js';
 // 面板正文的 DOM 模板：独立页（kind:'host-panel'），不再是 index.html 里的弹窗。
-import { hostDisksPanelPageHtml } from './host-disks-panel-view.js';
+import { hostDisksPanelBodyHtml } from './host-disks-panel-view.js';
 
 const $ = (id) => document.getElementById(id);
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({
@@ -46,13 +46,6 @@ const registry = createDeviceRegistryStore({
     if (group && typeof group.flush === 'function') await group.flush();
   },
 });
-
-/** 「隐藏无磁盘的主机」开关，与虚拟挂载点共用同一份设置（见 host-disks-browser.js）。 */
-let hideNoDiskHosts = readHideNoDisk();
-function setHideNoDisk(on) {
-  hideNoDiskHosts = !!on;
-  writeHideNoDisk(hideNoDiskHosts);
-}
 
 function setStatus(text, ok = null) {
   const el = $('hdStatus');
@@ -141,7 +134,8 @@ function rowCard(r) {
   </details>`;
 }
 
-function renderVolumes() {
+// 只画「设备身份注册表候选」这一块：卷 / 主机列表已经归「概览」了，这里不再重复一遍。
+function renderCandidates() {
   const list = $('hdList');
   const cand = $('hdCandidates');
   const summary = $('hdCandSummary');
@@ -194,81 +188,6 @@ function orphanCard(r) {
     <summary class="hd-item-title"><code>${esc(r.volumeId)}</code>${r.drive ? ` · <span class="mv-drive">${esc(r.drive)}</span>` : ''} ${MATCH_BADGE[r.matchBy] || MATCH_BADGE.unmatched}</summary>
     <div class="hd-item-meta">清单卷（其来源主机未在遥测中解析出来）${r.sourceHost ? ` · 来源 ${esc(r.sourceHost)}` : ''}${r.fileCount != null ? ` · 文件 ${esc(r.fileCount)}` : ''}</div>
   </details>`;
-}
-
-function renderHosts() {
-  const el = $('hdHostList');
-  if (!el) return;
-  const diag = diagnosticHtml();
-  if (!currentTree) { el.innerHTML = diag; return; }
-  if (!currentTree.hosts.length && !currentTree.orphans.length) {
-    el.innerHTML = `${diag}<div class="dc-empty">遥测主机 0 台，清单卷 0 个。</div>`;
-    return;
-  }
-  // 「隐藏无磁盘的主机」只影响本视图渲染，不改变归并结果与写回内容。
-  const allHosts = currentTree.hosts;
-  const visibleHosts = hideNoDiskHosts ? allHosts.filter((h) => (h.disks || []).length) : allHosts;
-  const hiddenCount = allHosts.length - visibleHosts.length;
-  syncHideNoDiskUi(hiddenCount);
-  if (!visibleHosts.length && !currentTree.orphans.length) {
-    el.innerHTML = `${diag}<div class="dc-empty">${allHosts.length} 台主机都没有磁盘（已按筛选隐藏）。取消勾选可查看。</div>`;
-    return;
-  }
-  const hostHtml = visibleHosts.map((h) => {
-    const label = h.hostname || h.deviceName || h.hostId;
-    const disks = h.disks.map((d) => {
-      const vols = d.volumes.map(rowCard).join('');
-      const ids = [d.diskId && d.diskId !== d.serial ? `标识 ${d.diskId}` : null,
-        d.diskUuid ? `UUID ${d.diskUuid}` : null,
-        (d.aliasIds || []).filter((a) => a !== d.serial && a !== d.diskUuid && a !== d.diskId).length
-          ? `别名 ${d.aliasIds.filter((a) => a !== d.serial && a !== d.diskUuid && a !== d.diskId).join('/')}` : null]
-        .filter(Boolean).map(esc).join(' · ');
-      const smart = [d.model, d.deviceId, ids || null, d.health ? `SMART ${d.health}` : null,
-        d.temperature != null ? `${d.temperature}°C` : null].filter(Boolean).map(esc).join(' · ');
-      const logical = (d.logicalDisks || []).map((l) => {
-        const parts = [l.deviceId, l.volumeName, l.fileSystem,
-          l.sizeGB != null ? `容量 ${l.sizeGB} GB` : null,
-          l.freeSpaceGB != null ? `剩余 ${l.freeSpaceGB} GB` : null,
-          l.usagePercent != null ? `已用 ${l.usagePercent}%` : null].filter(Boolean).map(esc).join(' · ');
-        return `<div class="hd-unassigned">${parts}</div>`;
-      }).join('');
-      const diskKey = foldKey('disk', `${h.hostId}:${d.serial}`);
-      return `<details class="hd-disk hd-fold" ${foldAttrs(diskKey)}>
-        <summary class="hd-disk-title">磁盘 <code>${esc(d.serial)}</code> <span class="hd-disk-smart">${smart}</span></summary>
-        ${logical}
-        <div class="hd-disk-vols">${vols || '<div class="hd-unassigned">未关联到清单卷（可在「SN映射」里建立关联）</div>'}</div>
-      </details>`;
-    }).join('');
-    const unassigned = h.unassigned.length
-      ? `<details class="hd-disk hd-fold" ${foldAttrs(foldKey('disk', `${h.hostId}:unassigned`))}>
-          <summary class="hd-disk-title">未归属到磁盘的卷（${h.unassigned.length}）</summary>
-          <div class="hd-disk-vols">${h.unassigned.map(rowCard).join('')}</div>
-        </details>`
-      : '';
-    const online = h.online == null ? '' : ` <span class="hd-match ${h.online ? 'hd-match-ok' : 'hd-match-none'}">${h.online ? '在线' : '离线（无心跳）'}</span>`;
-    const localMark = h.local ? ' <span class="hd-match hd-match-ok">本机</span>' : '';
-    const hostKey = foldKey('host', h.hostId);
-    return `<details class="hd-host hd-fold" ${foldAttrs(hostKey)}>
-      <summary class="hd-host-title">${esc(label)}${h.deviceUuid ? ` <span class="hd-host-uuid">${esc(h.deviceUuid)}</span>` : ''}${online}${localMark}</summary>
-      ${disks || '<div class="dc-empty">该主机无遥测磁盘</div>'}
-      ${unassigned}
-    </details>`;
-  }).join('');
-  const orphanHtml = currentTree.orphans.length
-    ? `<details class="hd-host hd-fold" ${foldAttrs('orphan')}><summary class="hd-host-title">未关联遥测的卷（${currentTree.orphans.length}）</summary>${currentTree.orphans.map(orphanCard).join('')}</details>`
-    : '';
-  const hostCount = `<div class="hd-unassigned">遥测主机 ${allHosts.length} 台 · 未关联卷 ${currentTree.orphans.length} 个${hiddenCount ? ` · 已隐藏无磁盘主机 ${hiddenCount} 台` : ''}</div>`;
-  el.innerHTML = hostCount + diag + hostHtml + orphanHtml;
-}
-
-/** 让勾选框与提示文字跟当前渲染状态一致（切换/重读后都同步）。 */
-function syncHideNoDiskUi(hiddenCount = 0) {
-  const box = $('hdHideNoDisk');
-  if (box) box.checked = hideNoDiskHosts;
-  const hint = $('hdHideNoDiskHint');
-  if (hint) hint.textContent = hideNoDiskHosts
-    ? `（已隐藏 ${hiddenCount} 台）`
-    : '';
 }
 
 function renderMappings() {
@@ -713,8 +632,7 @@ function renderLocalVolumes() {
 function render() {
   renderStats();
   renderLocalVolumes();
-  renderVolumes();
-  renderHosts();
+  renderCandidates();
   renderDiskSerials();
   renderMappings();
   renderHostAliases();
@@ -725,7 +643,7 @@ function render() {
 function setView(view) {
   currentView = view;
   const views = {
-    volumes: 'Volumes', hosts: 'Hosts', diskserials: 'DiskSerials', mappings: 'Mappings',
+    diskserials: 'DiskSerials', mappings: 'Mappings',
     hostaliases: 'HostAliases', diskaliases: 'DiskAliases', telemetry: 'Telemetry',
   };
   for (const [v, suffix] of Object.entries(views)) {
@@ -1304,18 +1222,15 @@ function toggleFoldAll(btn) {
 }
 
 /**
- * 进页面时的一次性准备：清掉上一次的归并结果，视图回到「按卷」，再读本机身份并重新拉数据。
- * 等价于以前弹窗打开时做的那些动作，只是不再有 show/hide 容器。
+ * 第一次挂载时的一次性准备：清掉上一次的归并结果，视图落在「磁盘 SN」，再读本机身份并重新拉数据。
+ * 浏览（主机 / 盘 / 卷）已经归「概览」了，这里默认就停在会改数据的第一屏。
  */
 function enter() {
   currentMerge = null;
   currentDoc = null;
   currentTree = null;
-  // 虚拟挂载点页面里也可能切换过这个开关，进页面时按同一份设置刷新。
-  hideNoDiskHosts = readHideNoDisk();
-  setView('volumes');
+  setView('diskserials');
   render();
-  syncHideNoDiskUi();
   const foldBtn = $('hdFoldAll');
   if (foldBtn) foldBtn.textContent = collapsedKeys.size ? '全部展开' : '全部折叠';
   setError('');
@@ -1325,28 +1240,25 @@ function enter() {
 }
 
 /**
- * 从别的页面把面板叫起来（主机磁盘管理页顶部那个「打开完整面板」）。
+ * 「主机磁盘」页里的「识别与映射 / 遥测与写回」两个 tab 共用这块 DOM。
  *
- * 面板已经是独立页，路由归 app.js 管，这里不自己改 hash（会和路由互相打架）：
- * 抛一个事件出去，由 app.js 转到 kind:'host-panel'。
+ * 以前它是整页（kind:'host-panel'），并进主机磁盘页后由 tier-dashboard 挂到 #hdPanelHost：
+ *   进 tab 时才建 DOM（懒），建好后两个 tab 只切 hdView* 的 hidden，不重建，避免重复 id。
+ * 模板每次挂载都是全新 DOM，旧监听跟着旧节点一起没了，所以必须重新 bindEvents()。
  */
-export function openHostDisksPanel() {
-  window.dispatchEvent(new CustomEvent('zb:open-host-panel'));
+export function mountHostDisksPanel(host) {
+  if (!host) return false;
+  host.innerHTML = hostDisksPanelBodyHtml();
+  bindEvents();
+  enter();
   return true;
 }
 
-/**
- * 渲染「主机磁盘」页（路由 kind:'host-panel'）。
- *
- * 模板每次进页都是全新 DOM，旧监听跟着旧节点一起没了，所以必须重新 bindEvents()。
- */
-export function renderHostDisksPanelPage() {
-  const stage = document.getElementById('stage');
-  if (!stage) return false;
-  stage.innerHTML = hostDisksPanelPageHtml();
-  stage.classList.add('list-mode');
-  bindEvents();
-  enter();
+/** 外部（页内 tab）切换面板视图：identity 段落到第一个小 tab，遥测落到本机遥测。 */
+export function showHostDisksPanelView(view) {
+  const next = view === 'telemetry' ? 'telemetry' : 'diskserials';
+  setView(next);
+  render();
   return true;
 }
 
@@ -1404,10 +1316,6 @@ export function initHostDisksPanel({ status } = {}) {
  */
 function bindEvents() {
   $('hdRefresh')?.addEventListener('click', () => void reload({ force: true }));
-  $('hdHideNoDisk')?.addEventListener('change', (e) => {
-    setHideNoDisk(e.target?.checked);
-    renderHosts();
-  });
   $('hdFoldAll')?.addEventListener('click', (e) => toggleFoldAll(e.currentTarget));
   $('hostDiskPage')?.addEventListener('toggle', (e) => {
     const box = e.target;
@@ -1422,9 +1330,9 @@ function bindEvents() {
   $('hdCollectSerial')?.addEventListener('click', () => void collectLocalSerials());
   $('hdMapSerial')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') void addMapping(); });
   $('hdMapVolume')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') void addMapping(); });
-  for (const view of ['volumes', 'hosts', 'diskserials', 'mappings', 'hostaliases', 'diskaliases', 'telemetry']) {
+  for (const view of ['diskserials', 'mappings', 'hostaliases', 'diskaliases', 'telemetry']) {
     const id = {
-      volumes: 'Volumes', hosts: 'Hosts', diskserials: 'DiskSerials', mappings: 'Mappings',
+      diskserials: 'DiskSerials', mappings: 'Mappings',
       hostaliases: 'HostAliases', diskaliases: 'DiskAliases', telemetry: 'Telemetry',
     }[view];
     $(`hdTab${id}`)?.addEventListener('click', () => setView(view));

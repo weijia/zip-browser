@@ -2,6 +2,10 @@
 // 完整目标对象（含 zip 条目列表）放在 history.state，避免 URL 过长。
 const PREFIX = '#!';
 
+// 「主机磁盘」一页的四个 tab（与 host-disks-page.js 的 HOST_DISKS_PAGE_TABS 同口径）。
+// 这里不 import 那一份：location 要在最早期解析 hash，不拉整页视图模块。
+const HOST_DISKS_TABS = ['overview', 'disks', 'identity', 'telemetry'];
+
 function toBase64Url(text) {
   const bytes = new TextEncoder().encode(text);
   let binary = '';
@@ -48,11 +52,15 @@ export function compactTarget(target) {
   // 网盘远端索引：只认登记名（dir），刷新后还要回到同一个网盘。
   if (target.kind === 'net-index') return { k: 'net-index', p: target.dir || '' };
   if (target.kind === 'tier-config') return { k: 'tier-config' };
-  if (target.kind === 'host-disks') return { k: 'host-disks' };
-  // 「主机磁盘」操作页（原弹窗）：可写操作多，单独一页，刷新后仍停在原地。
-  if (target.kind === 'host-panel') return { k: 'host-panel' };
-  // 磁盘独立页（盘带 / 列表是页内视角，不进 hash：刷新后按本机记着的那个画法来）。
-  if (target.kind === 'hd-disks') return { k: 'hd-disks' };
+  if (target.kind === 'host-disks') {
+    // 一页四档：tab 进 hash，刷新 / 前进后退都停在原来那一档。
+    const tab = HOST_DISKS_TABS.includes(target.tab) ? target.tab : 'overview';
+    return tab === 'overview' ? { k: 'host-disks' } : { k: 'host-disks', t: tab };
+  }
+  // 老地址兼容：「主机磁盘」操作页并进了主机磁盘页的「识别与映射」。
+  if (target.kind === 'host-panel') return { k: 'host-disks', t: 'identity' };
+  // 老地址兼容：「磁盘」独立页成了这一页的「盘与卷」。
+  if (target.kind === 'hd-disks') return { k: 'host-disks', t: 'disks' };
   if (target.kind === 'layout') return { k: 'layout', p: '/' };
   if (target.kind === 'ufs-tree') return { k: 'ufs-tree', p: target.path || '' };
   if (target.kind === 'ufs-node') {
@@ -121,9 +129,14 @@ export function localTargetFromCompact(snap) {
     return { kind: 'net-index', dir: snap.p, path: snap.p };
   }
   if (snap.k === 'tier-config') return { kind: 'tier-config' };
-  if (snap.k === 'host-disks') return { kind: 'host-disks' };
-  if (snap.k === 'host-panel') return { kind: 'host-panel' };
-  if (snap.k === 'hd-disks') return { kind: 'hd-disks' };
+  if (snap.k === 'host-disks') {
+    return HOST_DISKS_TABS.includes(snap.t)
+      ? { kind: 'host-disks', tab: snap.t }
+      : { kind: 'host-disks' };
+  }
+  // 老地址：两页并成一页之后，旧 hash 仍要落到对应那一档，不能掉回「此电脑」。
+  if (snap.k === 'host-panel') return { kind: 'host-disks', tab: 'identity' };
+  if (snap.k === 'hd-disks') return { kind: 'host-disks', tab: 'disks' };
   if (snap.k === 'layout') return { kind: 'layout', path: '/' };
   if (snap.k === 'ufs-tree' && typeof snap.p === 'string' && snap.p) {
     return { kind: 'ufs-tree', path: snap.p };
