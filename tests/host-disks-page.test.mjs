@@ -664,6 +664,68 @@ test('归盘表写的主机是 UUID 也要认：优先挂到那台机的盘，�
   assert.equal(view.hosts.find((host) => host.hostname === 'LAPTOP').disks[0].volumes.length, 0, '不挂到先扫到的 LAPTOP 同类盘');
 });
 
+test('同一条卷被两块盘的记录各列一次：盘符对上那块分区，卷 ID 补在分区上，另一块盘不再画', () => {
+  // 2026-12-26 的实例：58D0-CCB4（E:）既出现在 USB 盘 080305BB2200WBCVZR5C 的卷列表里（记录归并），
+  // 又确实是 WD-WCAZAK926835 的 E: 分区（分区没认到卷 ID）。页面上就成了同一卷 ID 挂两块盘。
+  const d = doc();
+  d.volumes.push({ volumeId: '58D0-CCB4', drive: 'E:', telemetry: { hostname: 'LAPTOP', sizeGB: 1179, freeSpaceGB: 0 } });
+  d.hosts[0].disks = [
+    {
+      serial: 'WD-SN',
+      diskId: 'WD-SN',
+      deviceId: '\\\\.\\PHYSICALDRIVE1',
+      logicalDisks: [{ deviceId: 'E:', sizeGB: 1179, freeSpaceGB: 0, online: false }],
+      volumes: [],
+    },
+    {
+      serial: 'USB-SN',
+      diskId: 'USB-SN',
+      deviceId: '\\\\.\\PHYSICALDRIVE2',
+      logicalDisks: [],
+      volumes: ['vol:58D0-CCB4'],
+    },
+  ];
+  d.hosts[0].unassigned = [];
+  const view = hostDisksPageModel({
+    doc: d,
+    hostInfo: hostInfo(),
+    from: 'group',
+    at: 1,
+    diskMap: { 'vol:58D0-CCB4': { serial: 'WD-SN', hostname: 'h1' } },
+  });
+  const hosts = view.hosts.find((host) => host.hostname === 'LAPTOP');
+  const wd = hosts.disks.find((disk) => disk.serial === 'WD-SN');
+  const usb = hosts.disks.find((disk) => disk.serial === 'USB-SN');
+  assert.equal(wd.partitions.length, 1, 'WD 盘只有 E: 一个分区');
+  assert.equal(wd.partitions[0].volumeId, '58D0-CCB4', '分区上补出卷 ID，不再写「清单没扫到」');
+  assert.equal(wd.volumes.length, 0, '不再在 WD 盘上多列一条卷');
+  assert.equal(usb.volumes.length, 0, '另一块盘的那条卷被去掉：一块空间只算一次');
+  const rows = view.storages.filter((row) => lower(row.volumeId) === '58d0-ccb4');
+  assert.equal(rows.length, 1, '所有存储里只有一行');
+  assert.equal(rows[0].disk?.serial, 'WD-SN', '归到盘符真正所在的那块盘');
+});
+
+test('同一个卷 ID 出现在两块盘上时按证据留一处：分区 > 人工归盘 > 记录归并', () => {
+  const d = doc();
+  d.volumes.push({ volumeId: '58D0-CCB4', drive: 'E:', telemetry: { hostname: 'LAPTOP', sizeGB: 1179 } });
+  d.hosts[0].disks = [
+    {
+      serial: 'WD-SN',
+      diskId: 'WD-SN',
+      logicalDisks: [{ deviceId: 'E:', sizeGB: 1179, freeSpaceGB: 0 }],
+      volumes: [],
+    },
+    { serial: 'USB-SN', diskId: 'USB-SN', logicalDisks: [], volumes: ['vol:58D0-CCB4'] },
+  ];
+  d.hosts[0].unassigned = [];
+  const view = hostDisksPageModel({ doc: d, hostInfo: hostInfo(), from: 'group', at: 1 });
+  const hosts = view.hosts.find((host) => host.hostname === 'LAPTOP');
+  const usb = hosts.disks.find((disk) => disk.serial === 'USB-SN');
+  assert.equal(usb.volumes.length, 0, '记录归并那条让位给分区');
+  const ids = view.disks.flatMap((disk) => disk.segments.map((seg) => lower(seg.volumeId)).filter(Boolean));
+  assert.equal(ids.filter((id) => id === '58d0-ccb4').length, 1, '全页只出现一次');
+});
+
 test('盘与卷：卷 ID 空也说清「为什么算在这块盘上」，不把它当没归属', () => {
   // 2026-12-26 的实例：DESKTOP-QAESO0P 的 C:、VIVI-OLD-LAPTOP 的 C: 在盘上，
   // 但 struct 清单里没有同盘符的卷，卷 ID 只能是空的。归盘依据来自遥测的分区映射。

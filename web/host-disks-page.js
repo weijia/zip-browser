@@ -972,6 +972,28 @@ export function hostDisksPageModel({
       diskByVolume.set(lower(id), home);
       continue;
     }
+    // 这张卷的盘符正好落在某块盘的分区上，但分区还没认到卷 ID（清单里同盘符的卷被记到别的盘去了）：
+    // 分区才是那块空间的实体，把卷 ID 补在分区上，不再另起一段。
+    const dk = driveKeyOf(vol.drive);
+    if (dk) {
+      const hostKey = lower(entry?.hostname);
+      const own = hostRows.find((h) => [h.hostname, h.hostId, h.uuid].map(lower).includes(hostKey));
+      const hit = own && own.disks
+        .map((disk) => ({ disk, part: disk.partitions.find((p) => p.driveKey && p.driveKey === dk.replace(':', '')) }))
+        .find((one) => one.part);
+      if (hit) {
+        const part = hit.part;
+        part.volumeId = id;
+        part.alias = part.alias || vol.alias;
+        part.attachShort = '遥测分区映射 + 人工归盘';
+        part.attachReason = `${part.attachReason || ''}；人工归盘：volume-disk-map.json 把这个卷指定到这块盘，盘符对上了这块分区，所以卷 ID 补在这里`
+          .replace(/^；/, '');
+        part.ufs = part.ufs || vol.ufs;
+        part.copies = part.copies || vol.copies;
+        diskByVolume.set(lower(id), hit.disk);
+        continue;
+      }
+    }
     const target = findDiskRef(entry, vol);
     if (target) {
       // 一条卷只归一块盘：已经挂过就不再挂第二块（同名 SN 的历史盘记录很常见）。
@@ -1001,6 +1023,69 @@ export function hostDisksPageModel({
     diskRefs.push({ host, disk: manualDisk });
     if (host) host.disks.push(manualDisk);
     diskByVolume.set(lower(id), manualDisk);
+  }
+  // 盘符比「记录里把卷列在哪块盘」硬：同一台机上，卷的盘符对上了某块盘的分区，
+  // 那块分区才是它的实体（分区还没认到卷 ID 时尤其明显）。把它挪进分区，别再单列一段。
+  for (const host of hostRows) {
+    const partByDrive = new Map();
+    for (const disk of host.disks) {
+      for (const part of disk.partitions) {
+        if (part.driveKey && !partByDrive.has(part.driveKey)) partByDrive.set(part.driveKey, { disk, part });
+      }
+    }
+    if (!partByDrive.size) continue;
+    for (const disk of host.disks) {
+      const moved = [];
+      disk.volumes = disk.volumes.filter((row) => {
+        const key = driveKey(row.drive);
+        const hit = key && partByDrive.get(key);
+        if (!hit || hit.part.volumeId) return true;
+        hit.part.volumeId = row.volumeId;
+        hit.part.alias = hit.part.alias || row.alias;
+        hit.part.ufs = hit.part.ufs || row.ufs;
+        hit.part.copies = hit.part.copies || row.copies;
+        hit.part.attachShort = '遥测分区映射';
+        hit.part.attachReason = `${hit.part.attachReason || ''}；盘符 ${row.drive} 与记录里的卷 ${row.volumeId} 对上，卷 ID 补在这块分区上`
+          .replace(/^；/, '');
+        moved.push({ disk: hit.disk, id: row.volumeId });
+        return false;
+      });
+      if (moved.length) {
+        disk.ufs = sumUfs([...disk.partitions, ...disk.volumes]);
+        disk.copies = sumCopies([...disk.partitions, ...disk.volumes]);
+      }
+      for (const item of moved) diskByVolume.set(lower(item.id), item.disk);
+    }
+  }
+  // 一个卷只属于一块盘：同 SN 的历史盘记录、记录里重复列、人工表各挂一次，
+  // 页面上就是同一个卷 ID 出现在两块盘里、容量还算两遍。按证据强弱只留一处。
+  const attachRank = (seg) => {
+    if (seg.kind === 'partition') return 3;
+    const short = String(seg.attachShort || '');
+    if (short.includes('人工归盘')) return 2;
+    if (short === '记录归并') return 1;
+    return 0;
+  };
+  const homeOf = new Map();
+  const allDisks = hostRows.flatMap((host) => host.disks);
+  for (const disk of allDisks) {
+    for (const seg of [...disk.partitions, ...disk.volumes]) {
+      const id = lower(seg.volumeId);
+      if (!id) continue;
+      const rank = attachRank(seg);
+      const prev = homeOf.get(id);
+      if (!prev || rank > prev.rank) homeOf.set(id, { disk, seg, rank });
+    }
+  }
+  for (const disk of allDisks) {
+    const kept = disk.volumes.filter((row) => {
+      const home = homeOf.get(lower(row.volumeId));
+      return !home || home.seg === row;
+    });
+    if (kept.length === disk.volumes.length) continue;
+    disk.volumes = kept;
+    disk.ufs = sumUfs([...disk.partitions, ...disk.volumes]);
+    disk.copies = sumCopies([...disk.partitions, ...disk.volumes]);
   }
   // 已归到盘的卷不再留在「未归属 / 未关联」里，否则同一卷会出现两次、还互相矛盾。
   for (const host of hostRows) {
