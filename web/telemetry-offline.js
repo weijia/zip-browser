@@ -11,10 +11,13 @@
 // 写端规则：本次采到的条目一律 Online:true；上次有、这次没有的条目原样保留并标 Online:false；
 // 容量数字保留「最后一次读到」的值，但读端不能把它当成当前可用空间（见 web/tier-storage.js）。
 
+import { mappingListOf } from './ufs-nodes-reader.js';
+
 const ISO = (v) => {
   const s = String(v || '').trim();
   return s || null;
 };
+
 
 const clone = (v) => JSON.parse(JSON.stringify(v ?? null));
 
@@ -76,7 +79,10 @@ export function markOffline(entry, at, previousSeenAt) {
  */
 export function mergeTelemetryKeepingOffline(previous, current, { now } = {}) {
   const currentDoc = clone(current) || {};
-  const prev = (previous && typeof previous === 'object') ? previous : null;
+  const rawPrev = (previous && typeof previous === 'object') ? previous : null;
+  // 上一份的映射先统一成数组：历史文档里有写成单个对象的，那样「上一份的映射」读成空集，
+  // 离线卷的映射会被当成孤儿丢掉，页面就只剩一块「没挂卷、容量未知」的盘。
+  const prev = rawPrev ? { ...rawPrev, disk_partition_mappings: mappingListOf(rawPrev) } : null;
   // 不同主机（device_uuid 不一致）的文档不能互相合并：那会把别人的盘搬到这台机下面。
   const uuidOf = (doc) => String(doc?.host_info?.device_uuid || '').trim().toLowerCase();
   const prevUuid = uuidOf(prev);
@@ -96,6 +102,9 @@ export function mergeTelemetryKeepingOffline(previous, current, { now } = {}) {
 
   const stamp = ISO(now) || ISO(next.last_updated) || ISO(next.collection_time)
     || new Date().toISOString();
+
+  // 映射统一成数组再合并（上面已对上一份做过；这一份是本次采集生成的）。
+  next.disk_partition_mappings = mappingListOf(next);
 
   const prevCollection = ISO(prev?.last_updated) || ISO(prev?.collection_time) || stamp;
   const stats = { disks: 0, volumes: 0, mappings: 0 };

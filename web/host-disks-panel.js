@@ -2,7 +2,7 @@
 import { getConnectedFs, getRsCredentials, getActiveDataGroup, fetchLocalHostInfo, getDataGroupFs, fetchLocalIdentity, saveLocalIdentity, fetchTelemetryPayload } from './manifest-sync.js';
 const getManifestFs = getConnectedFs;
 import { collectVolumes } from './manifest-volume-import.js';
-import { fetchUfsNodesRaw, normalizeUfsNodes, getLastReadDiagnostic, getUfsCacheInfo, putUfsNodeFile } from './ufs-nodes-reader.js';
+import { fetchUfsNodesRaw, normalizeUfsNodes, getLastReadDiagnostic, getUfsCacheInfo, putUfsNodeFile, mappingListOf } from './ufs-nodes-reader.js';
 import { mergeTelemetryKeepingOffline, countOffline } from './telemetry-offline.js';
 import { mergeHostsWithVolumes, buildHostDiskDocument, buildHostTree } from './host-disk-merge.js';
 import {
@@ -436,7 +436,7 @@ async function uploadTelemetry() {
     if (!back) throw new Error(`已写入 ${res.path}，但读回内容不是合法 JSON`);
     const phys = back.physical_disks?.length || 0;
     const logs = back.logical_disks?.length || 0;
-    const maps = back.disk_partition_mappings?.length || 0;
+    const maps = mappingListOf(back).length;
     if (back.host_info?.device_uuid !== uuid) {
       throw new Error(`读回校验失败：文件里的 device_uuid 是 ${back.host_info?.device_uuid}，不是 ${uuid}`);
     }

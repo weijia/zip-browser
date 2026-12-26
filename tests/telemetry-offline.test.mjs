@@ -220,3 +220,29 @@ test('归并：离线标记跟着卷进 rows，可以一路走到写回的 v2 �
   assert.equal(out.hosts[0].disks[0].online, false, '盘级离线标记也要写进 v2 文档');
   assert.equal(out.hosts[0].disks[0].logicalDisks[0].online, false);
 });
+// 真实事故：某次整份重写把 disk_partition_mappings 写成了单个对象（只有 C:），
+// 之后每次合并都按「上一份没有映射」处理，离线卷的映射全被当成孤儿丢掉，
+// 页面上的外置盘只剩「容量未知」。
+test('映射被写成对象时：读端仍能拼出盘上各卷，合并不再把离线映射丢掉', () => {
+  const objectForm = doc({
+    disks: [disk('SN-A')],
+    volumes: [vol('C:', 100, 10)],
+  });
+  objectForm.disk_partition_mappings = { 0: map('SN-A', 'C:') };
+
+  // 读端：对象形式也要认出这条映射（否则这块盘一个卷都没有 → 容量未知）
+  const { hosts } = ufs.normalizeUfsNodes([objectForm]);
+  const disks = hosts[0].disks || [];
+  assert.equal(disks.length, 1);
+  assert.equal(disks[0].logicalDisks.length, 1, '对象形式的映射要还原成一条');
+  assert.equal(disks[0].logicalDisks[0].sizeGB, 100);
+
+  // 写端：上一份是对象形式时，合并后必须是数组，且本次没采到的卷仍保留
+  const previous = doc({ disks: [disk('SN-A'), disk('SN-B')], volumes: [vol('C:', 100, 10), vol('D:', 200, 0)], at: '2026-12-10T00:00:00.000Z' });
+  previous.disk_partition_mappings = { 0: map('SN-A', 'C:'), 1: map('SN-B', 'D:') };
+  const current = doc({ disks: [disk('SN-A')], volumes: [vol('C:', 100, 10)], maps: [map('SN-A', 'C:')] });
+  const { doc: out } = off.mergeTelemetryKeepingOffline(previous, current, { now: '2026-12-14T08:00:00.000Z' });
+  assert.ok(Array.isArray(out.disk_partition_mappings), '写回去的一律是数组');
+  const letters = out.disk_partition_mappings.map((m) => m.LogicalDisk).sort();
+  assert.deepEqual(letters, ['C:', 'D:'], '离线卷的映射要跟着卷一起留下');
+});

@@ -77,6 +77,23 @@ export function classifyUfsNodes(raws) {
   return out;
 }
 
+/**
+ * 纯函数：把 `disk_partition_mappings` 统一成数组。
+ *
+ * 约定是数组（cpp-daemon reporter 与 /api/hostinfo/telemetry 都写数组），但历史上有几份
+ * 文档把单条映射写成了对象（甚至按卷字母做 key 的对象表）。读端认不出这个形状就等于
+ * 「盘没挂任何卷」——页面上表现成整块盘容量未知，而盘和卷本身都在文档里。
+ * 这里把两种写法都收成数组，脏数据不至于让页面丢事实。
+ */
+export function mappingListOf(detail) {
+  const value = detail?.disk_partition_mappings;
+  if (Array.isArray(value)) return value.filter((m) => m && typeof m === 'object');
+  if (!value || typeof value !== 'object') return [];
+  return Object.entries(value)
+    .filter(([, m]) => m && typeof m === 'object')
+    .map(([key, m]) => (m.LogicalDisk || m.Partition ? m : { ...m, LogicalDisk: key }));
+}
+
 /** 纯函数：归一化为主机视图列表（移植 onenav normalizeUfsNodes，控制节点并入 hosts 的 controls）。 */
 export function normalizeUfsNodes(raws) {
   const parsed = classifyUfsNodes(raws);
@@ -105,7 +122,7 @@ export function normalizeUfsNodes(raws) {
 
   const buildLogical = (serial, physicalDeviceId, detail) => {
     if (!detail) return [];
-    const maps = Array.isArray(detail.disk_partition_mappings) ? detail.disk_partition_mappings : [];
+    const maps = mappingListOf(detail);
     const logicals = Array.isArray(detail.logical_disks) ? detail.logical_disks : [];
     const byDev = new Map();
     for (const l of logicals) {
