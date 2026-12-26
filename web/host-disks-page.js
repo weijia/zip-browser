@@ -442,6 +442,76 @@ function copyAggText(copies) {
   return `副本 ${copies.copies} 份 · ${formatBytes(Number(copies.sizeBytes) || 0)}`;
 }
 
+/** 卷内相对目录 → 本机绝对路径（`E:` + `\cold\2026`）；没有盘符拼不出来，返回空串。 */
+export function absoluteDirOf(drive, relDir) {
+  const letter = String(drive || '').trim().toUpperCase();
+  if (!/^[A-Z]:$/.test(letter)) return '';
+  const rel = String(relDir || '').replace(/[\\/]+/g, '\\').replace(/^\\+/, '').replace(/\\+$/, '');
+  return rel ? `${letter}\\${rel}` : `${letter}\\`;
+}
+
+/**
+ * 「副本」格：默认只写份数，点一下在盘卡下方展开「落在哪些目录、能不能直接进去」。
+ *
+ * 表格列很窄，明细不能塞进 <td>（会被裁掉），所以格子只是开关，明细由 `copyPanelHtml`
+ * 画在表外面一整行。事实源是 `/copies/<target>/…` 里 targetId 是本卷的记录
+ * （`remotePath` 是卷内相对路径），能按盘符还原成 `E:\cold\2026`。三种情况必须说清楚：
+ * - 卷在线且有盘符 → 给「在目录页打开」；
+ * - 卷离线 → 照样列路径，但不给按钮（盘没插，点了也打不开）；
+ * - 没有盘符（只在副本账里出现过的卷）→ 只能给相对路径，并写明拼不出本机路径。
+ */
+export function copiesCellHtml(copies, { drive = '', offline = false, volumeId = '', open = false } = {}) {
+  const summary = copySummaryText(copies);
+  if (!summary) return '<span class="hdb-volid-plain">—</span>';
+  const stored = copies?.stored;
+  const dirs = stored?.dirs instanceof Map ? [...stored.dirs.values()] : [];
+  if (!dirs.length) return `<span title="${esc(summary)}">${esc(summary)}</span>`;
+  const hint = offline
+    ? '卷离线：明细里有路径，但盘不在本机，打不开'
+    : '点开看副本落在哪个目录，能直接进目录页';
+  return `<button type="button" class="hdb-copies-btn${open ? ' on' : ''}" data-action="hdb-toggle-copies"
+      data-volume-id="${esc(volumeId)}" aria-expanded="${open ? 'true' : 'false'}"
+      title="${esc(`${summary} · ${hint}`)}">${esc(summary)}</button>`;
+}
+
+/** 盘卡下方的副本明细：一个目录一组，能进目录的给按钮，离线 / 无盘符写明原因。 */
+export function copyPanelHtml(copies, { drive = '', offline = false, volumeId = '', label = '' } = {}) {
+  const stored = copies?.stored;
+  const dirs = stored?.dirs instanceof Map ? [...stored.dirs.values()] : [];
+  const summary = copySummaryText(copies);
+  if (!dirs.length) return '';
+  const ordered = dirs.slice().sort((a, b) => b.copies - a.copies || String(a.dir).localeCompare(String(b.dir)));
+  const groups = ordered.map((bucket) => {
+    const abs = absoluteDirOf(drive, bucket.dir);
+    const shown = abs || (bucket.dir ? `${bucket.dir}/` : '（卷根）');
+    const openBtn = abs && !offline
+      ? `<button type="button" class="tv-mini hdb-copy-open" data-action="hdb-open-copy-dir" data-dir-path="${esc(abs)}" title="在目录页打开 ${esc(abs)}">在目录页打开</button>`
+      : `<span class="hdb-copy-off" title="${esc(offline
+        ? '卷离线：路径是记录里写的，盘不在本机，打不开'
+        : '这个卷没有盘符（只在副本账里出现过），拼不出本机路径')}">${esc(offline ? '卷离线，打不开' : '无盘符，打不开')}</span>`;
+    const files = bucket.files.map((file) => {
+      const name = String(file.path || '').split('/').pop() || '';
+      return `<li><code>${esc(name)}</code>${file.size ? ` · ${formatBytes(file.size)}` : ''}${file.at ? ` · ${esc(when(file.at))}` : ''}</li>`;
+    }).join('');
+    return `<div class="hdb-copy-dir">
+        <div class="hdb-copy-dir-head"><code>${esc(shown)}</code>${openBtn}</div>
+        <div class="hdb-copy-dir-meta">${bucket.copies} 份 · ${formatBytes(Number(bucket.sizeBytes) || 0)}${bucket.latestAt ? ` · 最近 ${esc(when(bucket.latestAt))}` : ''}</div>
+        <ul class="hdb-copy-files">${files}${bucket.more ? `<li class="hdb-copy-more">还有 ${bucket.more} 份没列出来</li>` : ''}</ul>
+      </div>`;
+  }).join('');
+  const sentText = copies?.sent?.copies
+    ? `<p class="hdb-copy-sent">本卷文件复制出去 ${copies.sent.copies} 份（目标在别的卷 / 网盘）</p>`
+    : '';
+  return `<div class="hdb-copies-panel" data-hdb-copies-for="${esc(volumeId)}">
+      <div class="hdb-copies-head"><b>${esc(`${label || ''}${label ? ' · ' : ''}本卷存副本`)}</b><span>${esc(summary)}</span>
+        <button type="button" class="tv-mini" data-action="hdb-toggle-copies" data-volume-id="${esc(volumeId)}" title="收起这份明细">收起</button></div>
+      ${groups}
+      ${stored?.dirsMore ? `<p class="hdb-copy-more">还有 ${stored.dirsMore} 个目录没列出来</p>` : ''}
+      ${sentText}
+      <p class="hdb-copy-hint">事实源：数据组 <code>/copies/&lt;卷&gt;/</code> 里 targetId 是本卷的记录；路径按盘符还原，卷离线时只能看。</p>
+    </div>`;
+}
+
 /**
  * 只在 /ufs/ 里出现过的卷：struct 清单与遥测都没记到它（盘拔了、换机器了、还没扫），
  * 但快照里确实有它的文件。单列成行，容量写未知——不能让它在页面上消失。
@@ -1931,7 +2001,7 @@ function diskHeadTags(card) {
  * 盘带只画真的记到的卷：每段宽度按容量占比，占不满整条带子就留白——
  * 记录里没有那一截的信息，就不编一个「未分配」段出来。
  */
-function diskBandCardHtml(view, card) {
+function diskBandCardHtml(view, card, { openCopies = '' } = {}) {
   const headMeta = [
     card.model,
     card.hostname,
@@ -1976,9 +2046,14 @@ function diskBandCardHtml(view, card) {
         <td title="${esc(seg.sizeBytes ? '' : VOLUME_SIZE_UNKNOWN_WHY)}">${seg.sizeBytes ? formatBytes(seg.sizeBytes) : '容量未知'}</td>
         <td>${seg.offline ? '离线' : (seg.sizeBytes ? formatBytes(seg.freeBytes) : '—')}</td>
         <td title="${esc(seg.ufs ? ufsSummaryText(seg.ufs) : '')}">${seg.ufs ? esc(ufsSummaryText(seg.ufs)) : '—'}</td>
-        <td title="${esc(seg.copies ? copySummaryText(seg.copies) : '')}">${seg.copies ? esc(copySummaryText(seg.copies)) : '—'}</td>
+        <td>${copiesCellHtml(seg.copies, { drive: seg.drive, offline: seg.offline, volumeId: seg.volumeId, open: Boolean(seg.volumeId) && String(seg.volumeId) === String(openCopies) })}</td>
       </tr>`;
   }).join('');
+  // 展开的副本明细画在表外面：表格列太窄，塞在 <td> 里会被裁掉。
+  const openSeg = openCopies ? card.segments.find((seg) => String(seg.volumeId || '') === String(openCopies)) : null;
+  const copiesPanel = openSeg?.copies
+    ? copyPanelHtml(openSeg.copies, { drive: openSeg.drive, offline: openSeg.offline, volumeId: openSeg.volumeId, label: openSeg.drive || openSeg.label })
+    : '';
   return `<div class="hd-store-wrap hdb-wrap" data-hd-store data-hdb-disk="${esc(card.serial || card.label || '')}">
       <section class="hdb-card hd-band-${card.band}">
         <div class="hdb-head">
@@ -1995,6 +2070,7 @@ function diskBandCardHtml(view, card) {
           <thead><tr><th>卷</th><th>别名</th><th>卷 ID</th><th>归盘依据</th><th>容量</th><th>剩余</th><th>UFS 快照</th><th>副本</th></tr></thead>
           <tbody>${rows}</tbody>
         </table>` : ''}
+        ${copiesPanel}
         ${storageMetaHtml(card)}
       </section>
       ${detailHtml(view, card, diskExtra(card), card.hostRaw)}
@@ -2135,7 +2211,7 @@ function diskUnassignedHtml(board) {
  * 两种画法同一份事实：盘带（一块盘一张卡，卷按容量分段）与列表（一行一块盘）。
  * 标签 / 笔记 / 别名 / 离线 / 手建都在卡上，跟其它存储共用 storage-meta 那一本账。
  */
-export function renderDisksPageHtml(view, { mode = 'band', localOnly = false, offlineOnly = false, embedded = false } = {}) {
+export function renderDisksPageHtml(view, { mode = 'band', localOnly = false, offlineOnly = false, embedded = false, openCopies = '' } = {}) {
   const board = diskBoardModel(view, { localOnly, offlineOnly });
   const tools = disksToolsHtml(view, board, { mode, localOnly, offlineOnly, embedded });
   const hasDisks = board.allCards.length > 0;
@@ -2152,7 +2228,7 @@ export function renderDisksPageHtml(view, { mode = 'band', localOnly = false, of
     body = `${pinNoteHtml(ordered)}<div class="hd-store-list hd-disks-list">${ordered.map((card) => diskListCardHtml(view, card)).join('')}</div>`;
   } else {
     const ordered = sortPinnedRows(board.cards);
-    body = `${pinNoteHtml(ordered)}<div class="hdb-list">${ordered.map((card) => diskBandCardHtml(view, card)).join('')}</div>`;
+    body = `${pinNoteHtml(ordered)}<div class="hdb-list">${ordered.map((card) => diskBandCardHtml(view, card, { openCopies })).join('')}</div>`;
   }
   const foot = `<p class="tier-note">一块盘一个身份（SN）：盘符 <code>C:</code> / <code>Z:</code> 只是卷的挂载名，换台机器、换个盘符都不影响这块盘。
     盘带上每一段就是一个卷 / 分区，宽度按这块盘上已知卷的容量占比，点段进卷页；记录里没有卷的那部分容量不画成段，也不当成可用空间。

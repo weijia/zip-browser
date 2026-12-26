@@ -1770,6 +1770,25 @@ button.hd-store-tag:hover { border-color: var(--accent); color: var(--accent); }
 .hdb-attach { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; padding: 0 6px; border: 1px solid var(--line); border-radius: 999px; background: var(--bg-soft); color: var(--text-2); font-size: 10px; line-height: 16px; }
 .hdb-attach-partition { border-color: #cfe1f3; background: #f2f8fe; color: #2b6aa6; }
 
+/* 「副本」格：默认只写份数，点一下在盘卡下方展开明细（表格列太窄，明细不进 <td>）。 */
+.hdb-copies-btn { border: none; background: none; padding: 0; font: inherit; color: var(--accent); cursor: pointer; text-align: left; }
+.hdb-copies-btn:hover { text-decoration: underline; }
+.hdb-copies-btn.on { color: var(--text-1); font-weight: 600; }
+.hdb-copies-panel { margin-top: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg-soft); }
+.hdb-copies-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 5px; font-size: 11px; color: var(--text-2); }
+.hdb-copies-head b { color: var(--text-1); }
+.hdb-copy-dir + .hdb-copy-dir { margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--line); }
+.hdb-copy-dir-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.hdb-copy-dir-head code { font-family: ui-monospace, Consolas, monospace; color: var(--text-1); word-break: break-all; }
+.hdb-copy-dir-meta { color: var(--text-3); font-size: 10px; margin-top: 1px; }
+.hdb-copy-files { list-style: none; margin: 3px 0 0; padding: 0; color: var(--text-2); }
+.hdb-copy-files li { padding: 1px 0; word-break: break-all; }
+.hdb-copy-files code { font-family: ui-monospace, Consolas, monospace; }
+.hdb-copy-more, .hdb-copy-hint { color: var(--text-3); font-size: 10px; }
+.hdb-copy-hint { margin: 5px 0 0; }
+.hdb-copy-sent { margin: 5px 0 0; color: var(--text-2); font-size: 10px; }
+.hdb-copy-off { color: var(--text-3); font-size: 10px; border: 1px dashed var(--line); border-radius: 999px; padding: 0 6px; }
+
 /* 没归到具体磁盘的卷：不进任何盘卡，单独一小块 chips。 */
 .hdb-unassigned { margin-top: 10px; border: 1px dashed var(--line); border-radius: 8px; padding: 8px 10px; background: var(--bg-soft); }
 .hdb-unassigned-title { font-size: 11px; font-weight: 600; color: var(--text-2); margin-bottom: 6px; }

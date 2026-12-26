@@ -20,8 +20,21 @@ export function volumeOfRef(value) {
   return bareVol(text.split('/')[0]);
 }
 
+// 明细只留一小撮：这一页要能点开看「副本落在哪个目录」，但不能把整本账搬进 DOM。
+const MAX_DIRS_PER_VOLUME = 24;
+const MAX_FILES_PER_DIR = 12;
+
+/** `cold/2026/a.zip` → `cold/2026`；卷根上的副本返回空串。 */
+export function dirOfRemotePath(remotePath) {
+  const clean = String(remotePath ?? '').trim().replace(/^\/+/, '');
+  if (!clean) return '';
+  const parts = clean.split('/');
+  parts.pop();
+  return parts.join('/');
+}
+
 function emptyRow() {
-  return { copies: 0, sizeBytes: 0, latestAt: 0, volumeId: '' };
+  return { copies: 0, sizeBytes: 0, latestAt: 0, volumeId: '', dirs: new Map(), dirsMore: 0 };
 }
 
 function bump(row, record) {
@@ -31,7 +44,32 @@ function bump(row, record) {
   if (at > row.latestAt) row.latestAt = at;
 }
 
-function bumpMap(map, key, record, { volumeId = '' } = {}) {
+/** 目标一侧才记目录：源卷的 remotePath 指的是别人盘上的位置，记到源卷上会说错话。 */
+function bumpDirs(row, record) {
+  const dir = dirOfRemotePath(record?.remotePath);
+  const key = lower(dir);
+  let bucket = row.dirs.get(key);
+  if (!bucket) {
+    if (row.dirs.size >= MAX_DIRS_PER_VOLUME) {
+      row.dirsMore += 1;
+      return;
+    }
+    bucket = { dir, copies: 0, sizeBytes: 0, latestAt: 0, files: [], more: 0 };
+    row.dirs.set(key, bucket);
+  }
+  bucket.copies += 1;
+  bucket.sizeBytes += Number(record?.size) || 0;
+  const at = Number(record?.publishedAt) || 0;
+  if (at > bucket.latestAt) bucket.latestAt = at;
+  if (bucket.files.length < MAX_FILES_PER_DIR) {
+    bucket.files.push({ path: String(record?.remotePath || ''), size: Number(record?.size) || 0, at });
+  } else {
+    bucket.more += 1;
+  }
+}
+
+
+function bumpMap(map, key, record, { volumeId = '', withDirs = false } = {}) {
   if (!key) return;
   let row = map.get(key);
   if (!row) {
@@ -41,6 +79,7 @@ function bumpMap(map, key, record, { volumeId = '' } = {}) {
   // 保留第一次看到的原始大小写：卷 ID 是给用户看的，别在这里改成小写。
   if (!row.volumeId && volumeId) row.volumeId = String(volumeId);
   bump(row, record);
+  if (withDirs) bumpDirs(row, record);
 }
 
 /**
@@ -74,10 +113,10 @@ export function aggregateCopyRecords(byTarget) {
       const targetRef = String(record?.targetId || dirKey || '');
       const targetVolume = volumeOfRef(targetRef);
       if (targetVolume) {
-        bumpMap(byTargetVolume, lower(targetVolume), record, { volumeId: targetVolume });
+        bumpMap(byTargetVolume, lower(targetVolume), record, { volumeId: targetVolume, withDirs: true });
         totals.volumeCopies += 1;
       } else {
-        bumpMap(byNet, targetRef || '(未标明目标)', record);
+        bumpMap(byNet, targetRef || '(未标明目标)', record, { withDirs: true });
         totals.netCopies += 1;
       }
 

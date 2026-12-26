@@ -122,6 +122,8 @@ let hostDisksFold = null;
 let hostDisksPin = null;
 // 「所有存储」的过滤：只影响看，留在模块里，切页回来还是刚才那个过滤。
 const hostDisksStoreFilter = { text: '', tag: '' };
+// 「盘与卷」里展开着副本明细的那个卷：同一时间只开一份，重画按这个状态画。
+let openCopiesVolume = '';
 // 这一页现在停在哪个 tab：overview 概览 / disks 盘与卷 / identity 识别与映射 / telemetry 遥测与写回。
 // 保存标签、钉住、写回这些动作改完都只调 paintHostDisksPage，靠这个值决定画哪一张。
 let hostDisksPageTab = 'overview';
@@ -504,6 +506,29 @@ export function initTierDashboard(options = {}) {
         return;
       }
       if (typeof hooks.navigate === 'function') hooks.navigate({ kind: 'hd', path: volumePath(id) });
+      return;
+    }
+    // 「副本」格里点份数：在盘卡下方展开 / 收起这个卷的副本明细（同一时间只开一份）。
+    const toggleCopies = event.target?.closest?.('[data-action="hdb-toggle-copies"]');
+    if (toggleCopies) {
+      event.preventDefault();
+      event.stopPropagation();
+      const id = toggleCopies.dataset.volumeId || '';
+      openCopiesVolume = openCopiesVolume === id ? '' : id;
+      if (hostDisksPageView) paintHostDisksPage(hostDisksPageView);
+      return;
+    }
+    // 明细里点「在目录页打开」：直接进那个卷上副本所在目录（路径已经在 HTML 里拼成绝对路径）。
+    const openCopyDir = event.target?.closest?.('[data-action="hdb-open-copy-dir"]');
+    if (openCopyDir) {
+      event.preventDefault();
+      event.stopPropagation();
+      const dirPath = openCopyDir.dataset.dirPath || '';
+      if (!dirPath) {
+        if (typeof hooks.status === 'function') hooks.status('这条副本记录里没有目录路径', true);
+        return;
+      }
+      if (typeof hooks.navigate === 'function') hooks.navigate({ kind: 'dir', path: dirPath });
       return;
     }
     const panelOpen = event.target?.closest?.('[data-action="hd-open-panel"]');
@@ -3059,6 +3084,7 @@ function paintHostDisksPage(view) {
       mode: disksViewModeState(),
       localOnly: disksFilter.local,
       offlineOnly: disksFilter.offline,
+      openCopies: openCopiesVolume,
     },
   });
   if (tab === 'overview') {

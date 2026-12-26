@@ -5,8 +5,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { aggregateCopyRecords, collectVolumeCopyStats, volumeOfRef } from '../web/copies-volume-stats.js';
-import { hostDisksPageModel, copySummaryText, renderHostDisksPageHtml } from '../web/host-disks-page.js';
+import { aggregateCopyRecords, collectVolumeCopyStats, volumeOfRef, dirOfRemotePath } from '../web/copies-volume-stats.js';
+import { hostDisksPageModel, copySummaryText, renderHostDisksPageHtml, copiesCellHtml, copyPanelHtml, absoluteDirOf } from '../web/host-disks-page.js';
 
 function record(over = {}) {
   return {
@@ -185,4 +185,108 @@ test('collectVolumeCopyStats：读 /copies 下的目标目录与分片', async (
   const stats = await collectVolumeCopyStats(connected);
   assert.equal(stats.totals.copies, 1);
   assert.equal(stats.byTargetVolume.get('bbbb-2222').sizeBytes, 10);
+});
+
+test('副本明细：按目录归组，只记目标卷那侧，目录带样本文件', () => {
+  const agg = aggregateCopyRecords(new Map([
+    ['vol_BBBB-2222', [
+      record({ id: 'd1', targetId: 'vol:BBBB-2222', remotePath: 'cold/2026/a.zip', size: 100, publishedAt: 1_700_000_000_000 }),
+      record({ id: 'd2', targetId: 'vol:BBBB-2222', remotePath: 'cold/2026/b.zip', size: 200, publishedAt: 1_700_000_500_000 }),
+      record({ id: 'd3', targetId: 'vol:BBBB-2222', remotePath: 'photos/c.jpg', size: 300, publishedAt: 1_700_000_900_000 }),
+      record({ id: 'd4', targetId: 'vol:BBBB-2222', remotePath: 'root.zip', size: 400 }),
+    ]],
+  ]));
+  const stored = agg.byTargetVolume.get('bbbb-2222');
+  assert.equal(stored.dirs.size, 3, '两个目录 + 卷根');
+  const cold = stored.dirs.get('cold/2026');
+  assert.equal(cold.copies, 2);
+  assert.equal(cold.sizeBytes, 300);
+  assert.equal(cold.latestAt, 1_700_000_500_000);
+  assert.deepEqual(cold.files.map((f) => f.path), ['cold/2026/a.zip', 'cold/2026/b.zip']);
+  assert.equal(stored.dirs.get('').copies, 1, '卷根上的副本单独一组，dir 为空串');
+});
+
+test('副本明细：源卷那侧不记目录（remotePath 指的是别人盘上的位置）', () => {
+  const agg = aggregateCopyRecords(new Map([
+    ['vol_BBBB-2222', [record({ id: 's1', fileKey: 'vol:AAAA-1111/codes/a.zip', targetId: 'vol:BBBB-2222' })]],
+  ]));
+  const source = agg.bySourceVolume.get('aaaa-1111');
+  assert.equal(source.copies, 1);
+  assert.equal(source.dirs.size, 0);
+});
+
+test('dirOfRemotePath / absoluteDirOf：卷内相对路径 → 本机绝对路径', () => {
+  assert.equal(dirOfRemotePath('cold/2026/a.zip'), 'cold/2026');
+  assert.equal(dirOfRemotePath('/cold/a.zip'), 'cold');
+  assert.equal(dirOfRemotePath('a.zip'), '');
+  assert.equal(dirOfRemotePath(''), '');
+  assert.equal(absoluteDirOf('E:', 'cold/2026'), 'E:\\cold\\2026');
+  assert.equal(absoluteDirOf('e:', '/cold/2026/'), 'E:\\cold\\2026');
+  assert.equal(absoluteDirOf('E:', ''), 'E:\\');
+  assert.equal(absoluteDirOf('', 'cold'), '', '没有盘符拼不出本机路径');
+});
+
+test('「副本」格：点一下才知道有目录明细，离线 / 无盘符写原因', () => {
+  const agg = aggregateCopyRecords(new Map([
+    ['vol_BBBB-2222', [
+      record({ id: 'x1', targetId: 'vol:BBBB-2222', remotePath: 'cold/2026/a.zip', size: 1024 }),
+      record({ id: 'x2', targetId: 'vol:BBBB-2222', remotePath: 'cold/2026/b.zip', size: 2048 }),
+    ]],
+  ]));
+  const copies = { stored: agg.byTargetVolume.get('bbbb-2222'), sent: null };
+
+  const cell = copiesCellHtml(copies, { drive: 'E:', volumeId: 'BBBB-2222' });
+  assert.match(cell, /data-action="hdb-toggle-copies"/);
+  assert.match(cell, /data-volume-id="BBBB-2222"/);
+  assert.match(cell, /aria-expanded="false"/);
+  assert.match(cell, /本卷存副本 2 份/);
+  assert.doesNotMatch(cell, /hdb-open-copy-dir/, '明细默认不展开');
+
+  const openCell = copiesCellHtml(copies, { drive: 'E:', volumeId: 'BBBB-2222', open: true });
+  assert.match(openCell, /aria-expanded="true"/);
+  assert.match(openCell, /hdb-copies-btn on/);
+
+  const panel = copyPanelHtml(copies, { drive: 'E:', volumeId: 'BBBB-2222', label: 'E:' });
+  assert.match(panel, /data-hdb-copies-for="BBBB-2222"/);
+  assert.match(panel, /data-action="hdb-open-copy-dir" data-dir-path="E:\\cold\\2026"/);
+  assert.match(panel, /<code>a\.zip<\/code>/);
+});
+
+test('副本明细：离线卷 / 无盘符卷只列路径，不给「在目录页打开」', () => {
+  const agg = aggregateCopyRecords(new Map([
+    ['vol_BBBB-2222', [record({ id: 'y1', targetId: 'vol:BBBB-2222', remotePath: 'cold/2026/a.zip', size: 10 })]],
+  ]));
+  const copies = { stored: agg.byTargetVolume.get('bbbb-2222'), sent: null };
+
+  const offline = copyPanelHtml(copies, { drive: 'E:', offline: true, volumeId: 'BBBB-2222', label: 'E:' });
+  assert.doesNotMatch(offline, /hdb-open-copy-dir/, '离线卷不给按钮');
+  assert.match(offline, /卷离线，打不开/);
+  assert.match(offline, /E:\\cold\\2026/, '但路径照样列出来');
+
+  const noDrive = copyPanelHtml(copies, { drive: '', volumeId: 'BBBB-2222', label: '仅副本卷' });
+  assert.doesNotMatch(noDrive, /hdb-open-copy-dir/);
+  assert.match(noDrive, /无盘符，打不开/);
+  assert.match(noDrive, /cold\/2026\//, '退回卷内相对路径');
+});
+
+test('「副本」格：只有出去没有存进来的卷不折叠成空白', () => {
+  const cell = copiesCellHtml({ stored: null, sent: { copies: 3, sizeBytes: 9, latestAt: 0 } });
+  assert.match(cell, /本卷文件出去 3 份/);
+  assert.doesNotMatch(cell, /hdb-open-copy-dir/);
+  assert.equal(copyPanelHtml({ stored: null, sent: { copies: 3, sizeBytes: 9, latestAt: 0 } }), '', '没有目录就没有明细块');
+});
+
+test('接进磁盘页：盘与卷表里副本格是开关，明细在表下方展开', () => {
+  const agg = aggregateCopyRecords(new Map([
+    ['vol_BBBB-2222', [record({ id: 'p1', targetId: 'vol:BBBB-2222', remotePath: 'cold/2026/a.zip', size: 100 })]],
+  ]));
+  const view = hostDisksPageModel({ doc: docFixture(), copyStats: { ...agg } });
+
+  const closed = renderHostDisksPageHtml(view, { tab: 'disks' });
+  assert.match(closed, /data-action="hdb-toggle-copies"[\s\S]{0,60}data-volume-id="BBBB-2222"/);
+  assert.doesNotMatch(closed, /hdb-copies-panel/, '没点之前不画明细');
+
+  const opened = renderHostDisksPageHtml(view, { tab: 'disks', disks: { openCopies: 'BBBB-2222' } });
+  assert.match(opened, /class="hdb-copies-panel" data-hdb-copies-for="BBBB-2222"/);
+  assert.match(opened, /data-dir-path="D:\\cold\\2026"/, 'BBBB-2222 的盘符是 D:');
 });
