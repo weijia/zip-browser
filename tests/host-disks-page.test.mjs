@@ -726,6 +726,34 @@ test('同一个卷 ID 出现在两块盘上时按证据留一处：分区 > 人�
   assert.equal(ids.filter((id) => id === '58d0-ccb4').length, 1, '全页只出现一次');
 });
 
+test('同一块盘上分区已经认到卷 ID 时，人工归盘不再在同一块盘上多画一段', () => {
+  const d = doc();
+  d.volumes.push({ volumeId: '58D0-CCB4', drive: 'E:', telemetry: { hostname: 'LAPTOP', sizeGB: 1179 } });
+  d.hosts[0].disks = [
+    {
+      serial: 'WD-SN',
+      diskId: 'WD-SN',
+      logicalDisks: [{ deviceId: 'E:', sizeGB: 1179, freeSpaceGB: 0 }],
+      volumes: [],
+    },
+  ];
+  d.hosts[0].unassigned = [];
+  const view = hostDisksPageModel({
+    doc: d,
+    hostInfo: hostInfo(),
+    from: 'group',
+    at: 1,
+    diskMap: { 'vol:58D0-CCB4': { serial: 'WD-SN', hostname: 'h1' } },
+  });
+  const host = view.hosts.find((h) => h.hostname === 'LAPTOP');
+  const disk = host.disks.find((x) => x.serial === 'WD-SN');
+  assert.equal(disk.partitions.length, 1, '分区还是一段');
+  assert.equal(disk.partitions[0].volumeId, '58D0-CCB4');
+  assert.equal(disk.volumes.length, 0, '人工归盘那行让位给分区，不再并排画第二段');
+  const segs = view.disks.flatMap((x) => x.segments.map((s) => lower(s.volumeId))).filter(Boolean);
+  assert.equal(segs.filter((id) => id === '58d0-ccb4').length, 1, '整页只剩一处');
+});
+
 test('盘与卷：卷 ID 空也说清「为什么算在这块盘上」，不把它当没归属', () => {
   // 2026-12-26 的实例：DESKTOP-QAESO0P 的 C:、VIVI-OLD-LAPTOP 的 C: 在盘上，
   // 但 struct 清单里没有同盘符的卷，卷 ID 只能是空的。归盘依据来自遥测的分区映射。

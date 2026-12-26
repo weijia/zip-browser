@@ -59,6 +59,35 @@ test('classifyUfsNodes：按最具体优先分类四类', () => {
   assert.deepEqual(kinds, ['disk', 'detail', 'node-control', 'heartbeat']);
 });
 
+test('normalizeUfsNodes：映射表只写了在线盘时，离线盘靠 logical_disks 自带的 PhysicalDiskSerial 也能认出卷与容量', () => {
+  // 2026-12-26 13:14 那份本机上报：disk_partition_mappings 只剩 C: 一条（写端只给在线盘写映射），
+  // 但 logical_disks 里 E:/D:/I: 各自带着 PhysicalDiskSerial。按映射取会让整块 WD 盘「容量未知」。
+  const raw = {
+    host_info: { device_uuid: 'u1', hostname: 'PC-1' },
+    physical_disks: [
+      { DeviceID: '\\\\.\\PHYSICALDRIVE0', SerialNumber: 'SSD-SN', Model: 'SSD-X', SizeGB: 476.94, Online: true },
+      { DeviceID: '\\\\.\\PHYSICALDRIVE1', SerialNumber: 'WD-SN', Model: 'WD20EARX', SizeGB: 1863.02, Online: false },
+    ],
+    logical_disks: [
+      { DeviceID: 'C:', SizeGB: 475.23, FreeSpaceGB: 67.3, Online: true },
+      { DeviceID: 'D:', SizeGB: 195.31, Online: false, PhysicalDiskSerial: 'WD-SN', PhysicalDisk: '\\\\.\\PHYSICALDRIVE1', OfflineSince: '2026-12-23T11:17:05+08:00' },
+      { DeviceID: 'E:', SizeGB: 1179.42, Online: false, PhysicalDiskSerial: 'WD-SN', PhysicalDisk: '\\\\.\\PHYSICALDRIVE1', OfflineSince: '2026-12-23T11:17:05+08:00' },
+    ],
+    disk_partition_mappings: [
+      { LogicalDisk: 'C:', PhysicalDisk: '\\\\.\\PHYSICALDRIVE0', PhysicalDiskSerial: 'SSD-SN', Online: true },
+    ],
+  };
+  const { hosts } = ufs.normalizeUfsNodes([raw]);
+  const disks = hosts[0].disks;
+  const ssd = disks.find((d) => d.serial === 'SSD-SN');
+  const wd = disks.find((d) => d.serial === 'WD-SN');
+  assert.deepEqual(ssd.logicalDisks.map((l) => l.deviceId), ['C:'], '映射里的卷照旧只算一次');
+  assert.deepEqual(wd.logicalDisks.map((l) => l.deviceId), ['D:', 'E:'], '映射缺了也能按卷自带的盘 SN 认出来');
+  assert.equal(wd.logicalDisks.find((l) => l.deviceId === 'E:').sizeGB, 1179.42, '容量不再未知');
+  assert.equal(wd.logicalDisks.find((l) => l.deviceId === 'E:').online, false, '离线标记跟着卷走');
+  assert.equal(ssd.logicalDisks.length + wd.logicalDisks.length, 3, '一个卷不重复挂两次');
+});
+
 test('normalizeUfsNodes：明细 + 心跳 + SMART 融合为主机视图，盘符归到对应物理盘', () => {
   const now = Date.now();
   const raws = [

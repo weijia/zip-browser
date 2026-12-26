@@ -1060,7 +1060,6 @@ export function hostDisksPageModel({
   // 一个卷只属于一块盘：同 SN 的历史盘记录、记录里重复列、人工表各挂一次，
   // 页面上就是同一个卷 ID 出现在两块盘里、容量还算两遍。按证据强弱只留一处。
   const attachRank = (seg) => {
-    if (seg.kind === 'partition') return 3;
     const short = String(seg.attachShort || '');
     if (short.includes('人工归盘')) return 2;
     if (short === '记录归并') return 1;
@@ -1069,12 +1068,20 @@ export function hostDisksPageModel({
   const homeOf = new Map();
   const allDisks = hostRows.flatMap((host) => host.disks);
   for (const disk of allDisks) {
-    for (const seg of [...disk.partitions, ...disk.volumes]) {
-      const id = lower(seg.volumeId);
+    // 分区按位置算，不看 seg.kind：分区对象不一定带 kind，靠它判会把分区降到最低档，
+    // 结果同一卷的「记录 / 人工」那行反而赢，同一块盘上就并排画出两段。
+    for (const part of disk.partitions) {
+      const id = lower(part.volumeId);
       if (!id) continue;
-      const rank = attachRank(seg);
       const prev = homeOf.get(id);
-      if (!prev || rank > prev.rank) homeOf.set(id, { disk, seg, rank });
+      if (!prev || prev.rank < 3) homeOf.set(id, { disk, seg: part, rank: 3 });
+    }
+    for (const row of disk.volumes) {
+      const id = lower(row.volumeId);
+      if (!id) continue;
+      const rank = attachRank(row);
+      const prev = homeOf.get(id);
+      if (!prev || rank > prev.rank) homeOf.set(id, { disk, seg: row, rank });
     }
   }
   for (const disk of allDisks) {

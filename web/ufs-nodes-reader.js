@@ -129,7 +129,23 @@ export function normalizeUfsNodes(raws) {
       const dev = asString(l.DeviceID);
       if (dev) byDev.set(dev, l);
     }
+    const pushVolume = (l, deviceId) => ({
+      deviceId,
+      volumeName: asString(l.VolumeName) || '',
+      fileSystem: asString(l.FileSystem) || '',
+      sizeGB: asNumber(l.SizeGB),
+      freeSpaceGB: asNumber(l.FreeSpaceGB),
+      usedSpaceGB: asNumber(l.UsedSpaceGB),
+      usagePercent: asNumber(l.UsagePercent),
+      driveType: asNumber(l.DriveType),
+      // 写端会把「这次没采到」的卷标成 Online:false 留在文档里，而不是删掉。
+      // 老文档没有这个字段，按在线处理。
+      online: l.Online !== false,
+      lastSeenAt: asString(l.LastSeenAt) || null,
+      offlineSince: asString(l.OfflineSince) || null,
+    });
     const result = [];
+    const seen = new Set();
     for (const m of maps) {
       const ps = asString(m.PhysicalDiskSerial);
       const pd = asString(m.PhysicalDisk);
@@ -137,21 +153,20 @@ export function normalizeUfsNodes(raws) {
       const ld = asString(m.LogicalDisk);
       const l = ld ? byDev.get(ld) : null;
       if (!l) continue;
-      result.push({
-        deviceId: ld,
-        volumeName: asString(l.VolumeName) || '',
-        fileSystem: asString(l.FileSystem) || '',
-        sizeGB: asNumber(l.SizeGB),
-        freeSpaceGB: asNumber(l.FreeSpaceGB),
-        usedSpaceGB: asNumber(l.UsedSpaceGB),
-        usagePercent: asNumber(l.UsagePercent),
-        driveType: asNumber(l.DriveType),
-        // 写端会把「这次没采到」的卷标成 Online:false 留在文档里，而不是删掉。
-        // 老文档没有这个字段，按在线处理。
-        online: l.Online !== false,
-        lastSeenAt: asString(l.LastSeenAt) || null,
-        offlineSince: asString(l.OfflineSince) || null,
-      });
+      result.push(pushVolume(l, ld));
+      seen.add(String(ld).toLowerCase());
+    }
+    // 映射表不是唯一依据：logical_disks 自己也带 PhysicalDiskSerial / PhysicalDisk，
+    // 写端只给在线盘写映射时（见 2026-12-26 13:14 那份只剩 C: 一条），按映射取就对不上
+    // 离线盘上的卷，整块盘变成「容量未知」。这里用卷自身带的盘标识补一遍。
+    for (const l of logicals) {
+      const dev = asString(l.DeviceID);
+      if (!dev || seen.has(dev.toLowerCase())) continue;
+      const ps = asString(l.PhysicalDiskSerial);
+      const pd = asString(l.PhysicalDisk);
+      if (ps !== serial && !(physicalDeviceId && pd === physicalDeviceId)) continue;
+      result.push(pushVolume(l, dev));
+      seen.add(dev.toLowerCase());
     }
     return result;
   };
