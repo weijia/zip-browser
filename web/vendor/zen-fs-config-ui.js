@@ -3049,10 +3049,10 @@ var ZenFSConfigUI = (() => {
   function normalizeTime(time) {
     if (time instanceof Date)
       return time.getTime();
-    const seconds = Number(time);
-    if (!Number.isFinite(seconds))
+    const seconds2 = Number(time);
+    if (!Number.isFinite(seconds2))
       throw withErrno("EINVAL", "Invalid time.");
-    return seconds < 0 ? Date.now() : seconds * 1e3;
+    return seconds2 < 0 ? Date.now() : seconds2 * 1e3;
   }
   function normalizePath2(p, noResolve = false) {
     if (p instanceof URL) {
@@ -6890,9 +6890,9 @@ var ZenFSConfigUI = (() => {
             'The "value" argument must not be of type number. Received type number'
           );
         }
-        const valueOf = value.valueOf && value.valueOf();
-        if (valueOf != null && valueOf !== value) {
-          return Buffer12.from(valueOf, encodingOrOffset, length);
+        const valueOf2 = value.valueOf && value.valueOf();
+        if (valueOf2 != null && valueOf2 !== value) {
+          return Buffer12.from(valueOf2, encodingOrOffset, length);
         }
         const b = fromObject(value);
         if (b) return b;
@@ -23736,7 +23736,7 @@ var ZenFSConfigUI = (() => {
     }
   });
 
-  // node_modules/zen-fs-config/dist/chunk-UEUVDNFP.mjs
+  // node_modules/zen-fs-config/dist/chunk-42BFRULD.mjs
   function idb() {
     return globalThis.indexedDB;
   }
@@ -24164,7 +24164,7 @@ var ZenFSConfigUI = (() => {
     metadataRegistry.delete(type);
     return registry.delete(type);
   }
-  async function createBackend(descriptor) {
+  async function createBackend(descriptor, ctx) {
     traceCreateBackend(descriptor.type, descriptor.options);
     const factory = registry.get(descriptor.type);
     if (!factory) {
@@ -24172,7 +24172,7 @@ var ZenFSConfigUI = (() => {
         `Unknown backend type: "${descriptor.type}". Available types: ${Array.from(registry.keys()).join(", ")}. Use registerBackend() to register a custom backend.`
       );
     }
-    return factory(descriptor.options);
+    return factory(descriptor.options, ctx);
   }
   function traceCreateBackend(type, options) {
     const g = globalThis;
@@ -24205,6 +24205,16 @@ var ZenFSConfigUI = (() => {
   }
   function getAccountFields(type) {
     return metadataRegistry.get(type)?.accountFields ?? [];
+  }
+  function getSecretFields(type) {
+    const metadata = metadataRegistry.get(type);
+    if (!metadata) return [];
+    if (metadata.secretFields) return metadata.secretFields.slice();
+    const passwordKeys = new Set(
+      (metadata.fields ?? []).filter((f) => f.type === "password").map((f) => f.key)
+    );
+    if (passwordKeys.size === 0) return [];
+    return (metadata.accountFields ?? []).filter((key) => passwordKeys.has(key));
   }
   function mergeAccountFields(targetType, sourceOptions, targetOptions) {
     const accountFields = getAccountFields(targetType);
@@ -24426,7 +24436,7 @@ var ZenFSConfigUI = (() => {
     }
   }
   function registerGithubBackend(getModule = () => importOptionalBackend("zen-fs-github")) {
-    registerBackend("GitHub", async (options) => {
+    registerBackend("GitHub", async (options, ctx) => {
       const _gh = await loadOptionalModule("zen-fs-github", getModule);
       const Github = _gh?.Github ?? _gh?.default;
       if (typeof Github !== "function") {
@@ -24440,7 +24450,10 @@ var ZenFSConfigUI = (() => {
         owner: options.owner,
         repo: options.repo,
         branch: options.branch,
-        baseUrl: options.baseUrl || void 0
+        baseUrl: options.baseUrl || void 0,
+        // 建实例期间上报进展（可选；后端不认识就忽略），无进展看门狗据此判活。
+        onProgress: ctx?.onProgress,
+        signal: ctx?.signal
       });
       const { owner, repo, branch = "main", token, baseUrl = "https://api.github.com" } = options;
       const cacheKey = `zen-fs-github-sync:${owner}/${repo}/${branch}`;
@@ -24469,7 +24482,7 @@ var ZenFSConfigUI = (() => {
     }, GITHUB_BACKEND_METADATA);
   }
   function registerGiteeBackend(getModule = () => importOptionalBackend("zen-fs-gitee")) {
-    registerBackend("Gitee", async (options) => {
+    registerBackend("Gitee", async (options, ctx) => {
       const _gt = await loadOptionalModule("zen-fs-gitee", getModule);
       const Gitee = _gt?.Gitee ?? _gt?.default;
       if (!Gitee || typeof Gitee !== "function" && typeof Gitee.create !== "function") {
@@ -24486,7 +24499,11 @@ var ZenFSConfigUI = (() => {
         baseUrl: options.baseUrl || void 0,
         // zen-fs-gitee ≥1.3.3：writeFile 一次 updateFile/createFile 写全量（契约 §3.1），
         // 因此可以透传，不必让适配器用 unlink+createFile+write 合成。
-        writeFileReplaces: true
+        writeFileReplaces: true,
+        // 建实例期间上报进展（init / preloadContents 逐文件），无进展看门狗据此判活：
+        // 慢但一直在下载的仓库不会再被定长超时判死。
+        onProgress: ctx?.onProgress,
+        signal: ctx?.signal
       });
     }, GITEE_BACKEND_METADATA);
   }
@@ -24524,7 +24541,7 @@ var ZenFSConfigUI = (() => {
     return String(link5.href).replace(/\/+$/, "");
   }
   function registerRemoteStorageBackend(getModule = () => importOptionalBackend("zen-fs-remotestoragejs")) {
-    registerBackend("RemoteStorage", async (options) => {
+    registerBackend("RemoteStorage", async (options, _ctx) => {
       const _rs = await loadOptionalModule("zen-fs-remotestoragejs", getModule);
       const RemoteStorageFileSystem = _rs?.RemoteStorageFileSystem ?? _rs?.default ?? (typeof _rs === "function" ? _rs : void 0);
       if (typeof RemoteStorageFileSystem !== "function") {
@@ -24569,8 +24586,8 @@ var ZenFSConfigUI = (() => {
     }, WEBDAV_BACKEND_METADATA);
   }
   var INODE_SIZE, S_IFMT2, S_IFDIR3, LEGACY_LISTING_MAGIC, request2, READ_ONLY_FS_OPS, ENABLED, INO_BLOCK, META_DB_SUFFIX, META_STORE, HWM_KEY, WTRACE_KEY, WTRACE_TAG_KEY, WTRACE_ENV, cachedTag, registry, metadataRegistry, REGISTRY_TOKEN, REGISTRY_GLOBAL_KEY, inMemoryCounter, _memCache, OPTIONAL_BACKEND_GLOBALS, OPTIONAL_BACKEND_SUBPATHS, GITHUB_BACKEND_METADATA, GITEE_BACKEND_METADATA, REMOTESTORAGE_BACKEND_METADATA, WEBDAV_BACKEND_METADATA;
-  var init_chunk_UEUVDNFP = __esm({
-    "node_modules/zen-fs-config/dist/chunk-UEUVDNFP.mjs"() {
+  var init_chunk_42BFRULD = __esm({
+    "node_modules/zen-fs-config/dist/chunk-42BFRULD.mjs"() {
       "use strict";
       INODE_SIZE = 4096;
       S_IFMT2 = 61440;
@@ -24791,9 +24808,9 @@ var ZenFSConfigUI = (() => {
     }
   });
 
-  // node_modules/zen-fs-config/dist/backend-registry-PXR5PN6Q.mjs
-  var backend_registry_PXR5PN6Q_exports = {};
-  __export(backend_registry_PXR5PN6Q_exports, {
+  // node_modules/zen-fs-config/dist/backend-registry-QQA6ZACZ.mjs
+  var backend_registry_QQA6ZACZ_exports = {};
+  __export(backend_registry_QQA6ZACZ_exports, {
     GITEE_BACKEND_METADATA: () => GITEE_BACKEND_METADATA,
     GITHUB_BACKEND_METADATA: () => GITHUB_BACKEND_METADATA,
     REMOTESTORAGE_BACKEND_METADATA: () => REMOTESTORAGE_BACKEND_METADATA,
@@ -24802,6 +24819,7 @@ var ZenFSConfigUI = (() => {
     createBackend: () => createBackend,
     getAccountFields: () => getAccountFields,
     getBackendMetadata: () => getBackendMetadata,
+    getSecretFields: () => getSecretFields,
     hasBackend: () => hasBackend,
     listBackendMetadata: () => listBackendMetadata,
     listBackends: () => listBackends,
@@ -24815,10 +24833,10 @@ var ZenFSConfigUI = (() => {
     unregisterBackend: () => unregisterBackend,
     wrapZenFSFileSystem: () => wrapZenFSFileSystem
   });
-  var init_backend_registry_PXR5PN6Q = __esm({
-    "node_modules/zen-fs-config/dist/backend-registry-PXR5PN6Q.mjs"() {
+  var init_backend_registry_QQA6ZACZ = __esm({
+    "node_modules/zen-fs-config/dist/backend-registry-QQA6ZACZ.mjs"() {
       "use strict";
-      init_chunk_UEUVDNFP();
+      init_chunk_42BFRULD();
     }
   });
 
@@ -25358,6 +25376,8 @@ var ZenFSConfigUI = (() => {
     ConnectV2Error: () => ConnectV2Error,
     DATA_GROUP_DEFAULT_FEATURES: () => DATA_GROUP_DEFAULT_FEATURES,
     DATA_GROUP_PREFERENCE_PREFIX: () => DATA_GROUP_PREFERENCE_PREFIX,
+    DEFAULT_HARD_CAP_MS: () => DEFAULT_HARD_CAP_MS,
+    DEFAULT_IDLE_TIMEOUT_MS: () => DEFAULT_IDLE_TIMEOUT_MS,
     DIR_MODE: () => DIR_MODE,
     DataGroupBackendError: () => DataGroupBackendError,
     DataGroupCreateError: () => DataGroupCreateError,
@@ -25371,6 +25391,7 @@ var ZenFSConfigUI = (() => {
     INO_BLOCK: () => INO_BLOCK,
     IdbPathFS: () => IdbPathFS,
     InvalidBackendError: () => InvalidBackendError,
+    InvalidSecretEntryNameError: () => InvalidSecretEntryNameError,
     LEGACY_CONFLICTS_DIR: () => LEGACY_CONFLICTS_DIR,
     LEGACY_TOMBSTONES_DIR: () => LEGACY_TOMBSTONES_DIR,
     LOCAL_IDB_BACKEND_ID: () => LOCAL_IDB_BACKEND_ID,
@@ -25384,14 +25405,19 @@ var ZenFSConfigUI = (() => {
     PATH_STORE: () => PATH_STORE,
     REMOTESTORAGE_BACKEND_METADATA: () => REMOTESTORAGE_BACKEND_METADATA,
     RemoteUnreachableError: () => RemoteUnreachableError,
+    SECRET_ENTRY_PREFIX: () => SECRET_ENTRY_PREFIX,
+    SECRET_HASH_PATTERN: () => SECRET_HASH_PATTERN,
+    SecretFallbackError: () => SecretFallbackError,
     TOMBSTONES_DIR: () => TOMBSTONES_DIR,
     TombstoneStore: () => TombstoneStore,
+    VAULT_MANIFEST_VERSION: () => VAULT_MANIFEST_VERSION,
     VERSIONS_DIR: () => VERSIONS_DIR,
     VersionStore: () => VersionStore,
     WEBDAV_BACKEND_METADATA: () => WEBDAV_BACKEND_METADATA,
     acquireSharedBackend: () => acquireSharedBackend,
     applyBackendOps: () => applyBackendOps,
     attachAllocId: () => attachAllocId,
+    backendIdFromEntryName: () => backendIdFromEntryName,
     backendPoolKey: () => backendPoolKey,
     backendPoolStats: () => backendPoolStats,
     backendSupportsAccessMode: () => backendSupportsAccessMode,
@@ -25399,6 +25425,7 @@ var ZenFSConfigUI = (() => {
     bindRemoteGroupIdentityDetailed: () => bindRemoteGroupIdentityDetailed,
     collectDataGroupCandidates: () => collectDataGroupCandidates,
     commitBackendOps: () => commitBackendOps,
+    compareVaultRevision: () => compareVaultRevision,
     computeBackendKey: () => computeBackendKey,
     configKeyToFilePath: () => configKeyToFilePath,
     connect: () => connect,
@@ -25409,25 +25436,32 @@ var ZenFSConfigUI = (() => {
     createSerializerChain: () => createSerializerChain,
     createVersionSidecarMigration: () => createVersionSidecarMigration,
     dataGroupLocalStoreName: () => dataGroupLocalStoreName,
+    decodeVaultManifest: () => decodeVaultManifest,
     dedupeBackends: () => dedupeBackends,
     deleteDataGroupLocalStore: () => deleteDataGroupLocalStore,
     deleteIndexedDbStore: () => deleteIndexedDbStore,
     deriveGroupInstanceId: () => deriveGroupInstanceId,
+    describeProgress: () => describeProgress,
     diffBackendKeys: () => diffBackendKeys,
     dirKeyOf: () => dirKeyOf,
+    dualWriteSecretOptions: () => dualWriteSecretOptions,
     emptyManifest: () => emptyManifest,
     encodeMetaPath: () => encodeMetaPath,
+    encodeVaultManifest: () => encodeVaultManifest,
     ensureDataGroup: () => ensureDataGroup,
     fileKeyOf: () => fileKeyOf,
     fnv1a64: () => fnv1a64,
+    formatVaultRevision: () => formatVaultRevision,
     getAccountFields: () => getAccountFields,
     getBackendMetadata: () => getBackendMetadata,
     getExtension: () => getExtension,
     getPreferredDataGroupId: () => getPreferredDataGroupId,
+    getSecretFields: () => getSecretFields,
     getUiConnection: () => getUiConnection,
     groupAliasFilePath: () => groupAliasFilePath,
     groupHasPath: () => groupHasPath,
     hasBackend: () => hasBackend,
+    hashSecretValue: () => hashSecretValue,
     identityOptions: () => identityOptions,
     incrementVersion: () => incrementVersion,
     isBrowserEnv: () => isBrowserEnv,
@@ -25435,6 +25469,7 @@ var ZenFSConfigUI = (() => {
     isLocalBackendType: () => isLocalBackendType,
     isLocalStorageUnavailableError: () => isLocalStorageUnavailableError,
     isMtimeSidecar: () => isMtimeSidecar,
+    isSecretFallbackError: () => isSecretFallbackError,
     isValidGroupInstanceId: () => isValidGroupInstanceId,
     legacyIdOf: () => legacyIdOf,
     legacyVersionPathFor: () => legacyVersionPathFor,
@@ -25452,6 +25487,7 @@ var ZenFSConfigUI = (() => {
     openStoreDb: () => openStoreDb,
     parseBackendKey: () => parseBackendKey,
     parseManifest: () => parseManifest,
+    parseSecretRef: () => parseSecretRef,
     poolOptionsOf: () => poolOptionsOf,
     probeGroupTypeDetailed: () => probeGroupTypeDetailed,
     projectLegacyFiles: () => projectLegacyFiles,
@@ -25461,7 +25497,11 @@ var ZenFSConfigUI = (() => {
     readGroupAlias: () => readGroupAlias,
     readGroupAliases: () => readGroupAliases,
     readGroupDescriptor: () => readGroupDescriptor,
+    readLatestVaultManifest: () => readLatestVaultManifest,
     readManifest: () => readManifest,
+    readVaultDigest: () => readVaultDigest,
+    readVaultFromTargets: () => readVaultFromTargets,
+    readVaultManifest: () => readVaultManifest,
     readVersion: () => readVersion,
     registerBackend: () => registerBackend,
     registerFolderBackend: () => registerFolderBackend,
@@ -25473,7 +25513,11 @@ var ZenFSConfigUI = (() => {
     resolveDataGroup: () => resolveDataGroup,
     resolveLocalPrimary: () => resolveLocalPrimary,
     resolveRemoteIdentity: () => resolveRemoteIdentity,
+    resolveSecretOptions: () => resolveSecretOptions,
+    secretEntryName: () => secretEntryName,
+    secretReasonFromError: () => secretReasonFromError,
     serializeManifest: () => serializeManifest,
+    serializeSecretRef: () => serializeSecretRef,
     setPreferredDataGroupId: () => setPreferredDataGroupId,
     sha256: () => sha256,
     shadowFingerprint: () => shadowFingerprint,
@@ -25483,17 +25527,22 @@ var ZenFSConfigUI = (() => {
     stripAccountFields: () => stripAccountFields,
     summarizeIdentity: () => summarizeIdentity,
     unregisterBackend: () => unregisterBackend,
+    vaultBlobPath: () => vaultBlobPath,
+    vaultKindOf: () => vaultKindOf,
+    vaultPaths: () => vaultPaths,
     verifyBackendKey: () => verifyBackendKey,
     verifyOrRepairVersion: () => verifyOrRepairVersion,
     versionPathFor: () => versionPathFor,
     withAllocId: () => withAllocId,
+    withProgressWatchdog: () => withProgressWatchdog,
     wrapZenFSFileSystem: () => wrapZenFSFileSystem,
     writeGroupAlias: () => writeGroupAlias,
     writeGroupDescriptor: () => writeGroupDescriptor,
+    writeVaultToTargets: () => writeVaultToTargets,
     writeVersion: () => writeVersion
   });
   init_chunk_NMP5MWVU();
-  init_chunk_UEUVDNFP();
+  init_chunk_42BFRULD();
 
   // node_modules/@richard432/localstorage-logger/dist/index.mjs
   var PREFIX = "debug:";
@@ -25985,6 +26034,8 @@ var ZenFSConfigUI = (() => {
   function fmtMtime(ms) {
     return Number.isFinite(ms) ? `${ms}@${new Date(ms).toISOString()}` : String(ms);
   }
+  var PROGRESS_MIN_INTERVAL_MS = 120;
+  var PROGRESS_EVERY_ITEMS = 8;
   var SyncPair = class {
     constructor(source, target, options = {}, syncRoot = "/") {
       __publicField(this, "syncRoot");
@@ -26000,6 +26051,10 @@ var ZenFSConfigUI = (() => {
       __publicField(this, "lastError");
       __publicField(this, "lastCheckTime");
       __publicField(this, "totalSyncs", 0);
+      /** 本轮逐条目进度（结束后清空，见 getStatus()）。 */
+      __publicField(this, "lastProgress");
+      /** 上次发 `sync:progress` 的时间，用于节流（见 emitProgress）。 */
+      __publicField(this, "lastProgressEmitAt", 0);
       // 轮询定时器列表（远程 shouldSync 轮询，或两端都不支持变更检测时的兜底轮询）
       __publicField(this, "pollTimers", []);
       __publicField(this, "debounceTimer");
@@ -26089,6 +26144,7 @@ var ZenFSConfigUI = (() => {
         if (this.options.preSyncHook) {
           this.hookInProgress = true;
           try {
+            this.emitHookProgress();
             await this.options.preSyncHook();
           } catch (err3) {
             log3(`[zen-fs-sync] preSyncHook error pairId=${this.pairId}`, err3);
@@ -26104,6 +26160,7 @@ var ZenFSConfigUI = (() => {
         if (this.options.postSyncHook) {
           this.hookInProgress = true;
           try {
+            this.emitHookProgress();
             await this.options.postSyncHook();
           } catch (err3) {
             log3(`[zen-fs-sync] postSyncHook error pairId=${this.pairId}`, err3);
@@ -26122,6 +26179,7 @@ var ZenFSConfigUI = (() => {
         }
         this.totalSyncs++;
         this.settleState();
+        this.lastProgress = void 0;
         const hasActivity = result.filesCreated > 0 || result.filesUpdated > 0 || result.filesDeleted > 0 || result.conflicts.length > 0;
         if (hasActivity) {
           log3(`[zen-fs-sync] sync pairId=${this.pairId} +${result.filesCreated}/~${result.filesUpdated}/-${result.filesDeleted} skip:${result.filesSkipped} conflicts:${result.conflicts.length} ${result.durationMs}ms`);
@@ -26135,6 +26193,7 @@ var ZenFSConfigUI = (() => {
         return result;
       } catch (error2) {
         this.settleState();
+        this.lastProgress = void 0;
         this.lastError = { message: error2 instanceof Error ? error2.message : String(error2), timestamp: Date.now() };
         log3(`[zen-fs-sync] sync ERROR pairId=${this.pairId}`, error2);
         this.emit({
@@ -26281,7 +26340,9 @@ var ZenFSConfigUI = (() => {
         // 是否正在 watch：有轮询定时器或处于 Watching 状态
         watching: this.pollTimers.length > 0 || this.state === "watching",
         paused: this.paused,
-        totalSyncs: this.totalSyncs
+        totalSyncs: this.totalSyncs,
+        // 只有同步进行中才给进度：结束后留着会让 UI 永远停在上一轮的 38/40
+        progress: this.state === "syncing" ? this.lastProgress : void 0
       };
     }
     // -----------------------------------------------------------------------
@@ -26321,10 +26382,58 @@ var ZenFSConfigUI = (() => {
         }
       }
     }
+    /**
+     * pre/post 钩子（墓碑处理、确认等）阶段的进度。
+     *
+     * 刻意沿用上一阶段的 `processed/total`：钩子是在所有条目处理完之后跑的，
+     * 这里如果把 processed 归 0，UI 上的进度条就会从 100% 倒回 0，
+     * 看起来像「同步又重来了一遍」。
+     */
+    emitHookProgress() {
+      const last = this.lastProgress;
+      this.emitProgress(
+        {
+          phase: "hook",
+          processed: last?.processed ?? 0,
+          total: last?.total,
+          written: last?.written
+        },
+        true
+      );
+    }
+    /**
+     * 记录并（节流）发出 `sync:progress`。
+     *
+     * 为什么要节流：一次全量对账可能是几千个条目，逐条 emit 会把事件循环打满，
+     * 浏览器端每个事件还要触发一次 React 更新。策略：
+     *  - 首条（processed=0）与末条（processed=total）必发，保证「开始/完成」可见；
+     *  - 中间至少隔 `PROGRESS_MIN_INTERVAL_MS`，且最多每 `PROGRESS_EVERY_ITEMS`
+     *    个条目发一次，避免极快的小文件把节流窗口耗尽后一条都不发。
+     * 不发的时候仍然更新 `this.lastProgress`，`getStatus()` 轮询能拿到最新值。
+     */
+    emitProgress(progress, force = false) {
+      this.lastProgress = progress;
+      const total = progress.total;
+      const finished2 = total !== void 0 && progress.processed >= total;
+      if (!force && !finished2) {
+        const now = Date.now();
+        const tooSoon = now - this.lastProgressEmitAt < PROGRESS_MIN_INTERVAL_MS;
+        const notEnoughItems = progress.processed % PROGRESS_EVERY_ITEMS !== 0;
+        if (tooSoon && notEnoughItems) return;
+      }
+      this.lastProgressEmitAt = Date.now();
+      this.emit({
+        type: "sync:progress",
+        pairId: this.pairId,
+        timestamp: this.lastProgressEmitAt,
+        progress
+      });
+    }
     // -----------------------------------------------------------------------
     // 内部实现
     // -----------------------------------------------------------------------
     async syncOneWay(src, tgt, directionLabel) {
+      this.emitProgress({ phase: "detect", processed: 0 }, true);
       const changes = await this.detector.detect(
         src,
         tgt,
@@ -26337,6 +26446,7 @@ var ZenFSConfigUI = (() => {
       if (changes.length > 0) {
         log3(`[zen-fs-sync] syncOneWay START direction=${directionLabel} changes=${changes.length}`);
       }
+      this.emitProgress({ phase: "apply", processed: 0, total: changes.length, written: 0 }, true);
       const newSnap = await this.getSnapshot(src, "src");
       if (newSnap !== null) {
         this.prevSrcSnap = newSnap;
@@ -26347,9 +26457,17 @@ var ZenFSConfigUI = (() => {
       let filesSkipped = 0;
       const conflicts = [];
       const errors = [];
-      for (const change of changes) {
+      for (let i = 0; i < changes.length; i += 1) {
+        const change = changes[i];
         const srcPath = resolvePath(this.root, change.path);
         const tgtPath = resolvePath(this.root, change.path);
+        this.emitProgress({
+          phase: "apply",
+          processed: i,
+          total: changes.length,
+          currentPath: change.path,
+          written: filesCreated + filesUpdated + filesDeleted
+        });
         switch (change.type) {
           case "created":
           case "modified": {
@@ -26423,6 +26541,12 @@ var ZenFSConfigUI = (() => {
           }
         }
       }
+      this.emitProgress({
+        phase: "apply",
+        processed: changes.length,
+        total: changes.length,
+        written: filesCreated + filesUpdated + filesDeleted
+      }, true);
       return {
         pairId: this.pairId,
         direction: this.options.direction,
@@ -26440,6 +26564,7 @@ var ZenFSConfigUI = (() => {
     }
     async syncBidirectional() {
       const startTime = Date.now();
+      this.emitProgress({ phase: "detect", processed: 0 }, true);
       const [srcSnap, tgtSnap] = await Promise.all([
         this.getSnapshot(this.source, "src"),
         this.getSnapshot(this.target, "tgt")
@@ -26493,9 +26618,19 @@ var ZenFSConfigUI = (() => {
       const changes = [];
       const errors = [];
       const allPaths = /* @__PURE__ */ new Set([...srcSnap.keys(), ...tgtSnap.keys()]);
+      this.emitProgress({ phase: "apply", processed: 0, total: allPaths.size, written: 0 }, true);
+      let walked = 0;
       for (const path of allPaths) {
         const srcEntry = srcSnap.get(path);
         const tgtEntry = tgtSnap.get(path);
+        this.emitProgress({
+          phase: "apply",
+          processed: walked,
+          total: allPaths.size,
+          currentPath: path,
+          written: filesCreated + filesUpdated + filesDeleted
+        });
+        walked += 1;
         if (!srcEntry && tgtEntry) {
           if (oldPrevSrcSnap?.has(path)) {
             try {
@@ -26650,6 +26785,12 @@ var ZenFSConfigUI = (() => {
           }
         }
       }
+      this.emitProgress({
+        phase: "apply",
+        processed: allPaths.size,
+        total: allPaths.size,
+        written: filesCreated + filesUpdated + filesDeleted
+      }, true);
       const durationMs = Date.now() - startTime;
       log3(`[zen-fs-sync] syncBidirectional END pairId=${this.pairId} +${filesCreated}/~${filesUpdated}/-${filesDeleted} ${durationMs}ms`);
       logMtime(`[cycle] END pairId=${this.pairId} compared=${comparedSame + comparedDiff} identical=${comparedSame} differing=${comparedDiff} created=${filesCreated} updated=${filesUpdated} deleted=${filesDeleted} skipped=${filesSkipped} ${durationMs}ms`);
@@ -27648,7 +27789,7 @@ var ZenFSConfigUI = (() => {
         const pathMod = await Promise.resolve().then(() => (init_stub_path(), stub_path_exports));
         const dir = options.path;
         const store = new FolderStore({ path: dir, label: options.label, fs, pathMod });
-        return (await Promise.resolve().then(() => (init_backend_registry_PXR5PN6Q(), backend_registry_PXR5PN6Q_exports))).wrapZenFSFileSystem({ backend: FolderBackend, path: dir, label: options.label });
+        return (await Promise.resolve().then(() => (init_backend_registry_QQA6ZACZ(), backend_registry_QQA6ZACZ_exports))).wrapZenFSFileSystem({ backend: FolderBackend, path: dir, label: options.label });
       },
       {
         type: "Folder",
@@ -28066,11 +28207,11 @@ var ZenFSConfigUI = (() => {
       return null;
     }
   }
-  var FEATURE_ORDER = ["tombstones", "versions", "conflicts", "configHost", "appData"];
+  var FEATURE_ORDER = ["tombstones", "versions", "conflicts", "configHost", "appData", "secretStore"];
   var GROUP_DESCRIPTOR_ORDER = ["schemaVersion", "kind", "id", "instanceId", "profile", "name", "features"];
   var GROUP_ALIAS_ORDER = ["schemaVersion", "kind", "id", "instanceId", "appId"];
   var APP_DATA_GROUP_ORDER = ["id", "groupType", "instanceId", "name", "features"];
-  var BACKEND_ORDER = ["id", "groupId", "type", "options", "accountBackendId", "credentialMode", "accessMode", "description", "createdAt"];
+  var BACKEND_ORDER = ["id", "groupId", "type", "options", "accountBackendId", "credentialMode", "accessMode", "description", "createdAt", "secretRef"];
   function compareKeys(a, b) {
     return a < b ? -1 : a > b ? 1 : 0;
   }
@@ -29578,6 +29719,220 @@ var ZenFSConfigUI = (() => {
     for (const key of before) if (!after.has(key)) removed.push(key);
     return { added: added.sort(compareKeys2), removed: removed.sort(compareKeys2) };
   }
+  var DEFAULT_IDLE_TIMEOUT_MS = 6e4;
+  var DEFAULT_HARD_CAP_MS = 10 * 6e4;
+  function describeProgress(info2) {
+    if (!info2) return "\u4E00\u76F4\u6CA1\u6709\u6536\u5230\u8FDB\u5C55\u4FE1\u53F7";
+    if (info2.detail) return info2.detail;
+    switch (info2.phase) {
+      case "cache":
+        return "\u8BFB\u672C\u5730\u7F13\u5B58";
+      case "tree":
+        return "\u62C9\u53D6\u8FDC\u7AEF\u6811";
+      case "preload": {
+        const done = info2.done ?? 0;
+        const total = info2.total ?? 0;
+        return total > 0 ? `\u9884\u8F7D\u5185\u5BB9 ${done}/${total}` : `\u9884\u8F7D\u5185\u5BB9 ${done}`;
+      }
+      default:
+        return "\u63A8\u8FDB\u4E2D";
+    }
+  }
+  function seconds(ms) {
+    return String(Math.round(ms / 1e3));
+  }
+  function withProgressWatchdog(task, options) {
+    const idleMs = Math.max(1, options.idleMs ?? DEFAULT_IDLE_TIMEOUT_MS);
+    const hardCapMs = Math.max(idleMs, options.hardCapMs ?? DEFAULT_HARD_CAP_MS);
+    const controller = new AbortController();
+    let lastProgress = null;
+    return new Promise((resolve4, reject) => {
+      let settled = false;
+      let idleTimer;
+      let capTimer;
+      const clearTimers = () => {
+        if (idleTimer !== void 0) {
+          clearTimeout(idleTimer);
+          idleTimer = void 0;
+        }
+        if (capTimer !== void 0) {
+          clearTimeout(capTimer);
+          capTimer = void 0;
+        }
+      };
+      const finish2 = (fn) => {
+        if (settled) return;
+        settled = true;
+        clearTimers();
+        fn();
+      };
+      const fail = (message) => {
+        finish2(() => {
+          try {
+            controller.abort(new Error(message));
+          } catch {
+          }
+          reject(new Error(message));
+        });
+      };
+      const armIdle = () => {
+        if (settled) return;
+        if (idleTimer !== void 0) clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => {
+          fail(`${options.what} \u65E0\u8FDB\u5C55 ${seconds(idleMs)}s\uFF08\u6700\u540E\u8FDB\u5C55\uFF1A${describeProgress(lastProgress)}\uFF09`);
+        }, idleMs);
+      };
+      const report = (info2) => {
+        if (settled) return;
+        lastProgress = info2;
+        armIdle();
+        try {
+          options.onProgress?.(info2);
+        } catch {
+        }
+      };
+      capTimer = setTimeout(() => {
+        fail(
+          `${options.what} \u8D85\u8FC7\u603B\u65F6\u957F\u4E0A\u9650 ${Math.round(hardCapMs / 6e4)} \u5206\u949F\uFF08\u6700\u540E\u8FDB\u5C55\uFF1A${describeProgress(lastProgress)}\uFF09`
+        );
+      }, hardCapMs);
+      armIdle();
+      task(report, controller.signal).then(
+        (value) => finish2(() => resolve4(value)),
+        (err3) => finish2(() => reject(err3 instanceof Error ? err3 : new Error(String(err3))))
+      );
+    });
+  }
+  function secretReasonFromError(err3) {
+    const code = typeof err3 === "object" && err3 !== null ? err3.code : void 0;
+    switch (code) {
+      case "ECREDLOCKED":
+      case "EBADPASS":
+        return "vault-unreadable";
+      case "EVAULTCORRUPT":
+        return "vault-corrupt";
+      case "EKDXUNSUPPORTED":
+        return "vault-unsupported";
+      case "ETIMEOUT":
+        return "vault-timeout";
+      case "EFIELDINVALID":
+        return "field-invalid";
+      default:
+        return "vault-unreadable";
+    }
+  }
+  var SecretFallbackError = class extends Error {
+    constructor(detail) {
+      super(
+        `secret fallback (${detail.reason}) for field "${detail.field}"` + (detail.backendId ? ` of backend "${detail.backendId}"` : "") + (detail.entry ? ` (entry "${detail.entry}")` : "")
+      );
+      __publicField(this, "code", "ESECRETFALLBACK");
+      __publicField(this, "reason");
+      __publicField(this, "backendId");
+      __publicField(this, "entry");
+      __publicField(this, "field");
+      this.name = "SecretFallbackError";
+      this.reason = detail.reason;
+      this.field = detail.field;
+      this.backendId = detail.backendId;
+      this.entry = detail.entry;
+    }
+  };
+  function isSecretFallbackError(err3) {
+    return err3 instanceof SecretFallbackError || typeof err3 === "object" && err3 !== null && err3.name === "SecretFallbackError" && err3.code === "ESECRETFALLBACK";
+  }
+  var SECRET_HASH_PATTERN = /^[0-9a-f]{8}$/;
+  function hashSecretValue(value) {
+    let hash = 2166136261;
+    for (let i = 0; i < value.length; i += 1) {
+      hash ^= value.charCodeAt(i);
+      hash = Math.imul(hash, 16777619) >>> 0;
+    }
+    return hash.toString(16).padStart(8, "0");
+  }
+  var CONFIG_VAULT_PATHS = {
+    kind: "config",
+    vault: "/.config/secrets.kdbx",
+    manifest: "/.config/secrets.kdbx.json",
+    blobDir: "/.config/secrets/blobs",
+    excludePrefixes: ["/.config/secrets", "/.config/secrets.kdbx.json"]
+  };
+  var DATA_VAULT_PATHS = {
+    kind: "data",
+    vault: "/.meta/secrets.kdbx",
+    manifest: "/.meta/secrets.kdbx.json",
+    blobDir: "/.meta/secrets/blobs",
+    excludePrefixes: ["/.meta/secrets", "/.meta/secrets.kdbx.json"]
+  };
+  function vaultPaths(kind) {
+    return kind === "config" ? CONFIG_VAULT_PATHS : DATA_VAULT_PATHS;
+  }
+  function vaultKindOf(vault) {
+    if (vault === CONFIG_VAULT_PATHS.vault) return "config";
+    if (vault === DATA_VAULT_PATHS.vault) return "data";
+    return null;
+  }
+  var SECRET_ENTRY_PREFIX = "backend/";
+  function secretEntryName(backendId) {
+    if (!backendId || backendId.includes("/") || backendId.includes("..")) {
+      throw new InvalidSecretEntryNameError(backendId);
+    }
+    return `${SECRET_ENTRY_PREFIX}${backendId}`;
+  }
+  var InvalidSecretEntryNameError = class extends Error {
+    constructor(backendId) {
+      super(`invalid backend id for secret entry: "${backendId}"`);
+      this.name = "InvalidSecretEntryName";
+    }
+  };
+  function backendIdFromEntryName(entry) {
+    if (!entry.startsWith(SECRET_ENTRY_PREFIX)) return null;
+    const id = entry.slice(SECRET_ENTRY_PREFIX.length);
+    if (!id || id.includes("/")) return null;
+    return id;
+  }
+  function isPlainObject3(value) {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+  }
+  var ENTRY_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/(?:[A-Za-z0-9][A-Za-z0-9._-]{0,127})$/;
+  function parseSecretRef(value) {
+    if (!isPlainObject3(value)) return null;
+    const vault = value.vault;
+    const entry = value.entry;
+    const fields = value.fields;
+    const updatedAt = value.updatedAt;
+    if (typeof vault !== "string" || vaultKindOf(vault) === null) return null;
+    if (typeof entry !== "string" || !ENTRY_NAME_PATTERN.test(entry)) return null;
+    if (!isPlainObject3(fields)) return null;
+    const normalizedFields = {};
+    const names = Object.keys(fields);
+    if (names.length === 0) return null;
+    for (const name of names) {
+      const field2 = fields[name];
+      if (!isPlainObject3(field2)) return null;
+      const hash = field2.hash;
+      if (typeof hash !== "string") return null;
+      const lower = hash.toLowerCase();
+      if (!SECRET_HASH_PATTERN.test(lower)) return null;
+      normalizedFields[name] = { hash: lower };
+    }
+    if (updatedAt !== void 0 && !(typeof updatedAt === "number" && Number.isFinite(updatedAt))) {
+      return null;
+    }
+    return updatedAt === void 0 ? { vault, entry, fields: normalizedFields } : { vault, entry, fields: normalizedFields, updatedAt };
+  }
+  function serializeSecretRef(ref) {
+    const fields = {};
+    for (const name of Object.keys(ref.fields).sort()) {
+      fields[name] = { hash: ref.fields[name].hash };
+    }
+    return JSON.stringify({
+      vault: ref.vault,
+      entry: ref.entry,
+      ...ref.updatedAt === void 0 ? {} : { updatedAt: ref.updatedAt },
+      fields
+    }, null, 2);
+  }
   var MANIFEST_PATH = ".meta/backends.manifest.json";
   var MANIFEST_VERSION = 2;
   var ManifestConflictError = class extends Error {
@@ -29611,7 +29966,8 @@ var ZenFSConfigUI = (() => {
     "credentialMode",
     "accessMode",
     "description",
-    "createdAt"
+    "createdAt",
+    "secretRef"
   ];
   function compareKeys3(a, b) {
     return a < b ? -1 : a > b ? 1 : 0;
@@ -29646,7 +30002,7 @@ var ZenFSConfigUI = (() => {
     doc.backends = entries2;
     return JSON.stringify(doc, null, 2);
   }
-  function isPlainObject3(value) {
+  function isPlainObject4(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value);
   }
   function isSafeLegacyId(id) {
@@ -29662,7 +30018,7 @@ var ZenFSConfigUI = (() => {
     } catch (err3) {
       return { manifest: emptyManifest(), problems: [{ reason: `invalid json: ${String(err3)}` }] };
     }
-    if (!isPlainObject3(raw)) {
+    if (!isPlainObject4(raw)) {
       return { manifest: emptyManifest(), problems: [{ reason: "manifest is not an object" }] };
     }
     const revision = typeof raw["revision"] === "number" && Number.isFinite(raw["revision"]) ? raw["revision"] : 0;
@@ -29675,7 +30031,7 @@ var ZenFSConfigUI = (() => {
     }
     const byKey = /* @__PURE__ */ new Map();
     list2.forEach((item, index) => {
-      if (!isPlainObject3(item)) {
+      if (!isPlainObject4(item)) {
         problems.push({ index, reason: "entry is not an object" });
         return;
       }
@@ -29684,7 +30040,7 @@ var ZenFSConfigUI = (() => {
         problems.push({ index, reason: "missing type" });
         return;
       }
-      const options = isPlainObject3(item["options"]) ? item["options"] : {};
+      const options = isPlainObject4(item["options"]) ? item["options"] : {};
       const statedKey = typeof item["key"] === "string" ? item["key"] : "";
       const derivedKey = computeBackendKey({ type, options });
       if (statedKey !== derivedKey) {
@@ -29703,6 +30059,10 @@ var ZenFSConfigUI = (() => {
       const legacyId = item["legacyId"];
       if (typeof legacyId === "string" && isSafeLegacyId(legacyId)) entry.legacyId = legacyId;
       if (typeof item["createdAt"] === "number") entry.createdAt = item["createdAt"];
+      if (item["secretRef"] !== void 0) {
+        const ref = parseSecretRef(item["secretRef"]);
+        if (ref) entry.secretRef = ref;
+      }
       const existing = byKey.get(derivedKey);
       if (!existing) {
         byKey.set(derivedKey, entry);
@@ -29800,6 +30160,7 @@ var ZenFSConfigUI = (() => {
       };
       if (desc.description) entry.description = desc.description;
       if (desc.createdAt !== void 0) entry.createdAt = desc.createdAt;
+      if (desc.secretRef) entry.secretRef = desc.secretRef;
       byKey.set(key, entry);
     }
     const backends = [...byKey.values()].sort((a, b) => compareKeys3(a.key, b.key));
@@ -29825,6 +30186,7 @@ var ZenFSConfigUI = (() => {
       };
       if (entry.description) descriptor.description = entry.description;
       if (entry.createdAt !== void 0) descriptor.createdAt = entry.createdAt;
+      if (entry.secretRef) descriptor.secretRef = entry.secretRef;
       return { path: `${dir}/${id}.json`, id, descriptor };
     });
   }
@@ -30178,7 +30540,7 @@ var ZenFSConfigUI = (() => {
     });
     return `${desc.type}#${fnv1a64(normalized).slice(0, 12)}`;
   }
-  async function acquireSharedBackend(desc) {
+  async function acquireSharedBackend(desc, options) {
     const key = backendPoolKey(desc);
     let entry = pool.get(key);
     const reused = !!entry;
@@ -30187,15 +30549,30 @@ var ZenFSConfigUI = (() => {
         key,
         refs: 0,
         // 先占位再赋值：并发第二个 acquire 拿到的是同一个 Promise。
-        promise: Promise.resolve(null)
+        promise: Promise.resolve(null),
+        listeners: /* @__PURE__ */ new Set()
       };
       created.promise = (async () => {
         try {
-          const instance2 = await createBackend({ type: desc.type, options: desc.options ?? {} });
+          const instance2 = await createBackend(
+            { type: desc.type, options: desc.options ?? {} },
+            {
+              onProgress: (info2) => {
+                for (const listener2 of Array.from(created.listeners)) {
+                  try {
+                    listener2(info2);
+                  } catch {
+                  }
+                }
+              }
+            }
+          );
           created.instance = instance2;
+          created.listeners.clear();
           log5(`[pool] created ${key}`);
           return instance2;
         } catch (err3) {
+          created.listeners.clear();
           if (pool.get(key) === created) pool.delete(key);
           throw err3;
         }
@@ -30205,10 +30582,13 @@ var ZenFSConfigUI = (() => {
     }
     const captured = entry;
     captured.refs += 1;
+    const listener = options?.onProgress;
+    if (listener) captured.listeners.add(listener);
     let instance;
     try {
       instance = await captured.promise;
     } catch (err3) {
+      if (listener) captured.listeners.delete(listener);
       captured.refs = Math.max(0, captured.refs - 1);
       throw err3;
     }
@@ -30220,6 +30600,7 @@ var ZenFSConfigUI = (() => {
       release: async () => {
         if (released) return;
         released = true;
+        if (listener) captured.listeners.delete(listener);
         captured.refs = Math.max(0, captured.refs - 1);
         if (captured.refs > 0) {
           log5(`[pool] release ${key} \u2192 refs=${captured.refs}`);
@@ -30256,6 +30637,451 @@ var ZenFSConfigUI = (() => {
       } catch {
       }
     }
+  }
+  function nowOf(deps) {
+    return typeof deps.now === "function" ? deps.now() : Date.now();
+  }
+  function valueOf(options, field2) {
+    const raw = options[field2];
+    if (raw === void 0 || raw === null) return void 0;
+    return typeof raw === "string" ? raw : String(raw);
+  }
+  async function resolveSecretOptions(deps, descriptor) {
+    const options = { ...descriptor.options ?? {} };
+    const secretFields = getSecretFields(descriptor.type);
+    const resolutions = [];
+    if (secretFields.length === 0) return { options, resolutions };
+    const rawRef = descriptor.secretRef;
+    const ref = parseSecretRef(rawRef);
+    const fallback = (field2, reason) => {
+      const record = {
+        backendId: descriptor.id,
+        field: field2,
+        reason,
+        timestamp: nowOf(deps)
+      };
+      deps.onFallback?.(record);
+      resolutions.push({
+        backendId: descriptor.id,
+        field: field2,
+        source: "inline",
+        reason,
+        ...ref ? { vault: ref.vault, entry: ref.entry } : {}
+      });
+      if (deps.strict) {
+        throw new SecretFallbackError({
+          reason,
+          field: field2,
+          backendId: descriptor.id,
+          entry: ref?.entry
+        });
+      }
+    };
+    if (!deps.secretStore) return { options, resolutions };
+    if (!ref) {
+      const reason = rawRef === void 0 || rawRef === null ? "not-migrated" : "unexpected-ref";
+      for (const field2 of secretFields) {
+        if (valueOf(options, field2) === void 0) continue;
+        fallback(field2, reason);
+      }
+      return { options, resolutions };
+    }
+    for (const field2 of secretFields) {
+      const inlineValue = valueOf(options, field2);
+      if (inlineValue === void 0) continue;
+      const refHash = ref.fields[field2]?.hash;
+      if (!refHash) {
+        fallback(field2, "not-migrated");
+        continue;
+      }
+      if (inlineValue === "") {
+        fallback(field2, "field-empty");
+        continue;
+      }
+      if (hashSecretValue(inlineValue) !== refHash) {
+        fallback(field2, "hash-mismatch");
+        continue;
+      }
+      let entry;
+      try {
+        entry = await deps.secretStore.getEntry(ref.entry);
+      } catch (err3) {
+        fallback(field2, secretReasonFromError(err3));
+        continue;
+      }
+      if (!entry) {
+        fallback(field2, "entry-missing");
+        continue;
+      }
+      const vaultValue = entry.fields[field2];
+      if (typeof vaultValue !== "string" || vaultValue === "") {
+        fallback(field2, "field-empty");
+        continue;
+      }
+      if (hashSecretValue(vaultValue) !== refHash) {
+        fallback(field2, "hash-mismatch");
+        continue;
+      }
+      options[field2] = vaultValue;
+      resolutions.push({
+        backendId: descriptor.id,
+        field: field2,
+        source: "kdbx",
+        vault: ref.vault,
+        entry: ref.entry
+      });
+    }
+    return { options, resolutions };
+  }
+  async function dualWriteSecretOptions(deps, descriptor) {
+    const asBackend = descriptor;
+    if (!deps.secretStore) return { descriptor: asBackend, resolutions: [] };
+    const secretFields = getSecretFields(descriptor.type);
+    if (secretFields.length === 0) return { descriptor: asBackend, resolutions: [] };
+    const plaintext = secretFields.filter((field2) => {
+      const value = valueOf(descriptor.options ?? {}, field2);
+      return typeof value === "string" && value !== "";
+    });
+    if (plaintext.length === 0) return { descriptor: asBackend, resolutions: [] };
+    const paths = vaultPaths(deps.vaultKind);
+    const entryName = secretEntryName(descriptor.id);
+    const now = nowOf(deps);
+    const existing = await deps.secretStore.getEntry(entryName);
+    const fields = { ...existing?.fields ?? {} };
+    for (const field2 of plaintext) {
+      fields[field2] = valueOf(descriptor.options ?? {}, field2);
+    }
+    await deps.secretStore.putEntry(entryName, fields);
+    const refFields = {};
+    for (const field2 of secretFields) {
+      const value = valueOf(descriptor.options ?? {}, field2);
+      if (typeof value !== "string" || value === "") continue;
+      refFields[field2] = { hash: hashSecretValue(value) };
+    }
+    const bytes = await deps.secretStore.exportBytes();
+    if (bytes) {
+      const outcome = deps.commitVault ? await deps.commitVault(bytes) : { committed: ["local"] };
+      if (!outcome || outcome.committed.length === 0) {
+        deps.onFallback?.({
+          backendId: descriptor.id,
+          field: plaintext[0],
+          reason: "vault-write-failed",
+          timestamp: now
+        });
+        return { descriptor: asBackend, resolutions: [] };
+      }
+    }
+    const secretRef = {
+      vault: paths.vault,
+      entry: entryName,
+      fields: refFields,
+      updatedAt: now
+    };
+    return {
+      descriptor: { ...asBackend, secretRef },
+      resolutions: plaintext.map((field2) => ({
+        backendId: descriptor.id,
+        field: field2,
+        source: "kdbx",
+        vault: paths.vault,
+        entry: entryName
+      }))
+    };
+  }
+  var DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
+  var VAULT_MANIFEST_VERSION = 1;
+  function vaultBlobPath(paths, digest) {
+    const hex2 = digest.replace(/^sha256:/, "");
+    return `${paths.blobDir}/${hex2}.kdbx`;
+  }
+  function compareVaultRevision(a, b) {
+    if (a.updatedAt !== b.updatedAt) return a.updatedAt < b.updatedAt ? -1 : 1;
+    if (a.node !== b.node) return a.node < b.node ? -1 : 1;
+    if (a.seq !== b.seq) return a.seq < b.seq ? -1 : 1;
+    return 0;
+  }
+  function formatVaultRevision(revision) {
+    return `${revision.updatedAt}:${revision.node}#${revision.seq}`;
+  }
+  function isPlainObject5(value) {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+  }
+  function decodeVaultManifest(raw) {
+    const text = typeof raw === "string" ? raw : new TextDecoder().decode(asBytes(raw));
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return null;
+    }
+    if (!isPlainObject5(parsed)) return null;
+    if (parsed.version !== VAULT_MANIFEST_VERSION) return null;
+    if (typeof parsed.vault !== "string") return null;
+    const revision = parsed.revision;
+    if (!isPlainObject5(revision)) return null;
+    const updatedAt = revision.updatedAt;
+    const node = revision.node;
+    const seq = revision.seq;
+    if (!(typeof updatedAt === "number" && Number.isFinite(updatedAt))) return null;
+    if (typeof node !== "string" || node.length === 0) return null;
+    if (!(typeof seq === "number" && Number.isInteger(seq) && seq >= 0)) return null;
+    const digest = parsed.digest;
+    if (typeof digest !== "string" || !DIGEST_PATTERN.test(digest)) return null;
+    const prevDigest = parsed.prevDigest;
+    if (prevDigest !== void 0 && (typeof prevDigest !== "string" || !DIGEST_PATTERN.test(prevDigest))) {
+      return null;
+    }
+    const identity = parsed.identity;
+    if (identity !== void 0 && typeof identity !== "string") return null;
+    return {
+      version: VAULT_MANIFEST_VERSION,
+      vault: parsed.vault,
+      revision: { updatedAt, node, seq },
+      digest,
+      ...prevDigest === void 0 ? {} : { prevDigest },
+      ...identity === void 0 ? {} : { identity }
+    };
+  }
+  function encodeVaultManifest(manifest) {
+    const ordered = {
+      version: manifest.version,
+      vault: manifest.vault,
+      revision: {
+        updatedAt: manifest.revision.updatedAt,
+        node: manifest.revision.node,
+        seq: manifest.revision.seq
+      },
+      digest: manifest.digest,
+      ...manifest.prevDigest === void 0 ? {} : { prevDigest: manifest.prevDigest },
+      ...manifest.identity === void 0 ? {} : { identity: manifest.identity }
+    };
+    return JSON.stringify(ordered, null, 2);
+  }
+  function asBytes(data) {
+    if (data instanceof Uint8Array) return data;
+    if (data instanceof ArrayBuffer) return new Uint8Array(data);
+    if (typeof data === "string") return new TextEncoder().encode(data);
+    return new Uint8Array(data);
+  }
+  async function withTimeout(promise, timeoutMs, label) {
+    if (!timeoutMs || timeoutMs <= 0) return promise;
+    let timer;
+    const timeout = new Promise((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
+    });
+    try {
+      return await Promise.race([promise, timeout]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+  async function ensureDir2(fs, dir) {
+    if (!fs.mkdir) return;
+    let current = "";
+    for (const part of dir.split("/").filter(Boolean)) {
+      current += `/${part}`;
+      try {
+        await fs.mkdir(current, { recursive: true });
+      } catch {
+      }
+    }
+  }
+  async function fileExists(fs, path) {
+    if (typeof fs.exists === "function") {
+      try {
+        return Boolean(await fs.exists(path));
+      } catch {
+        return false;
+      }
+    }
+    if (typeof fs.stat === "function") {
+      try {
+        await fs.stat(path);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+  function dirnameOf(path) {
+    const idx = path.lastIndexOf("/");
+    return idx <= 0 ? "/" : path.slice(0, idx);
+  }
+  async function readVaultManifest(target, paths, options) {
+    try {
+      const raw = await withTimeout(target.fs.readFile(paths.manifest), options?.timeoutMs, `${target.id} read manifest`);
+      return decodeVaultManifest(asBytes(raw));
+    } catch {
+      return null;
+    }
+  }
+  async function readLatestVaultManifest(targets, paths, options) {
+    let best = null;
+    for (const target of targets) {
+      const manifest = await readVaultManifest(target, paths, options);
+      if (!manifest) continue;
+      if (!best || compareVaultRevision(manifest.revision, best.revision) > 0) best = manifest;
+    }
+    return best;
+  }
+  async function readVerifiedBlob(target, paths, digest, timeoutMs) {
+    try {
+      const raw = await withTimeout(
+        target.fs.readFile(vaultBlobPath(paths, digest)),
+        timeoutMs,
+        `${target.id} read blob`
+      );
+      const bytes = asBytes(raw);
+      const actual = await sha256(bytes);
+      return actual === digest ? bytes : null;
+    } catch {
+      return null;
+    }
+  }
+  async function writeVaultToTargets(targets, paths, bytes, options) {
+    const now = options.now ?? (() => Date.now());
+    const digest = await sha256(bytes);
+    const latest = await readLatestVaultManifest(targets, paths, { timeoutMs: options.timeoutMs });
+    const previousDigest = options.previousDigest ?? latest?.digest;
+    const updatedAt = now();
+    let seq = 0;
+    if (latest && latest.revision.updatedAt === updatedAt && latest.revision.node === options.node) {
+      seq = latest.revision.seq + 1;
+    }
+    const revision = { updatedAt, node: options.node, seq };
+    const manifest = {
+      version: VAULT_MANIFEST_VERSION,
+      vault: paths.vault,
+      revision,
+      digest,
+      ...previousDigest === void 0 || previousDigest === digest ? {} : { prevDigest: previousDigest },
+      ...options.identity === void 0 ? {} : { identity: options.identity }
+    };
+    const manifestText = encodeVaultManifest(manifest);
+    const blobPath = vaultBlobPath(paths, digest);
+    const manifestDir = dirnameOf(paths.manifest);
+    const result = {
+      digest,
+      revision,
+      blobPath,
+      manifestText,
+      committed: [],
+      stale: [],
+      skipped: [],
+      rollbackBlocked: false
+    };
+    if (latest && compareVaultRevision(latest.revision, revision) > 0 && !options.force) {
+      result.rollbackBlocked = true;
+      return result;
+    }
+    for (const target of targets) {
+      if (target.accessMode === "ro") {
+        result.skipped.push(target.id);
+        continue;
+      }
+      let staleCode = null;
+      let staleMessage = "";
+      try {
+        await ensureDir2(target.fs, paths.blobDir);
+        await ensureDir2(target.fs, manifestDir);
+        const attempt = async () => {
+          if (!await fileExists(target.fs, blobPath)) {
+            await target.fs.writeFile(blobPath, bytes);
+          }
+          const readBack = await readVerifiedBlob(target, paths, digest, options.timeoutMs);
+          if (!readBack) throw new Error("blob digest mismatch after write");
+        };
+        try {
+          await withTimeout(attempt(), options.timeoutMs, `${target.id} write blob`);
+        } catch {
+          await withTimeout(attempt(), options.timeoutMs, `${target.id} write blob (retry)`);
+        }
+      } catch (err3) {
+        staleCode = err3 instanceof Error && err3.message.includes("digest mismatch") ? "blob-digest-mismatch" : "blob-write-failed";
+        staleMessage = err3 instanceof Error ? err3.message : String(err3);
+      }
+      if (!staleCode) {
+        try {
+          await withTimeout(
+            (async () => {
+              await target.fs.writeFile(paths.manifest, new TextEncoder().encode(manifestText));
+              const verify = await readVaultManifest(target, paths, { timeoutMs: options.timeoutMs });
+              if (!verify || verify.digest !== digest) throw new Error("manifest read-back mismatch");
+            })(),
+            options.timeoutMs,
+            `${target.id} write manifest`
+          );
+        } catch (err3) {
+          staleCode = "manifest-write-failed";
+          staleMessage = err3 instanceof Error ? err3.message : String(err3);
+        }
+      }
+      if (staleCode) {
+        result.stale.push({ id: target.id, code: staleCode, message: staleMessage });
+      } else {
+        result.committed.push(target.id);
+      }
+    }
+    return result;
+  }
+  async function readVaultFromTargets(targets, paths, options) {
+    const candidates = [];
+    const seenRevisions = [];
+    for (const target of targets) {
+      const manifest = await readVaultManifest(target, paths, { timeoutMs: options?.timeoutMs });
+      if (!manifest) continue;
+      let candidate = null;
+      const blob = await readVerifiedBlob(target, paths, manifest.digest, options?.timeoutMs);
+      if (blob) {
+        candidate = { sourceId: target.id, manifest, digest: manifest.digest, bytes: blob, usedPrev: false };
+      } else if (manifest.prevDigest) {
+        const prev = await readVerifiedBlob(target, paths, manifest.prevDigest, options?.timeoutMs);
+        if (prev) {
+          candidate = { sourceId: target.id, manifest, digest: manifest.prevDigest, bytes: prev, usedPrev: true };
+        }
+      }
+      if (candidate) candidates.push(candidate);
+    }
+    if (candidates.length === 0) return null;
+    let chosen = candidates[0];
+    for (const candidate of candidates) {
+      if (compareVaultRevision(candidate.manifest.revision, chosen.manifest.revision) > 0) chosen = candidate;
+    }
+    for (const candidate of candidates) {
+      const existing = seenRevisions.find(
+        (entry) => compareVaultRevision(entry.revision, candidate.manifest.revision) === 0
+      );
+      if (existing) {
+        if (!existing.digests.includes(candidate.digest)) existing.digests.push(candidate.digest);
+      } else {
+        seenRevisions.push({ revision: candidate.manifest.revision, digests: [candidate.digest] });
+      }
+    }
+    const collisions = seenRevisions.filter((entry) => entry.digests.length > 1);
+    const distinct = candidates.filter((candidate) => candidate.digest !== chosen.digest);
+    const diverged = distinct.some((candidate) => {
+      const otherPrev = candidate.manifest.prevDigest;
+      const chosenPrev = chosen.manifest.prevDigest;
+      return otherPrev !== void 0 && chosenPrev !== void 0 && otherPrev !== chosenPrev && otherPrev !== chosen.digest && chosenPrev !== candidate.digest;
+    });
+    const now = options?.now ?? (() => Date.now());
+    const skewMs = options?.clockSkewMs ?? 5 * 60 * 1e3;
+    const clockSkew = chosen.manifest.revision.updatedAt > now() + skewMs;
+    return {
+      bytes: chosen.bytes,
+      digest: chosen.digest,
+      manifest: chosen.manifest,
+      sourceId: chosen.sourceId,
+      usedPrev: chosen.usedPrev,
+      collisions,
+      diverged,
+      clockSkew
+    };
+  }
+  async function readVaultDigest(targets, paths, options) {
+    const read2 = await readVaultFromTargets(targets, paths, { timeoutMs: options?.timeoutMs });
+    return read2?.digest ?? null;
   }
   function describeConflict(result) {
     const remote = summarizeIdentity(result.remote);
@@ -30327,8 +31153,10 @@ var ZenFSConfigUI = (() => {
     const message = String(err3?.message ?? err3);
     return /ENOENT|not found|does not exist|\b404\b/i.test(message);
   }
-  var REPLICA_SETUP_TIMEOUT_MS = 15e3;
-  function withTimeout(promise, ms, what) {
+  var REMOTE_REQUEST_TIMEOUT_MS = 3e4;
+  var REPLICA_IDLE_TIMEOUT_MS = 6e4;
+  var REPLICA_HARD_CAP_MS = 10 * 6e4;
+  function withRequestTimeout(promise, ms, what) {
     let timer;
     const timeout = new Promise((_, reject) => {
       timer = setTimeout(() => reject(new Error(`${what} \u8D85\u65F6\uFF08${Math.round(ms / 1e3)}s\uFF09`)), ms);
@@ -30336,6 +31164,30 @@ var ZenFSConfigUI = (() => {
     return Promise.race([promise, timeout]).finally(() => {
       if (timer !== void 0) clearTimeout(timer);
     });
+  }
+  async function createBackendWatched(descriptor, options) {
+    return withProgressWatchdog(
+      (report, signal) => {
+        const created = createBackend(descriptor, { onProgress: report, signal });
+        void created.then(
+          (instance) => {
+            if (signal.aborted) {
+              void Promise.resolve(instance?.dispose?.()).catch(() => {
+              });
+            }
+          },
+          () => {
+          }
+        );
+        return created;
+      },
+      {
+        what: options.what,
+        idleMs: REPLICA_IDLE_TIMEOUT_MS,
+        hardCapMs: REPLICA_HARD_CAP_MS,
+        onProgress: options.onProgress
+      }
+    );
   }
   function normalizeGroupName(value) {
     if (typeof value !== "string") {
@@ -30434,7 +31286,7 @@ var ZenFSConfigUI = (() => {
   }
   var _a9;
   var ConfigRepo = (_a9 = class {
-    constructor(appId, nodeId, primaryBackendId, cachedFS, serializer, onConflict, pollIntervalMs, cacheOptions, profile) {
+    constructor(appId, nodeId, primaryBackendId, cachedFS, serializer, onConflict, pollIntervalMs, cacheOptions, profile, secret) {
       __publicField(this, "appId");
       __publicField(this, "nodeId");
       /** Fixed id for the unified sync-group model. */
@@ -30507,6 +31359,19 @@ var ZenFSConfigUI = (() => {
       __publicField(this, "replicaSetupSummary", null);
       /** 同步对事件订阅者，见 `onSyncEvent()`。 */
       __publicField(this, "syncEventHandlers", /* @__PURE__ */ new Set());
+      /** 密钥库 provider（宿主注入）。不注入 = 秘密存储整条链路不生效。 */
+      __publicField(this, "secretStore");
+      /** 回退策略：`strict` 下任何回退都抛 `SecretFallbackError`。默认 allow。 */
+      __publicField(this, "secretFallbackMode", "allow");
+      /**
+       * 本会话内 `features.secretStore` 的显式覆盖。`enableSecretStoreForGroup()`
+       * 写盘后立刻用它生效，不必等下一次重读 `.meta/group.json`。
+       */
+      __publicField(this, "secretStoreFeatureOverride");
+      /** 最近一次解析结果（只存来源与原因，绝不存值），见 `getSecretResolution()`。 */
+      __publicField(this, "secretResolutions", /* @__PURE__ */ new Map());
+      /** `backendId:field` → 上次发过事件的 reason；用于合并重复回退，见 `recordSecretFallback()`。 */
+      __publicField(this, "lastSecretFallback", /* @__PURE__ */ new Map());
       __publicField(this, "primaryBackendId");
       __publicField(this, "cacheOptions");
       __publicField(this, "pollIntervalMs");
@@ -30573,6 +31438,15 @@ var ZenFSConfigUI = (() => {
        */
       __publicField(this, "initialSyncPromise", null);
       /**
+       * 在跑的后端「首轮同步」（元数据落地），按 backendId 索引。
+       *
+       * addBackend() 不再等首同步跑完：上千文件的仓库要跑上千秒，把用户对话框
+       * 卡在那儿没有意义。任务本身在后台跑，结果写进 `backendStates[id].firstSync`
+       * 并发一次 `backend:ready`；`flush()` 前会等这些任务，避免同一个 pair 被
+       * 并发 sync（pair.sync() 撞上「正在同步」会直接返回上一轮结果）。
+       */
+      __publicField(this, "pendingFirstSyncs", /* @__PURE__ */ new Map());
+      /**
        * 在途的冲突归档。冲突是同步过程中通过事件抛出来的，归档本身是异步副作用；
        * 不登记的话 `flush()` 返回时归档可能还没落盘（`listConflicts()` 直接读不到）。
        */
@@ -30599,6 +31473,8 @@ var ZenFSConfigUI = (() => {
       this.onConflictCallback = onConflict;
       this.pollIntervalMs = pollIntervalMs;
       this.cacheOptions = cacheOptions;
+      this.secretStore = secret?.store;
+      this.secretFallbackMode = secret?.fallback ?? "allow";
       this.fullFS = backendToSyncableFS(cachedFS, primaryBackendId);
       this.fs = createChrootFS(cachedFS, `/${appId}`, {
         onUnlink: (path) => this.deleteFile(path),
@@ -30774,6 +31650,9 @@ var ZenFSConfigUI = (() => {
       if (this.initialSyncPromise) {
         await this.initialSyncPromise;
         this.initialSyncPromise = null;
+      }
+      if (this.pendingFirstSyncs.size > 0) {
+        await Promise.allSettled([...this.pendingFirstSyncs.values()]);
       }
       try {
         await this.prefetchReplicaTombstones();
@@ -31683,6 +32562,19 @@ var ZenFSConfigUI = (() => {
       return new Map(this.backendStates);
     }
     /**
+     * 记录一次建实例进展（供 UI 显示「预载 318/532」）。
+     *
+     * 只更新 progress 字段，不碰 pairId / error：建成功时随后的 `backendStates.set`
+     * 会整条覆盖，失败时会带上 error。判成功/失败的口径不受影响。
+     */
+    recordBackendProgress(backendId, info2) {
+      const current = this.backendStates.get(backendId) ?? { backendId };
+      this.backendStates.set(backendId, {
+        ...current,
+        progress: { ...info2, at: Date.now() }
+      });
+    }
+    /**
      * Mirror per-pair `sync:error` into `getBackendSyncStates()`.
      *
      * `SyncEngine.syncAll()` catches per-pair exceptions and substitutes an empty
@@ -31692,6 +32584,27 @@ var ZenFSConfigUI = (() => {
      * invalid credentials".
      */
     trackSyncErrors(backendId, pairId) {
+      this.syncEngine.on(pairId, "sync:progress", (event) => {
+        const progress = event.progress;
+        if (!progress) return;
+        const current = this.backendStates.get(backendId) ?? { backendId };
+        this.backendStates.set(backendId, {
+          ...current,
+          backendId,
+          pairId,
+          // `at` 用收报时刻：UI 靠它算「多久没有新条目」与速率，不另外自采时间。
+          syncProgress: { ...progress, at: Date.now() }
+        });
+        this.emitSyncEvent({
+          type: "sync:progress",
+          groupKind: "config",
+          groupId: this.groupId,
+          backendId,
+          pairId,
+          timestamp: event.timestamp ?? Date.now(),
+          progress
+        });
+      });
       this.syncEngine.on(pairId, "sync:error", (event) => {
         const error2 = event.error;
         const message = error2 instanceof Error ? error2.message : String(error2 ?? "sync failed");
@@ -31715,7 +32628,12 @@ var ZenFSConfigUI = (() => {
       });
       this.syncEngine.on(pairId, "sync:end", (event) => {
         const current = this.backendStates.get(backendId);
-        if (current?.error) this.backendStates.set(backendId, { backendId, pairId });
+        if (current?.error) {
+          this.backendStates.set(backendId, { backendId, pairId });
+        } else if (current?.syncProgress) {
+          const { syncProgress: _done, ...rest } = current;
+          this.backendStates.set(backendId, rest);
+        }
         this.emitSyncEvent({
           type: "sync:end",
           groupKind: "config",
@@ -32077,9 +32995,16 @@ var ZenFSConfigUI = (() => {
         log6.log(`[ConfigRepo] Creating replica backend: id=${desc.id}, type=${desc.type}`);
         let handle;
         try {
-          const pending = acquireSharedBackend({ type: desc.type, options: desc.options });
+          const pending = acquireSharedBackend(
+            { type: desc.type, options: await this.resolveConfigBackendOptions(desc) },
+            { onProgress: (info2) => this.recordBackendProgress(desc.id, info2) }
+          );
           try {
-            handle = await withTimeout(pending, REPLICA_SETUP_TIMEOUT_MS, `\u526F\u672C ${desc.id} \u521B\u5EFA\u5B9E\u4F8B`);
+            handle = await withProgressWatchdog(() => pending, {
+              what: `\u526F\u672C ${desc.id} \u521B\u5EFA\u5B9E\u4F8B`,
+              idleMs: REPLICA_IDLE_TIMEOUT_MS,
+              hardCapMs: REPLICA_HARD_CAP_MS
+            });
           } catch (err3) {
             void pending.then((late) => late.release()).catch(() => {
             });
@@ -32087,9 +33012,9 @@ var ZenFSConfigUI = (() => {
           }
           const instance = handle.instance;
           const prefetched = prefetchedDescriptorFor(desc, prefetchedRemote);
-          const owner = await withTimeout(
+          const owner = await withRequestTimeout(
             this.bindBackendIdentity(instance, desc.id, prefetched),
-            REPLICA_SETUP_TIMEOUT_MS,
+            REMOTE_REQUEST_TIMEOUT_MS,
             `\u526F\u672C ${desc.id} \u5F52\u5C5E\u6821\u9A8C`
           );
           if (owner === "conflict") {
@@ -32443,6 +33368,7 @@ var ZenFSConfigUI = (() => {
         options: entry.options
       };
       if (entry.description !== void 0) desc.description = entry.description;
+      if (entry.secretRef) desc.secretRef = entry.secretRef;
       return desc;
     }
     descriptorToEntry(desc, createdAt) {
@@ -32453,6 +33379,7 @@ var ZenFSConfigUI = (() => {
         options: desc.options
       };
       if (desc.description !== void 0) entry.description = desc.description;
+      if (desc.secretRef) entry.secretRef = desc.secretRef;
       const inherited = createdAt ?? desc.createdAt;
       if (inherited !== void 0) entry.createdAt = inherited;
       return entry;
@@ -32842,12 +33769,166 @@ var ZenFSConfigUI = (() => {
       }
     }
     /**
+     * 当前会话的秘密解析快照（每个被考察的字段一条）。
+     *
+     * 只含来源（`kdbx` / `inline`）与回退原因，**不含任何凭据值**；UI 用它解释
+     * 「这个后端的 token 现在到底从哪来」。见 `SecretResolution`。
+     */
+    getSecretResolution() {
+      return Array.from(this.secretResolutions.values());
+    }
+    /**
+     * 打开/关闭本配置组的秘密存储（写本机 `.meta/group.json` 的
+     * `features.secretStore`，不参与内容同步之外的任何结构变更）。
+     *
+     * 默认关闭；关闭后再打开不会丢 KDBX 里已有条目（条目只在双写时追加）。
+     */
+    async enableSecretStoreForGroup(enabled = true) {
+      this.assertNotDisposed();
+      const identity = await this.ensureGroupIdentity();
+      const existing = await readGroupDescriptor(this.cachedFS).catch(() => null);
+      const name = existing?.name ?? this.name;
+      await writeGroupDescriptor(this.cachedFS, {
+        schemaVersion: 2,
+        kind: "config",
+        id: CONFIG_GROUP_ID,
+        ...identity.instanceId ? { instanceId: identity.instanceId } : {},
+        profile: this.profile,
+        ...name ? { name } : {},
+        features: { ...existing?.features ?? CONFIG_GROUP_FEATURES, secretStore: enabled }
+      });
+      this.secretStoreFeatureOverride = enabled;
+    }
+    /** 关掉本配置组的秘密存储（等价于 `enableSecretStoreForGroup(false)`）。 */
+    async disableSecretStoreForGroup() {
+      await this.enableSecretStoreForGroup(false);
+    }
+    /** provider 已注入且本组开关打开才算启用；任何一项缺失都按「未启用」处理。 */
+    async isSecretStoreActive() {
+      if (!this.secretStore) return false;
+      if (this.secretStoreFeatureOverride !== void 0) return this.secretStoreFeatureOverride;
+      const descriptor = await readGroupDescriptor(this.cachedFS).catch(() => null);
+      return descriptor?.features?.secretStore === true;
+    }
+    recordSecretFallback(record) {
+      this.secretResolutions.set(`${record.backendId}:${record.field}`, {
+        backendId: record.backendId,
+        field: record.field,
+        source: "inline",
+        reason: record.reason
+      });
+      const state = this.backendStates.get(record.backendId);
+      if (state) {
+        state.secretFallback = {
+          field: record.field,
+          reason: record.reason,
+          timestamp: record.timestamp
+        };
+      }
+      const dedupeKey = `${record.backendId}:${record.field}`;
+      if (this.lastSecretFallback.get(dedupeKey) === record.reason) return;
+      this.lastSecretFallback.set(dedupeKey, record.reason);
+      this.emitSyncEvent({
+        type: "secret:fallback",
+        groupKind: "config",
+        groupId: this.groupId,
+        backendId: record.backendId,
+        // 回退事件不对应任何同步对；固定值让订阅方可以按 pairId 排除掉它。
+        pairId: "secret-store",
+        timestamp: record.timestamp,
+        secret: { field: record.field, reason: record.reason, source: "inline" }
+      });
+    }
+    /** 解析/双写共用的注入项（配置组）。 */
+    secretDeps() {
+      return {
+        secretStore: this.secretStore,
+        vaultKind: "config",
+        strict: this.secretFallbackMode === "strict",
+        onFallback: (record) => this.recordSecretFallback(record),
+        commitVault: (bytes) => this.commitVaultBytes(bytes)
+      };
+    }
+    /**
+     * 把 vault 字节直推给本组每个可写副本（不经过同步对：vault 路径固定排除）。
+     *
+     * 本地主存储也算一个目标 —— 否则关掉所有副本时库里没有任何一份字节。
+     */
+    async commitVaultBytes(bytes) {
+      const paths = vaultPaths("config");
+      const targets = [{ id: this.primaryBackendId, fs: this.cachedFS }];
+      for (const [id, replica] of this.replicaBackends) {
+        targets.push({ id, fs: replica.instance, accessMode: "rw" });
+      }
+      try {
+        const result = await writeVaultToTargets(targets, paths, bytes, { node: this.nodeId });
+        return {
+          committed: result.committed,
+          skipped: result.skipped,
+          stale: result.stale.map((s) => ({ id: s.id, code: s.code }))
+        };
+      } catch (err3) {
+        log6.warn("[ConfigRepo] vault \u5199\u5165\u5931\u8D25\uFF1A", err3?.message ?? err3);
+        return {
+          committed: [],
+          stale: targets.map((t) => ({ id: t.id, code: "blob-write-failed" }))
+        };
+      }
+    }
+    /** 解析一个配置组后端的密钥字段（未启用时原样返回 `desc.options`）。 */
+    async resolveConfigBackendOptions(desc) {
+      if (!await this.isSecretStoreActive()) return desc.options;
+      const result = await resolveSecretOptions(this.secretDeps(), desc);
+      for (const resolution of result.resolutions) {
+        this.secretResolutions.set(`${resolution.backendId}:${resolution.field}`, resolution);
+      }
+      return result.options;
+    }
+    /**
+     * 数据组的**只读**解析：描述符带合法 `secretRef` 且宿主注入了 provider 时才走库。
+     *
+     * 为什么不像配置组那样再看一个「组开关」：数据组目前还没有自己的 vault 提交点
+     * （阶段 1 的双写只落在配置组），所以 `secretRef` 的存在本身就是「这个描述符
+     * 声明了密钥在库里」的唯一证据；没有 ref 就不留任何回退痕迹，避免给每个数据
+     * 后端都刷一条 `not-migrated`。
+     */
+    async resolveDataBackendOptionsForRead(desc) {
+      if (!this.secretStore) return desc.options;
+      if (desc.secretRef === void 0 || desc.secretRef === null) return desc.options;
+      const result = await resolveSecretOptions({ ...this.secretDeps(), vaultKind: "data" }, desc);
+      for (const resolution of result.resolutions) {
+        this.secretResolutions.set(`${resolution.backendId}:${resolution.field}`, resolution);
+      }
+      return result.options;
+    }
+    /** 双写密钥字段并返回带 `secretRef` 的 descriptor（未启用时原样返回）。 */
+    async dualWriteBackendDescriptor(desc) {
+      if (!await this.isSecretStoreActive()) return desc;
+      try {
+        const { descriptor, resolutions } = await dualWriteSecretOptions(this.secretDeps(), desc);
+        for (const resolution of resolutions) {
+          this.secretResolutions.set(`${resolution.backendId}:${resolution.field}`, resolution);
+        }
+        return descriptor;
+      } catch (err3) {
+        this.recordSecretFallback({
+          backendId: desc.id,
+          field: "*",
+          reason: secretReasonFromError(err3),
+          timestamp: Date.now()
+        });
+        log6.warn(`[ConfigRepo] \u79D8\u5BC6\u53CC\u5199\u5931\u8D25\uFF08${desc.id}\uFF09\uFF1A`, err3?.message ?? err3);
+        return desc;
+      }
+    }
+    /**
      * Write a single backend descriptor.
      *
      * 权威是清单：先提交清单（内容相同则一次写都不发），再刷新旧版影子文件
      * `.meta/backends/{id}.json` 供老客户端和同步链路过渡期使用。
      */
-    async writeBackendDescriptor(desc) {
+    async writeBackendDescriptor(descInput) {
+      const desc = await this.dualWriteBackendDescriptor(descInput);
       assertValidBackendId(desc.id);
       if (this.backendManifestEnabled) {
         const key = computeBackendKey({ type: desc.type, options: desc.options });
@@ -33021,7 +34102,56 @@ var ZenFSConfigUI = (() => {
       if (this.pausedBackendIds.delete(id)) {
         await this.savePausedBackends();
       }
-      await this.setupReplica(id, type, options, description);
+      try {
+        await this.setupReplica(id, type, options, description);
+      } catch (err3) {
+        this.backendStates.set(id, {
+          backendId: id,
+          error: {
+            message: err3 instanceof Error ? err3.message : String(err3),
+            timestamp: Date.now()
+          }
+        });
+        throw err3;
+      }
+    }
+    /**
+     * 重试一次建对：`⚠ 未建立同步对` 的手动恢复入口。
+     *
+     * 建对是一次性动作（`setupReplica`），失败后不建 pair、也不进同步循环，
+     * 所以网络恢复后必须有人再推一次——这个 API 就是那一推。
+     * 已有 pair 时是空操作；暂停中的后端不重连（暂停优先于重试）。
+     */
+    async retryBackend(id) {
+      this.assertNotDisposed();
+      if (id === LOCAL_IDB_BACKEND_ID) {
+        throw new Error(`\u4E0D\u80FD\u91CD\u8BD5\u672C\u5730\u4E3B\u5B58\u50A8\uFF08${LOCAL_IDB_BACKEND_ID}\uFF09\uFF1A\u5B83\u6CA1\u6709\u540C\u6B65\u5BF9`);
+      }
+      if (this.replicaBackends.has(id)) {
+        log6.log(`[ConfigRepo] retryBackend("${id}"): pair already exists, nothing to do`);
+        return;
+      }
+      await this.loadPausedBackends();
+      if (this.pausedBackendIds.has(id)) {
+        throw new Error(`\u540E\u7AEF "${id}" \u5728\u672C\u673A\u5904\u4E8E\u6682\u505C\u72B6\u6001\uFF1A\u5148\u6062\u590D\u518D\u91CD\u8BD5`);
+      }
+      const desc = this.backendDescriptorCache.find((b) => b.id === id) ?? (await this.readAllBackendDescriptors()).find((b) => b.id === id);
+      if (!desc) {
+        throw new Error(`\u540E\u7AEF "${id}" \u4E0D\u5B58\u5728\uFF08\u63CF\u8FF0\u7B26\u5DF2\u88AB\u5220\u9664\uFF1F\uFF09`);
+      }
+      log6.log(`[ConfigRepo] retryBackend("${id}") (${desc.type}): re-running setupReplica`);
+      try {
+        await this.setupReplica(desc.id, desc.type, desc.options, desc.description);
+      } catch (err3) {
+        this.backendStates.set(id, {
+          backendId: id,
+          error: {
+            message: err3 instanceof Error ? err3.message : String(err3),
+            timestamp: Date.now()
+          }
+        });
+        throw err3;
+      }
     }
     /**
      * Instantiate a config-sync replica, persist its descriptor, create its
@@ -33092,9 +34222,68 @@ var ZenFSConfigUI = (() => {
       this.syncEngine.on(pair.pairId, "conflict", conflictHandler);
       this.trackSyncErrors(id, pair.pairId);
       log6.log(`[ConfigRepo] addBackend: ${id} (${type}) added, sync pair=${pair.pairId}`);
-      await this.syncMetaToReplicas();
-      this.syncEngine.watch(pair.pairId);
+      this.startBackendFirstSync(id, pair.pairId);
       return pair.pairId;
+    }
+    /**
+     * 在后台跑「这个后端的首轮同步」，并把结果写进状态位 + 发一次 `backend:ready`。
+     *
+     * 只同步这一对（不是整个 repo），因为新后端要的就是把它自己的清单拉下来、
+     * 把本地文件推上去；别的 pair 由它们自己的轮询管。
+     *
+     * 永不 reject：失败也是「这一轮结束了」，UI 看 `firstSync.state === 'error'`。
+     */
+    startBackendFirstSync(backendId, pairId) {
+      const startedAt = Date.now();
+      this.writeFirstSyncState(backendId, { state: "pending", startedAt });
+      const run = (async () => {
+        let state;
+        try {
+          await this.syncEngine.sync(pairId);
+          state = { state: "done", startedAt, finishedAt: Date.now() };
+          log6.log(`[ConfigRepo] first sync done for ${backendId} (${Date.now() - startedAt}ms)`);
+        } catch (err3) {
+          const message = err3 instanceof Error ? err3.message : String(err3);
+          log6.warn(`[ConfigRepo] first sync failed for ${backendId}:`, err3);
+          state = { state: "error", startedAt, finishedAt: Date.now(), message };
+        }
+        try {
+          this.syncEngine.watch(pairId);
+        } catch (err3) {
+          log6.warn(`[ConfigRepo] watch failed after first sync for ${backendId}:`, err3);
+        }
+        this.writeFirstSyncState(backendId, state);
+        this.pendingFirstSyncs.delete(backendId);
+        this.emitSyncEvent({
+          type: "backend:ready",
+          groupKind: "config",
+          groupId: this.groupId,
+          backendId,
+          pairId,
+          timestamp: Date.now(),
+          firstSync: state
+        });
+        return state;
+      })();
+      this.pendingFirstSyncs.set(backendId, run);
+      return run;
+    }
+    /**
+     * 等首同步结束（`backendId` 省略时等全部在跑的）；永不 reject。
+     *
+     * 给「加完后马上要读远端内容」的调用方用；不想等就别调，改用事件/状态位。
+     */
+    async waitForBackendsReady(backendId) {
+      const runs = backendId ? [this.pendingFirstSyncs.get(backendId)].filter(Boolean) : [...this.pendingFirstSyncs.values()];
+      if (runs.length > 0) return Promise.all(runs);
+      const states = backendId ? [this.backendStates.get(backendId)] : [...this.backendStates.values()];
+      return states.map((st) => st?.firstSync).filter((st) => Boolean(st));
+    }
+    /** 写首同步状态位；后端已被移除时什么也不做（别把刚删的后端又写回来）。 */
+    writeFirstSyncState(backendId, state) {
+      const current = this.backendStates.get(backendId);
+      if (!current) return;
+      this.backendStates.set(backendId, { ...current, firstSync: state });
     }
     async removeBackend(id) {
       this.assertNotDisposed();
@@ -33128,6 +34317,7 @@ var ZenFSConfigUI = (() => {
         await this.removeBackendDescriptor(id);
       }
       this.backendStates.delete(id);
+      this.pendingFirstSyncs.delete(id);
       await this.loadPausedBackends();
       if (this.pausedBackendIds.delete(id)) {
         await this.savePausedBackends();
@@ -33331,18 +34521,17 @@ var ZenFSConfigUI = (() => {
       for (const desc of descriptors) {
         let inst;
         try {
-          inst = await withTimeout(
-            createBackend({ type: desc.type, options: desc.options }),
-            REPLICA_SETUP_TIMEOUT_MS,
-            `\u914D\u7F6E\u7EC4\u540E\u7AEF ${desc.id} \u521B\u5EFA\u5B9E\u4F8B`
+          inst = await createBackendWatched(
+            { type: desc.type, options: await this.resolveConfigBackendOptions(desc) },
+            { what: `\u914D\u7F6E\u7EC4\u540E\u7AEF ${desc.id} \u521B\u5EFA\u5B9E\u4F8B` }
           );
         } catch {
           continue;
         }
         try {
-          const remote = await withTimeout(
+          const remote = await withRequestTimeout(
             readGroupDescriptorStrict(inst),
-            REPLICA_SETUP_TIMEOUT_MS,
+            REMOTE_REQUEST_TIMEOUT_MS,
             `\u914D\u7F6E\u7EC4\u540E\u7AEF ${desc.id} \u8BFB group.json`
           );
           readableCount += 1;
@@ -33532,7 +34721,10 @@ var ZenFSConfigUI = (() => {
       }
       let instance;
       try {
-        instance = await createBackend({ type: desc.type, options: desc.options });
+        instance = await createBackend({
+          type: desc.type,
+          options: await this.resolveConfigBackendOptions(desc)
+        });
       } catch (err3) {
         return { mode, ok: false, reason: `\u521B\u5EFA\u540E\u7AEF\u5931\u8D25\uFF1A${err3?.message ?? String(err3)}` };
       }
@@ -33828,6 +35020,11 @@ var ZenFSConfigUI = (() => {
           `\u6570\u636E\u540E\u7AEF\u300C${desc.id}\u300D\u7C7B\u578B ${desc.type} \u4E0D\u652F\u6301\u53EA\u8BFB\u6A21\u5F0F\uFF08accessMode=ro\uFF09`
         );
       }
+      const base = await this.resolveAppDataBackendBaseOptions(desc);
+      return this.resolveDataBackendOptionsForRead({ ...desc, options: base });
+    }
+    /** 账号来源解析（`credentialMode` / `accountBackendId`），不含秘密存储。 */
+    async resolveAppDataBackendBaseOptions(desc) {
       if (desc.credentialMode === "config") {
         return this.resolveConfigAccountOptions(desc);
       }
@@ -33906,11 +35103,14 @@ var ZenFSConfigUI = (() => {
      * 复用的实例由调用方负责 dispose。
      */
     async readRemoteGroupDescriptor(desc, instance) {
-      const own = instance ?? await createBackend({ type: desc.type, options: desc.options });
+      const own = instance ?? await createBackend({
+        type: desc.type,
+        options: await this.resolveDataBackendOptionsForRead(desc)
+      });
       try {
-        return await withTimeout(
+        return await withRequestTimeout(
           readGroupDescriptorStrict(own),
-          REPLICA_SETUP_TIMEOUT_MS,
+          REMOTE_REQUEST_TIMEOUT_MS,
           `\u6570\u636E\u7EC4\u540E\u7AEF ${desc.id} \u8BFB group.json`
         );
       } finally {
@@ -33968,10 +35168,12 @@ var ZenFSConfigUI = (() => {
         if (backend.type === localPrimaryType("data")) continue;
         let instance;
         try {
-          instance = await withTimeout(
-            createBackend({ type: backend.type, options: backend.options }),
-            REPLICA_SETUP_TIMEOUT_MS,
-            `\u6570\u636E\u7EC4\u540E\u7AEF ${backend.id} \u521B\u5EFA\u5B9E\u4F8B\uFF08\u5F52\u5C5E\u63A2\u6D4B\uFF09`
+          instance = await createBackendWatched(
+            {
+              type: backend.type,
+              options: await this.resolveDataBackendOptionsForRead(backend)
+            },
+            { what: `\u6570\u636E\u7EC4\u540E\u7AEF ${backend.id} \u521B\u5EFA\u5B9E\u4F8B\uFF08\u5F52\u5C5E\u63A2\u6D4B\uFF09` }
           );
         } catch (err3) {
           log6.warn(
@@ -34584,9 +35786,9 @@ var ZenFSConfigUI = (() => {
           let remote;
           let remoteBackends = [];
           try {
-            const raw = await withTimeout(
+            const raw = await withRequestTimeout(
               replica.instance.readFile(descPath),
-              REPLICA_SETUP_TIMEOUT_MS,
+              REMOTE_REQUEST_TIMEOUT_MS,
               `${replicaId} \u8BFB\u53D6\u5F15\u5BFC\u526F\u672C`
             );
             remote = JSON.parse(new TextDecoder().decode(toUint8Array22(raw)));
@@ -34723,7 +35925,11 @@ var ZenFSConfigUI = (() => {
     // `.meta/local/` 只存「本机事实」（目前是暂停了哪些后端）。它一旦跟着同步
     // 走到别的设备，一台机器暂停就等于全体暂停 —— 必须排除。
     META_LOCAL_DIR,
-    `${META_LOCAL_DIR}/`
+    `${META_LOCAL_DIR}/`,
+    // 密钥库（`.config/secrets.kdbx` + 清单 + blob）不走文件同步：它有自己的
+    // 提交点（manifest）与回读校验，按 mtime 搬会在对端写出半份库或陈旧副本。
+    // 跨副本一致性由 `commitVaultBytes()` 直推完成。见 vault-sync.ts。
+    ...vaultPaths("config").excludePrefixes
   ]), _a9);
   function accountFingerprint(type, options) {
     const fields = getAccountFields(type);
@@ -34769,6 +35975,8 @@ var ZenFSConfigUI = (() => {
       __publicField(this, "pausedBackendIds", /* @__PURE__ */ new Set());
       __publicField(this, "pausedStateLoaded", false);
       __publicField(this, "backendStates", /* @__PURE__ */ new Map());
+      /** 在跑的后端首同步（元数据落地），按 backendId 索引；见 `startBackendFirstSync`。 */
+      __publicField(this, "pendingFirstSyncs", /* @__PURE__ */ new Map());
       __publicField(this, "disposed", false);
       /** 同步对事件订阅者，见 `onSyncEvent()`。 */
       __publicField(this, "syncEventHandlers", /* @__PURE__ */ new Set());
@@ -35616,17 +36824,19 @@ var ZenFSConfigUI = (() => {
         let instance;
         try {
           const runtimeOptions = await this.parent.resolveAppDataBackendOptions(desc);
-          instance = await withTimeout(
-            createBackend({ type: desc.type, options: runtimeOptions }),
-            REPLICA_SETUP_TIMEOUT_MS,
-            `\u6570\u636E\u7EC4\u540E\u7AEF ${desc.id} \u521B\u5EFA\u5B9E\u4F8B`
+          instance = await createBackendWatched(
+            { type: desc.type, options: runtimeOptions },
+            {
+              what: `\u6570\u636E\u7EC4\u540E\u7AEF ${desc.id} \u521B\u5EFA\u5B9E\u4F8B`,
+              onProgress: (info2) => this.recordBackendProgress(desc.id, info2)
+            }
           );
           let remote = null;
           let readError;
           try {
-            remote = await withTimeout(
+            remote = await withRequestTimeout(
               readGroupDescriptorStrict(instance),
-              REPLICA_SETUP_TIMEOUT_MS,
+              REMOTE_REQUEST_TIMEOUT_MS,
               `\u6570\u636E\u7EC4\u540E\u7AEF ${desc.id} \u8BFB group.json`
             );
           } catch (err3) {
@@ -35738,6 +36948,9 @@ var ZenFSConfigUI = (() => {
     }
     async flush() {
       await this.whenBackendsReady();
+      if (this.pendingFirstSyncs.size > 0) {
+        await Promise.allSettled([...this.pendingFirstSyncs.values()]);
+      }
       await this.runTombstonePass("flush-pre");
       const results = await this.syncEngine.syncAll();
       await this.runTombstonePass("flush-post");
@@ -35751,6 +36964,17 @@ var ZenFSConfigUI = (() => {
     }
     getBackendSyncStates() {
       return new Map(this.backendStates);
+    }
+    /**
+     * 记录一次建实例进展（供 UI 显示「预载 318/532」/「拉取远端树」）。
+     * 只写 progress，不动 pairId / error（见 ConfigRepo.recordBackendProgress）。
+     */
+    recordBackendProgress(backendId, info2) {
+      const current = this.backendStates.get(backendId) ?? { backendId };
+      this.backendStates.set(backendId, {
+        ...current,
+        progress: { ...info2, at: Date.now() }
+      });
     }
     /** Mirror per-pair `sync:error` into `getBackendSyncStates()` (see ConfigRepo). */
     trackSyncErrors(backendId, pairId) {
@@ -35780,6 +37004,26 @@ var ZenFSConfigUI = (() => {
           conflict: event.conflict
         });
       });
+      this.syncEngine.on(pairId, "sync:progress", (event) => {
+        const progress = event.progress;
+        if (!progress) return;
+        const current = this.backendStates.get(backendId) ?? { backendId };
+        this.backendStates.set(backendId, {
+          ...current,
+          backendId,
+          pairId,
+          syncProgress: { ...progress, at: Date.now() }
+        });
+        this.emitSyncEvent({
+          type: "sync:progress",
+          groupKind: "data",
+          groupId: this.groupId,
+          backendId,
+          pairId,
+          timestamp: event.timestamp ?? Date.now(),
+          progress
+        });
+      });
       this.syncEngine.on(pairId, "sync:error", (event) => {
         const error2 = event.error;
         const message = error2 instanceof Error ? error2.message : String(error2 ?? "sync failed");
@@ -35803,7 +37047,12 @@ var ZenFSConfigUI = (() => {
       });
       this.syncEngine.on(pairId, "sync:end", (event) => {
         const current = this.backendStates.get(backendId);
-        if (current?.error) this.backendStates.set(backendId, { backendId, pairId });
+        if (current?.error) {
+          this.backendStates.set(backendId, { backendId, pairId });
+        } else if (current?.syncProgress) {
+          const { syncProgress: _done, ...rest } = current;
+          this.backendStates.set(backendId, rest);
+        }
         this.emitSyncEvent({
           type: "sync:end",
           groupKind: "data",
@@ -36076,6 +37325,103 @@ var ZenFSConfigUI = (() => {
         log6.warn(`[AppDataGroup:${this.groupId}] failed to persist first-backend instanceId:`, err3);
       }
     }
+    /**
+     * 重试一次建对（`⚠ 未建立同步对` 的手动恢复入口）。
+     *
+     * 与 `runRemoteSetup()` 的单个后端分支同源：建实例 → 读远端 group.json →
+     * 校验归属 → 建对 → 首同步 → watch。已有 pair 时是空操作；暂停中的后端
+     * 不在这里悄悄恢复（暂停是本机意图，优先于重试）。
+     */
+    async retryBackend(id) {
+      if (this.disposed) throw new Error("DataSyncGroup has been disposed");
+      await this.whenBackendsReady();
+      if (this.dataBackends.has(id)) {
+        log6.log(`[AppDataGroup:${this.groupId}] retryBackend("${id}"): pair already exists, nothing to do`);
+        return;
+      }
+      await this.loadPausedBackends();
+      if (this.pausedBackendIds.has(id)) {
+        throw new Error(`\u540E\u7AEF "${id}" \u5728\u672C\u673A\u5904\u4E8E\u6682\u505C\u72B6\u6001\uFF1A\u5148\u6062\u590D\u518D\u91CD\u8BD5`);
+      }
+      const desc = this._backends.find((b) => b.id === id);
+      if (!desc) throw new Error(`\u540E\u7AEF "${id}" \u4E0D\u5B58\u5728\uFF08\u63CF\u8FF0\u7B26\u5DF2\u88AB\u5220\u9664\uFF1F\uFF09`);
+      const localSyncable = this.localSyncable;
+      if (!localSyncable) throw new Error(`\u6570\u636E\u7EC4 "${this.groupId}" \u7684\u672C\u5730\u4FA7\u5C1A\u672A\u5C31\u7EEA`);
+      log6.log(`[AppDataGroup:${this.groupId}] retryBackend("${id}") (${desc.type}): re-running remote setup`);
+      let runtimeOptions = {};
+      let instance;
+      try {
+        runtimeOptions = await this.parent.resolveAppDataBackendOptions(desc);
+        instance = await createBackendWatched(
+          { type: desc.type, options: runtimeOptions },
+          {
+            what: `\u6570\u636E\u7EC4\u540E\u7AEF ${desc.id} \u521B\u5EFA\u5B9E\u4F8B`,
+            onProgress: (info2) => this.recordBackendProgress(desc.id, info2)
+          }
+        );
+      } catch (err3) {
+        const message = err3 instanceof Error ? err3.message : String(err3);
+        this.backendStates.set(desc.id, {
+          backendId: desc.id,
+          error: { message, timestamp: Date.now() }
+        });
+        throw err3 instanceof Error ? err3 : new Error(message);
+      }
+      try {
+        let remote = null;
+        let readError;
+        try {
+          remote = await withRequestTimeout(
+            readGroupDescriptorStrict(instance),
+            REMOTE_REQUEST_TIMEOUT_MS,
+            `\u6570\u636E\u7EC4\u540E\u7AEF ${desc.id} \u8BFB group.json`
+          );
+        } catch (err3) {
+          readError = err3?.message ?? String(err3);
+          log6.warn(`[AppDataGroup:${this.groupId}] retry: failed to read remote group.json of "${desc.id}":`, err3);
+        }
+        const owned = await this.checkBackendOwnership(
+          instance,
+          desc.id,
+          remote,
+          readError,
+          desc.accessMode === "ro"
+        );
+        if (owned === "conflict") {
+          const info2 = this.backendConflicts.get(desc.id);
+          throw new Error(
+            info2?.canJoinSharedRoot ? `\u540E\u7AEF "${desc.id}" \u7684\u8FDC\u7AEF\u6839\u662F\u5171\u4EAB\u6839\uFF0C\u4ECD\u9700\u5148\u786E\u8BA4\u300C\u52A0\u5165\u5171\u4EAB\u6839\u300D` : `\u65E0\u6CD5\u63A5\u5165\u540E\u7AEF "${desc.id}"\uFF1A${this.skippedBackends.get(desc.id) ?? "\u8FDC\u7AEF\u6839\u5C5E\u4E8E\u53E6\u4E00\u4E2A\u540C\u6B65\u7EC4"}`
+          );
+        }
+        const syncable = backendToSyncableFS(instance, `${desc.type}(${desc.id})`);
+        const pair = this.addDataPair(desc, instance, localSyncable, syncable);
+        this.dataBackends.set(desc.id, { instance, syncable, pairId: pair.pairId, desc });
+        this.backendStates.set(desc.id, {
+          backendId: desc.id,
+          pairId: pair.pairId,
+          ...desc.credentialMode === "config" ? { credentialFingerprint: accountFingerprint(desc.type, runtimeOptions) } : {}
+        });
+        this.trackSyncErrors(desc.id, pair.pairId);
+        try {
+          await this.syncEngine.sync(pair.pairId);
+        } catch (err3) {
+          log6.warn(`[AppDataGroup:${this.groupId}] retry first sync for "${desc.id}" failed:`, err3);
+        }
+        if (!this.disposed) this.syncEngine.watch(pair.pairId);
+        log6.log(`[AppDataGroup:${this.groupId}] backend ${desc.id} reconnected by retry, pair=${pair.pairId}`);
+      } catch (err3) {
+        try {
+          await instance.dispose?.();
+        } catch {
+        }
+        const message = err3 instanceof Error ? err3.message : String(err3);
+        this.backendStates.set(desc.id, {
+          backendId: desc.id,
+          error: { message, timestamp: Date.now() }
+        });
+        throw err3 instanceof Error ? err3 : new Error(message);
+      }
+    }
     async addBackend(id, type, options, description, meta) {
       if (this.disposed) throw new Error("DataSyncGroup has been disposed");
       await this.whenBackendsReady();
@@ -36160,16 +37506,58 @@ var ZenFSConfigUI = (() => {
       } catch (err3) {
         log6.warn(`[AppDataGroup:${this.groupId}] addBackend: failed to write .meta/backends/${id}.json:`, err3);
       }
-      try {
-        await this.syncEngine.sync(pair.pairId);
-      } catch (err3) {
-        log6.warn(`[AppDataGroup:${this.groupId}] addBackend: initial sync failed for ${id}:`, err3);
-      }
-      this.syncEngine.watch(pair.pairId);
+      this.startBackendFirstSync(id, pair.pairId);
       await this.parent.updateAppDataGroupDescriptor(this.groupId, this._backends, {
         name: this.name,
         features: this._declaredFeatures
       });
+    }
+    /** 数据组版「后台首同步」；语义与 `ConfigRepo.startBackendFirstSync` 一致。 */
+    startBackendFirstSync(backendId, pairId) {
+      const startedAt = Date.now();
+      this.writeFirstSyncState(backendId, { state: "pending", startedAt });
+      const run = (async () => {
+        let state;
+        try {
+          await this.syncEngine.sync(pairId);
+          state = { state: "done", startedAt, finishedAt: Date.now() };
+        } catch (err3) {
+          const message = err3 instanceof Error ? err3.message : String(err3);
+          log6.warn(`[AppDataGroup:${this.groupId}] first sync failed for ${backendId}:`, err3);
+          state = { state: "error", startedAt, finishedAt: Date.now(), message };
+        }
+        try {
+          this.syncEngine.watch(pairId);
+        } catch (err3) {
+          log6.warn(`[AppDataGroup:${this.groupId}] watch failed after first sync for ${backendId}:`, err3);
+        }
+        this.writeFirstSyncState(backendId, state);
+        this.pendingFirstSyncs.delete(backendId);
+        this.emitSyncEvent({
+          type: "backend:ready",
+          groupKind: "data",
+          groupId: this.groupId,
+          backendId,
+          pairId,
+          timestamp: Date.now(),
+          firstSync: state
+        });
+        return state;
+      })();
+      this.pendingFirstSyncs.set(backendId, run);
+      return run;
+    }
+    /** 等首同步结束（不传 backendId 就等全部在跑的）；永不 reject。 */
+    async waitForBackendsReady(backendId) {
+      const runs = backendId ? [this.pendingFirstSyncs.get(backendId)].filter(Boolean) : [...this.pendingFirstSyncs.values()];
+      if (runs.length > 0) return Promise.all(runs);
+      const states = backendId ? [this.backendStates.get(backendId)] : [...this.backendStates.values()];
+      return states.map((st) => st?.firstSync).filter((st) => Boolean(st));
+    }
+    writeFirstSyncState(backendId, state) {
+      const current = this.backendStates.get(backendId);
+      if (!current) return;
+      this.backendStates.set(backendId, { ...current, firstSync: state });
     }
     async removeBackend(id) {
       if (this.disposed) throw new Error("DataSyncGroup has been disposed");
@@ -36313,10 +37701,12 @@ var ZenFSConfigUI = (() => {
       let instance;
       try {
         const runtimeOptions = await this.parent.resolveAppDataBackendOptions(desc);
-        instance = await withTimeout(
-          createBackend({ type: desc.type, options: runtimeOptions }),
-          REPLICA_SETUP_TIMEOUT_MS,
-          `\u6570\u636E\u7EC4\u540E\u7AEF ${desc.id} \u521B\u5EFA\u5B9E\u4F8B`
+        instance = await createBackendWatched(
+          { type: desc.type, options: runtimeOptions },
+          {
+            what: `\u6570\u636E\u7EC4\u540E\u7AEF ${desc.id} \u521B\u5EFA\u5B9E\u4F8B`,
+            onProgress: (info2) => this.recordBackendProgress(desc.id, info2)
+          }
         );
         const owned = await this.checkBackendOwnership(
           instance,
@@ -36408,7 +37798,9 @@ var ZenFSConfigUI = (() => {
     `${LEGACY_CONFLICTS_DIR}/`,
     // 与配置组一致：`.meta/local/` 只在本机成立，不参与内容同步。
     META_LOCAL_DIR,
-    `${META_LOCAL_DIR}/`
+    `${META_LOCAL_DIR}/`,
+    // 数据组密钥库同理（`.meta/secrets.kdbx` 等）：自管提交点，不随内容同步。
+    ...vaultPaths("data").excludePrefixes
   ]), _a10);
   function toUint8Array22(raw) {
     if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
@@ -36594,7 +37986,8 @@ var ZenFSConfigUI = (() => {
       options.onConflict,
       options.syncPollIntervalMs,
       cacheOptions,
-      options.profile
+      options.profile,
+      { store: options.secretStore, fallback: options.secretFallback }
     );
     repo.localPrimaryTypeName = localPrimary.type;
     repo.dataLocalLayout = options.dataLocalLayout ?? "auto";
@@ -36898,7 +38291,9 @@ var ZenFSConfigUI = (() => {
         deferReplicaSetup,
         migrateVersionSidecars: options.migrateVersionSidecars,
         scanLocalPlaceholders: options.scanLocalPlaceholders,
-        localLayout: options.localLayout
+        localLayout: options.localLayout,
+        secretStore: options.secretStore,
+        secretFallback: options.secretFallback
       });
       perfMark("zb:boot:cfg-repo-done");
       const appDataGroups2 = [];
@@ -36973,7 +38368,9 @@ var ZenFSConfigUI = (() => {
         serializer: options.serializer,
         onConflict: options.onConflict,
         syncPollIntervalMs: options.syncPollIntervalMs,
-        migrateVersionSidecars: options.migrateVersionSidecars
+        migrateVersionSidecars: options.migrateVersionSidecars,
+        secretStore: options.secretStore,
+        secretFallback: options.secretFallback
       } : {
         idbStoreName: options.idbStoreName,
         nodeId: options.nodeId,
@@ -36982,7 +38379,9 @@ var ZenFSConfigUI = (() => {
         serializer: options.serializer,
         onConflict: options.onConflict,
         syncPollIntervalMs: options.syncPollIntervalMs,
-        migrateVersionSidecars: options.migrateVersionSidecars
+        migrateVersionSidecars: options.migrateVersionSidecars,
+        secretStore: options.secretStore,
+        secretFallback: options.secretFallback
       }
     );
     const descriptors = await repo.listAppDataGroups();
@@ -38007,6 +39406,16 @@ var ZenFSConfigUI = (() => {
   async function removeConfigBackend(repo, id) {
     await repo.removeBackend(id);
   }
+  async function retryConfigBackend(repo, id) {
+    const handle = repo;
+    if (typeof handle.retryBackend !== "function") {
+      throw new Error("\u5F53\u524D zen-fs-config \u7248\u672C\u4E0D\u652F\u6301\u91CD\u8BD5\u8FDE\u63A5\uFF0C\u8BF7\u5347\u7EA7\u4F9D\u8D56\u540E\u518D\u8BD5");
+    }
+    await handle.retryBackend(id);
+  }
+  function supportsBackendRetry(handle) {
+    return typeof handle?.retryBackend === "function";
+  }
   async function setConfigBackendPaused(repo, id, paused) {
     const handle = repo;
     if (typeof handle.setBackendPaused !== "function") {
@@ -38111,6 +39520,13 @@ var ZenFSConfigUI = (() => {
   }
   async function removeDataBackend(dataGroup, id) {
     await dataGroup.removeBackend(id);
+  }
+  async function retryDataBackend(dataGroup, id) {
+    const handle = dataGroup;
+    if (typeof handle.retryBackend !== "function") {
+      throw new Error("\u5F53\u524D zen-fs-config \u7248\u672C\u4E0D\u652F\u6301\u91CD\u8BD5\u8FDE\u63A5\uFF0C\u8BF7\u5347\u7EA7\u4F9D\u8D56\u540E\u518D\u8BD5");
+    }
+    await handle.retryBackend(id);
   }
   async function setDataBackendPaused(dataGroup, id, paused) {
     const handle = dataGroup;
@@ -38281,6 +39697,30 @@ var ZenFSConfigUI = (() => {
     return fn.call(handle, instanceId, options);
   }
 
+  // src/core/local-primary-labels.ts
+  var LOCAL_PRIMARY_BADGE_TEXT = "\u6570\u636E\u672C\u4F53 \xB7 \u5404\u8BBE\u5907\u5404\u4E00\u4EFD";
+  var LOCAL_PRIMARY_BADGE_TITLE = "\u9875\u9762\u8BFB\u5199\u90FD\u843D\u5728\u5B83\u4E0A\u9762\uFF1B\u6BCF\u4E2A\u8FDC\u7AEF\u540E\u7AEF\u90FD\u662F\u5B83\u7684\u526F\u672C\uFF0C\u540C\u6B65\u5BF9\uFF1D\u672C\u5730\u5E93 \u2194 \u540E\u7AEF\uFF08\u53CC\u5411\uFF09\u3002\u5B83\u4E0D\u8FDB\u540E\u7AEF\u6E05\u5355\u3001\u4E0D\u80FD\u5220\u9664\uFF0C\u4E5F\u4E0D\u8DE8\u8BBE\u5907\u590D\u5236\u2014\u2014\u6BCF\u53F0\u8BBE\u5907\u5404\u6709\u4E00\u4EFD\u81EA\u5DF1\u7684\u672C\u5730\u5E93\u3002";
+  var LOCAL_PRIMARY_STORE_TITLE = "\u8BE5\u7EC4\u7684\u5185\u7F6E\u672C\u5730\u4E3B\u5B58\u50A8\uFF08\u6570\u636E\u672C\u4F53 / \u79BB\u7EBF\u7F13\u5B58\uFF09\uFF0C\u4E0D\u51FA\u73B0\u5728\u7EC4\u63CF\u8FF0\u7B26\u91CC";
+  var LOCAL_BACKEND_TYPES2 = /* @__PURE__ */ new Set([
+    "IndexedDB",
+    "IndexedDBPath",
+    "InMemory"
+  ]);
+  function localPrimaryTypeLabel(type) {
+    switch (type) {
+      case "IndexedDB":
+        return "IndexedDB";
+      case "IndexedDBPath":
+        return "IndexedDB\uFF08\u6309\u8DEF\u5F84\u5B58\uFF09";
+      case "InMemory":
+        return "\u5185\u5B58\uFF08\u91CD\u542F\u5373\u5931\uFF09";
+      case "Folder":
+        return "\u672C\u5730\u6587\u4EF6\u5939";
+      default:
+        return type;
+    }
+  }
+
   // src/core/group-name.ts
   var GROUP_NAME_MAX_LENGTH2 = 40;
   function validateGroupName(raw) {
@@ -38292,6 +39732,23 @@ var ZenFSConfigUI = (() => {
       return { ok: false, error: `\u7EC4\u540D\u6700\u591A ${GROUP_NAME_MAX_LENGTH2} \u4E2A\u5B57\u7B26` };
     }
     return { ok: true, name };
+  }
+
+  // src/core/data-group-removal.ts
+  function localStoreDeleteHintText(storeName) {
+    return `\u540C\u65F6\u5220\u9664\u672C\u673A\u5E93 ${storeName}\uFF08\u672C\u673A\u8FD9\u4EFD\u6570\u636E\u4F1A\u88AB\u5220\u6389\uFF0C\u4E4B\u540E\u53EA\u80FD\u4ECE\u8FDC\u7AEF\u91CD\u65B0\u62C9\uFF1B\u4E0D\u52FE\u5219\u5E93\u4F1A\u7559\u5728\u672C\u673A\uFF09`;
+  }
+  function describeLocalStoreDeletion(result) {
+    if (result.deleted) return null;
+    if (result.blocked) {
+      return `\u7EC4\u5DF2\u5220\u9664\uFF0C\u4F46\u672C\u673A\u5E93 ${result.storeName} \u88AB\u5176\u5B83\u9875\u9762\u5360\u7528\uFF0C\u5C1A\u672A\u5220\u9664\u3002
+
+\u8BF7\u5173\u95ED\u5176\u5B83\u6253\u5F00\u672C\u5E94\u7528\u7684\u6807\u7B7E\u9875\uFF0C\u5237\u65B0\u540E\u518D\u6E05\u7406\uFF08\u6216\u91CD\u65B0\u52FE\u9009\u5220\u9664\uFF09\u3002`;
+    }
+    if (result.unsupported) {
+      return `\u7EC4\u5DF2\u5220\u9664\u3002\u5F53\u524D\u73AF\u5883\u6CA1\u6709 IndexedDB\uFF0C\u672C\u673A\u5E93 ${result.storeName} \u65E0\u4ECE\u5220\u9664\u3002`;
+    }
+    return `\u7EC4\u5DF2\u5220\u9664\uFF0C\u4F46\u672C\u673A\u5E93 ${result.storeName} \u672A\u80FD\u5220\u9664\uFF1A${result.error ?? "\u672A\u77E5\u539F\u56E0"}`;
   }
 
   // src/core/render.ts
@@ -38404,6 +39861,7 @@ var ZenFSConfigUI = (() => {
 .zfui-badge-primary { background: #d1fae5; color: #065f46; }
 .zfui-badge-error { background: #fee2e2; color: #991b1b; margin-left: 8px; }
 .zfui-badge-paused { background: #fef3c7; color: #92400e; margin-left: 8px; }
+.zfui-badge-syncing { background: #dbeafe; color: #1e40af; margin-left: 8px; font-variant-numeric: tabular-nums; }
 /* \u6682\u505C\uFF1A\u4E0D\u662F\u9519\u8BEF\uFF0C\u4F46\u4E5F\u4E0D\u5728\u540C\u6B65\uFF0C\u538B\u6697\u4E00\u6863\u8868\u793A\u300C\u505C\u7740\u300D\u3002 */
 .zfui-backend-item-paused { opacity: .72; border-left: 3px solid #f59e0b; background: #fffbeb; }
 .zfui-backend-item-paused:hover { opacity: 1; }
@@ -38554,7 +40012,9 @@ var ZenFSConfigUI = (() => {
       importStr: "",
       importError: "",
       submitError: "",
-      confirmChecked: false
+      confirmChecked: false,
+      /** 提交期间的进展提示（渲染在按钮下方；render() 清空 root 后靠它恢复）。 */
+      hint: ""
     };
     const initialMeta = metadataList.find((m) => m.type === type);
     if (editing) {
@@ -38792,6 +40252,26 @@ var ZenFSConfigUI = (() => {
       on(cancelBtn, "click", () => close2());
       actions.appendChild(cancelBtn);
       const submitBtn = el("button", { className: "zfui-btn zfui-btn-primary" }, opts.submitLabel ?? "\u8FDE\u63A5");
+      let hintEl = null;
+      const hintNode = () => {
+        if (!hintEl || !hintEl.isConnected) {
+          hintEl = el("div", { className: "zfui-form-hint" });
+          root.appendChild(hintEl);
+          syncHint();
+        }
+        return hintEl;
+      };
+      const syncHint = () => {
+        if (!hintEl) return;
+        hintEl.textContent = state.hint;
+        hintEl.style.display = state.hint ? "" : "none";
+      };
+      const setHint = (text) => {
+        state.hint = text ?? "";
+        hintNode();
+        syncHint();
+      };
+      const baseLabel = opts.submitLabel ?? "\u8FDE\u63A5";
       on(submitBtn, "click", async () => {
         state.submitError = "";
         if (opts.confirm && !state.confirmChecked) {
@@ -38815,7 +40295,17 @@ var ZenFSConfigUI = (() => {
           return;
         }
         submitBtn.setAttribute("disabled", "true");
-        submitBtn.textContent = editing ? "\u4FDD\u5B58\u4E2D..." : "\u8FDE\u63A5\u4E2D...";
+        cancelBtn.setAttribute("disabled", "true");
+        const startedAt = Date.now();
+        const busyText = () => {
+          const s = Math.round((Date.now() - startedAt) / 1e3);
+          const verb = editing ? "\u4FDD\u5B58\u4E2D" : "\u8FDE\u63A5\u4E2D";
+          return s >= 3 ? `${verb}\u2026 ${s}s` : `${verb}\u2026`;
+        };
+        submitBtn.textContent = busyText();
+        const ticker = setInterval(() => {
+          submitBtn.textContent = busyText();
+        }, 1e3);
         const accountBackendId = state.accountBackendId.trim();
         const credentialMode = accountBackendId && state.referenceEnabled ? "config" : void 0;
         try {
@@ -38827,17 +40317,22 @@ var ZenFSConfigUI = (() => {
             ...accountBackendId ? { accountBackendId } : {},
             ...credentialMode ? { credentialMode } : {},
             ...state.readOnly ? { accessMode: "ro" } : {}
-          });
+          }, { setHint });
           close2();
         } catch (err3) {
           state.submitError = err3 instanceof Error ? err3.message : String(err3);
           submitBtn.removeAttribute("disabled");
-          submitBtn.textContent = opts.submitLabel ?? "\u8FDE\u63A5";
+          cancelBtn.removeAttribute("disabled");
+          submitBtn.textContent = baseLabel;
+          setHint(null);
           render();
+        } finally {
+          clearInterval(ticker);
         }
       });
       actions.appendChild(submitBtn);
       root.appendChild(actions);
+      if (state.hint) hintNode();
     }
     function close2() {
       if (mode === "modal") {
@@ -38849,6 +40344,164 @@ var ZenFSConfigUI = (() => {
     }
     render();
     return mode === "inline" ? root : null;
+  }
+
+  // src/core/wait-progress.ts
+  var IDLE_TIMEOUT_MS = 6e4;
+  var STALL_HINT_MS = 15e3;
+  var PACE_WINDOW_MS = 3e4;
+  function describeBackendPhase(info2) {
+    if (!info2) return "";
+    if (info2.detail) return info2.detail;
+    switch (info2.phase) {
+      case "cache":
+        return "\u8BFB\u672C\u5730\u7F13\u5B58";
+      case "tree":
+        return "\u62C9\u53D6\u8FDC\u7AEF\u6811";
+      case "preload": {
+        const done = info2.done ?? 0;
+        const total = info2.total ?? 0;
+        return total > 0 ? `\u9884\u8F7D\u5185\u5BB9 ${done}/${total}` : `\u9884\u8F7D\u5185\u5BB9 ${done}`;
+      }
+      default:
+        return "\u63A8\u8FDB\u4E2D";
+    }
+  }
+  function describeSyncPhase(info2) {
+    if (!info2) return "";
+    const processed = info2.processed ?? 0;
+    const total = info2.total;
+    switch (info2.phase) {
+      case "detect":
+        return "\u6BD4\u5BF9\u4E24\u7AEF\u6E05\u5355\uFF08\u8FD9\u4E00\u9636\u6BB5\u4E0D\u62A5\u6761\u76EE\u6570\uFF09";
+      case "apply":
+        return typeof total === "number" && total > 0 ? `\u540C\u6B65 ${processed}/${total} \u6587\u4EF6` : `\u5DF2\u5904\u7406 ${processed} \u4E2A\u6761\u76EE`;
+      case "hook":
+        return "\u6536\u5C3E\uFF1A\u5893\u7891\u4E0E\u786E\u8BA4";
+      default:
+        return `\u5DF2\u5904\u7406 ${processed} \u4E2A\u6761\u76EE`;
+    }
+  }
+  function readWaitSnapshot(states, backendId, now = Date.now()) {
+    const st = states?.get(backendId);
+    if (!st) return null;
+    if (st.error) {
+      return { stage: "error", label: "", ratio: null, idleMs: 0, stalled: false, error: st.error.message };
+    }
+    if (st.pairId) {
+      const sp = st.syncProgress;
+      if (!sp) {
+        return { stage: "pairing", label: "", ratio: null, idleMs: 0, stalled: false };
+      }
+      const total2 = typeof sp.total === "number" && sp.total > 0 ? sp.total : void 0;
+      const processed = typeof sp.processed === "number" ? sp.processed : 0;
+      const idleMs2 = typeof sp.at === "number" ? Math.max(0, now - sp.at) : 0;
+      const quiet = sp.phase === "detect";
+      return {
+        stage: "pairing",
+        label: describeSyncPhase(sp),
+        ratio: total2 !== void 0 ? Math.min(1, Math.max(0, processed / total2)) : null,
+        idleMs: idleMs2,
+        // detect 阶段本来就一条事件都不发，不能算「卡住」。
+        stalled: !quiet && idleMs2 >= STALL_HINT_MS,
+        currentPath: sp.currentPath ?? "",
+        quietPhase: quiet,
+        done: processed,
+        total: total2
+      };
+    }
+    const p = st.progress;
+    if (!p) {
+      return { stage: "creating", label: "", ratio: null, idleMs: 0, stalled: false };
+    }
+    const total = typeof p.total === "number" && p.total > 0 ? p.total : void 0;
+    const done = typeof p.done === "number" ? p.done : void 0;
+    const idleMs = typeof p.at === "number" ? Math.max(0, now - p.at) : 0;
+    return {
+      stage: "creating",
+      label: describeBackendPhase(p),
+      ratio: total && done !== void 0 ? Math.min(1, Math.max(0, done / total)) : null,
+      idleMs,
+      stalled: idleMs >= STALL_HINT_MS,
+      done,
+      total
+    };
+  }
+  function formatDuration(ms) {
+    const total = Math.max(0, Math.round(ms / 1e3));
+    if (total < 60) return `${total}s`;
+    const m = Math.floor(total / 60);
+    const s = total % 60;
+    if (m < 60) return s === 0 ? `${m}m` : `${m}m${s}s`;
+    const h = Math.floor(m / 60);
+    const mm = m % 60;
+    return `${h}h${String(mm).padStart(2, "0")}m`;
+  }
+  var PaceTracker = class {
+    constructor() {
+      this.samples = [];
+    }
+    reset() {
+      this.samples = [];
+    }
+    /** 记一次采样；`done` 必须是「已处理条目数」这种单调量。 */
+    push(done, at) {
+      if (!Number.isFinite(done) || !Number.isFinite(at)) return;
+      const last = this.samples[this.samples.length - 1];
+      if (last && last.done === done) return;
+      this.samples.push({ done, at });
+      while (this.samples.length > 2 && at - this.samples[0].at > PACE_WINDOW_MS) {
+        this.samples.shift();
+      }
+    }
+    /** 条/秒；窗口内没有推进时返回 null。 */
+    perSecond() {
+      if (this.samples.length < 2) return null;
+      const first = this.samples[0];
+      const last = this.samples[this.samples.length - 1];
+      const dt = last.at - first.at;
+      const dn = last.done - first.done;
+      if (dt <= 0 || dn <= 0) return null;
+      return dn / (dt / 1e3);
+    }
+    /** 预计剩余毫秒；速率未知、也没有总数时返回 null。 */
+    etaMs(done, total) {
+      if (typeof total !== "number" || total <= 0) return null;
+      const rate = this.perSecond();
+      if (!rate || rate <= 0) return null;
+      const left = total - done;
+      if (left <= 0) return 0;
+      return left / rate * 1e3;
+    }
+  };
+  function formatPace(perSecond, etaMs) {
+    if (!perSecond || perSecond <= 0) return "";
+    const rate = perSecond >= 1 ? `${perSecond.toFixed(1)} \u4E2A/\u79D2` : `${(perSecond * 60).toFixed(0)} \u4E2A/\u5206`;
+    if (etaMs === null || etaMs <= 0) return `\u7EA6 ${rate}`;
+    return `\u7EA6 ${rate}\uFF0C\u9884\u8BA1\u8FD8\u9700 ${formatDuration(etaMs)}`;
+  }
+  function formatWaitLine(snap, elapsedMs, pace) {
+    if (snap?.stage === "error") return `\u521B\u5EFA\u5931\u8D25\uFF1A${snap.error ?? "\u672A\u77E5\u9519\u8BEF"}`;
+    const waited = `\u5DF2\u7B49\u5F85 ${formatDuration(elapsedMs)}`;
+    if (snap?.stage === "pairing") {
+      if (!snap.label) return `\u540E\u7AEF\u5DF2\u8FDE\u4E0A\uFF0C\u6B63\u5728\u9996\u8F6E\u540C\u6B65 \xB7 ${waited}`;
+      const parts2 = [snap.label];
+      if (pace) parts2.push(pace);
+      if (snap.currentPath) parts2.push(`\u6B63\u5728\u5904\u7406 ${snap.currentPath}`);
+      parts2.push(waited);
+      if (snap.stalled) {
+        parts2.push(`\u5DF2 ${formatDuration(snap.idleMs)} \u6CA1\u6709\u65B0\u6761\u76EE\uFF08${Math.round(IDLE_TIMEOUT_MS / 1e3)}s \u65E0\u8FDB\u5C55\u624D\u5224\u65AD\u5931\u8D25\uFF09`);
+      }
+      return parts2.join(" \xB7 ");
+    }
+    if (!snap || !snap.label) {
+      return `\u6B63\u5728\u5EFA\u7ACB\u540E\u7AEF\u8FDE\u63A5 \xB7 ${waited}`;
+    }
+    const parts = [snap.label, waited];
+    if (snap.stalled) {
+      parts.push(`\u5DF2 ${formatDuration(snap.idleMs)} \u6CA1\u6709\u65B0\u8FDB\u5C55\uFF08${Math.round(IDLE_TIMEOUT_MS / 1e3)}s \u65E0\u8FDB\u5C55\u624D\u5224\u65AD\u5931\u8D25\uFF09`);
+    }
+    return parts.join(" \xB7 ");
   }
 
   // src/core/views/init-confirm.ts
@@ -38931,7 +40584,7 @@ var ZenFSConfigUI = (() => {
   }
 
   // src/core/configurator.ts
-  var LOCAL_BACKEND_TYPES2 = /* @__PURE__ */ new Set(["IndexedDB", "InMemory"]);
+  var LOCAL_BACKEND_TYPES3 = LOCAL_BACKEND_TYPES2;
   var STORAGE_KEY = "zenfs-config-ui:backend";
   var STATUS_REFRESH_MS = 2e3;
   function fmtClock(ts) {
@@ -38947,6 +40600,9 @@ var ZenFSConfigUI = (() => {
       return { text: "\u540C\u6B65\u5BF9 0 \xB7 \u65E0\u53EF\u7528\u8FDC\u7AEF\u540E\u7AEF\uFF08\u4EC5\u672C\u5730\uFF09" };
     }
     let syncing = false;
+    let syncingPairs = 0;
+    let bestProgress;
+    let bestRatio = -1;
     let watching = 0;
     let lastCheck = 0;
     let totalSyncs = 0;
@@ -38957,7 +40613,23 @@ var ZenFSConfigUI = (() => {
     let conflicts = 0;
     let lastError;
     for (const st of statuses.values()) {
-      if (String(st.state) === "syncing") syncing = true;
+      if (String(st.state) === "syncing") {
+        syncing = true;
+        syncingPairs += 1;
+        const p = st.progress;
+        if (p && typeof p.processed === "number") {
+          const ratio = typeof p.total === "number" && p.total > 0 ? p.processed / p.total : -1;
+          if (ratio >= bestRatio) {
+            bestRatio = ratio;
+            bestProgress = {
+              processed: p.processed,
+              total: typeof p.total === "number" ? p.total : void 0,
+              phase: p.phase,
+              currentPath: p.currentPath
+            };
+          }
+        }
+      }
       if (st.watching) watching += 1;
       if (st.lastCheckTime) lastCheck = Math.max(lastCheck, st.lastCheckTime);
       totalSyncs += st.totalSyncs || 0;
@@ -38972,15 +40644,73 @@ var ZenFSConfigUI = (() => {
       }
       if (st.lastError) lastError = st.lastError;
     }
+    let syncState = syncing ? "\u540C\u6B65\u4E2D" : "\u7A7A\u95F2";
+    if (syncing) {
+      if (syncingPairs > 1) syncState += ` ${syncingPairs} \u4E2A\u540E\u7AEF`;
+      if (bestProgress) {
+        const total = bestProgress.total;
+        if (bestProgress.phase === "detect") {
+          syncState += " \u6BD4\u5BF9\u4E24\u7AEF\u6E05\u5355";
+        } else if (typeof total === "number" && total > 0) {
+          syncState += ` ${bestProgress.processed}/${total} \u6587\u4EF6`;
+          if (bestProgress.phase === "hook") syncState += "\uFF08\u6536\u5C3E\uFF09";
+        } else {
+          syncState += ` \u5DF2\u5904\u7406 ${bestProgress.processed} \u4E2A\u6761\u76EE`;
+        }
+        if (bestProgress.currentPath) {
+          syncState += `\uFF08\u73B0\u5728\u5904\u7406 ${shortenPath(bestProgress.currentPath)}\uFF09`;
+        }
+      }
+    }
     const text = [
       `\u540C\u6B65\u5BF9 ${statuses.size}\uFF08\u76D1\u542C ${watching}\uFF09`,
-      syncing ? "\u540C\u6B65\u4E2D" : "\u7A7A\u95F2",
+      syncState,
       `\u6700\u8FD1\u68C0\u67E5 ${fmtClock(lastCheck)}`,
       `\u7D2F\u8BA1 ${totalSyncs} \u6B21`,
       `\u4E0A\u8F6E +${created} ~${updated} -${deleted} skip:${skipped}`,
       `\u51B2\u7A81 ${conflicts}`
     ].join(" \xB7 ");
     return { text, error: lastError };
+  }
+  function formatBackendSyncProgress(p) {
+    if (p.phase === "detect") return "\u27F3 \u6BD4\u5BF9\u6E05\u5355";
+    if (p.phase === "hook") return "\u27F3 \u6536\u5C3E";
+    if (typeof p.total === "number" && p.total > 0) {
+      return `\u27F3 ${p.processed}/${p.total} \u6587\u4EF6`;
+    }
+    return `\u27F3 \u5DF2\u5904\u7406 ${p.processed}`;
+  }
+  function formatFirstSyncBadge(firstSync, syncProgress) {
+    if (!firstSync || firstSync.state === "done") return null;
+    if (firstSync.state === "error") {
+      return {
+        text: "\u26A0 \u9996\u8F6E\u540C\u6B65\u5931\u8D25",
+        title: `\u5143\u6570\u636E\u6CA1\u843D\u5730\uFF1A${firstSync.message ?? "\u672A\u77E5\u539F\u56E0"}\uFF08\u540C\u6B65\u5BF9\u4ECD\u5728\uFF0C\u4E4B\u540E\u7167\u5E38\u8F6E\u8BE2\uFF09`,
+        kind: "error"
+      };
+    }
+    if (syncProgress) {
+      return {
+        text: formatBackendSyncProgress(syncProgress),
+        title: syncProgress.currentPath ? `\u6B63\u5728\u5904\u7406 ${syncProgress.currentPath}` : "\u8FD9\u4E00\u8F6E\u6B63\u5728\u540C\u6B65\u7684\u6587\u4EF6\u6570",
+        kind: "syncing"
+      };
+    }
+    return {
+      text: "\u23F3 \u9996\u8F6E\u540C\u6B65\u4E2D",
+      title: "\u9996\u6B21\u540C\u6B65\u5728\u540E\u53F0\u8DD1\uFF1B\u7EC4\u4FE1\u606F\u90A3\u884C\u4F1A\u663E\u793A\u6700\u8FD1\u8FDB\u5C55",
+      kind: "syncing"
+    };
+  }
+  function localStoreNameFor(kind, appId, groupId) {
+    return kind === "config" ? `zen-fs-config-config-${appId}` : dataGroupLocalStoreName(appId, groupId || "default");
+  }
+  function shortenPath(path, max = 32) {
+    if (!path) return "";
+    const parts = path.split("/").filter(Boolean);
+    const tail = parts.length > 2 ? parts.slice(-2).join("/") : parts.join("/");
+    const shown = tail || path;
+    return shown.length > max ? `\u2026${shown.slice(-(max - 1))}` : shown;
   }
   function collectFailedBackends(states) {
     if (!states) return [];
@@ -38991,6 +40721,53 @@ var ZenFSConfigUI = (() => {
       }
     }
     return failed;
+  }
+  function describeBackendProgress(p) {
+    if (p.detail) return p.detail;
+    switch (p.phase) {
+      case "cache":
+        return "\u8BFB\u672C\u5730\u7F13\u5B58";
+      case "tree":
+        return "\u62C9\u53D6\u8FDC\u7AEF\u6811";
+      case "preload": {
+        const done = p.done ?? 0;
+        const total = p.total ?? 0;
+        return total > 0 ? `\u9884\u8F7D\u5185\u5BB9 ${done}/${total}` : `\u9884\u8F7D\u5185\u5BB9 ${done}`;
+      }
+      default:
+        return "\u63A8\u8FDB\u4E2D";
+    }
+  }
+  var PROGRESS_STALE_MS = 3e4;
+  function formatBackendProgress(states) {
+    if (!states) return void 0;
+    const now = Date.now();
+    let best;
+    const consider = (at, text) => {
+      if (typeof at !== "number") return;
+      if (now - at > PROGRESS_STALE_MS) return;
+      if (!best || at > best.at) best = { text, at };
+    };
+    for (const state of states.values()) {
+      const p = state.progress;
+      if (p) consider(p.at, `${state.backendId} ${describeBackendProgress(p)}`);
+      const sp = state.syncProgress;
+      if (sp) {
+        consider(sp.at, `${state.backendId} \u9996\u8F6E\u540C\u6B65 \xB7 ${formatBackendSyncProgress({
+          processed: sp.processed ?? 0,
+          total: sp.total,
+          phase: sp.phase,
+          currentPath: sp.currentPath
+        })}`);
+      } else {
+        const fs = state.firstSync;
+        if (fs?.state === "pending") {
+          const secs = Math.max(0, Math.round((now - (fs.startedAt ?? now)) / 1e3));
+          consider(now, `${state.backendId} \u9996\u8F6E\u540C\u6B65\u4E2D \xB7 \u5DF2 ${secs}s`);
+        }
+      }
+    }
+    return best?.text;
   }
   function formatBackendFailureSummary(failed) {
     return failed.length === 0 ? "" : ` \xB7 ${failed.length} \u4E2A\u540E\u7AEF\u672A\u5EFA\u7ACB\u540C\u6B65\u5BF9`;
@@ -39094,7 +40871,7 @@ var ZenFSConfigUI = (() => {
     }
     // ── Version logging ──────────────────────────────────────────────────
     logVersion() {
-      const uiVersion = true ? "0.6.14" : "dev";
+      const uiVersion = true ? "0.6.26" : "dev";
       console.log(
         `%c[zen-fs-config-ui] v${uiVersion}%c (appId=${this.props.appId})`,
         "color:#2563eb;font-weight:bold",
@@ -39215,7 +40992,7 @@ var ZenFSConfigUI = (() => {
         return;
       }
       this.metadata = getBackendMetadataList().filter(
-        (m) => !LOCAL_BACKEND_TYPES2.has(m.type)
+        (m) => !LOCAL_BACKEND_TYPES3.has(m.type)
       );
       if (this.props.backendInfo) {
         await this.connect(this.props.backendInfo);
@@ -39240,7 +41017,7 @@ var ZenFSConfigUI = (() => {
      */
     async mountV2(repo) {
       this.metadata = getBackendMetadataList().filter(
-        (m) => !LOCAL_BACKEND_TYPES2.has(m.type)
+        (m) => !LOCAL_BACKEND_TYPES3.has(m.type)
       );
       this.connecting = true;
       this.error = null;
@@ -39365,6 +41142,10 @@ var ZenFSConfigUI = (() => {
       const unsubscribe = subscribeGroupSyncEvents(group, (event) => {
         if (this.destroyed) return;
         this.emit("sync", event);
+        if (event.type === "backend:ready") {
+          this.render();
+          return;
+        }
         this.updateStatusRows();
       });
       if (!unsubscribe) return;
@@ -39380,6 +41161,46 @@ var ZenFSConfigUI = (() => {
       }
       this.syncEventUnsubscribers = [];
       this.syncEventGroups = /* @__PURE__ */ new WeakSet();
+    }
+    /**
+     * 建实例这类「可能几十秒」的等待里，把真实进展喂给表单提示行。
+     *
+     * 数据来源只有一处：该组自己的 `getBackendSyncStates()`（zen-fs-config 在拉远端树、
+     * 每下完一个文件时写 `progress`）。所以：
+     *  - 能读到 → 报阶段与 N/M（预载内容 12/340）；
+     *  - 读不到 → 只报「已等待 Ns」，不编阶段、不编百分比；
+     *  - 长时间没新进展 → 按库侧同一口径提示（60s 无进展才判失败），不提前说失败。
+     * 返回 stop()，调用方在 await 结束后必须调用。
+     */
+    watchBackendCreation(opts) {
+      const startedAt = Date.now();
+      let snap = null;
+      const pace = new PaceTracker();
+      const tick = () => {
+        const now = Date.now();
+        const elapsed = now - startedAt;
+        if (opts.states && opts.backendId) {
+          try {
+            const next = readWaitSnapshot(opts.states(), opts.backendId, now);
+            if (next) snap = next;
+          } catch {
+          }
+        }
+        if (snap?.stage === "pairing" && typeof snap.done === "number" && !snap.quietPhase) {
+          pace.push(snap.done, now);
+        }
+        if (snap) {
+          const paceText = snap.stage === "pairing" ? formatPace(pace.perSecond(), pace.etaMs(snap.done ?? 0, snap.total)) : "";
+          opts.ui.setHint(formatWaitLine(snap, elapsed, paceText));
+        } else if (opts.fallback) {
+          opts.ui.setHint(opts.fallback(elapsed));
+        } else {
+          opts.ui.setHint(formatWaitLine(null, elapsed));
+        }
+      };
+      tick();
+      const timer = setInterval(tick, 500);
+      return () => clearInterval(timer);
     }
     on(name, listener) {
       if (!this.listeners.has(name)) this.listeners.set(name, /* @__PURE__ */ new Set());
@@ -39631,7 +41452,7 @@ var ZenFSConfigUI = (() => {
     // ── Actions ──────────────────────────────────────────────────────────
     async handleAddBackend() {
       this.metadata = getBackendMetadataList().filter(
-        (m) => !LOCAL_BACKEND_TYPES2.has(m.type)
+        (m) => !LOCAL_BACKEND_TYPES3.has(m.type)
       );
       this.formKind = "backend";
       this.showForm = true;
@@ -39640,7 +41461,7 @@ var ZenFSConfigUI = (() => {
     /** Add a remote backend to an existing data-sync group (config-sync view). */
     async handleAddDataGroupBackend() {
       this.metadata = getBackendMetadataList().filter(
-        (m) => !LOCAL_BACKEND_TYPES2.has(m.type)
+        (m) => !LOCAL_BACKEND_TYPES3.has(m.type)
       );
       this.formKind = "data-group-backend";
       this.showForm = true;
@@ -39660,7 +41481,7 @@ var ZenFSConfigUI = (() => {
         allowAccountReference: isDataGroup || isGroupBackend,
         allowReadOnlyMirror: isDataGroup || isGroupBackend,
         accountBackends: this.accountBackends,
-        onSubmit: async (result) => {
+        onSubmit: async (result, ui) => {
           const credential = result.accountBackendId ? {
             accountBackendId: result.accountBackendId,
             ...result.credentialMode ? { credentialMode: result.credentialMode } : {},
@@ -39668,49 +41489,89 @@ var ZenFSConfigUI = (() => {
           } : result.accessMode === "ro" ? { accessMode: "ro" } : {};
           if (isDataGroup) {
             if (!this.repo) return;
-            const created = await this.repo.createAppDataGroup(result.id, [{
-              id: result.id,
-              type: result.type,
-              options: result.options,
-              description: result.description,
-              ...credential
-            }], { allowSharedRoot: true });
+            const stop = this.watchBackendCreation({
+              ui,
+              fallback: (ms) => `\u6B63\u5728\u521B\u5EFA\u6570\u636E\u540C\u6B65\u7EC4\u5E76\u8FDE\u63A5\u540E\u7AEF \xB7 \u5DF2\u7B49\u5F85 ${Math.round(ms / 1e3)}s`
+            });
+            const created = await (async () => {
+              try {
+                return await this.repo.createAppDataGroup(result.id, [{
+                  id: result.id,
+                  type: result.type,
+                  options: result.options,
+                  description: result.description,
+                  ...credential
+                }], { allowSharedRoot: true });
+              } finally {
+                stop();
+              }
+            })();
             this.groupInstances.set(created.groupId, created);
             this.subscribeSyncEvents(created);
             await this.loadDataGroups();
             this.emit("data-group-created", { groupId: result.id, dataGroup: created });
           } else if (isGroupBackend && this.repo && this.formTargetDataGroup) {
             const live = this.groupInstances.get(this.formTargetDataGroup);
-            if (live) {
-              await live.addBackend(
-                result.id,
-                result.type,
-                result.options,
-                result.description,
-                credential
-              );
-            } else {
-              await addAppDataGroupBackend(
-                this.repo,
-                this.formTargetDataGroup,
-                result.id,
-                result.type,
-                result.options,
-                result.description,
-                credential
-              );
+            const stop = this.watchBackendCreation({
+              ui,
+              backendId: result.id,
+              states: () => {
+                const g = this.groupInstances.get(this.formTargetDataGroup);
+                return g?.getBackendSyncStates?.();
+              }
+            });
+            try {
+              if (live) {
+                await live.addBackend(
+                  result.id,
+                  result.type,
+                  result.options,
+                  result.description,
+                  credential
+                );
+              } else {
+                await addAppDataGroupBackend(
+                  this.repo,
+                  this.formTargetDataGroup,
+                  result.id,
+                  result.type,
+                  result.options,
+                  result.description,
+                  credential
+                );
+              }
+            } finally {
+              stop();
             }
             await this.loadDataGroups();
             this.emit("backend-added", { backendId: result.id, type: result.type, groupType: "data-sync" });
           } else if (this.mode === "config-sync" && this.repo) {
-            await addConfigBackend(this.repo, result.id, result.type, result.options, result.description);
+            const stop = this.watchBackendCreation({
+              ui,
+              backendId: result.id,
+              states: () => this.repo?.getBackendSyncStates?.()
+            });
+            try {
+              await addConfigBackend(this.repo, result.id, result.type, result.options, result.description);
+            } finally {
+              stop();
+            }
             await this.loadConfigBackends();
             if (this.configBackends.length === 1) {
               this.saveBackendInfo({ type: result.type, options: result.options });
             }
             this.emit("backend-added", { backendId: result.id, type: result.type, groupType: "config-sync" });
           } else if (this.mode === "data-sync" && this.dataGroup) {
-            await addDataBackend(this.dataGroup, result.id, result.type, result.options, result.description);
+            const stop = this.watchBackendCreation({
+              ui,
+              backendId: result.id,
+              states: () => this.dataGroup?.getBackendSyncStates?.()
+            });
+            try {
+              await addDataBackend(this.dataGroup, result.id, result.type, result.options, result.description);
+            } finally {
+              stop();
+            }
             this.dataBackends = listDataBackends(this.dataGroup);
             this.saveBackendInfo({ type: result.type, options: result.options });
             this.emit("backend-added", { backendId: result.id, type: result.type, groupType: "data-sync" });
@@ -39752,6 +41613,39 @@ var ZenFSConfigUI = (() => {
         this.emit("backend-removed", { backendId: id });
         this.render();
       } catch (err3) {
+        this.error = err3 instanceof Error ? err3.message : String(err3);
+        this.render();
+      }
+    }
+    /**
+     * 「⚠ 未建立同步对」→ 再推一次连接。
+     *
+     * 建对是一次性动作：Gitee 来一发 `Failed to fetch` 之后就什么都不再发生。
+     * 这里调库层的 `retryBackend`（旧版库没有 → 卡片上不出现这个按钮）：
+     * 已有同步对时它是空操作，描述符没了/本机暂停时会如实报错。
+     */
+    async handleRetryBackend(id, groupId) {
+      try {
+        if (groupId) {
+          if (!this.repo) return;
+          let live = this.groupInstances.get(groupId);
+          if (!live) {
+            live = await getAppDataGroup(this.repo, groupId);
+            this.groupInstances.set(groupId, live);
+          }
+          await retryDataBackend(live, id);
+          await this.loadDataGroups();
+        } else if (this.mode === "data-sync" && this.dataGroup) {
+          await retryDataBackend(this.dataGroup, id);
+          this.dataBackends = listDataBackends(this.dataGroup);
+        } else if (this.repo) {
+          await retryConfigBackend(this.repo, id);
+          await this.loadConfigBackends();
+        }
+        this.emit("backend-retried", { backendId: id });
+        this.render();
+      } catch (err3) {
+        console.error("[zenfs-config-ui] retry backend FAILED:", id, err3);
         this.error = err3 instanceof Error ? err3.message : String(err3);
         this.render();
       }
@@ -39823,14 +41717,35 @@ var ZenFSConfigUI = (() => {
         this.render();
       }
     }
-    /** Delete an entire data-sync group (dispose instance + remove descriptor). */
-    async handleRemoveDataGroup(groupId) {
+    /**
+     * Delete an entire data-sync group (dispose instance + remove descriptor),
+     * and — only when explicitly asked — also drop this machine's local store.
+     *
+     * 顺序：删组描述符 → dispose 本页该组实例 → 再删本机库。库先删会被同页连接
+     * 阻塞（deleteDatabase 一直挂起），所以必须等 dispose 完成。
+     */
+    async handleRemoveDataGroup(groupId, options = {}) {
       try {
         if (!this.repo) return;
-        console.log("[zenfs-config-ui] remove data-group:", groupId);
+        console.log("[zenfs-config-ui] remove data-group:", groupId, options);
         await removeAppDataGroup(this.repo, groupId);
+        const instance = this.groupInstances.get(groupId);
         this.groupInstances.delete(groupId);
         this.groupUnavailable.delete(groupId);
+        if (instance) {
+          try {
+            await instance.dispose();
+          } catch (err3) {
+            console.warn("[zenfs-config-ui] data-group dispose \u5931\u8D25\uFF08\u7EE7\u7EED\uFF09:", err3);
+          }
+        }
+        if (options.deleteLocalStore) {
+          const result = await deleteDataGroupLocalStore(this.props.appId, groupId);
+          console.log("[zenfs-config-ui] delete local store:", result);
+          const hint = describeLocalStoreDeletion(result);
+          this.error = null;
+          if (hint) window.alert(hint);
+        }
         await this.loadDataGroups();
         this.render();
       } catch (err3) {
@@ -39842,7 +41757,7 @@ var ZenFSConfigUI = (() => {
     async handleAddDataGroup() {
       if (!this.repo) return;
       this.metadata = getBackendMetadataList().filter(
-        (m) => !LOCAL_BACKEND_TYPES2.has(m.type)
+        (m) => !LOCAL_BACKEND_TYPES3.has(m.type)
       );
       this.formKind = "data-group";
       this.showForm = true;
@@ -39981,7 +41896,7 @@ var ZenFSConfigUI = (() => {
         notice: "\u4FEE\u6539\u53C2\u6570\u7B49\u4E8E\u6362\u4E00\u4E2A\u8FDC\u7AEF\u76EE\u6807\uFF1A\u65E7\u540C\u6B65\u5BF9\u4F1A\u62C6\u6389\u5E76\u91CD\u5EFA\uFF1B\u65E7\u8FDC\u7AEF\u5DF2\u6709\u6570\u636E\u4E0D\u4F1A\u81EA\u52A8\u8FC1\u79FB\u5230\u65B0\u76EE\u6807\uFF1B\u4FDD\u5B58\u540E\u4F1A\u7ACB\u5373\u5BF9\u65B0\u76EE\u6807\u505A\u4E00\u6B21\u521D\u59CB\u540C\u6B65\u3002\u540E\u7AEF id \u4FDD\u6301\u4E0D\u53D8\u3002\u654F\u611F\u5B57\u6BB5\u9ED8\u8BA4\u8131\u654F\uFF08\u53EA\u663E\u793A\u540E 4 \u4F4D\uFF09\uFF0C\u76F4\u63A5\u8F93\u5165\u53EF\u8986\u76D6\uFF0C\u7559\u7A7A\u8868\u793A\u4FDD\u6301\u539F\u503C\u3002\u82E5\u65B0\u53C2\u6570\u4E0E\u5DF2\u6709\u540E\u7AEF\u6307\u5411\u540C\u4E00\u8FDC\u7AEF\uFF08\u7C7B\u578B+\u53C2\u6570\u5B8C\u5168\u76F8\u540C\uFF09\uFF0C\u4FDD\u5B58\u4F1A\u88AB\u62D2\u7EDD\u5E76\u63D0\u793A\u91CD\u590D\u7684\u540E\u7AEF id\u3002" + (isData ? "\u9009\u62E9\u300C\u8FDE\u63A5\u65F6\u5F15\u7528\u8D26\u53F7\u300D\u540E\uFF0C\u672C\u540E\u7AEF\u4E0D\u518D\u4FDD\u5B58 token/owner\uFF0C\u6539\u4E3A\u6BCF\u6B21\u8FDE\u63A5\u65F6\u4ECE\u914D\u7F6E\u540C\u6B65\u7EC4\u8BFB\u53D6\u3002" : ""),
         confirm: { label: "\u6211\u5DF2\u77E5\u6653\uFF1A\u6539\u53C2\u6570\u4F1A\u91CD\u5EFA\u540C\u6B65\u5BF9\uFF0C\u65E7\u8FDC\u7AEF\u6570\u636E\u4E0D\u4F1A\u81EA\u52A8\u8FC1\u79FB" },
         submitLabel: "\u786E\u8BA4\u4FEE\u6539\u5E76\u91CD\u5EFA\u540C\u6B65\u5BF9",
-        onSubmit: async (result) => {
+        onSubmit: async (result, ui) => {
           const merged = { ...oldOptions, ...result.options };
           let credential;
           if (result.accountBackendId) {
@@ -40005,15 +41920,27 @@ var ZenFSConfigUI = (() => {
           delete merged.credentialMode;
           delete merged.accessMode;
           const description = result.description || oldDescription;
-          await this.handleSaveBackendParams(
-            kind,
-            groupId,
-            backend.id,
-            backend.type,
-            merged,
-            description,
-            credential
-          );
+          const stop = this.watchBackendCreation({
+            ui,
+            backendId: backend.id,
+            states: () => {
+              const g = isData ? (groupId ? this.groupInstances.get(groupId) : void 0) ?? this.dataGroup : this.repo;
+              return g?.getBackendSyncStates?.();
+            }
+          });
+          try {
+            await this.handleSaveBackendParams(
+              kind,
+              groupId,
+              backend.id,
+              backend.type,
+              merged,
+              description,
+              credential
+            );
+          } finally {
+            stop();
+          }
         },
         onCancel: () => {
         }
@@ -40069,11 +41996,11 @@ var ZenFSConfigUI = (() => {
       clear(this.container);
       const hasAnyState = !!this.repo || !!this.dataGroup || this.configBackends.length > 0 || this.dataBackends.length > 0 || this.dataGroups.length > 0;
       if (this.connecting && !hasAnyState) {
-        this.container.appendChild(el("div", { className: "zfui-loading" }, "\u6B63\u5728\u8FDE\u63A5\u540E\u7AEF..."));
+        this.container.appendChild(this.buildLoadingView("\u6B63\u5728\u8FDE\u63A5\u540E\u7AEF"));
         return;
       }
       if (this.backgroundConnecting && this.mode === "initial" && !hasAnyState) {
-        this.container.appendChild(el("div", { className: "zfui-loading" }, "\u6B63\u5728\u6062\u590D\u540E\u7AEF\u8FDE\u63A5..."));
+        this.container.appendChild(this.buildLoadingView("\u6B63\u5728\u6062\u590D\u540E\u7AEF\u8FDE\u63A5"));
         return;
       }
       if (this.error && this.mode === "initial" && !hasAnyState) {
@@ -40152,14 +42079,16 @@ var ZenFSConfigUI = (() => {
         // (local primary ↔ each config backend).
         read: () => {
           if (!this.repo) return null;
+          const states = this.readConfigBackendStates();
           return {
             statuses: this.repo.getSyncStatuses(),
-            failed: collectFailedBackends(this.readConfigBackendStates()),
+            failed: collectFailedBackends(states),
             pending: this.replicasPending,
             replicaNote: this.replicasPending ? void 0 : formatReplicaSetupNote(
               this.replicaSummary,
               this.replicaError
-            )
+            ),
+            progressNote: formatBackendProgress(states)
           };
         },
         readStates: () => this.readConfigBackendStates(),
@@ -40175,6 +42104,9 @@ var ZenFSConfigUI = (() => {
         onPauseBackend: (id, paused) => {
           void this.handlePauseBackend(id, paused);
         },
+        onRetryBackend: supportsBackendRetry(this.repo) ? (id) => {
+          void this.handleRetryBackend(id);
+        } : void 0,
         configExtras: () => this.buildLegacyAppDataNotice()
       }));
       for (const dg of this.dataGroups) {
@@ -40188,15 +42120,20 @@ var ZenFSConfigUI = (() => {
           // copy and can lag behind; the group's `.meta/backends/` wins whenever
           // the group is instantiated in this session.
           backends: instance ? listDataBackends(instance) : dg.backends,
+          // 数据组也自带隐式本地主存储（本机 IndexedDB）：它是组的 source，
+          // 不写出来就没法知道「没有任何远端后端时数据存在哪」。
+          showLocalPrimary: true,
           // Each data-group card reads its OWN live instance's status, so two
           // groups never share numbers (their sync engines are separate).
           read: () => {
             const group = live();
             if (!group) return null;
+            const states = group.getBackendSyncStates();
             return {
               statuses: group.getSyncStatuses(),
-              failed: collectFailedBackends(group.getBackendSyncStates()),
-              pending: this.pendingDataGroups.has(dg.id)
+              failed: collectFailedBackends(states),
+              pending: this.pendingDataGroups.has(dg.id),
+              progressNote: formatBackendProgress(states)
             };
           },
           readStates: () => live()?.getBackendSyncStates(),
@@ -40214,8 +42151,11 @@ var ZenFSConfigUI = (() => {
           onPauseBackend: (id, paused) => {
             void this.handlePauseDataGroupBackend(dg.id, id, paused);
           },
-          onRemoveGroup: () => {
-            void this.handleRemoveDataGroup(dg.id);
+          onRetryBackend: supportsBackendRetry(live()) ? (id) => {
+            void this.handleRetryBackend(id, dg.id);
+          } : void 0,
+          onRemoveGroup: (opts) => {
+            void this.handleRemoveDataGroup(dg.id, opts);
           }
         }));
       }
@@ -40244,11 +42184,16 @@ var ZenFSConfigUI = (() => {
         backends: this.dataBackends,
         // Standalone data-sync mode keeps its read-only local primary row.
         showLocalPrimary: true,
-        read: () => group ? {
-          statuses: group.getSyncStatuses(),
-          failed: collectFailedBackends(group.getBackendSyncStates()),
-          pending: this.pendingDataGroups.has(group.groupId)
-        } : null,
+        read: () => {
+          if (!group) return null;
+          const states = group.getBackendSyncStates();
+          return {
+            statuses: group.getSyncStatuses(),
+            failed: collectFailedBackends(states),
+            pending: this.pendingDataGroups.has(group.groupId),
+            progressNote: formatBackendProgress(states)
+          };
+        },
         readStates: () => group?.getBackendSyncStates(),
         readConflicts: () => getBackendConflicts(group ?? null),
         readHandle: () => group ?? null,
@@ -40261,7 +42206,10 @@ var ZenFSConfigUI = (() => {
         onEditBackend: (b) => this.openBackendParamEditor("data", group?.groupId ?? "default", b),
         onPauseBackend: (id, paused) => {
           void this.handlePauseBackend(id, paused);
-        }
+        },
+        onRetryBackend: supportsBackendRetry(group) ? (id) => {
+          void this.handleRetryBackend(id);
+        } : void 0
       }));
       section.appendChild(list2);
       section.appendChild(this.buildLocalResetBlock());
@@ -40318,7 +42266,11 @@ var ZenFSConfigUI = (() => {
       if (identityBlock) card.appendChild(identityBlock);
       const states = spec.readStates?.();
       const list2 = el("ul", { className: "zfui-backend-list" });
-      if (spec.showLocalPrimary) list2.appendChild(this.buildLocalBackendItem());
+      if (spec.showLocalPrimary) {
+        list2.appendChild(this.buildLocalBackendItem(
+          localStoreNameFor(isConfig ? "config" : "data", this.props.appId, spec.id)
+        ));
+      }
       if (spec.backends.length === 0) {
         list2.appendChild(el("li", {
           className: "zfui-backend-item",
@@ -40336,7 +42288,11 @@ var ZenFSConfigUI = (() => {
             states?.get(b.id)?.error,
             spec.onEditBackend ? () => spec.onEditBackend(b) : void 0,
             b.paused === true,
-            spec.onPauseBackend ? (next) => spec.onPauseBackend(b.id, next) : void 0
+            spec.onPauseBackend ? (next) => spec.onPauseBackend(b.id, next) : void 0,
+            states?.get(b.id)?.syncProgress,
+            states?.get(b.id)?.firstSync,
+            spec.onRetryBackend ? () => spec.onRetryBackend(b.id) : void 0,
+            Boolean(states?.get(b.id)?.pairId)
           ));
         }
       }
@@ -40346,42 +42302,67 @@ var ZenFSConfigUI = (() => {
         if (extra) card.appendChild(extra);
       }
       const actions = el("div", { className: "zfui-group-card-actions" });
+      let removeConfirm = null;
       const addBtn = el("button", { className: "zfui-btn zfui-btn-primary" }, "+ \u6DFB\u52A0\u540E\u7AEF");
       on(addBtn, "click", () => spec.onAddBackend());
       actions.appendChild(addBtn);
       if (spec.onRemoveGroup) {
+        const storeName = localStoreNameFor(spec.kind, this.props.appId, spec.id);
         const removeGroupBtn = el("button", { className: "zfui-btn zfui-btn-danger" }, "\u{1F5D1} \u5220\u9664\u7EC4");
-        let confirmingGroup = false;
+        const confirmBox = el("div", {
+          className: "zfui-group-remove-confirm",
+          style: "display:none;margin-top:8px;padding:10px 12px;border:1px solid #fecaca;background:#fef2f2;border-radius:6px;font-size:12px;line-height:1.7;color:#7f1d1d;"
+        });
+        confirmBox.appendChild(el(
+          "div",
+          { style: "font-weight:600;margin-bottom:4px;" },
+          `\u5220\u9664\u6570\u636E\u540C\u6B65\u7EC4\u300C${spec.name ?? spec.id}\u300D\uFF1F`
+        ));
+        for (const line of [
+          "\xB7 \u8FDC\u7AEF\uFF08Gitee / RemoteStorage \u7B49\uFF09\u91CC\u7684\u8FD9\u4EFD\u7EC4\u767B\u8BB0\u4F1A\u88AB\u5220\u9664\uFF0C\u5176\u5B83\u8BBE\u5907\u4E5F\u4F1A\u5931\u53BB\u8BE5\u7EC4\u914D\u7F6E",
+          "\xB7 \u7EC4\u5185\u540E\u7AEF\u7684\u6570\u636E\u6587\u4EF6\u4E0D\u4F1A\u88AB\u642C\u8FD0\u6216\u5220\u9664"
+        ]) {
+          confirmBox.appendChild(el("div", {}, line));
+        }
+        const localWrap = el("label", {
+          style: "display:flex;gap:6px;align-items:flex-start;margin:6px 0 8px;cursor:pointer;"
+        });
+        const localCb = el("input", { type: "checkbox", style: "margin-top:3px;" });
+        localCb.checked = false;
+        const localText = el("div", {}, localStoreDeleteHintText(storeName));
+        localWrap.appendChild(localCb);
+        localWrap.appendChild(localText);
+        confirmBox.appendChild(localWrap);
+        const btnRow = el("div", { style: "display:flex;gap:8px;" });
+        const okBtn = el("button", { className: "zfui-btn zfui-btn-danger" }, "\u786E\u5B9A\u5220\u9664");
+        const cancelBtn = el("button", { className: "zfui-btn" }, "\u53D6\u6D88");
+        btnRow.appendChild(okBtn);
+        btnRow.appendChild(cancelBtn);
+        confirmBox.appendChild(btnRow);
+        const hideConfirm = () => {
+          confirmBox.setAttribute("style", "display:none;margin-top:8px;padding:10px 12px;border:1px solid #fecaca;background:#fef2f2;border-radius:6px;font-size:12px;line-height:1.7;color:#7f1d1d;");
+          localCb.checked = false;
+          okBtn.removeAttribute("disabled");
+          okBtn.textContent = "\u786E\u5B9A\u5220\u9664";
+        };
         on(removeGroupBtn, "click", () => {
-          if (confirmingGroup) {
-            confirmingGroup = false;
-            removeGroupBtn.textContent = "\u{1F5D1} \u5220\u9664\u7EC4";
-            const ok = window.confirm(
-              [
-                `\u5220\u9664\u6570\u636E\u540C\u6B65\u7EC4\u300C${spec.name ?? spec.id}\u300D\uFF1A`,
-                "",
-                "\xB7 \u8FDC\u7AEF\uFF08Gitee / RemoteStorage \u7B49\uFF09\u91CC\u7684\u8FD9\u4EFD\u7EC4\u767B\u8BB0\u4F1A\u88AB\u5220\u9664\uFF0C\u5176\u5B83\u8BBE\u5907\u4E5F\u4F1A\u5931\u53BB\u8BE5\u7EC4\u914D\u7F6E",
-                "\xB7 \u7EC4\u5185\u540E\u7AEF\u7684\u6570\u636E\u6587\u4EF6\u4E0D\u4F1A\u88AB\u642C\u8FD0\u6216\u5220\u9664",
-                "",
-                "\u53EA\u60F3\u6E05\u6389\u672C\u9875\uFF08\u5F53\u524D\u6D4F\u89C8\u5668\uFF09\u7684\u914D\u7F6E\uFF0C\u8BF7\u7528\u4E0B\u65B9\u7684\u300C\u6E05\u9664\u672C\u9875\u540C\u6B65\u7EC4\u914D\u7F6E\u300D\u3002",
-                "",
-                "\u786E\u5B9A\u7EE7\u7EED\uFF1F"
-              ].join("\n")
-            );
-            if (!ok) return;
-            spec.onRemoveGroup();
-          } else {
-            confirmingGroup = true;
-            removeGroupBtn.textContent = "\u786E\u5B9A?";
-            window.setTimeout(() => {
-              confirmingGroup = false;
-              removeGroupBtn.textContent = "\u{1F5D1} \u5220\u9664\u7EC4";
-            }, 3e3);
-          }
+          confirmBox.setAttribute("style", "display:block;margin-top:8px;padding:10px 12px;border:1px solid #fecaca;background:#fef2f2;border-radius:6px;font-size:12px;line-height:1.7;color:#7f1d1d;");
+          removeGroupBtn.setAttribute("disabled", "");
+        });
+        on(cancelBtn, "click", () => {
+          hideConfirm();
+          removeGroupBtn.removeAttribute("disabled");
+        });
+        on(okBtn, "click", () => {
+          okBtn.setAttribute("disabled", "");
+          okBtn.textContent = "\u5220\u9664\u4E2D\u2026";
+          spec.onRemoveGroup({ deleteLocalStore: localCb.checked });
         });
         actions.appendChild(removeGroupBtn);
+        removeConfirm = confirmBox;
       }
       card.appendChild(actions);
+      if (removeConfirm) card.appendChild(removeConfirm);
       return card;
     }
     /**
@@ -40806,9 +42787,10 @@ ${result.failed.join("\n")}
           continue;
         }
         if (snapshot.pending) {
-          ref.textEl.textContent = "\u8FDC\u7AEF\u6821\u9A8C\u4E2D \xB7 connect \u5DF2\u8FD4\u56DE\uFF0C\u526F\u672C\u5C1A\u672A\u5EFA\u5BF9";
+          const progress = snapshot.progressNote;
+          ref.textEl.textContent = progress ? `\u8FDC\u7AEF\u6821\u9A8C\u4E2D \xB7 ${progress}` : "\u8FDC\u7AEF\u6821\u9A8C\u4E2D \xB7 connect \u5DF2\u8FD4\u56DE\uFF0C\u526F\u672C\u5C1A\u672A\u5EFA\u5BF9";
           ref.textEl.parentElement?.classList.remove("err");
-          ref.detailEl.textContent = "\u672C\u5730\u914D\u7F6E\u53EF\u6B63\u5E38\u8BFB\u5199\uFF1B\u540E\u53F0\u5B8C\u6210\u8FDC\u7AEF\u8EAB\u4EFD\u6821\u9A8C\u540E\u518D\u5EFA\u540C\u6B65\u5BF9\u3002";
+          ref.detailEl.textContent = progress ? "\u672C\u5730\u914D\u7F6E\u53EF\u6B63\u5E38\u8BFB\u5199\uFF1B\u8FDC\u7AEF\u4ECD\u5728\u63A8\u8FDB\uFF0C\u8FDE\u7EED 1 \u5206\u949F\u6CA1\u6709\u8FDB\u5C55\u624D\u7B97\u5931\u8D25\u3002" : "\u672C\u5730\u914D\u7F6E\u53EF\u6B63\u5E38\u8BFB\u5199\uFF1B\u540E\u53F0\u5B8C\u6210\u8FDC\u7AEF\u8EAB\u4EFD\u6821\u9A8C\u540E\u518D\u5EFA\u540C\u6B65\u5BF9\u3002";
           continue;
         }
         const { text, error: error2 } = formatSyncStatuses(snapshot.statuses);
@@ -40821,6 +42803,7 @@ ${result.failed.join("\n")}
         ref.textEl.textContent = text + formatBackendFailureSummary(failed);
         const detailParts = [];
         if (snapshot.replicaNote) detailParts.push(snapshot.replicaNote);
+        if (snapshot.progressNote) detailParts.push(`\u8FDB\u884C\u4E2D\uFF1A${snapshot.progressNote}`);
         if (failed.length > 0) detailParts.push(formatBackendFailureDetail(failed));
         if (error2) detailParts.push(`\u6700\u540E\u9519\u8BEF ${fmtClock(error2.timestamp)} \xB7 ${String(error2.message).slice(0, 120)}`);
         ref.detailEl.textContent = detailParts.join("\n");
@@ -40835,6 +42818,25 @@ ${result.failed.join("\n")}
         window.clearInterval(this.statusTimer);
         this.statusTimer = null;
       }
+    }
+    /**
+     * 整块面板的纯 loading：首次连上之前本来就没别的信息，至少把已等待时长摊开，
+     * 免得只有一个静止的文案让人以为卡死了。文案本身不编阶段（这时候也拿不到）。
+     */
+    buildLoadingView(label) {
+      const node = el("div", { className: "zfui-loading" });
+      const text = document.createTextNode(`${label}...`);
+      node.appendChild(text);
+      const startedAt = Date.now();
+      const timer = window.setInterval(() => {
+        if (!node.isConnected) {
+          window.clearInterval(timer);
+          return;
+        }
+        const secs = Math.floor((Date.now() - startedAt) / 1e3);
+        text.data = secs >= 3 ? `${label}... \u5DF2\u7B49\u5F85 ${secs}s` : `${label}...`;
+      }, 1e3);
+      return node;
     }
     buildErrorView() {
       const section = el("div", { className: "zfui-section" });
@@ -40852,26 +42854,40 @@ ${result.failed.join("\n")}
       return section;
     }
     // ── Shared builders ──────────────────────────────────────────────────
-    buildLocalBackendItem() {
+    buildLocalBackendItem(storeName) {
       const li = el("li", { className: "zfui-backend-item zfui-backend-item-primary" });
-      li.appendChild(el("div", {}, [
+      const info2 = el("div", {}, [
         el("span", { className: "zfui-backend-name" }, "local-idb"),
-        el("span", { className: "zfui-backend-type" }, localPrimaryType()),
-        el("span", { className: "zfui-badge zfui-badge-primary", style: "margin-left:8px" }, "\u9690\u5F0F source \xB7 \u4E0D\u53C2\u4E0E\u540C\u6B65")
-      ]));
+        el("span", { className: "zfui-backend-type" }, localPrimaryTypeLabel(localPrimaryType())),
+        el("span", {
+          className: "zfui-badge zfui-badge-primary",
+          style: "margin-left:8px",
+          title: LOCAL_PRIMARY_BADGE_TITLE
+        }, LOCAL_PRIMARY_BADGE_TEXT)
+      ]);
+      if (storeName) {
+        info2.appendChild(el("div", {
+          className: "zfui-local-store",
+          style: "font-size:11px;color:#9ca3af;margin-top:2px",
+          title: LOCAL_PRIMARY_STORE_TITLE
+        }, `\u672C\u673A\u5E93 ${storeName}`));
+      }
+      li.appendChild(info2);
       return li;
     }
-    buildBackendItem(id, type, options, description, removable, onRemove, syncError, onEdit, paused = false, onPause) {
+    buildBackendItem(id, type, options, description, removable, onRemove, syncError, onEdit, paused = false, onPause, syncProgress, firstSync, onRetry, hasPair = false) {
       const meta = this.metadata.find((m) => m.type === type);
       const label = meta ? `${meta.icon} ${meta.label}` : type;
       const showError = Boolean(syncError) && !paused;
+      const noPair = !hasPair;
+      const errorHeadline = noPair ? "\u672A\u5EFA\u7ACB\u540C\u6B65\u5BF9" : "\u540C\u6B65\u51FA\u9519\uFF08\u540C\u6B65\u5BF9\u8FD8\u5728\uFF09";
       const li = el("li", {
         className: [
           "zfui-backend-item",
           showError ? "zfui-backend-item-error" : "",
           paused ? "zfui-backend-item-paused" : ""
         ].filter(Boolean).join(" "),
-        title: showError ? `\u672A\u5EFA\u7ACB\u540C\u6B65\u5BF9\uFF1A${syncError.message}` : void 0
+        title: showError ? `${errorHeadline}\uFF1A${syncError.message}` : void 0
       });
       const info2 = el("div", {}, [
         el("span", { className: "zfui-backend-name" }, id),
@@ -40884,7 +42900,19 @@ ${result.failed.join("\n")}
         }, "\u23F8 \u5DF2\u6682\u505C\uFF08\u672C\u673A\uFF09"));
       }
       if (showError) {
-        info2.appendChild(el("span", { className: "zfui-badge zfui-badge-error" }, "\u26A0 \u672A\u5EFA\u7ACB\u540C\u6B65\u5BF9"));
+        info2.appendChild(el("span", { className: "zfui-badge zfui-badge-error" }, noPair ? "\u26A0 \u672A\u5EFA\u7ACB\u540C\u6B65\u5BF9" : "\u26A0 \u540C\u6B65\u51FA\u9519"));
+      }
+      const firstSyncBadge = paused || showError ? null : formatFirstSyncBadge(firstSync, syncProgress);
+      if (firstSyncBadge) {
+        info2.appendChild(el("span", {
+          className: firstSyncBadge.kind === "error" ? "zfui-badge zfui-badge-error" : "zfui-badge zfui-badge-syncing",
+          title: firstSyncBadge.title
+        }, firstSyncBadge.text));
+      } else if (syncProgress && !paused && !showError) {
+        info2.appendChild(el("span", {
+          className: "zfui-badge zfui-badge-syncing",
+          title: syncProgress.currentPath ? `\u6B63\u5728\u5904\u7406 ${syncProgress.currentPath}` : "\u8FD9\u4E00\u8F6E\u6B63\u5728\u540C\u6B65\u7684\u6587\u4EF6\u6570"
+        }, formatBackendSyncProgress(syncProgress)));
       }
       if (description) {
         info2.appendChild(el("div", { style: "font-size:11px;color:#9ca3af;margin-top:2px" }, description));
@@ -40893,10 +42921,33 @@ ${result.failed.join("\n")}
         info2.appendChild(el("div", {
           className: "zfui-backend-error-detail",
           title: syncError.message
-        }, `\u672A\u5EFA\u7ACB\u540C\u6B65\u5BF9\uFF1A${String(syncError.message).slice(0, 160)}`));
+        }, `${errorHeadline}\uFF1A${String(syncError.message).slice(0, 160)}`));
+        if (noPair && onRetry) {
+          info2.appendChild(el("div", {
+            style: "font-size:11px;color:#9ca3af;margin-top:2px"
+          }, "\u5EFA\u5BF9\u662F\u4E00\u6B21\u6027\u52A8\u4F5C\uFF0C\u5931\u8D25\u540E\u4E0D\u4F1A\u81EA\u52A8\u91CD\u8BD5\uFF1A\u70B9\u53F3\u4FA7\u300C\u91CD\u8BD5\u8FDE\u63A5\u300D\u518D\u63A8\u4E00\u6B21\u3002"));
+        }
+      } else if (firstSync?.state === "error") {
+        info2.appendChild(el("div", {
+          className: "zfui-backend-error-detail",
+          style: "color:#b45309",
+          title: firstSync.message ?? "\u9996\u8F6E\u540C\u6B65\u5931\u8D25"
+        }, `\u9996\u8F6E\u540C\u6B65\u5931\u8D25\uFF1A${String(firstSync.message ?? "\u672A\u77E5\u539F\u56E0").slice(0, 160)}`));
       }
       li.appendChild(info2);
       const actions = el("div", { className: "zfui-backend-item-actions" });
+      if (showError && noPair && onRetry) {
+        const retryBtn = el("button", {
+          className: "zfui-btn zfui-btn-sm zfui-btn-primary zfui-retry-btn",
+          title: "\u91CD\u65B0\u8FDE\u4E00\u6B21\u8FD9\u4E2A\u540E\u7AEF\uFF08\u7F51\u7EDC\u597D\u4E86\u4EE5\u540E\u70B9\u8FD9\u91CC\uFF09"
+        }, "\u{1F501} \u91CD\u8BD5\u8FDE\u63A5");
+        on(retryBtn, "click", () => {
+          retryBtn.disabled = true;
+          retryBtn.textContent = "\u23F3 \u91CD\u8BD5\u4E2D\u2026";
+          onRetry();
+        });
+        actions.appendChild(retryBtn);
+      }
       const cfgStr = serializeBackend(type, id, options, description);
       const strInput = el("input", {
         className: "zfui-cfg-str",

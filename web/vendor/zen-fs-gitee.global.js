@@ -18696,6 +18696,16 @@ var ZenFSGitee = (() => {
     }
   }
   var CREATE_RETRY_DELAYS_MS = [200, 600];
+  var NETWORK_RETRY_DELAYS_MS = [300, 1200];
+  function isTransportFailure(err2) {
+    if (err2 instanceof TypeError) return true;
+    const msg = err2 instanceof Error ? err2.message : String(err2 ?? "");
+    return /Failed to fetch|NetworkError|Load failed|network request failed|fetch failed|ERR_NETWORK/i.test(msg);
+  }
+  function isRetriableStatus(status) {
+    return status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+  }
+  var sleep = (ms) => new Promise((resolve4) => setTimeout(resolve4, ms));
   var GiteeAPI = class _GiteeAPI {
     token;
     owner;
@@ -18833,8 +18843,32 @@ var ZenFSGitee = (() => {
       const separator = path.includes("?") ? "&" : "?";
       const url = `${this.baseUrl}${path}${separator}access_token=${this.token}`;
       const mask = (value) => !value || !this.token ? value ?? "" : value.split(this.token).join("***");
-      verboseLog(`request: ${init2?.method || "GET"} ${mask(url)}`);
-      const response = await fetch(url, init2);
+      const method = (init2?.method ?? "GET").toUpperCase();
+      const retriable = method === "GET" || method === "HEAD";
+      const maxAttempts = retriable ? NETWORK_RETRY_DELAYS_MS.length + 1 : 1;
+      let response;
+      for (let attempt = 1; ; attempt++) {
+        verboseLog(`request: ${method} ${mask(url)}${attempt > 1 ? ` (attempt ${attempt}/${maxAttempts})` : ""}`);
+        try {
+          response = await fetch(url, init2);
+        } catch (err2) {
+          const reason = err2 instanceof Error ? err2.message : String(err2);
+          if (attempt < maxAttempts && isTransportFailure(err2)) {
+            const wait = NETWORK_RETRY_DELAYS_MS[attempt - 1];
+            log2.warn(`[request] ${method} ${mask(url)} \u62FF\u4E0D\u5230\u54CD\u5E94\uFF08${reason}\uFF09\uFF0C${wait}ms \u540E\u91CD\u8BD5`);
+            await sleep(wait);
+            continue;
+          }
+          throw this.transportError(method, mask(url), reason, attempt, retriable);
+        }
+        if (retriable && attempt < maxAttempts && isRetriableStatus(response.status)) {
+          const wait = NETWORK_RETRY_DELAYS_MS[attempt - 1];
+          log2.warn(`[request] ${method} ${mask(url)} \u2192 ${response.status}\uFF0C${wait}ms \u540E\u91CD\u8BD5`);
+          await sleep(wait);
+          continue;
+        }
+        break;
+      }
       verboseLog(`response: status=${response.status} url=${mask(response.url)} type=${response.headers.get("content-type")}`);
       if (!response.ok) {
         const text = await response.text().catch(() => "");
@@ -18850,6 +18884,19 @@ var ZenFSGitee = (() => {
         return response.json();
       }
       return response.arrayBuffer();
+    }
+    /**
+     * 「拿不到响应」时的错误：**讲清这不是一句 CORS 就能解释的事**。
+     *
+     * 浏览器读不到 Gitee 错误响应的状态码（那些响应没带 CORS 头），所以这里既不
+     * 假装是网络问题，也不假装是跨域配置问题，而是把可能的原因和下一步动作一次
+     * 说完：直接用浏览器打开这个（已打码的）URL，页面会显示真实错误。
+     */
+    transportError(method, maskedUrl, reason, attempts, retried) {
+      const tired = retried && attempts > 1 ? `\uFF08\u5DF2\u9000\u907F\u91CD\u8BD5 ${attempts - 1} \u6B21\uFF09` : "";
+      return new Error(
+        `Gitee \u8BF7\u6C42\u5931\u8D25\uFF1A\u6D4F\u89C8\u5668\u62FF\u4E0D\u5230 ${method} \u7684\u54CD\u5E94${tired} \u2014 ${reason}\u3002\u8FD9\u901A\u5E38\u4E0D\u662F\u8DE8\u57DF\u914D\u7F6E\u95EE\u9898\uFF1AGitee \u7684\u9519\u8BEF\u54CD\u5E94\uFF08401 token \u5931\u6548 / 403 \u9650\u6D41\u6216\u98CE\u63A7 / 404 \u5206\u652F\u6216\u6587\u4EF6\u4E0D\u5B58\u5728 / 5xx \u7F51\u5173\uFF09\u90FD\u4E0D\u5E26 CORS \u5934\uFF0C\u6D4F\u89C8\u5668\u4E00\u5F8B\u62A5\u6210\u300Cblocked by CORS policy\u300D\uFF0C\u771F\u5B9E\u72B6\u6001\u7801\u88AB\u5403\u6389\u4E86\u3002\u786E\u8BA4\u529E\u6CD5\uFF1A\u5728\u6D4F\u89C8\u5668\u65B0\u6807\u7B7E\u9875\u76F4\u63A5\u6253\u5F00 ${maskedUrl} \uFF0C\u9875\u9762\u4F1A\u663E\u793A\u771F\u5B9E\u7684 JSON/HTML \u9519\u8BEF\uFF1B\u82E5\u90A3\u91CC\u80FD\u6253\u5F00\u3001\u8FD9\u91CC\u4ECD\u5931\u8D25\uFF0C\u591A\u534A\u662F\u8BF7\u6C42\u592A\u5BC6\u88AB\u98CE\u63A7\uFF08\u7A0D\u540E\u91CD\u8BD5\u5373\u53EF\uFF09\u3002`
+      );
     }
     // -----------------------------------------------------------------------
     // Read-only Git Data API (supported by Gitee)
@@ -19313,6 +19360,17 @@ var ZenFSGitee = (() => {
       this.setHead(savedCommitSha ?? null);
       log3.log(`IDB restore: ${shaEntries.length} SHAs, ${contentEntries.length} contents, ${mtimeEntries.length} mtime entries, commitSha=${this.lastCommitSha?.slice(0, 7) ?? "none"}`);
     }
+    /** 上报一次进展；回调异常不得影响建实例本身。 */
+    report(info2) {
+      try {
+        this.options.onProgress?.(info2);
+      } catch {
+      }
+    }
+    /** 调用方已中止（无进展判死）→ 尽快放弃后续下载。 */
+    get aborted() {
+      return this.options.signal?.aborted === true;
+    }
     /**
      * Initialize the file system by loading the repository tree.
      * If the configured branch does not exist, falls back to the repository's
@@ -19326,7 +19384,9 @@ var ZenFSGitee = (() => {
      */
     async init() {
       if (this.initialized) return;
+      this.report({ phase: "cache" });
       await this.loadFromIDB();
+      this.report({ phase: "tree" });
       const tree = await this._fetchTree(true);
       if (this.api.fellBackToDefaultBranch) {
         log3.log(
@@ -19628,9 +19688,13 @@ var ZenFSGitee = (() => {
         if (path.includes("/.meta/.deleted/")) continue;
         pathsToPreload.push(path);
       }
+      const total = pathsToPreload.length;
+      let done = 0;
+      this.report({ phase: "preload", done: 0, total });
       let index = 0;
       const fetchOne = async () => {
         while (index < pathsToPreload.length) {
+          if (this.aborted) return;
           const path = pathsToPreload[index++];
           try {
             const data = new Uint8Array(await this.api.getRaw(path));
@@ -19638,6 +19702,8 @@ var ZenFSGitee = (() => {
             this._persistContent(path, data);
           } catch {
           }
+          done += 1;
+          this.report({ phase: "preload", done, total });
         }
       };
       const workers = Array.from({ length: Math.min(CONCURRENCY, pathsToPreload.length) }, () => fetchOne());
@@ -20615,7 +20681,11 @@ var ZenFSGitee = (() => {
       baseUrl: { type: "string", required: false },
       useCommitTimeAsMtime: { type: "boolean", required: false },
       indexTtlMs: { type: "number", required: false },
-      snapshotTtlMs: { type: "number", required: false }
+      snapshotTtlMs: { type: "number", required: false },
+      // 建实例进展回调 / 中止信号：由上层（zen-fs-config 的无进展看门狗）注入，
+      // 不是用户填的配置项，所以两者都是可选的、不会被 checkOptions 拦下。
+      onProgress: { type: "function", required: false },
+      signal: { type: "object", required: false }
     },
     isAvailable() {
       return typeof globalThis.fetch === "function";

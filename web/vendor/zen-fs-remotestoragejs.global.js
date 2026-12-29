@@ -18142,6 +18142,16 @@ var ZenFSRemoteStorage = (() => {
        * not return directory ETags.
        */
       this.dirListingCache = /* @__PURE__ */ new Map();
+      // 5 minutes (fallback)
+      /**
+       * Timestamp of the last successful validation of `syncRootPath`. It works as
+       * the "generation" of the whole cached subtree: when a listing expires we ask
+       * the root once (conditional GET); a 304 re-stamps every cached listing below
+       * it, a 200 re-stamps only those subtrees whose own ETag is unchanged.
+       */
+      this.rootValidatedAt = 0;
+      /** Coalesces concurrent root validations into a single request. */
+      this.rootGatePromise = null;
       /** In-memory cache of sidecar mtime values to avoid repeated GETs */
       this.mtimeCache = /* @__PURE__ */ new Map();
       // --- Snapshot (ETag baseline for shouldSync) ---
@@ -18218,7 +18228,6 @@ var ZenFSRemoteStorage = (() => {
       this.DIR_LISTING_TTL = 3e5;
     }
     static {
-      // 5 minutes (fallback)
       /** One cached directory entry (a child of some directory). */
       this.EMPTY_DIR = {
         name: "",
@@ -18377,12 +18386,25 @@ var ZenFSRemoteStorage = (() => {
         throw error;
       }
     }
-    /**
-     * Read file contents
-     */
-    async readFile(path) {
+    async readFile(path, encodingOrOptions) {
+      const data = await this.readFileBytes(path);
+      const enc = typeof encodingOrOptions === "string" ? encodingOrOptions : encodingOrOptions && typeof encodingOrOptions === "object" ? encodingOrOptions.encoding : void 0;
+      if (enc) {
+        return new TextDecoder(enc).decode(data);
+      }
+      return data;
+    }
+    async readFileBytes(path) {
       this.logger.log("readFile", path);
       path = this.validateAndNormalizePath(path);
+      if (this.isRecentlyNotFound(path)) {
+        this.logger.logResult("readFile", path, "FileNotFoundError (recent 404)", false);
+        throw new FileNotFoundError(path);
+      }
+      if (await this.isProvablyAbsentFromListing(path)) {
+        this.logger.logResult("readFile", path, "FileNotFoundError (absent from fresh parent listing)", false);
+        throw new FileNotFoundError(path);
+      }
       const url = this.buildUrl(path);
       try {
         const response = await this.makeRequest(url, { method: "GET" });
@@ -18395,12 +18417,67 @@ var ZenFSRemoteStorage = (() => {
         return data;
       } catch (error) {
         this.logger.logResult("readFile", path, error, false);
-        if (error instanceof FileNotFoundError || error instanceof RemoteStorageError) {
+        if (error instanceof FileNotFoundError) {
+          this.existenceCache.set(normalizePath2(path), { exists: false, ts: Date.now() });
+          await this.forgetListingEntry(path);
+          throw error;
+        }
+        if (error instanceof RemoteStorageError) {
           throw error;
         }
         throw new RemoteStorageError(
           `Failed to read file ${path}: ${error instanceof Error ? error.message : String(error)}`
         );
+      }
+    }
+    /**
+     * True when a *recent* request already established that `path` does not exist.
+     *
+     * The negative entry is written whenever a GET/listing proves absence, and is
+     * dropped as soon as the path is written (or the TTL elapses), so a freshly
+     * created file is never hidden behind it.
+     */
+    isRecentlyNotFound(path) {
+      const cached = this.existenceCache.get(normalizePath2(path));
+      if (!cached || cached.exists) return false;
+      return Date.now() - cached.ts < _RemoteStorageFileSystem.NEGATIVE_CACHE_TTL;
+    }
+    /**
+     * True when the *cached* directory listings prove that `path` does not exist.
+     *
+     * Walks up the tree: the first ancestor whose listing is cached decides the
+     * answer. A listing that lacks the child name means "not there"; if the parent
+     * listing itself is not cached, the parent path is checked against its own
+     * parent in the next iteration (`a/b/c` where `a/b` is provably absent ⇒ `c`
+     * is absent too). If nothing is known within a few levels, returns `false`
+     * and the caller simply performs the request.
+     */
+    async isProvablyAbsentFromListing(path) {
+      await this.ensureCacheLoaded();
+      let target = normalizePath2(path);
+      for (let depth = 0; depth < 8; depth++) {
+        if (!target) return false;
+        const parentPath = getParentPath(target);
+        const parentDir = parentPath ? `/${parentPath}/` : "/";
+        const listing = this.getCachedDirListing(parentDir);
+        if (listing) {
+          return !listing.has(getBasename(target));
+        }
+        if (!parentPath) return false;
+        target = parentDir;
+      }
+      return false;
+    }
+    /**
+     * Drop one name from its parent's cached listing after the server said the
+     * path is gone. No network request: this is a local cache correction.
+     */
+    async forgetListingEntry(path) {
+      try {
+        const parentPath = getParentPath(path);
+        const parentDir = parentPath ? `/${parentPath}/` : "/";
+        await this.patchDirListingEntry(parentDir, getBasename(path), null);
+      } catch {
       }
     }
     /**
@@ -18598,6 +18675,10 @@ var ZenFSRemoteStorage = (() => {
     async readdir(path) {
       this.logger.log("readdir", path);
       path = this.validateAndNormalizePath(path, true);
+      if (this.isRecentlyNotFound(path)) {
+        this.logger.logResult("readdir", path, "DirectoryNotFoundError (recent 404)", false);
+        throw new DirectoryNotFoundError(path);
+      }
       try {
         const entries2 = await this.ensureDirListing(path);
         if (!entries2) {
@@ -19004,7 +19085,6 @@ var ZenFSRemoteStorage = (() => {
       loggers.stat.log(`stat(${path}) cacheState=${this.dumpCacheState(path)}`);
       let existsViaDir = false;
       let isDirViaDir = false;
-      let dirListingAvailable = false;
       let cachedEntry;
       if (baseName) {
         const parentPath = getParentPath(path);
@@ -19013,80 +19093,56 @@ var ZenFSRemoteStorage = (() => {
         try {
           entries2 = await this.ensureDirListing(parentDir);
           const listingAge = this.getDirListingAge(parentDir);
-          loggers.stat.log(`stat(${path}): ensureDirListing(${parentDir}) \u2192 ${entries2 ? `${entries2.size} entries, age=${listingAge}ms` : "null (dir not found)"}`);
+          loggers.stat.log(`stat(${path}): ensureDirListing(${parentDir}) \u2192 ${entries2 ? `${entries2.size} entries, age=${listingAge}ms` : "null (parent dir not found)"}`);
         } catch (err2) {
           loggers.stat.log(`stat(${path}): ensureDirListing(${parentDir}) FAILED: ${err2}`);
-          entries2 = null;
-        }
-        if (entries2) {
-          dirListingAvailable = true;
-          cachedEntry = entries2.get(baseName);
-          if (cachedEntry) {
-            existsViaDir = true;
-            isDirViaDir = cachedEntry.isDir;
-            loggers.stat.log(`stat(${path}): FOUND in dir listing (isDir=${isDirViaDir}, size=${cachedEntry.size ?? "undefined"})`);
-          } else {
-            loggers.stat.log(`stat(${path}): NOT in dir listing (entries: ${[...entries2.keys()].join(", ")})`);
+          if (err2 instanceof AuthenticationError || err2 instanceof PermissionDeniedError || err2 instanceof RemoteStorageError) {
+            throw err2;
           }
+          throw new RemoteStorageError(
+            `Failed to stat ${path}: could not read parent directory ${parentDir}: ${err2 instanceof Error ? err2.message : String(err2)}`
+          );
         }
-      }
-      if (dirListingAvailable && !existsViaDir && !callerSaysDir) {
-        const parentPath = getParentPath(path);
-        const parentDir = parentPath ? `/${parentPath}/` : "/";
-        const listingAge = this.getDirListingAge(parentDir);
-        if (listingAge !== null && listingAge < _RemoteStorageFileSystem.DIR_LISTING_TTL) {
-          loggers.stat.log(`stat(${path}): \u2192 FileNotFoundError (not in dir listing, age=${listingAge}ms < ${_RemoteStorageFileSystem.DIR_LISTING_TTL}ms)`);
-          this.logger.logResult("stat", path, "FileNotFoundError (not in dir listing)", false);
+        if (entries2 === null) {
+          loggers.stat.log(`stat(${path}): parent directory "${parentDir}" does not exist \u2192 FileNotFoundError`);
+          this.existenceCache.set(normalizePath2(path), { exists: false, ts: Date.now() });
+          this.logger.logResult("stat", path, "FileNotFoundError (parent dir missing)", false);
           throw new FileNotFoundError(path);
         }
-        loggers.stat.log(`stat(${path}): not in STALE dir listing (age=${listingAge}ms >= ${_RemoteStorageFileSystem.POSITIVE_CACHE_TTL}ms), falling through to file GET probe`);
-      }
-      if (dirListingAvailable && !existsViaDir && !callerSaysDir) {
-        const listingAge = this.getDirListingAge(
-          getParentPath(path) ? `/${getParentPath(path)}/` : "/"
-        );
-        const stale = listingAge === null || listingAge >= _RemoteStorageFileSystem.DIR_LISTING_TTL;
-        if (stale) {
-          loggers.stat.log(`stat(${path}): stale listing \u2014 probing file via GET ${this.buildUrl(path)}`);
-          try {
-            const fileResp = await this.makeRequest(this.buildUrl(path), { method: "GET" });
-            if (fileResp.ok) {
-              const contentType = fileResp.headers.get("content-type") || "";
-              if (!contentType.includes("application/ld+json") && !contentType.includes("text/html")) {
-                const contentLength = fileResp.headers.get("content-length");
-                const lastModified = fileResp.headers.get("last-modified");
-                const size = contentLength ? parseInt(contentLength, 10) : 0;
-                let mtime = lastModified ? new Date(lastModified).getTime() : Date.now();
-                if (this.usePreciseMtime) {
-                  const preciseMtime = await this.readMtimeSidecar(path);
-                  if (preciseMtime !== void 0) mtime = preciseMtime;
-                }
-                loggers.stat.log(`stat(${path}): returning via file GET (size=${size}), setting existenceCache=true`);
-                this.existenceCache.set(normalizePath2(path), { exists: true, ts: Date.now() });
-                return {
-                  ino: 0,
-                  mode: 33188,
-                  uid: 0,
-                  gid: 0,
-                  size,
-                  mtimeMs: mtime,
-                  ctimeMs: mtime,
-                  atimeMs: mtime,
-                  birthtimeMs: mtime,
-                  nlink: 1
-                };
-              }
-            } else if (fileResp.status === 401 || fileResp.status === 403) {
-              this.handleHttpError(fileResp, path, "stat");
-            } else if (fileResp.status === 404) {
-              loggers.stat.log(`stat(${path}): file GET 404 \u2014 confirmed not found, setting existenceCache=false`);
+        cachedEntry = entries2.get(baseName);
+        if (!cachedEntry) {
+          const listingAge = this.getDirListingAge(parentDir);
+          if (listingAge === null || listingAge >= _RemoteStorageFileSystem.DIR_LISTING_TTL) {
+            loggers.stat.log(`stat(${path}): not in stale listing (age=${listingAge}ms), refreshing ${parentDir} once`);
+            const refreshed = await this.fetchDirListing(parentDir, { quiet: true });
+            cachedEntry = refreshed?.entries.get(baseName);
+            if (!refreshed) {
+              loggers.stat.log(`stat(${path}): parent directory vanished during refresh \u2192 FileNotFoundError`);
               this.existenceCache.set(normalizePath2(path), { exists: false, ts: Date.now() });
+              this.logger.logResult("stat", path, "FileNotFoundError (parent dir missing)", false);
               throw new FileNotFoundError(path);
             }
-          } catch (error) {
-            if (error instanceof AuthenticationError || error instanceof PermissionDeniedError) throw error;
-            if (error instanceof FileNotFoundError) throw error;
+            if (!cachedEntry) {
+              loggers.stat.log(`stat(${path}): still absent after refreshing ${parentDir} \u2192 FileNotFoundError`);
+              this.existenceCache.set(normalizePath2(path), { exists: false, ts: Date.now() });
+              this.logger.logResult("stat", path, "FileNotFoundError (not in dir listing)", false);
+              throw new FileNotFoundError(path);
+            }
+            loggers.stat.log(`stat(${path}): found after refreshing ${parentDir}`);
+          } else {
+            loggers.stat.log(`stat(${path}): \u2192 FileNotFoundError (not in dir listing, age=${listingAge}ms < ${_RemoteStorageFileSystem.DIR_LISTING_TTL}ms)`);
+            this.existenceCache.set(normalizePath2(path), { exists: false, ts: Date.now() });
+            this.logger.logResult("stat", path, "FileNotFoundError (not in dir listing)", false);
+            throw new FileNotFoundError(path);
           }
+        }
+        existsViaDir = true;
+        isDirViaDir = cachedEntry.isDir;
+        loggers.stat.log(`stat(${path}): FOUND in dir listing (isDir=${isDirViaDir}, size=${cachedEntry.size ?? "undefined"})`);
+        if (callerSaysDir && !isDirViaDir) {
+          loggers.stat.log(`stat(${path}): trailing slash but listing says file \u2192 FileNotFoundError`);
+          this.logger.logResult("stat", path, "FileNotFoundError (trailing slash on a file)", false);
+          throw new FileNotFoundError(path);
         }
       }
       if (existsViaDir && isDirViaDir) {
@@ -19131,45 +19187,30 @@ var ZenFSRemoteStorage = (() => {
           nlink: 1
         };
       }
-      const dirPath = path.endsWith("/") ? path : path + "/";
-      const dirUrl = this.buildUrl(dirPath);
-      loggers.stat.log(`stat(${path}): trying dir probe GET ${dirUrl}`);
-      try {
-        const response = await this.makeRequest(dirUrl, {
-          method: "GET",
-          headers: { "Accept": "application/ld+json" }
-        });
-        loggers.stat.log(`stat(${path}): dir probe response status=${response.status}`);
-        if (response.ok) {
-          const contentType = response.headers.get("content-type") || "";
-          if (contentType.includes("application/ld+json") || contentType.includes("text/html")) {
-            this.logger.logResult("stat", path, `DIR mode=40755 (via dir probe)`);
-            loggers.stat.log(`stat(${path}): returning via dir probe, setting existenceCache=true`);
-            this.existenceCache.set(normalizePath2(path), { exists: true, ts: Date.now() });
-            return {
-              ino: 0,
-              mode: 16877,
-              uid: 0,
-              gid: 0,
-              size: 0,
-              mtimeMs: Date.now(),
-              ctimeMs: Date.now(),
-              atimeMs: Date.now(),
-              birthtimeMs: Date.now(),
-              nlink: 1
-            };
-          }
+      if (!baseName) {
+        const rootListing = await this.ensureDirListing(path);
+        if (rootListing === null) {
+          loggers.stat.log(`stat(${path}): root directory not found \u2192 FileNotFoundError`);
+          this.logger.logResult("stat", path, "FileNotFoundError", false);
+          throw new FileNotFoundError(path);
         }
-        if (response.status === 401 || response.status === 403) {
-          this.handleHttpError(response, path, "stat");
-        }
-      } catch (error) {
-        if (error instanceof AuthenticationError || error instanceof PermissionDeniedError) {
-          throw error;
-        }
+        this.logger.logResult("stat", path, "DIR mode=40755 (root)");
+        this.existenceCache.set(normalizePath2(path), { exists: true, ts: Date.now() });
+        return {
+          ino: 0,
+          mode: 16877,
+          uid: 0,
+          gid: 0,
+          size: 0,
+          mtimeMs: Date.now(),
+          ctimeMs: Date.now(),
+          atimeMs: Date.now(),
+          birthtimeMs: Date.now(),
+          nlink: 1
+        };
       }
       this.logger.logResult("stat", path, "FileNotFoundError", false);
-      loggers.stat.log(`stat(${path}): \u2192 FileNotFoundError (all paths exhausted)`);
+      loggers.stat.log(`stat(${path}): \u2192 FileNotFoundError (not resolved from parent listing)`);
       throw new FileNotFoundError(path);
     }
     /**
@@ -19250,6 +19291,10 @@ var ZenFSRemoteStorage = (() => {
     async getRevision(path) {
       this.logger.log("getRevision", path);
       path = this.validateAndNormalizePath(path);
+      if (this.isRecentlyNotFound(path)) {
+        this.logger.logResult("getRevision", path, "recent 404 \u2192 undefined");
+        return void 0;
+      }
       let isDir = path === "/" || path.endsWith("/");
       if (isDir) {
         const selfDir = path.endsWith("/") ? path : `${path}/`;
@@ -19293,7 +19338,13 @@ var ZenFSRemoteStorage = (() => {
           }
           if (entry.isDir) {
             isDir = true;
-            const rev = this.getCachedDirEtag(`${parentDir}${baseName}/`) ?? void 0;
+            const dirPath = `${parentDir}${baseName}/`;
+            const entries3 = await this.ensureDirListing(dirPath);
+            if (entries3 === null) {
+              this.logger.logResult("getRevision", path, "directory not found (null listing)");
+              return void 0;
+            }
+            const rev = this.getCachedDirEtag(dirPath) ?? void 0;
             this.logger.logResult("getRevision", path, rev ?? "no-dir-etag", rev !== void 0);
             return rev;
           }
@@ -19303,6 +19354,8 @@ var ZenFSRemoteStorage = (() => {
           }
         } else {
           this.logger.log("getRevision", path, { dirCheck: "parent-dir-not-found" });
+          this.logger.logResult("getRevision", path, "parent directory absent \u2192 undefined");
+          return void 0;
         }
       } catch (err2) {
         this.logger.log("getRevision", path, { dirCheck: "ensureDirListing-error", error: String(err2) });
@@ -19452,8 +19505,7 @@ var ZenFSRemoteStorage = (() => {
       const age = Date.now() - cached.ts;
       const ttl = _RemoteStorageFileSystem.DIR_LISTING_TTL;
       if (age >= ttl) {
-        loggers.dir.log(`getCachedDirListing(${dirPath}) key=${key}: EXPIRED (age=${age}ms >= TTL=${ttl}ms, ts=${cached.ts}, now=${Date.now()}) \u2192 deleting cache entry, will trigger network fetch`);
-        this.dirListingCache.delete(key);
+        loggers.dir.log(`getCachedDirListing(${dirPath}) key=${key}: EXPIRED (age=${age}ms >= TTL=${ttl}ms, ts=${cached.ts}, now=${Date.now()}) \u2192 treated as stale, entry kept for If-None-Match`);
         return null;
       }
       loggers.dir.log(`getCachedDirListing(${dirPath}) key=${key}: FRESH (age=${age}ms < TTL=${ttl}ms, ts=${cached.ts}, now=${Date.now()}) \u2192 returning ${cached.entries.size} entries`);
@@ -19487,68 +19539,53 @@ var ZenFSRemoteStorage = (() => {
       this.scheduleSave();
     }
     /**
-     * Ensure a directory listing is in the cache, fetching from the network if
-     * necessary. This is the single shared entry point used by readdir(),
-     * stat(), and getRevision() to obtain directory entries.
-     *
-     * @param dirPath Directory path (with or without trailing slash)
-     * @returns The cached entries map, or `null` if the directory doesn't exist (404)
+     * Cached ETag of a directory regardless of whether the entry has expired.
+     * Used as the `If-None-Match` validator: an expired listing's ETag is still
+     * perfectly good for asking the server "did this change?".
      */
-    async ensureDirListing(dirPath) {
-      await this.ensureCacheLoaded();
-      const normalized = normalizePath2(dirPath);
-      if (!normalized && !this.config.basePath && this.syncRootPath !== "/") {
-        loggers.dir.log(`ensureDirListing('${dirPath}') \u2192 redirect to syncRootPath '${this.syncRootPath}'`);
-        return this.ensureDirListing(this.syncRootPath);
+    getAnyDirEtag(dirPath) {
+      return this.dirListingCache.get(normalizePath2(dirPath))?.etag ?? null;
+    }
+    /** True when cache key `key` is `prefix` itself or lives under it. */
+    listingKeyMatches(key, prefix) {
+      if (!prefix) return true;
+      return key === prefix || key.startsWith(`${prefix}/`);
+    }
+    /**
+     * Re-stamp `prefix` and every cached listing under it as validated `now`.
+     * This is the "trust propagation": an unchanged directory's ETag proves that
+     * its whole subtree is unchanged, so no descendant needs a network round-trip.
+     */
+    stampListingSubtree(prefix, ts) {
+      let stamped = 0;
+      for (const [key, value] of this.dirListingCache) {
+        if (!this.listingKeyMatches(key, prefix)) continue;
+        value.ts = ts;
+        stamped++;
       }
-      const cached = this.getCachedDirListing(dirPath);
-      if (cached) {
-        loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: cache HIT (${cached.size} entries)`);
-        return cached;
+      if (stamped > 0) this.scheduleSave();
+      return stamped;
+    }
+    /**
+     * Mark `prefix` and its subtree stale while keeping the entries and ETags, so
+     * the next access revalidates with a conditional GET instead of re-downloading.
+     */
+    invalidateListingSubtree(prefix) {
+      let dropped = 0;
+      for (const [key, value] of this.dirListingCache) {
+        if (!this.listingKeyMatches(key, prefix)) continue;
+        value.ts = 0;
+        dropped++;
       }
-      const parentPath = getParentPath(normalized);
-      if (parentPath) {
-        const parentDir = `/${parentPath}/`;
-        const parentListing = await this.ensureDirListing(parentDir);
-        if (parentListing) {
-          const baseName = getBasename(normalized);
-          const entry = parentListing.get(baseName);
-          if (entry && !entry.isDir) {
-            loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: parent listing says "${baseName}" is a file (isDir=false), skipping fetch`);
-            return null;
-          }
-          if (!entry) {
-            loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: "${baseName}" not in parent listing, skipping fetch`);
-            return null;
-          }
-          loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: parent listing confirms "${baseName}" is a directory, proceeding to fetch`);
-        }
-        if (parentListing === null) {
-          loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: parent directory "${parentDir}" does not exist, skipping fetch`);
-          return null;
-        }
-      }
-      const dirUrl = this.buildUrl(ensureDirectoryPath(normalized));
-      const previousEtag = this.getCachedDirEtag(normalized);
-      loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: CACHE MISS (expired or not cached), fetching ${dirUrl} \u2014 previousEtag=${previousEtag ?? "null"}`);
-      loggers.sync.log(`ensureDirListing NETWORK REQUEST: ${dirUrl} (dirPath=${dirPath}, previousEtag=${previousEtag ?? "null"})`);
-      const response = await this.makeRequest(dirUrl, {
-        method: "GET",
-        headers: { "Accept": "application/ld+json" }
-      });
-      loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: network response status=${response.status} etag=${response.headers.get("ETag") ?? "null"}`);
-      if (!response.ok) {
-        if (response.status === 404) {
-          loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: 404 \u2014 directory not found`);
-          return null;
-        }
-        this.handleHttpError(response, normalized, "ensureDirListing");
-      }
+      if (dropped > 0) this.scheduleSave();
+      return dropped;
+    }
+    /** Parse a directory listing response body (JSON-LD primary, HTML fallback). */
+    async parseDirListingBody(response) {
       const contentType = response.headers.get("content-type") || "";
-      let entries2;
+      const entries2 = [];
       if (contentType.includes("application/ld+json")) {
         const listing = await response.json();
-        entries2 = [];
         if (listing["@graph"]) {
           for (const item of listing["@graph"]) {
             if (item["@id"] && item["@id"] !== "./") {
@@ -19585,12 +19622,180 @@ var ZenFSRemoteStorage = (() => {
       } else {
         const html = await response.text();
         const names = this.parseHtmlDirectoryListing(html);
-        entries2 = names.map((name) => ({ name, isDir: name.endsWith("/"), etag: void 0 }));
+        for (const name of names) {
+          entries2.push({ name, isDir: name.endsWith("/"), etag: void 0 });
+        }
       }
-      this.cacheDirListing(normalized, entries2, response.headers.get("ETag"));
-      const result = this.getCachedDirListing(normalized);
-      loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: fetched and cached ${entries2.length} entries (etag=${response.headers.get("ETag") ?? "null"})`);
-      return result;
+      return entries2;
+    }
+    /**
+     * Conditional GET for one directory listing.
+     *
+     * Sends `If-None-Match` whenever an ETag for this directory is known (even if
+     * the cached entry has expired), so an unchanged directory costs a 304 with
+     * an empty body instead of the full JSON-LD payload.
+     *
+     * @returns `null` when the directory does not exist (404).
+     */
+    async fetchDirListing(dirPath, opts = {}) {
+      const normalized = normalizePath2(dirPath);
+      const dirUrl = this.buildUrl(ensureDirectoryPath(normalized));
+      const previousEtag = opts.force ? null : this.getAnyDirEtag(normalized);
+      if (!opts.quiet) {
+        loggers.dir.log(`fetchDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: GET ${dirUrl} \u2014 If-None-Match=${previousEtag ?? "none"}`);
+        loggers.sync.log(`fetchDirListing NETWORK REQUEST: ${dirUrl} (dirPath=${dirPath}, ifNoneMatch=${previousEtag ?? "none"})`);
+      }
+      const headers = { "Accept": "application/ld+json" };
+      if (previousEtag) headers["If-None-Match"] = previousEtag;
+      const response = await this.makeRequest(dirUrl, { method: "GET", headers });
+      if (response.status === 304) {
+        const existing = this.dirListingCache.get(normalized);
+        if (existing) {
+          existing.ts = Date.now();
+          this.scheduleSave();
+          loggers.dir.log(`fetchDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: 304 Not Modified \u2014 reusing ${existing.entries.size} cached entries`);
+          return { entries: existing.entries, etag: previousEtag, notModified: true };
+        }
+        loggers.dir.log(`fetchDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: 304 but nothing cached, retrying unconditionally`);
+        return this.fetchDirListing(dirPath, { quiet: opts.quiet, force: true });
+      }
+      if (response.status === 404) {
+        loggers.dir.log(`fetchDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: 404 \u2014 directory not found`);
+        return null;
+      }
+      if (!response.ok) {
+        this.handleHttpError(response, normalized, "ensureDirListing");
+      }
+      const entries2 = await this.parseDirListingBody(response);
+      const etag = response.headers.get("ETag");
+      this.cacheDirListing(normalized, entries2, etag ?? null);
+      const cached = this.dirListingCache.get(normalized);
+      loggers.dir.log(`fetchDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: 200 \u2014 cached ${entries2.length} entries (etag=${etag ?? "null"})`);
+      return { entries: cached.entries, etag: etag ?? null, notModified: false };
+    }
+    /**
+     * Root gate: one conditional GET on `syncRootPath` decides the validity of the
+     * whole cached subtree.
+     *
+     * - 304 → every cached listing is still valid; re-stamp them all (no other
+     *   request), which is what makes "connect = 1 request" possible.
+     * - 200 → compare each child directory's ETag (carried by the fresh root
+     *   listing) against the cached one; unchanged subtrees are re-stamped,
+     *   changed ones are marked stale so they revalidate with their own 304.
+     */
+    async ensureListingFreshnessViaRoot() {
+      await this.ensureCacheLoaded();
+      if (this.rootValidatedAt !== 0 && Date.now() - this.rootValidatedAt < _RemoteStorageFileSystem.DIR_LISTING_TTL) {
+        return;
+      }
+      if (this.rootGatePromise) {
+        await this.rootGatePromise;
+        return;
+      }
+      this.rootGatePromise = (async () => {
+        const rootKey = normalizePath2(this.syncRootPath);
+        const prevRoot = this.dirListingCache.get(rootKey);
+        const prevChildren = /* @__PURE__ */ new Map();
+        if (prevRoot) {
+          for (const [name, entry] of prevRoot.entries) {
+            if (entry.isDir) prevChildren.set(name, entry.etag ?? null);
+          }
+        }
+        try {
+          const fetched = await this.fetchDirListing(this.syncRootPath, { quiet: true });
+          const now = Date.now();
+          if (!fetched) {
+            this.invalidateListingSubtree("");
+            this.rootValidatedAt = now;
+            return;
+          }
+          if (fetched.notModified) {
+            const stamped = this.stampListingSubtree("", now);
+            this.rootValidatedAt = now;
+            loggers.dir.log(`root gate(${this.syncRootPath}): 304 \u2192 ${stamped} cached listing(s) re-stamped, zero subtree requests`);
+            return;
+          }
+          let kept = 0;
+          let dropped = 0;
+          for (const [name, prevEtag] of prevChildren) {
+            const fresh = fetched.entries.get(name);
+            const prefix = rootKey ? `${rootKey}/${name}` : name;
+            if (fresh && fresh.isDir && prevEtag && fresh.etag && prevEtag === fresh.etag) {
+              this.stampListingSubtree(prefix, now);
+              kept++;
+            } else {
+              this.invalidateListingSubtree(prefix);
+              dropped++;
+            }
+          }
+          this.rootValidatedAt = now;
+          loggers.dir.log(`root gate(${this.syncRootPath}): 200 \u2192 kept ${kept} unchanged subtree(s), invalidated ${dropped}`);
+        } catch (err2) {
+          this.rootValidatedAt = Date.now();
+          loggers.dir.log(`root gate(${this.syncRootPath}) failed: ${err2}`);
+        } finally {
+          this.rootGatePromise = null;
+        }
+      })();
+      await this.rootGatePromise;
+    }
+    /**
+     * Ensure a directory listing is in the cache, fetching from the network if
+     * necessary. This is the single shared entry point used by readdir(),
+     * stat(), and getRevision() to obtain directory entries.
+     *
+     * @param dirPath Directory path (with or without trailing slash)
+     * @returns The cached entries map, or `null` if the directory doesn't exist (404)
+     */
+    async ensureDirListing(dirPath) {
+      await this.ensureCacheLoaded();
+      const normalized = normalizePath2(dirPath);
+      if (!normalized && !this.config.basePath && this.syncRootPath !== "/") {
+        loggers.dir.log(`ensureDirListing('${dirPath}') \u2192 redirect to syncRootPath '${this.syncRootPath}'`);
+        return this.ensureDirListing(this.syncRootPath);
+      }
+      const cached = this.getCachedDirListing(dirPath);
+      if (cached) {
+        loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: cache HIT (${cached.size} entries)`);
+        return cached;
+      }
+      const staleEntry = this.dirListingCache.get(normalizePath2(dirPath));
+      if (staleEntry && this.dirListingCache.has(normalizePath2(this.syncRootPath))) {
+        await this.ensureListingFreshnessViaRoot();
+        const revalidated = this.getCachedDirListing(dirPath);
+        if (revalidated) {
+          loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: cache HIT after root gate (${revalidated.size} entries)`);
+          return revalidated;
+        }
+      }
+      const parentPath = getParentPath(normalized);
+      if (parentPath) {
+        const parentDir = `/${parentPath}/`;
+        const parentListing = await this.ensureDirListing(parentDir);
+        if (parentListing) {
+          const baseName = getBasename(normalized);
+          const entry = parentListing.get(baseName);
+          if (entry && !entry.isDir) {
+            loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: parent listing says "${baseName}" is a file (isDir=false), skipping fetch`);
+            return null;
+          }
+          if (!entry) {
+            loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: "${baseName}" not in parent listing, skipping fetch`);
+            return null;
+          }
+          loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: parent listing confirms "${baseName}" is a directory, proceeding to fetch`);
+        }
+        if (parentListing === null) {
+          loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: parent directory "${parentDir}" does not exist, skipping fetch`);
+          return null;
+        }
+      }
+      const fetched = await this.fetchDirListing(normalized, { quiet: true });
+      if (!fetched) {
+        loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: directory not found`);
+        return null;
+      }
+      return fetched.entries;
     }
     /**
      * Precisely patch a single child entry inside a parent directory's cached
@@ -19708,6 +19913,7 @@ var ZenFSRemoteStorage = (() => {
     clearExistenceCache() {
       this.existenceCache.clear();
       this.dirListingCache.clear();
+      this.rootValidatedAt = 0;
       this.scheduleSave();
     }
     // ===========================================================================
@@ -19739,11 +19945,27 @@ var ZenFSRemoteStorage = (() => {
           this.mtimeCache.set(normalized, mtime);
           this.mtimeStore.set(normalized, mtime).catch(() => {
           });
+          const slash = sidecarPath.lastIndexOf("/");
+          const sidecarDir = slash >= 0 ? sidecarPath.slice(0, slash) : "";
+          const sidecarName = slash >= 0 ? sidecarPath.slice(slash + 1) : sidecarPath;
+          this.patchListingMtime(sidecarDir, sidecarName, mtime);
           this.logger.logResult("writeMtimeSidecar", filePath, `mtime=${mtime}`);
         }
       } catch (error) {
         this.logger.logResult("writeMtimeSidecar", filePath, error, false);
       }
+    }
+    /**
+     * Record a resolved sidecar mtime on its already-cached directory listing
+     * entry. No-op when the directory listing isn't cached — the next full listing
+     * will simply resolve the sidecar again.
+     */
+    patchListingMtime(dirPath, sidecarName, mtime) {
+      const key = normalizePath2(dirPath);
+      const entry = this.dirListingCache.get(key)?.entries.get(sidecarName);
+      if (!entry) return;
+      entry.mtime = mtime;
+      this.scheduleSave();
     }
     /**
      * Read the `.mtime` sidecar for `filePath` and return the precise mtime
@@ -19770,8 +19992,17 @@ var ZenFSRemoteStorage = (() => {
       const sidecarName = lastSlash >= 0 ? sidecarPath.slice(lastSlash + 1) : sidecarPath;
       if (sidecarDir) {
         const dirEntries = this.getCachedDirListing(sidecarDir);
-        if (dirEntries !== null && !dirEntries.has(sidecarName)) {
-          return void 0;
+        if (dirEntries !== null) {
+          const entry = dirEntries.get(sidecarName);
+          if (!entry) {
+            return void 0;
+          }
+          if (typeof entry.mtime === "number") {
+            this.mtimeCache.set(normalized, entry.mtime);
+            this.mtimeStore.set(normalized, entry.mtime).catch(() => {
+            });
+            return entry.mtime;
+          }
         }
       }
       const sidecarUrl = this.buildUrl(sidecarPath);
@@ -19786,6 +20017,7 @@ var ZenFSRemoteStorage = (() => {
           this.mtimeCache.set(normalized, parsed.mtime);
           this.mtimeStore.set(normalized, parsed.mtime).catch(() => {
           });
+          this.patchListingMtime(sidecarDir, sidecarName, parsed.mtime);
           return parsed.mtime;
         }
         return void 0;

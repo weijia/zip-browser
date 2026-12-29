@@ -1,5 +1,6 @@
 // 打包宿主无关的 web 产物：build/zip-browser-web/ + zip-browser-web.tar.gz。
-// - 把 node_modules/zen-fs-config/dist/zen-fs-config.js 补进 vendor，保证 /zb 下也能加载；
+// - 把 node_modules 里的 zen-fs-config / config-ui / gitee / remotestoragejs 的 IIFE 产物补进 vendor，
+//   保证 /zb 下也能加载；
 // - manifest.json 记录版本、commit、逐文件 sha256，供 OpenList 校验与排查；
 // - 用系统 tar（Windows 10+ / Linux / macOS 均自带）生成 tar.gz，不引入第三方依赖。
 import { createHash } from 'node:crypto';
@@ -47,13 +48,22 @@ await fs.cp(WEB, STAGE, { recursive: true });
 // 发布产物要把它一起带上，否则页面会在 import 阶段 404。
 await fs.cp(path.join(ROOT, 'shared'), path.join(STAGE, 'shared'), { recursive: true });
 
-// zen-fs-config.js 在自带服务里是从 node_modules 按固定路由提供的；
-// 发布产物必须自带一份，否则 /zb 下拿不到 createConfigRepo。
-const zenConfig = path.join(ROOT, 'node_modules', 'zen-fs-config', 'dist', 'zen-fs-config.js');
-try {
-  await fs.copyFile(zenConfig, path.join(STAGE, 'vendor', 'zen-fs-config.js'));
-} catch {
-  console.warn('warn: node_modules/zen-fs-config/dist/zen-fs-config.js 不存在，产物将缺少该文件');
+// zen-fs-* 这几个库在自带服务里是从 node_modules 按固定路由提供的；发布产物必须自带
+// 各自的 IIFE(global) 产物，否则 /zb 下拿不到全局变量。这里统一从 node_modules 同步，
+// 避免仓库里预置的 vendor 文件与 package.json 版本长期漂移。
+const VENDOR_BUNDLES = [
+  ['zen-fs-config', 'dist/zen-fs-config.js', 'zen-fs-config.js'],
+  ['zen-fs-config-ui', 'dist/zen-fs-config-ui.js', 'zen-fs-config-ui.js'],
+  ['zen-fs-gitee', 'dist/zen-fs-gitee.global.js', 'zen-fs-gitee.global.js'],
+  ['zen-fs-remotestoragejs', 'dist/zen-fs-remotestoragejs.global.js', 'zen-fs-remotestoragejs.global.js'],
+];
+for (const [pkgName, rel, destName] of VENDOR_BUNDLES) {
+  const src = path.join(ROOT, 'node_modules', pkgName, rel);
+  try {
+    await fs.copyFile(src, path.join(STAGE, 'vendor', destName));
+  } catch {
+    console.warn(`warn: node_modules/${pkgName}/${rel} 不存在，产物将缺少该文件`);
+  }
 }
 
 const files = await walk(STAGE);
